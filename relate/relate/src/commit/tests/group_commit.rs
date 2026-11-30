@@ -2,7 +2,7 @@
 
 use super::super::*;
 use super::harness::*;
-use crate::{Database, Value, WalRecord};
+use crate::{Database, Value};
 use relate_executor::BatchCommit;
 use std::collections::BTreeMap;
 
@@ -17,7 +17,7 @@ fn group_flush_shares_one_fsync() {
     let n = 12usize;
     let waiters: Vec<Arc<CommitWaiter>> = (0..n).map(|_| CommitWaiter::new()).collect();
     let batch: Vec<_> = (0..n)
-        .map(|i| slot(i as i64, i as u64 + 1, 0, &waiters[i]))
+        .map(|i| slot(node_id(i), ordinal(i) + 1, 0, &waiters[i]))
         .collect();
     flush_group(&shared, batch).unwrap();
     for waiter in &waiters {
@@ -113,7 +113,7 @@ fn applicability_preflight_completes_all_waiters_in_batch() {
     let waiters: Vec<Arc<CommitWaiter>> = (0..3).map(|_| CommitWaiter::new()).collect();
     let mut batch = Vec::new();
     for (i, op) in [good.clone(), bad, good].into_iter().enumerate() {
-        batch.push(slot_with_ops(vec![op], (i + 1) as u64, 0, &waiters[i]));
+        batch.push(slot_with_ops(vec![op], ordinal(i) + 1, 0, &waiters[i]));
     }
 
     let res = flush_group(&shared, batch);
@@ -132,7 +132,16 @@ fn applicability_preflight_completes_all_waiters_in_batch() {
 fn oversized_commit_is_refused_at_admission_and_leaves_wal_and_graph_intact_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
-    let db = Database::open(path.to_str().unwrap()).unwrap();
+    // A 1 MiB cap (ADR-0650's knob) keeps the oversized payload cheap: the
+    // property below is exactly 1 MiB, and one op's record crosses it.
+    let db = Database::open_with(
+        path.to_str().unwrap(),
+        crate::OpenOptions {
+            wal_payload_limit: Some(1 << 20),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let shared = db.shared();
     // The ops are encoded once at admission, so the payload cap refuses an
     // oversized commit before it joins the queue: nothing reaches the WAL
@@ -145,10 +154,7 @@ fn oversized_commit_is_refused_at_admission_and_leaves_wal_and_graph_intact_afte
         labels: Arc::new(vec!["N".into()]),
         properties: relate_core::PropertyMap::share(BTreeMap::from([(
             "big".into(),
-            Value::String(
-                "x".repeat(relate_core::Error::WAL_PAYLOAD_CAP_BYTES as usize)
-                    .into(),
-            ),
+            Value::String("x".repeat(1 << 20).into()),
         )])),
     };
     let error = try_wal_commit(&shared, 0, 2, vec![big], 0, 0).unwrap_err();
@@ -166,7 +172,7 @@ fn oversized_commit_is_refused_at_admission_and_leaves_wal_and_graph_intact_afte
         "{error:?}"
     );
     assert!(error.to_string().contains("single WAL record"), "{error}");
-    assert!(error.to_string().contains("64 MiB"), "{error}");
+    assert!(error.to_string().contains("1 MB"), "{error}");
     assert_eq!(shared.wal.lock().unwrap().lsn, 1);
     assert_eq!(std::fs::read(&wal_file).unwrap(), before);
     assert_eq!(shared.graph.all_node_ids().len(), 1);
@@ -184,12 +190,12 @@ fn two_valid_candidates_share_exactly_one_barrier_and_keep_order() {
     let shared = db.shared();
     let waiters: Vec<_> = (0..2).map(|_| CommitWaiter::new()).collect();
     let batch: Vec<_> = (0..2)
-        .map(|i| slot(i as i64, i + 1, 0, &waiters[i as usize]))
+        .map(|i| slot(node_id(i), ordinal(i) + 1, 0, &waiters[i]))
         .collect();
     flush_group(&shared, batch).unwrap();
     // Each waiter learns the commit timestamp its own slot was assigned.
     for (i, waiter) in waiters.iter().enumerate() {
-        assert_eq!(waiter.wait().unwrap(), i as u64 + 1);
+        assert_eq!(waiter.wait().unwrap(), ordinal(i) + 1);
     }
     assert_eq!(shared.timing.lock().unwrap().sync_calls, 1);
     assert_eq!(
@@ -229,15 +235,7 @@ fn group_and_replica_share_safe_horizon_allocators_and_checkpoint_pin() {
         // checkpoint, without writing thousands of unrelated records.
         shared.wal.lock().unwrap().bytes = 64 * 1024 * 1024;
         if replica {
-            assert_eq!(
-                db.apply_replicated(&WalRecord {
-                    lsn: 99,
-                    commit_ts: 7,
-                    ops,
-                })
-                .unwrap(),
-                1
-            );
+            assert_eq!(db.apply_replicated(7, ops).unwrap(), 1);
         } else {
             let waiter = CommitWaiter::new();
             let candidate = slot_with_ops(ops, 7, 0, &waiter);
@@ -328,14 +326,14 @@ fn group_overlay_hold_from_an_earlier_slot_rejects_a_later_duplicate() {
             // The slot encodes the ops it carries, as admission does.
             slot_with_ops(
                 vec![RedoOp::CreateNode {
-                    id: i as i64,
+                    id: node_id(i),
                     labels: Arc::new(vec!["Person".into()]),
                     properties: relate_core::PropertyMap::share(BTreeMap::from([(
                         "email".into(),
                         Value::String("dup".into()),
                     )])),
                 }],
-                i as u64 + 1,
+                ordinal(i) + 1,
                 snapshot_ts,
                 &waiters[i],
             )
@@ -354,4 +352,137 @@ fn group_overlay_hold_from_an_earlier_slot_rejects_a_later_duplicate() {
     assert_eq!(shared.wal.lock().unwrap().lsn, lsn_before + 1);
     assert_eq!(shared.graph.all_node_ids(), [0]);
     assert_eq!(count(&db, "MATCH (n:Person) RETURN count(n)"), 1);
+}
+
+/// A dense growth rung is charged once per group, never once per
+/// group-mate (REL8-1785). The committed span cannot advance mid-group, so
+/// a walk that re-seeds each slot's estimate from it re-charges the same
+/// rung on every mate crossing it — near the logical cap a KB-scale write
+/// is then refused with `Error::Capacity` on a group-mate's multi-MB
+/// reservation (the fraud loadtest's intermittent capacity errors). The
+/// walk instead carries the spans its accepted slots advanced to, so the
+/// mate places `Inside` the reserved rung.
+///
+/// Hand-built slots are the deterministic two-slot group (the overlay test
+/// above), and the limit is positioned by
+/// [`bounded_crossing_store`](super::harness::bounded_crossing_store)'s
+/// probe: it admits the crossing plus half its cost of slack, and a second
+/// charge of the same rung busts it.
+#[test]
+fn group_charges_a_span_rung_once_not_once_per_mate() {
+    let rel = |id: i64| RedoOp::CreateRel {
+        id,
+        start: 0,
+        end: 1,
+        rel_type: "KNOWS".into(),
+        properties: relate_core::PropertyMap::share(BTreeMap::new()),
+    };
+    let (db, shared) = bounded_crossing_store(vec![node_op(0), node_op(1)], rel(60_000));
+    let snapshot = shared.graph.commit_ts();
+    let waiters: Vec<_> = (0..2).map(|_| CommitWaiter::new()).collect();
+    let batch: Vec<_> = [rel(60_000), rel(60_001)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, op)| slot_with_ops(vec![op], ordinal(i) + 2, snapshot, &waiters[i]))
+        .collect();
+    flush_group(&shared, batch).unwrap();
+    waiters[0]
+        .wait()
+        .expect("the crossing slot's reservation fits the limit");
+    waiters[1].wait().expect(
+        "the mate places inside the rung the crossing reserved: it pays its own record, not the rung again",
+    );
+    assert_eq!(count(&db, "MATCH ()-[r:KNOWS]->() RETURN count(r)"), 2);
+
+    // The limit still refuses a genuinely new rung — and a refused slot
+    // must not advance the group's seed either: in one group, the write
+    // crossing the new rung past the headroom is refused, and the mate
+    // placing inside the rung that refused write would have reserved is
+    // refused too, because it re-charges from the committed span instead
+    // of riding a phantom reservation.
+    let snapshot = shared.graph.commit_ts();
+    let waiters: Vec<_> = (0..2).map(|_| CommitWaiter::new()).collect();
+    let batch: Vec<_> = [rel(200_000), rel(190_000)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, op)| slot_with_ops(vec![op], ordinal(i) + 4, snapshot, &waiters[i]))
+        .collect();
+    flush_group(&shared, batch).unwrap();
+    assert!(
+        matches!(waiters[0].wait().unwrap_err(), Error::Capacity { .. }),
+        "a write crossing a new rung past the headroom must stay refused"
+    );
+    assert!(
+        matches!(waiters[1].wait().unwrap_err(), Error::Capacity { .. }),
+        "the mate must not place inside a refused slot's phantom rung"
+    );
+    assert_eq!(count(&db, "MATCH ()-[r:KNOWS]->() RETURN count(r)"), 2);
+}
+
+/// The adjacency tier's dense rungs follow the same one-charge-per-group
+/// rule (REL8-1785): the committed adjacency span cannot advance mid-group,
+/// so a walk that re-seeds each slot's side admission from it re-charges
+/// the same rung on every mate crossing it — the same intermittent
+/// `Error::Capacity` class the chain spans had. The walk's seed carries the
+/// adjacency spans too, so the mate places inside the reserved rung.
+///
+/// The endpoints sit at committed high node ids no rel touches (the node
+/// chain spans are already past them, so only the adjacency term crosses),
+/// and the rel ids stay low so the rel chain spans never move. Same
+/// [`bounded_crossing_store`](super::harness::bounded_crossing_store)
+/// probe as the chain-span test above.
+#[test]
+fn group_charges_an_adjacency_rung_once_not_once_per_mate() {
+    let rel = |id: i64, start: i64| RedoOp::CreateRel {
+        id,
+        start,
+        end: 0,
+        rel_type: "KNOWS".into(),
+        properties: relate_core::PropertyMap::share(BTreeMap::new()),
+    };
+    let base_ops = vec![
+        node_op(0),
+        node_op(60_000),
+        node_op(60_001),
+        node_op(190_000),
+        node_op(200_000),
+    ];
+    let (db, shared) = bounded_crossing_store(base_ops, rel(0, 60_000));
+    let snapshot = shared.graph.commit_ts();
+    let waiters: Vec<_> = (0..2).map(|_| CommitWaiter::new()).collect();
+    let batch: Vec<_> = [rel(0, 60_000), rel(1, 60_001)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, op)| slot_with_ops(vec![op], ordinal(i) + 2, snapshot, &waiters[i]))
+        .collect();
+    flush_group(&shared, batch).unwrap();
+    waiters[0]
+        .wait()
+        .expect("the crossing slot's reservation fits the limit");
+    waiters[1].wait().expect(
+        "the mate places inside the adjacency rung the crossing reserved: it pays its own record, not the rung again",
+    );
+    assert_eq!(count(&db, "MATCH ()-[r:KNOWS]->() RETURN count(r)"), 2);
+
+    // A genuinely new adjacency rung stays refused, and a refused slot
+    // leaves no phantom rung: the mate re-charges from the committed span
+    // instead of riding the refused write's reservation, so it is refused
+    // too.
+    let snapshot = shared.graph.commit_ts();
+    let waiters: Vec<_> = (0..2).map(|_| CommitWaiter::new()).collect();
+    let batch: Vec<_> = [rel(2, 200_000), rel(3, 190_000)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, op)| slot_with_ops(vec![op], ordinal(i) + 4, snapshot, &waiters[i]))
+        .collect();
+    flush_group(&shared, batch).unwrap();
+    assert!(
+        matches!(waiters[0].wait().unwrap_err(), Error::Capacity { .. }),
+        "a write crossing a new adjacency rung past the headroom must stay refused"
+    );
+    assert!(
+        matches!(waiters[1].wait().unwrap_err(), Error::Capacity { .. }),
+        "the mate must not place inside a refused slot's phantom adjacency rung"
+    );
+    assert_eq!(count(&db, "MATCH ()-[r:KNOWS]->() RETURN count(r)"), 2);
 }

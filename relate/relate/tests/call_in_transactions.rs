@@ -5,6 +5,15 @@
 //! CREATE repro completing with bounded memory under batching, and the
 //! LABS-1584 gap-4 cross-part property visibility (a NEXT part reading
 //! the properties the statement's own batches committed).
+//!
+//! ADR-0669's batch pass (one clause-engine pass per batch instead of one
+//! nested invocation per row) has its own end-to-end file now:
+//! `call_in_transactions_batch_pass.rs` (split from here as this file
+//! approached the 1000-line bar).
+//!
+//! ADR-0681's observability — the body's operators as the `CallSubquery`
+//! node's plan children and PROFILE's batch facts on the operator — is
+//! covered in the sibling `call_in_transactions_profile.rs`.
 
 mod common;
 
@@ -41,6 +50,36 @@ fn with_import_reexport_is_still_rejected() {
     assert!(
         error.contains("already declared in outer scope"),
         "unexpected error: {error}"
+    );
+}
+
+/// A `CALL { … } IN TRANSACTIONS` in a `NEXT` part that follows a writing
+/// part is refused (REL8-2180, 42I25): the chained statement's parts are
+/// one statement, so the writing part precedes the batched part exactly
+/// like a write clause does. The engine ran the statement before; both
+/// the `ON ERROR CONTINUE` spelling and the bare one are refused, and the
+/// refusal is compile-time — the writing part never executes.
+#[test]
+fn a_writing_part_refuses_call_in_transactions_in_a_next_part() {
+    let mut c = connection();
+    for cypher in [
+        "CREATE (n:Start) WITH n RETURN n \
+         NEXT CALL (n) { CREATE (:Made) } IN TRANSACTIONS ON ERROR CONTINUE \
+         RETURN count(*) AS c",
+        "CREATE (n:Start) RETURN n \
+         NEXT CALL (n) { CREATE (:Made) } IN TRANSACTIONS \
+         RETURN count(*) AS c",
+    ] {
+        let error = err_text(c.query(cypher));
+        assert!(
+            error.contains("WriteBeforeCallInTransactions"),
+            "{cypher}: unexpected error: {error}"
+        );
+    }
+    assert_eq!(
+        scalar(&mut c, "MATCH (n) RETURN count(n)"),
+        Value::Int(0),
+        "the refused statement's writing part never ran"
     );
 }
 
@@ -452,6 +491,50 @@ fn unwind_call_importing_form_bulk_create_commits_per_batch() {
     assert_eq!(rels, Value::Int(6));
 }
 
+/// A page stops the consumed rows, not the transactions (ADR-0660): a
+/// `LIMIT` smaller than the input count ends the rows there, but every
+/// `CALL { … } IN TRANSACTIONS` batch still runs — the materializing form
+/// ran them all, and the streamed form must too. The skipped batches'
+/// output rows are discarded, never their writes.
+#[test]
+fn a_page_stops_the_rows_not_the_transactions() {
+    let mut c = connection();
+    let result = c
+        .query(
+            "UNWIND range(1, 2500) AS x \
+             CALL (x) { CREATE (:N {i: x}) } IN TRANSACTIONS OF 1000 ROWS \
+             RETURN x LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(result.rows.len(), 1, "the page is one row");
+    assert_eq!(
+        scalar(&mut c, "MATCH (n:N) RETURN count(n)"),
+        Value::Int(2500),
+        "every batch ran; the page stopped only the rows"
+    );
+}
+
+/// The empty page is the same contract at its limit: `LIMIT 0` answers no
+/// rows but still runs every transaction — the completing stream is
+/// stopped, not dropped, so no durable write is silently lost.
+#[test]
+fn a_limit_zero_page_still_runs_the_transactions() {
+    let mut c = connection();
+    let result = c
+        .query(
+            "UNWIND range(1, 2500) AS x \
+             CALL (x) { CREATE (:N {i: x}) } IN TRANSACTIONS OF 1000 ROWS \
+             RETURN x LIMIT 0",
+        )
+        .unwrap();
+    assert_eq!(result.rows.len(), 0, "the page answers no rows");
+    assert_eq!(
+        scalar(&mut c, "MATCH (n:N) RETURN count(n)"),
+        Value::Int(2500),
+        "every batch ran; an empty page stops only the rows"
+    );
+}
+
 /// A failed batch under `ON ERROR CONTINUE` reports the **imported**
 /// bindings: `RETURN i AS k` still answers `k = i` on the failed row, while
 /// `j` — bound inside the rolled-back batch — reads null. The batch's
@@ -505,11 +588,13 @@ fn failed_batch_reads_the_final_stage_projection_of_a_next_chain() {
     );
 }
 
-/// LABS-712: the runtime concurrency value is type-checked only. CIP-34
-/// (neo4j-verified scenarios 17-19) gives a parameter `0` the default
-/// concurrency and a negative value a default-derived one — only the
-/// literal forms are rejected, at plan time — so the executor must not
+/// LABS-712: the runtime concurrency value is type-checked only. Live
+/// gives a parameter `0` the default concurrency and a negative value a
+/// default-derived one — only the literal forms are rejected, at plan
+/// time — so the executor must not
 /// require a positive runtime value here the way the batch size does.
+/// Type-only also means no float coercion: a FLOAT parameter, whole or
+/// not, is the integer TypeError.
 #[test]
 fn parameter_concurrency_is_type_checked_only() {
     let mut c = connection();
@@ -528,6 +613,42 @@ fn parameter_concurrency_is_type_checked_only() {
         error.contains("concurrency must be an integer"),
         "unexpected error: {error}"
     );
+    for value in [1.5, 2.0] {
+        let error = err_text(c.query_with_params(query, params(&[("c", Value::Float(value))])));
+        assert!(
+            error.contains("concurrency must be an integer"),
+            "float concurrency {value:?} must be rejected, got: {error}"
+        );
+    }
+}
+
+/// REL8-2179: a FLOAT batch size is a range rejection at run time, never a
+/// conversion — live's 22N03 for the parameter reads "Expected 'value' to
+/// be of type INTEGER and in the range 1 to 9223372036854775807 but found
+/// 1.0", the same rejection as -1. The whole `1.0`
+/// used to slip through the runtime coercion as the truncated integer 1;
+/// both spellings now fail the statement before any batch commits.
+#[test]
+fn float_batch_size_is_rejected_before_any_batch_commits() {
+    let query = |spelling: &str| {
+        format!("UNWIND range(0, 100) AS x CALL () {{ CREATE (:A) }} {spelling} OF $batchSize ROWS")
+    };
+    for spelling in ["IN TRANSACTIONS", "IN CONCURRENT TRANSACTIONS"] {
+        let mut c = connection();
+        let error = err_text(c.query_with_params(
+            &query(spelling),
+            params(&[("batchSize", Value::Float(1.0))]),
+        ));
+        assert!(
+            error.contains("NumberOutOfRange"),
+            "spelling {spelling}, unexpected error: {error}"
+        );
+        assert_eq!(
+            scalar(&mut c, "MATCH (a:A) RETURN count(a)"),
+            Value::Int(0),
+            "spelling {spelling}: no batch may commit"
+        );
+    }
 }
 
 /// LABS-1588: a unit conditional subquery in transactions keeps one status

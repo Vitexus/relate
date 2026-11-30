@@ -13,13 +13,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use relate_ir::{
-    expr_vars, is_agg_call, is_agg_expr, walk_pattern_payloads, CallScope, Clause, Expr, LabelExpr,
-    OrderItem, PathPattern, PatternPayload, Projection, Query, SearchSpec,
+    expr_vars, is_agg_call, is_agg_expr, walk_pattern_payloads, CallScope, DynamicLabelQuantifier,
+    Expr, LabelExpr, OrderItem, PathPattern, PatternPayload, Projection, QuantifierKind,
 };
-use relate_model::wire::{Notification, NotificationKind};
+use relate_model::wire::{Notification, NotificationKind, PlanWarning};
+use relate_names::SmallName;
 
 use super::collect_label_names;
-use crate::plan_node::patterns_share_an_anchor;
 
 /// The statement-shape checks' work budget, in pair comparisons.
 ///
@@ -70,8 +70,9 @@ impl WorkMeter {
 
     /// [`Self::charge`] for the product of two statement dimensions, the
     /// one shape every detector spends in.
-    fn charge_pairs(&mut self, a: u64, b: usize) -> bool {
-        self.charge(a.saturating_mul(u64::try_from(b).unwrap_or(u64::MAX)))
+    pub(super) fn charge_pairs(&mut self, a: usize, b: usize) -> bool {
+        let widen = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        self.charge(widen(a).saturating_mul(widen(b)))
     }
 }
 
@@ -80,8 +81,8 @@ impl WorkMeter {
 /// entry detector takes both together, so a new detector cannot be handed
 /// the sink without the budget.
 pub(super) struct ShapeCtx<'a> {
-    notifications: &'a mut Vec<Notification>,
-    meter: &'a mut WorkMeter,
+    pub(super) notifications: &'a mut Vec<Notification>,
+    pub(super) meter: &'a mut WorkMeter,
 }
 
 impl<'a> ShapeCtx<'a> {
@@ -94,22 +95,41 @@ impl<'a> ShapeCtx<'a> {
 }
 
 /// The `MATCH`-shape notifications: a nested multi-pattern cartesian (the
-/// top-level form is the operator-scoped warning), repeated relationship
-/// variables, unsatisfiable relationship type expressions, and the
-/// exhaustive-shortest-path predicate.
+/// top-level form is the operator-scoped warning), the per-relationship
+/// facts, and the exhaustive-shortest-path predicate — one named detector
+/// each, in the order their notifications are raised.
 pub(super) fn observe_match(
     ctx: &mut ShapeCtx<'_>,
     patterns: &[PathPattern],
     where_clause: Option<&Expr>,
     nested: bool,
 ) {
-    let (notifications, meter) = (&mut *ctx.notifications, &mut *ctx.meter);
-    if nested && patterns.len() > 1 && !patterns_share_an_anchor(patterns) {
-        notifications.push(Notification::new(
+    if nested {
+        observe_nested_cartesian(ctx, patterns);
+    }
+    observe_relationship_facts(ctx, patterns);
+    if let Some(where_clause) = where_clause {
+        observe_exhaustive_shortest_path(ctx, patterns, where_clause);
+    }
+}
+
+/// A nested multi-pattern `MATCH` whose patterns are not one join-connected
+/// whole.
+fn observe_nested_cartesian(ctx: &mut ShapeCtx<'_>, patterns: &[PathPattern]) {
+    if !relate_ir::patterns_share_an_anchor(patterns) {
+        // The kind's one description lives on the typed plan warning.
+        ctx.notifications.push(Notification::new(
             NotificationKind::CartesianProduct,
-            "The MATCH patterns share no join anchor.",
+            PlanWarning::CartesianProduct.message(),
         ));
     }
+}
+
+/// The facts one walk of the relationship payloads yields: the deprecated
+/// `|:` type separator and the unsatisfiable type expression per
+/// relationship, then one notification per repeated relationship variable.
+fn observe_relationship_facts(ctx: &mut ShapeCtx<'_>, patterns: &[PathPattern]) {
+    let (notifications, meter) = (&mut *ctx.notifications, &mut *ctx.meter);
     let mut repeated: BTreeMap<String, usize> = BTreeMap::new();
     for pattern in patterns {
         walk_pattern_payloads(pattern, &mut |payload| {
@@ -120,6 +140,9 @@ pub(super) fn observe_match(
                 // Text render: the repeated-rel counter is the String
                 // notification domain.
                 *repeated.entry(variable.to_string()).or_default() += 1;
+            }
+            if rel.legacy_type_separator {
+                notifications.extend(legacy_separator_notification(rel));
             }
             if let Some(expression) = &rel.type_expr {
                 if type_expression_unsatisfiable(expression, meter) {
@@ -143,72 +166,120 @@ pub(super) fn observe_match(
             ));
         }
     }
-    if let Some(where_clause) = where_clause {
-        // One walk of the predicate, then a constant-time check per
-        // pattern: the detector used to re-walk the whole `WHERE` for
-        // every shortest-path pattern in the MATCH.
-        let forcing = ExhaustivePredicateVars::collect(where_clause);
-        if patterns.iter().any(|pattern| forcing.matches(pattern)) {
-            notifications.push(Notification::new(
-                NotificationKind::ExhaustiveShortestPath,
-                "The query runs with exhaustive shortest path due to an existential \
-                 predicate; separate the predicate from the MATCH with WITH where possible.",
-            ));
-        }
+}
+
+/// A `shortestPath` pattern whose `WHERE` holds an existential predicate:
+/// one walk of the predicate, then a constant-time check per pattern (the
+/// detector used to re-walk the whole `WHERE` for every shortest-path
+/// pattern in the MATCH).
+fn observe_exhaustive_shortest_path(
+    ctx: &mut ShapeCtx<'_>,
+    patterns: &[PathPattern],
+    where_clause: &Expr,
+) {
+    let forcing = ExhaustivePredicateVars::collect(where_clause);
+    if patterns.iter().any(|pattern| forcing.matches(pattern)) {
+        ctx.notifications.push(Notification::new(
+            NotificationKind::ExhaustiveShortestPath,
+            "The query runs with exhaustive shortest path due to an existential predicate.",
+        ));
     }
 }
 
-/// The variables a `WHERE` clause names in the two positions that force an
+/// The deprecation for a `[:R|:T]` type list: the written spelling and its
+/// plain-bar replacement, both rendered from the lowered type names. A
+/// type expression that is not a plain list (`[:A&B|:C]`) lowers no type
+/// names, so there is no spelling to name and no notification.
+fn legacy_separator_notification(rel: &relate_ir::RelPattern) -> Option<Notification> {
+    let names: Vec<String> = rel.type_names().map(ToString::to_string).collect();
+    if names.is_empty() {
+        return None;
+    }
+    Some(Notification::new(
+        NotificationKind::DeprecatedRelationshipTypeSeparator,
+        format!(
+            "':{}' is deprecated. It is replaced by ':{}'.",
+            names.join("|:"),
+            names.join("|")
+        ),
+    ))
+}
+
+/// The variables a `WHERE` clause names in the positions that force an
 /// exhaustive shortest-path evaluation: the list of a quantifier over the
-/// relationship variable, and the first argument of a `length(…)` call over
-/// the path variable. Collected in one walk so each pattern's check is a
-/// pair of set lookups rather than a re-walk of the predicate. The names are
-/// owned because `Expr::visit` hands the callback borrows that cannot escape
-/// it; only the two forcing positions are copied.
+/// relationship variable (`quantifier_lists`), and the path variable
+/// (`path_vars`) read as the first argument of a `length(…)` call or as the
+/// path argument of `nodes(…)`/`relationships(…)` serving as the list of an
+/// `ANY`/`SINGLE` quantifier (an existential predicate over the path's
+/// elements; `NONE`/`ALL` push into the algorithm). Collected in one walk so
+/// each pattern's check is a pair of set lookups rather than a re-walk of
+/// the predicate.
 #[derive(Default)]
 struct ExhaustivePredicateVars {
-    quantifier_lists: HashSet<String>,
-    length_arguments: HashSet<String>,
+    quantifier_lists: HashSet<SmallName>,
+    path_vars: HashSet<SmallName>,
+}
+
+/// The variable a call reads as its first argument, when `expr` is a call
+/// to one of `names` over a plain variable — the one recognition both the
+/// `length(p)` position and the `nodes(p)`/`relationships(p)` list use.
+fn path_variable_call<'a>(expr: &'a Expr, names: &[&str]) -> Option<&'a SmallName> {
+    let Expr::Function { name, args, .. } = expr else {
+        return None;
+    };
+    match args.first() {
+        Some(Expr::Variable(path))
+            if name.with_str(|n| names.iter().any(|want| n.eq_ignore_ascii_case(want))) =>
+        {
+            Some(path)
+        }
+        _ => None,
+    }
 }
 
 impl ExhaustivePredicateVars {
     fn collect(expr: &Expr) -> Self {
         let mut facts = Self::default();
         expr.visit(&mut |node| match node {
-            Expr::Quantifier { list, .. } => {
-                if let Expr::Variable(variable) = list.as_ref() {
-                    // Text render: the fact sets are the String sink the
-                    // pattern probes read.
-                    facts.quantifier_lists.insert(variable.to_string());
+            Expr::Quantifier { kind, list, .. } => match list.as_ref() {
+                // Every kind over the relationship variable forces the
+                // evaluation: the harness pins `ALL(r IN rs WHERE
+                // type(rs[0]) = type(r))` (a predicate reading the whole
+                // list, which no algorithm answers) as 03N92.
+                Expr::Variable(variable) => {
+                    facts.quantifier_lists.insert(variable.clone());
+                }
+                // Over a path's element list only the existential kinds
+                // force it; `NONE`/`ALL` there are element-local and push
+                // into the algorithm (pinned silent in `shape_tests.rs`).
+                list if matches!(kind, QuantifierKind::Any | QuantifierKind::Single) => {
+                    if let Some(path) = path_variable_call(list, &["nodes", "relationships"]) {
+                        facts.path_vars.insert(path.clone());
+                    }
+                }
+                _ => {}
+            },
+            call => {
+                if let Some(path) = path_variable_call(call, &["length"]) {
+                    facts.path_vars.insert(path.clone());
                 }
             }
-            Expr::Function { name, args, .. }
-                if name.with_str(|n| n.eq_ignore_ascii_case("length")) =>
-            {
-                if let Some(Expr::Variable(variable)) = args.first() {
-                    facts.length_arguments.insert(variable.to_string());
-                }
-            }
-            _ => {}
         });
         facts
     }
 
     /// Whether this pattern's predicates force the exhaustive evaluation: a
-    /// quantifier over its relationship variable, or a `length(…)` over one
-    /// of its path names. Only a `shortestPath` pattern can be forced.
+    /// quantifier over its relationship variable, or one of the path-variable
+    /// positions over one of its path names. Only a `shortestPath` pattern
+    /// can be forced.
     fn matches(&self, pattern: &PathPattern) -> bool {
-        if !pattern.is_shortest_path_function {
-            return false;
-        }
-        pattern
-            .rels
-            .iter()
-            .filter_map(|rel| rel.variable.as_ref())
-            .any(|rel| rel.with_str(|text| self.quantifier_lists.contains(text)))
-            || pattern
-                .path_names()
-                .any(|path| path.with_str(|text| self.length_arguments.contains(text)))
+        pattern.is_shortest_path_function
+            && (pattern
+                .relationship_variables()
+                .any(|rel| self.quantifier_lists.contains(rel))
+                || pattern
+                    .path_names()
+                    .any(|path| self.path_vars.contains(path)))
     }
 }
 
@@ -246,7 +317,7 @@ pub(super) fn observe_create(ctx: &mut ShapeCtx<'_>, patterns: &[PathPattern]) {
     // past the shared budget, like the sibling detectors, so a crafted `CREATE`
     // with a wide property map and many created entities cannot pin a core
     // before execution.
-    let values: u64 = property_maps.iter().map(|items| items.len() as u64).sum();
+    let values: usize = property_maps.iter().map(|items| items.len()).sum();
     if !meter.charge_pairs(values, created.len()) {
         return;
     }
@@ -289,11 +360,26 @@ pub(super) fn observe_projection(
     where_clause: Option<&Expr>,
     distinct: bool,
 ) {
-    let (notifications, meter) = (&mut *ctx.notifications, &mut *ctx.meter);
     if items.is_empty() {
         return;
     }
-    let grouped = distinct || items.iter().any(|item| is_agg_expr(&item.expr));
+    // The subclause expressions both families test, bound once.
+    let subclause: Vec<&Expr> = order
+        .iter()
+        .map(|item| &item.expr)
+        .chain(where_clause)
+        .collect();
+    observe_ambiguous_references(ctx, items, &subclause);
+    // The complex-reference deprecation only applies under implicit
+    // grouping or `DISTINCT`.
+    if distinct || items.iter().any(|item| is_agg_expr(&item.expr)) {
+        observe_complex_references(ctx, items, &subclause);
+    }
+}
+
+/// The ambiguous-reference family: a subclause expression reading a
+/// variable a projection item shadows (`WITH a.x AS a ORDER BY a.y`).
+fn observe_ambiguous_references(ctx: &mut ShapeCtx<'_>, items: &[Projection], subclause: &[&Expr]) {
     let mut item_vars = HashSet::new();
     for item in items {
         expr_vars(&item.expr, &mut item_vars);
@@ -317,45 +403,42 @@ pub(super) fn observe_projection(
                 .then_some(alias_text)
         })
         .collect();
-    // The (subclause expression, shadowing name) pairs the ambiguous-reference
-    // scan tests: the family is declined past the shared budget, decided once
-    // here, while the complex-reference pass below keeps its own guard. One
-    // wide dimension therefore never silences the other family.
-    let shadowing_scan = meter.charge_pairs(
-        order.len() as u64 + u64::from(where_clause.is_some()),
-        shadowing.len(),
-    );
-    if shadowing_scan {
-        for expr in order.iter().map(|item| &item.expr).chain(where_clause) {
-            let bare_alias = matches!(expr, Expr::Variable(variable)
-                    if variable.with_str(|text| aliases.contains(text)));
-            if bare_alias {
-                continue;
-            }
-            let mut vars = HashSet::new();
-            expr_vars(expr, &mut vars);
-            for name in &shadowing {
-                if vars.contains(name.as_str()) {
-                    notifications.push(Notification::new(
-                        NotificationKind::AmbiguousSubclauseReference,
-                        format!(
-                            "The subclause expression contains an ambiguous reference to \
-                             variable `{name}`; reference the projection item by an alias \
-                             or use the GROUP BY clause."
-                        ),
-                    ));
-                }
+    // The (subclause expression, shadowing name) pairs the scan tests: the
+    // family is declined past the shared budget, decided once here, while
+    // the complex-reference family keeps its own guard. One wide dimension
+    // therefore never silences the other family.
+    if !ctx.meter.charge_pairs(subclause.len(), shadowing.len()) {
+        return;
+    }
+    for expr in subclause {
+        let bare_alias = matches!(expr, Expr::Variable(variable)
+                if variable.with_str(|text| aliases.contains(text)));
+        if bare_alias {
+            continue;
+        }
+        let mut vars = HashSet::new();
+        expr_vars(expr, &mut vars);
+        for name in &shadowing {
+            if vars.contains(name.as_str()) {
+                ctx.notifications.push(Notification::new(
+                    NotificationKind::AmbiguousSubclauseReference,
+                    format!(
+                        "The subclause expression contains an ambiguous reference to \
+                         variable `{name}`; reference the projection item by an alias \
+                         or use the GROUP BY clause."
+                    ),
+                ));
             }
         }
     }
-    // The complex-reference deprecation only applies under implicit
-    // grouping or `DISTINCT`.
-    if !grouped {
-        return;
-    }
-    // The complex projection items, selected once. The per-pair loop below
-    // used to re-run the shape test for every (subclause expression, item)
-    // pair, so a large projection paid for the same answer once per pair.
+}
+
+/// The complex-reference family: a subclause expression reading a complex
+/// projection item's expression instead of its alias.
+fn observe_complex_references(ctx: &mut ShapeCtx<'_>, items: &[Projection], subclause: &[&Expr]) {
+    // The complex projection items, selected once. A per-pair loop would
+    // re-run the shape test for every (subclause expression, item) pair, so
+    // a large projection would pay for the same answer once per pair.
     let complex: Vec<(usize, &Projection)> = items
         .iter()
         .enumerate()
@@ -364,13 +447,13 @@ pub(super) fn observe_projection(
     if complex.is_empty() {
         return;
     }
-    for expr in order.iter().map(|item| &item.expr).chain(where_clause) {
-        for (index, item) in complex_references(meter, expr, &complex) {
+    for expr in subclause {
+        for (index, item) in complex_references(ctx.meter, expr, &complex) {
             let text = item
                 .source_text
                 .clone()
                 .unwrap_or_else(|| item.output_name(index));
-            notifications.push(Notification::new(
+            ctx.notifications.push(Notification::new(
                 NotificationKind::ComplexSubclauseReference,
                 format!(
                     "The subclause expression contains a reference to the complex \
@@ -381,314 +464,55 @@ pub(super) fn observe_projection(
     }
 }
 
-/// The variable-scope facts that need the clause tree: a `CALL { … }` body
-/// variable shadowing an outer name (03N60), and a `SEARCH` index identifier
-/// sharing a name with a variable in scope (03N63).
-///
-/// One structural recursion over the tree carries the scope it is in: each
-/// clause list (a statement part, a `CALL { … }` arm, a `WHEN`/`ELSE`
-/// branch, a `FOREACH` body) starts from the frame its enclosing position
-/// supplies and grows one clause at a time by [`introduced_names`], so a
-/// subquery body is analysed against the names actually visible at its CALL
-/// clause. Imported names — a scope clause's or a scope-less body's legacy
-/// leading `WITH` — are not shadowing.
-///
-/// An expression subquery (`EXISTS`/`COUNT`/`COLLECT`) lives in an
-/// expression, not in the clause tree, so the recursion above does not reach
-/// it. Its body still opens a scope of its own: a `CALL { … }` inside it is
-/// checked against the names the body binds before it, with an **empty**
-/// starting frame — a name bound only outside the expression subquery is not
-/// part of that body's "outer query" (verified against Neo4j 2026.10.1: the
-/// same `CALL` shape shadowing an enclosing-statement name raises nothing).
-/// Every such body is therefore analysed with a fresh frame, wherever it
-/// sits, including inside another expression subquery's body.
-pub(super) fn observe_subquery_scopes(ctx: &mut ShapeCtx<'_>, parts: &[&[Clause]]) {
-    let (notifications, meter) = (&mut *ctx.notifications, &mut *ctx.meter);
-    // The per-subquery work scales with the statement-wide name set (a
-    // wildcard import clones it): declined past the shared budget, like the
-    // sibling detectors. The SEARCH family stays checked — its cost is per
-    // index-specification name, not per scope.
-    let mut declared: BTreeSet<String> = BTreeSet::new();
-    let mut subqueries = 0u64;
-    let mut expression_bodies: Vec<&Query> = Vec::new();
-    for part in parts {
-        relate_ir::walk_clauses(
-            part,
-            &mut |clause| {
-                if matches!(clause, Clause::CallSubquery { .. }) {
-                    subqueries += 1;
-                }
-                declared.extend(introduced_names(clause));
-            },
-            &mut |expr| {
-                if let Some(query) = expr.subquery_body() {
-                    expression_bodies.push(query);
-                }
-            },
-        );
-    }
-    subqueries += expression_bodies.len() as u64;
-    let subquery_scan = meter.charge_pairs(subqueries, declared.len());
-    // A UNION arm and a `NEXT` stage are independent statements: each is its
-    // own clause list, so neither sees the other's names.
-    for part in parts {
-        observe_scope_frame(notifications, part, &Scope::new(), subquery_scan);
-    }
-    // `observe_query_frames` descends into clause-level bodies only, so each
-    // expression body is analysed exactly once here; a body nested in
-    // another expression body is its own entry in the list.
-    for query in expression_bodies {
-        observe_query_frames(notifications, query, &Scope::new(), subquery_scan);
-    }
-}
-
-/// The names in force at one point of the clause tree.
-type Scope = BTreeSet<String>;
-
-/// One structural recursion over a clause list, carrying the frame the list
-/// runs in.
-///
-/// `outer` is the frame the enclosing position supplies (empty for a
-/// top-level part, the frame at the `CALL { … }` clause for its body, plus
-/// the loop variable for a `FOREACH` body). A clause sees the frame its
-/// predecessors built; its own names join it for the clauses after it.
-fn observe_scope_frame(
-    notifications: &mut Vec<Notification>,
-    clauses: &[Clause],
-    outer: &Scope,
-    subquery_scan: bool,
-) {
-    let mut scope = outer.clone();
-    for clause in clauses {
-        let own = introduced_names(clause);
-        observe_scope_clause(notifications, clause, &scope, &own, subquery_scan);
-        scope.extend(own);
-    }
-}
-
-/// The per-clause half of [`observe_scope_frame`]: the `SEARCH` shadow test
-/// against the frame before the clause (plus the clause's own pattern
-/// variables, which its index specification sees), and the descent into
-/// whatever clause lists the clause carries.
-fn observe_scope_clause(
-    notifications: &mut Vec<Notification>,
-    clause: &Clause,
-    scope: &Scope,
-    own: &BTreeSet<String>,
-    subquery_scan: bool,
-) {
-    if let Clause::Match {
-        search: Some(search),
-        ..
-    } = clause
-    {
-        for name in search_index_names(&search.spec) {
-            if scope.contains(name) || own.contains(name) {
-                notifications.push(Notification::new(
-                    NotificationKind::SearchIdentifierShadowingVariable,
-                    format!(
-                        "The identifier `{name}` in the index specification clause has \
-                         the same name as a variable in scope."
-                    ),
-                ));
-            }
-        }
-    }
-    match clause {
-        Clause::CallSubquery {
-            query,
-            scope: call_scope,
-            ..
-        } => {
-            if subquery_scan {
-                observe_call_body(notifications, query, call_scope, scope);
-            }
-            // The body runs in the frame at the CALL clause, whichever arm.
-            observe_query_frames(notifications, query, scope, subquery_scan);
-        }
-        Clause::Conditional {
-            branches,
-            else_query,
-        } => {
-            for (_, query) in branches {
-                observe_query_frames(notifications, query, scope, subquery_scan);
-            }
-            if let Some(query) = else_query.as_deref() {
-                observe_query_frames(notifications, query, scope, subquery_scan);
-            }
-        }
-        Clause::Foreach {
-            variable, clauses, ..
-        } => {
-            let mut inner = scope.clone();
-            inner.insert(variable.to_string());
-            observe_scope_frame(notifications, clauses, &inner, subquery_scan);
-        }
-        _ => {}
-    }
-}
-
-/// Every part of a nested [`Query`], each against the same `outer` frame:
-/// UNION arms and `NEXT` stages do not see each other's names.
-fn observe_query_frames(
-    notifications: &mut Vec<Notification>,
-    query: &Query,
-    outer: &Scope,
-    subquery_scan: bool,
-) {
-    for part in &query.parts {
-        observe_scope_frame(notifications, &part.clauses, outer, subquery_scan);
-    }
-    if let Some(next) = query.next.as_deref() {
-        observe_query_frames(notifications, next, outer, subquery_scan);
-    }
-}
-
-/// The 03N60 test for one `CALL { … }` body: per UNION arm, the names the
-/// arm introduces and does not import, kept to those the outer frame holds.
-///
-/// Each arm introduces its own names and imports its own, so the test runs
-/// per arm: a name arm A declares is a shadow even when arm B imports a name
-/// with the same spelling. One notification per spelling, even when several
-/// arms shadow it.
-fn observe_call_body(
-    notifications: &mut Vec<Notification>,
-    query: &Query,
-    call_scope: &CallScope,
-    outer: &Scope,
-) {
-    let own_by_arm: Vec<BTreeSet<String>> = query
-        .parts
-        .iter()
-        .map(|part| part.clauses.iter().flat_map(introduced_names).collect())
-        .collect();
-    let imports_by_arm = call_imports(call_scope, query, outer);
-    let shadowing: BTreeSet<&String> = own_by_arm
-        .iter()
-        .zip(imports_by_arm.iter())
-        .flat_map(|(own, imports)| own.difference(imports))
-        .filter(|name| outer.contains(name.as_str()))
-        .collect();
-    for name in shadowing {
-        notifications.push(Notification::new(
-            NotificationKind::SubqueryVariableShadowing,
+/// The deprecated `MERGE` self-reference (`MERGE (a {prop: a.prop})`):
+/// the pattern's property map reads the entity it merges.
+pub(super) fn observe_merge(ctx: &mut ShapeCtx<'_>, pattern: &PathPattern) {
+    if let Some(name) = merge_self_reference(pattern) {
+        ctx.notifications.push(Notification::new(
+            NotificationKind::MergeSelfReference,
             format!(
-                "The variable `{name}` in the subquery uses the same name as a \
-                 variable in the outer scope; import the outer one with \
-                 `CALL ({name}) {{ … }}` or rename the inner one."
+                "Merging an entity (`{name}`) and referencing that entity in a \
+                 property definition in the same MERGE is deprecated."
             ),
         ));
     }
 }
 
-/// The names a clause introduces into the scope after it (the IR analog of
-/// the front's `clause_introduced_names`): pattern variables for
-/// MATCH/CREATE/MERGE, a WITH item's output name, and the alias of
-/// UNWIND/LOAD CSV/FOREACH or a procedure CALL's YIELD. `*` is not a name.
-fn introduced_names(clause: &Clause) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    match clause {
-        Clause::Match {
-            patterns, search, ..
-        } => {
-            for pattern in patterns {
-                collect_pattern_names(pattern, &mut names);
-            }
-            if let Some(score) = search.as_ref().and_then(|search| search.score_var.as_ref()) {
-                names.insert(score.to_string());
-            }
+/// The variable a MERGE pattern reads from its own property map
+/// (`MERGE (a {prop: a.prop})`), if any. MERGE patterns are simple,
+/// non-quantified paths, so the compact node/relationship views hold
+/// every payload exactly once.
+fn merge_self_reference(pattern: &PathPattern) -> Option<String> {
+    let elements = pattern
+        .nodes
+        .iter()
+        .map(|node| (node.variable.as_ref(), node.properties.as_ref()))
+        .chain(
+            pattern
+                .rels
+                .iter()
+                .map(|rel| (rel.variable.as_ref(), rel.properties.as_ref())),
+        );
+    for (variable, properties) in elements {
+        let (Some(variable), Some(properties)) = (variable, properties) else {
+            continue;
+        };
+        let mut vars = HashSet::new();
+        expr_vars(properties, &mut vars);
+        if variable.with_str(|text| vars.contains(text)) {
+            return Some(variable.to_string());
         }
-        Clause::Create { patterns } => {
-            for pattern in patterns {
-                collect_pattern_names(pattern, &mut names);
-            }
-        }
-        Clause::Merge { pattern, .. } => collect_pattern_names(pattern, &mut names),
-        Clause::Unwind { alias, .. } => {
-            names.insert(alias.to_string());
-        }
-        Clause::LoadCsv { variable, .. } => {
-            names.insert(variable.to_string());
-        }
-        Clause::Call { yield_items, .. } => {
-            names.extend(yield_items.effective_names().map(|name| name.to_string()));
-        }
-        // A `RETURN` is terminal and exports columns rather than binding
-        // names in a scope later clauses (or an outer scope) can shadow; a
-        // `WITH` replaces the scope, so its outputs count.
-        Clause::With { items, .. } => {
-            for (index, item) in items.iter().enumerate() {
-                if !matches!(item.expr, Expr::Star) {
-                    names.insert(item.output_name(index));
-                }
-            }
-        }
-        Clause::Foreach { variable, .. } => {
-            names.insert(variable.to_string());
-        }
-        _ => {}
     }
-    names
+    None
 }
 
-/// Every variable a path pattern binds: its path names, and every node and
-/// relationship variable including quantified groups.
-fn collect_pattern_names(pattern: &PathPattern, out: &mut BTreeSet<String>) {
-    // Text render: the collected scope names are the String sink.
-    out.extend(pattern.path_names().map(|name| name.to_string()));
-    walk_pattern_payloads(pattern, &mut |payload| match payload {
-        PatternPayload::Node(node) => {
-            if let Some(variable) = &node.variable {
-                out.insert(variable.to_string());
-            }
-        }
-        PatternPayload::Relationship(rel) => {
-            if let Some(variable) = &rel.variable {
-                out.insert(variable.to_string());
-            }
-        }
-        PatternPayload::Quantified(_) => {}
-    });
-}
-
-/// The names each UNION arm of a `CALL { … }` body imports from its outer
-/// scope, in arm order.
-///
-/// A scope clause declares one import set for the whole body (`*` imports
-/// everything in scope), so every arm reports it. A scope-less body imports
-/// per arm from that arm's own legacy leading `WITH`
-/// ([`relate_ir::SingleQuery::leading_imports`] — the same derivation
-/// the planner's 42I28 rule consults): one arm's import must never suppress
-/// a sibling arm's shadowing diagnostic.
-fn call_imports(
-    scope: &CallScope,
-    query: &Query,
-    outer: &BTreeSet<String>,
-) -> Vec<BTreeSet<String>> {
-    match scope {
-        CallScope::Wildcard => query.parts.iter().map(|_| outer.clone()).collect(),
-        CallScope::Vars(names) => {
-            // Text render: the import sets are the String scope domain.
-            let declared: BTreeSet<String> = names.iter().map(|name| name.to_string()).collect();
-            query.parts.iter().map(|_| declared.clone()).collect()
-        }
-        CallScope::None => query
-            .parts
-            .iter()
-            .map(|part| part.leading_imports(outer))
-            .collect(),
-    }
-}
-
-/// The index names a `SEARCH` source specification names.
-fn search_index_names(spec: &SearchSpec) -> Vec<&str> {
-    match spec {
-        SearchSpec::Index(index) => vec![index.index_name.as_str()],
-        SearchSpec::Combine(combine) => combine
-            .sources
-            .iter()
-            .flat_map(|source| search_index_names(&source.spec))
-            .collect(),
+/// The scope-less `CALL { … }` subquery deprecation.
+pub(super) fn observe_call_subquery(ctx: &mut ShapeCtx<'_>, scope: &CallScope) {
+    if !scope.has_scope_clause() {
+        ctx.notifications.push(Notification::new(
+            NotificationKind::CallSubqueryWithoutScope,
+            "The `CALL { … }` subquery has no variable scope clause.",
+        ));
     }
 }
 
@@ -745,7 +569,7 @@ fn complex_references<'a>(
     // Count the visited nodes first — a comparison-free walk — so a
     // pathological nodes × items pair declines before any of the pair work
     // rather than partway through it.
-    let mut nodes = 0u64;
+    let mut nodes = 0usize;
     for child in expr.children() {
         child.visit(&mut |_| nodes += 1);
     }
@@ -780,9 +604,16 @@ fn complex_references<'a>(
 /// [`WorkMeter`] the check declines (returns `false`, emitting
 /// no notification): a wide crafted conjunction must not pin a core.
 fn type_expression_unsatisfiable(expr: &LabelExpr, meter: &mut WorkMeter) -> bool {
+    // A dynamic `all`/default quantifier over a literal list of two or
+    // more distinct types is the same unsatisfiable intersection the
+    // static `&` spelling is (TCK DynamicTypesAcceptance): relationships
+    // have exactly one type, so no single type satisfies both members.
+    if dynamic_all_types_unsatisfiable(expr) {
+        return true;
+    }
     let mut names = BTreeSet::new();
     collect_label_names(expr, &mut names);
-    let candidate_count = names.len() as u64 + 1;
+    let candidate_count = names.len() + 1;
     if !meter.charge_pairs(candidate_count, label_expression_size(expr)) {
         return false;
     }
@@ -799,6 +630,42 @@ fn type_expression_unsatisfiable(expr: &LabelExpr, meter: &mut WorkMeter) -> boo
         }
     }
     !satisfiable
+}
+
+/// Whether a relationship type expression is a dynamic `all`/default
+/// quantifier over a literal list naming two or more distinct types — the
+/// runtime spelling of the unsatisfiable intersection the static `&` form
+/// spells. A non-literal (or non-string) member, a single distinct name,
+/// or an `any` quantifier stays undecidable here; an unsatisfiable `And`
+/// member makes the whole conjunction unsatisfiable, while an `Or` member
+/// does not (the other side may hold).
+fn dynamic_all_types_unsatisfiable(expr: &LabelExpr) -> bool {
+    match expr {
+        LabelExpr::Dynamic { expr, quantifier } => {
+            matches!(
+                quantifier,
+                DynamicLabelQuantifier::All | DynamicLabelQuantifier::Default
+            ) && literal_type_names(expr).is_some_and(|names| names.len() > 1)
+        }
+        LabelExpr::And(items) => items.iter().any(dynamic_all_types_unsatisfiable),
+        LabelExpr::Label(_) | LabelExpr::Wildcard | LabelExpr::Not(_) | LabelExpr::Or(_) => false,
+    }
+}
+
+/// The distinct names a literal list names, or `None` when the expression
+/// is not a list of string literals (a parameter, a variable, a mixed
+/// list — the runtime fact the caller declines on).
+fn literal_type_names(expr: &Expr) -> Option<BTreeSet<String>> {
+    let Expr::List(items) = expr else {
+        return None;
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            Expr::String(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The expression's node count — the per-candidate cost of

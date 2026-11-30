@@ -10,15 +10,18 @@ use relate_core::{NodeId, Value};
 
 use crate::redo::{IndexDetailSpec, IndexKindSpec};
 
+use super::index_postings::PairVersion;
 use super::*;
 
+mod aggregate;
 mod order;
 mod point;
 mod seek;
 mod text;
 
 pub(super) use order::RangeIndex;
-pub(crate) use order::{RangeSeek, SpatialSeek};
+pub(in crate::graph) use order::{order_key, OrderKey};
+pub(crate) use order::{Extremum, RangeSeek, SpatialSeek};
 pub(crate) use point::spatial_holds;
 pub(super) use point::PointIndex;
 /// Profile-only: the bench harness drives the point backend directly
@@ -31,13 +34,19 @@ pub(super) use text::GramIndex;
 /// One declared index's postings for a `(label, property)` pair. The
 /// graph wiring below is written once against this trait.
 pub(super) trait DrainState: Default {
-    fn dirty(&self) -> &HashSet<NodeId>;
     fn dirty_mut(&mut self) -> &mut HashSet<NodeId>;
     /// Post one version's value for `id`. A value of another type posts
     /// nothing.
     fn insert(&mut self, id: NodeId, value: &Value);
     /// Drop every posting of `id`.
     fn remove_node(&mut self, id: NodeId);
+    /// Reconcile per-node trust state after a re-post — [`Self::insert`]
+    /// sees every version, so a set that must reflect the current
+    /// committed value corrects here from the LIVE value: `Some` when
+    /// the live version carries the pair's value, `None` when it does
+    /// not (the node contributes nothing at the latest state). The
+    /// default is nothing to do.
+    fn reconcile_live(&mut self, _id: NodeId, _live: Option<&Value>) {}
     /// Finalize a full local build (create, reopen rebuild) before the
     /// pair is published: a seek never observes an unsealed pair. The
     /// default is nothing to do.
@@ -175,6 +184,41 @@ impl Graph {
         (!ids.is_empty()).then_some((kid, ids))
     }
 
+    /// Feed one node to a pair's [`DrainState`]: drop its earlier
+    /// postings (a no-op on a freshly built pair), post every version's
+    /// value (the superset contract, ADR-0018), and reconcile the
+    /// per-node trust state from the LIVE value the same pass visits —
+    /// or from its absence, when no live version carries the pair's
+    /// value. The ordered protocol every build and drain path keeps, in
+    /// its one home, so a new path cannot post without the reconcile
+    /// that keeps the range index's trust marks honest.
+    pub(super) fn post_pair_node<St: DrainState>(
+        &self,
+        st: &mut St,
+        id: NodeId,
+        lid: u32,
+        kid: u32,
+    ) {
+        st.remove_node(id);
+        // The reconcile runs inside the walk (the value reference cannot
+        // leave it — the walk's closure is higher-ranked over the value
+        // borrow), tracked by a seen flag rather than a held `Option`.
+        // Exactly one version is THE live one (the walk's newest-
+        // open-ended rule), so exactly one reconcile call decides the
+        // marks.
+        let mut live_seen = false;
+        self.for_each_node_pair_value(id, lid, kid, |value, version| {
+            st.insert(id, value);
+            if version == PairVersion::Live {
+                live_seen = true;
+                st.reconcile_live(id, Some(value));
+            }
+        });
+        if !live_seen {
+            st.reconcile_live(id, None);
+        }
+    }
+
     /// Build one pair from every version of every node in the label index
     /// (a superset; the seek re-checks the snapshot, ADR-0018).
     fn materialize_pair<St: DrainState>(
@@ -185,7 +229,9 @@ impl Graph {
     ) {
         let (lid, kid) = self.intern_pair(label, property);
         let mut st = St::default();
-        self.for_each_pair_value(lid, kid, |id, value| st.insert(id, value));
+        for id in self.pair_candidate_ids(lid) {
+            self.post_pair_node(&mut st, id, lid, kid);
+        }
         // Sealed before publish: a concurrent seek either sees the fully
         // built pair or none of it.
         st.seal();
@@ -207,18 +253,23 @@ impl Graph {
     /// Repost every dirty node of one pair. The write guard is held across
     /// the whole drain, so a concurrent `declared_dirty` lands either before
     /// the take (reposted here) or after it (kept for the next drain).
-    fn drain_pair<St: DrainState>(&self, pairs: &CoreMap<(u32, u32), St>, lid: u32, kid: u32) {
+    /// Drains the pair's dirty postings and reports whether the pair
+    /// exists — the one presence spelling, so a caller asking "is this
+    /// pair declared, and current?" never restates the guard beside it.
+    fn drain_pair<St: DrainState>(
+        &self,
+        pairs: &CoreMap<(u32, u32), St>,
+        lid: u32,
+        kid: u32,
+    ) -> bool {
         let Some(mut st) = pairs.get_mut(&(lid, kid)) else {
-            return;
+            return false;
         };
-        if st.dirty().is_empty() {
-            return;
-        }
         let ids = std::mem::take(st.dirty_mut());
         for id in ids {
-            st.remove_node(id);
-            self.for_each_node_pair_value(id, lid, kid, |value| st.insert(id, value));
+            self.post_pair_node(&mut *st, id, lid, kid);
         }
+        true
     }
 }
 
@@ -286,9 +337,11 @@ impl Graph {
                     c.range_bytes += vec_heap(keys.len(), size_of::<order::OrderKey>() as u64);
                 }
             }
-            // Both sets are charged by element count: they are transient
-            // and small next to the postings above.
-            c.range_bytes += hashset_i64_bytes(st.dirty.len() + st.unbounded.len());
+            // The per-id sets are charged by element count: the transient
+            // dirty queue, and the retained `unbounded` temporals and
+            // `unposted` NaN values — small next to the postings above.
+            c.range_bytes +=
+                hashset_i64_bytes(st.dirty.len() + st.unbounded.len() + st.unposted.len());
         }
         for pair in self.indexes.gram_pairs.iter() {
             c.text_pairs += 1;

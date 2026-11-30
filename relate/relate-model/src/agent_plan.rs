@@ -132,11 +132,7 @@ fn node_json(
     // child operator's `Rows`, the number the table shows one cell up),
     // named here for consumers that do not walk children. `None` when the
     // node has no input child (the statement's seed row).
-    let loops = node.children.first().and_then(|first| {
-        plan_node_wire(first)
-            .metrics
-            .map(|m| crate::wire::metric_u64(m.rows))
-    });
+    let loops = node.input_rows();
     let mut out = Map::new();
     out.insert("operator".to_string(), json!(node.operator_type));
     out.insert("details".to_string(), json!(node.details));
@@ -145,6 +141,10 @@ fn node_json(
         Value::Array(node.identifiers.iter().map(|name| json!(name)).collect()),
     );
     out.insert("estimated_rows".to_string(), json!(node.estimated_rows));
+    out.insert(
+        "estimate_provenance".to_string(),
+        json!(node.estimate_provenance.map(|p| p.as_str())),
+    );
     out.insert(
         "actual".to_string(),
         match &node.metrics {
@@ -157,6 +157,23 @@ fn node_json(
             }
             None => Value::Null,
         },
+    );
+    // Virtual plan operators: a display-only fused child names its fused
+    // parent operator's id and, on a PROFILE seek step, its own measured
+    // pair; both are always present, `null` on every real operator — the
+    // document's one absence spelling. A fused child's `actual` stays
+    // `null`: the clause's totals are the parent's.
+    let (fused_into, fused_metrics) = fused_fields(node);
+    out.insert("fused_into".to_string(), fused_into);
+    out.insert("fused_metrics".to_string(), fused_metrics);
+    // REL8-2047: a batched `CALL { … } IN TRANSACTIONS` body subtree's
+    // root names its `CallSubquery` parent operator's id — always present,
+    // `null` on every node of the statement's own pipeline (the same one
+    // absence spelling as `fused_into`), so a consumer can tell a body
+    // operator from the pipeline's data-flow child.
+    out.insert(
+        "body_of".to_string(),
+        node.body_of.map_or(Value::Null, |parent| json!(parent)),
     );
     out.insert("children".to_string(), Value::Array(children));
     // The operator's warnings: the remedy-bearing notifications raised for
@@ -185,6 +202,24 @@ fn node_json(
         ),
     );
     (Value::Object(out), profiled)
+}
+
+/// The fused-child pair of a node's document: the parent operator's id and
+/// the seek step's measured `{seek_ms, node_reads}`. Each is `null` where
+/// the node carries none — every real operator, and a hop step's metrics.
+fn fused_fields(node: &PlanNodeWire<'_>) -> (Value, Value) {
+    match node.fused {
+        Some(fused) => (
+            json!(fused.parent),
+            fused.metrics.map_or(Value::Null, |m| {
+                json!({
+                    "seek_ms": crate::wire::time_ns_ms(m.seek_ns),
+                    "node_reads": m.node_reads,
+                })
+            }),
+        ),
+        None => (Value::Null, Value::Null),
+    }
 }
 
 /// The runtime metrics of a profiled node: rows, the operator's own time
@@ -244,59 +279,120 @@ fn actual_json(metrics: &PlanMetricsWire, subtree_ns: i64, loops: Option<u64>) -
     // every operator that skipped nothing, the same never-missing-key
     // rule.
     out.insert("zone_skips".to_string(), json!(metrics.zone_skips));
-    // ADR-0478: the frontier family's run counters — always present as
-    // the nested set, all zeros on every operator the family declined,
-    // the same never-missing-key rule. The NFA rung's own facts ride
-    // the same object (ADR-0516): the cells, the rule memo's hits and
-    // misses, the admission asks by verdict, and the budget fraction
-    // the rule's work spent.
-    out.insert(
-        "frontier".to_string(),
-        json!({
-            "edge_visits": metrics.frontier.edge_visits,
-            "levels": metrics.frontier.levels,
-            "endpoints": metrics.frontier.endpoints,
-            "cells": metrics.frontier.cells,
-            "memo_hits": metrics.frontier.memo_hits,
-            "memo_misses": metrics.frontier.memo_misses,
-            "representative_proofs": metrics.frontier.representative_proofs,
-            "search_proven": metrics.frontier.search_proven,
-            "search_disproven": metrics.frontier.search_disproven,
-            "declined_exhausted": metrics.frontier.declined_exhausted,
-            "budget_fraction": metrics.frontier.budget_fraction,
-        }),
-    );
-    // ADR-0516: the frontier rung's run-time decline — always present,
-    // `null` when the rung never declined, the one absence spelling the
-    // document uses (a consumer never faces a missing-key rule).
-    out.insert(
-        "frontier_decline".to_string(),
-        json!(metrics.frontier_decline),
-    );
-    // Always present, `null` when the operator walked no pattern: the one
-    // absence spelling the document uses (a consumer never faces a
-    // missing-key rule).
-    out.insert(
-        "start".to_string(),
-        match &metrics.start {
-            Some(start) => json!({
-                "element": start.element,
-                "backward": start.backward,
-                "reason": start.reason,
-            }),
-            None => Value::Null,
-        },
-    );
-    // LABS-1117: which rung served the clause's MATCH walk — always
-    // present, `null` when no rung served it (the one absence spelling).
-    out.insert(
-        "kernel".to_string(),
-        match metrics.kernel {
-            Some(rung) => json!({"rung": rung.as_str(), "hops": rung.hops()}),
-            None => Value::Null,
-        },
-    );
+    let frontier = actual_frontier(metrics);
+    out.insert("frontier".to_string(), frontier.counters);
+    out.insert("frontier_decline".to_string(), frontier.decline);
+    if let Some(memo) = actual_memo(metrics) {
+        out.insert("memo".to_string(), memo);
+    }
+    if let Some(in_tx) = actual_in_tx(metrics) {
+        out.insert("in_tx".to_string(), in_tx);
+    }
+    let walk = actual_start_kernel(metrics);
+    out.insert("start".to_string(), walk.start);
+    out.insert("kernel".to_string(), walk.kernel);
     Value::Object(out)
+}
+
+/// ADR-0478: the frontier family's run counters — always present as the
+/// nested set, all zeros on every operator the family declined, the
+/// document's never-missing-key rule. The NFA rung's own facts ride the
+/// same object (ADR-0516): the cells, the rule memo's hits and misses,
+/// the admission asks by verdict, and the budget fraction the rule's work
+/// spent. The run-time decline is always present too, `null` when the rung
+/// never declined.
+fn actual_frontier(metrics: &PlanMetricsWire) -> ActualFrontier {
+    let group = json!({
+        "edge_visits": metrics.frontier.edge_visits,
+        "levels": metrics.frontier.levels,
+        "endpoints": metrics.frontier.endpoints,
+        "cells": metrics.frontier.cells,
+        "memo_hits": metrics.frontier.memo_hits,
+        "memo_misses": metrics.frontier.memo_misses,
+        "representative_proofs": metrics.frontier.representative_proofs,
+        "search_proven": metrics.frontier.search_proven,
+        "search_disproven": metrics.frontier.search_disproven,
+        "declined_exhausted": metrics.frontier.declined_exhausted,
+        "budget_fraction": metrics.frontier.budget_fraction,
+    });
+    ActualFrontier {
+        counters: group,
+        decline: json!(metrics.frontier_decline),
+    }
+}
+
+/// The frontier group's two document entries, named so the pairing is the
+/// type's rather than the call site's destructuring order.
+struct ActualFrontier {
+    counters: Value,
+    decline: Value,
+}
+
+/// ADR-0654: the expression-memo counters — unlike the always-present
+/// groups, present only when a memo was probed on the node (the plan
+/// wire's presence-only rule), so a memo-free plan carries no `memo` key.
+/// `bytes` is the memo tables' allocation, never part of `memory_bytes`;
+/// `kinds` is non-empty on the root only.
+fn actual_memo(metrics: &PlanMetricsWire) -> Option<Value> {
+    let memo = metrics.memo?;
+    let mut group = json!({
+        "probes": memo.probes,
+        "hits": memo.hits,
+        "inserts": memo.inserts,
+        "refused": memo.refused,
+        "bytes": memo.bytes,
+        "disabled_count": memo.disabled_count,
+    });
+    if !memo.kinds.is_empty() {
+        group["kinds"] = json!(memo.kinds.names().collect::<Vec<_>>());
+    }
+    Some(group)
+}
+
+/// REL8-2047: the `CALL { … } IN TRANSACTIONS` batch facts — present only
+/// when the arm ran batches (the memo group's presence-only rule), so a
+/// plan with no batched call carries no `in_tx` key.
+fn actual_in_tx(metrics: &PlanMetricsWire) -> Option<Value> {
+    if !metrics.intx.ran() {
+        return None;
+    }
+    let intx = &metrics.intx;
+    Some(json!({
+        "batches": intx.batches,
+        "committed": intx.committed,
+        "rolled_back": intx.rolled_back,
+        "peak_input_rows_bytes": intx.peak_input_rows_bytes,
+        "peak_output_rows_bytes": intx.peak_output_rows_bytes,
+        "peak_scratch_bytes": intx.peak_scratch_bytes,
+        "peak_wal_bytes": intx.peak_wal_bytes,
+    }))
+}
+
+/// The walk's chosen start (always present, `null` when the operator
+/// walked no pattern) and the rung that served its `MATCH` walk (LABS-1117,
+/// always present, `null` when no rung served it) — the document's one
+/// absence spelling for both.
+fn actual_start_kernel(metrics: &PlanMetricsWire) -> ActualWalk {
+    let start = match &metrics.start {
+        Some(start) => json!({
+            "element": start.element,
+            "backward": start.backward,
+            "reason": start.reason,
+        }),
+        None => Value::Null,
+    };
+    let kernel = match metrics.kernel {
+        Some(rung) => json!({"rung": rung.as_str(), "hops": rung.hops()}),
+        None => Value::Null,
+    };
+    ActualWalk { start, kernel }
+}
+
+/// The walk's two document entries, named for the same reason as
+/// [`ActualFrontier`].
+struct ActualWalk {
+    start: Value,
+    kernel: Value,
 }
 
 #[cfg(test)]
@@ -354,6 +450,44 @@ mod tests {
         assert!(child["actual"]["loops"].is_null());
     }
 
+    /// ADR-0654: `actual.memo` is present only where the node carries the
+    /// group, snake_case with numbers as numbers, `kinds` on the root.
+    #[test]
+    fn actual_carries_the_memo_group_only_when_used() {
+        use crate::wire::plan_keys;
+        let scan = plan_wire_node("NodeByLabelScan", 1, Some(3_000_000), vec![]);
+        let mut root = plan_wire_node("ProduceResults", 0, Some(10_000_000), vec![scan]);
+        let doc = plan_document(&root, Some("MATCH (n) RETURN n"), &[]);
+        assert!(doc["root"]["actual"].get("memo").is_none());
+        let CypherValue::Map(node) = &mut root else {
+            unreachable!()
+        };
+        let Some(CypherValue::Map(args)) = node.get_mut(plan_keys::ARGS) else {
+            unreachable!()
+        };
+        for (key, value) in [
+            (plan_keys::MEMO_PROBES, 100),
+            (plan_keys::MEMO_HITS, 90),
+            (plan_keys::MEMO_INSERTS, 10),
+            (plan_keys::MEMO_REFUSED, 0),
+            (plan_keys::MEMO_BYTES, 1024),
+            (plan_keys::MEMO_DISABLED_COUNT, 1),
+        ] {
+            args.insert(key.to_string(), CypherValue::Int(value));
+        }
+        args.insert(
+            plan_keys::MEMO_KINDS.to_string(),
+            CypherValue::List(vec![CypherValue::Str("datetime".into())]),
+        );
+        let doc = plan_document(&root, Some("MATCH (n) RETURN n"), &[]);
+        assert_eq!(
+            doc["root"]["actual"]["memo"],
+            json!({"probes": 100, "hits": 90, "inserts": 10, "refused": 0,
+                   "bytes": 1024, "disabled_count": 1, "kinds": ["datetime"]})
+        );
+        assert!(doc["root"]["children"][0]["actual"].get("memo").is_none());
+    }
+
     #[test]
     fn projects_the_document_shape() {
         let doc = plan_document(
@@ -397,6 +531,30 @@ mod tests {
             node["actual"].is_null(),
             "an EXPLAIN-shaped seek node carries no metrics"
         );
+    }
+
+    /// Virtual plan operators: a fused seek child projects its parent id
+    /// and its own measured pair; every real operator reads `null` for
+    /// both, and the child's `actual` stays `null`.
+    #[test]
+    fn a_fused_child_projects_its_parent_and_seek_pair() {
+        use crate::wire::plan_test_fixtures::fused_seek_wire_node;
+
+        let child = fused_seek_wire_node(2, 1, 2_000_000, 3);
+        let parent = plan_wire_node("NodeIndexSeek", 1, None, vec![child]);
+        let doc = plan_document(
+            &plan_wire_node("ProduceResults", 0, None, vec![parent]),
+            None,
+            &[],
+        );
+        let parent = &doc["root"]["children"][0];
+        assert!(parent["fused_into"].is_null());
+        assert!(parent["fused_metrics"].is_null());
+        let child = &parent["children"][0];
+        assert_eq!(child["fused_into"], 1);
+        assert_eq!(child["fused_metrics"]["seek_ms"], 2.0);
+        assert_eq!(child["fused_metrics"]["node_reads"], 3);
+        assert!(child["actual"].is_null());
     }
 
     #[test]

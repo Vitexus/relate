@@ -10,11 +10,13 @@
 //! including from [`IdVec::for_each`]: the lock is not re-entrant.
 
 use std::collections::HashMap;
-use std::mem::size_of;
+use std::mem::{replace, size_of};
 use std::ops::{Deref, DerefMut};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::memory::{fit_reserved, id_vec_bytes, overflow_entry_bytes, SpanPlacement};
+use relate_core::Result;
+
+use crate::memory::{dense_or_side, span_table_bytes};
 
 /// `None` is a hole: a deleted id, or an id below the highest one stored.
 #[derive(Debug)]
@@ -152,6 +154,13 @@ fn index(id: i64) -> Option<usize> {
     usize::try_from(id).ok()
 }
 
+/// The dense slot stride — the one number the placement gate's growth and
+/// the floor's charge must price identically (ADR-0617), the id stores'
+/// counterpart of the span table's `span_stride`.
+pub(super) fn slot<T>() -> u64 {
+    size_of::<Option<T>>() as u64
+}
+
 /// Where an occupied id lives. A dense hole does not hide a side-map entry:
 /// growth can extend the vector past an id that was placed aside when its
 /// reservation did not fit.
@@ -180,21 +189,61 @@ fn occupied<T>(
 /// degradation (an id stays reachable in the side map rather than failing
 /// the write), so both collapse into the side-map answer here.
 fn try_grow<T>(dense: &mut Vec<Option<T>>, idx: usize) -> bool {
-    let slot = size_of::<Option<T>>() as u64;
-    match SpanPlacement::classify(dense.len(), idx, slot) {
-        // Inside the covered span: the caller fills the slot.
-        SpanPlacement::Inside => true,
-        // The gate refuses the id: the side map takes it, never the array.
-        SpanPlacement::SideEntry => false,
-        // Grow the dense array to cover it.
-        SpanPlacement::Grew(_) => {
-            let new_len = idx.saturating_add(1);
-            if dense.try_reserve(new_len - dense.len()).is_err() {
-                return false;
-            }
-            dense.resize_with(new_len, || None);
-            fit_reserved(dense);
-            true
+    // The id stores' binding of the one application
+    // ([`crate::memory::dense_or_side`]): Option slots filled with None,
+    // the ladder growth and the side-map answer living in memory.
+    dense_or_side(dense, idx, slot::<T>(), || None)
+}
+
+/// Where `id` sits under an already held write lock: its occupied location,
+/// or the vacant location the placement policy gives it — the dense array
+/// grown to cover a `Grew` id, the side map otherwise.
+enum Placed {
+    Occupied(Loc),
+    Vacant(Loc),
+}
+
+/// The one copy of the placement policy's lock-held effect: [`occupied`]
+/// first, then [`try_grow`]'s answer for an id it does not hold.
+fn place<T>(store: &mut Store<T>, id: i64, idx: usize) -> Placed {
+    if let Some(loc) = occupied(&store.dense, &store.overflow, id, idx) {
+        return Placed::Occupied(loc);
+    }
+    if try_grow(&mut store.dense, idx) {
+        Placed::Vacant(Loc::Dense(idx))
+    } else {
+        Placed::Vacant(Loc::Overflow(id))
+    }
+}
+
+impl Placed {
+    /// The slot either way: a fill and a replace write the same place.
+    fn loc(self) -> Loc {
+        match self {
+            Self::Occupied(loc) | Self::Vacant(loc) => loc,
+        }
+    }
+}
+
+impl<T> Store<T> {
+    /// The value at `loc`, whichever side it is on. A dense hole reads as
+    /// `None`.
+    fn read_at(&self, loc: &Loc) -> Option<&T> {
+        match loc {
+            Loc::Dense(idx) => self.dense[*idx].as_ref(),
+            Loc::Overflow(id) => self.overflow.get(id),
+        }
+    }
+
+    /// Store `value` at `loc` and return the value it held; `None` clears
+    /// the slot, and a dense slot stays as a hole.
+    fn write_at(&mut self, loc: &Loc, value: Option<T>) -> Option<T> {
+        match loc {
+            Loc::Dense(idx) => replace(&mut self.dense[*idx], value),
+            Loc::Overflow(id) => match value {
+                Some(value) => self.overflow.insert(*id, value),
+                None => self.overflow.remove(id),
+            },
         }
     }
 }
@@ -269,10 +318,12 @@ impl<T> IdVec<T> {
     /// per id that could not join the array.
     pub(super) fn array_bytes(&self) -> u64 {
         let store = self.slots.read().expect("id store lock");
-        let slot = size_of::<Option<T>>() as u64;
-        let value = size_of::<T>() as u64;
-        id_vec_bytes(store.dense.len(), slot)
-            + store.overflow.len() as u64 * overflow_entry_bytes(value)
+        span_table_bytes(
+            store.dense.len(),
+            slot::<T>(),
+            store.overflow.len(),
+            size_of::<T>() as u64,
+        )
     }
 
     pub(super) fn contains_key(&self, id: &i64) -> bool {
@@ -306,17 +357,8 @@ impl<T> IdVec<T> {
     pub(super) fn insert(&self, id: i64, value: T) -> Option<T> {
         let idx = index(id).expect("id fits an index");
         let mut store = self.slots.write().expect("id store lock");
-        if let Some(loc) = occupied(&store.dense, &store.overflow, id, idx) {
-            return match loc {
-                Loc::Dense(idx) => store.dense[idx].replace(value),
-                Loc::Overflow(id) => store.overflow.insert(id, value),
-            };
-        }
-        if try_grow(&mut store.dense, idx) {
-            store.dense[idx].replace(value)
-        } else {
-            store.overflow.insert(id, value)
-        }
+        let loc = place(&mut store, id, idx).loc();
+        store.write_at(&loc, Some(value))
     }
 
     /// Drop the value. A dense slot stays, so the span does not shrink.
@@ -325,11 +367,8 @@ impl<T> IdVec<T> {
     pub(super) fn remove(&self, id: &i64) -> Option<T> {
         let idx = index(*id)?;
         let mut store = self.slots.write().expect("id store lock");
-        match occupied(&store.dense, &store.overflow, *id, idx) {
-            Some(Loc::Dense(idx)) => store.dense[idx].take(),
-            Some(Loc::Overflow(id)) => store.overflow.remove(&id),
-            None => None,
-        }
+        let loc = occupied(&store.dense, &store.overflow, *id, idx)?;
+        store.write_at(&loc, None)
     }
 
     /// Drop the value when `pred` holds, checked under the same write lock
@@ -339,25 +378,11 @@ impl<T> IdVec<T> {
     pub(super) fn remove_if(&self, id: &i64, pred: impl FnOnce(&T) -> bool) -> Option<T> {
         let idx = index(*id)?;
         let mut store = self.slots.write().expect("id store lock");
-        match occupied(&store.dense, &store.overflow, *id, idx) {
-            Some(Loc::Dense(idx)) => {
-                let value = store.dense[idx].as_ref().expect("the slot is occupied");
-                if pred(value) {
-                    store.dense[idx].take()
-                } else {
-                    None
-                }
-            }
-            Some(Loc::Overflow(id)) => {
-                let value = store.overflow.get(&id).expect("the side entry is present");
-                if pred(value) {
-                    store.overflow.remove(&id)
-                } else {
-                    None
-                }
-            }
-            None => None,
+        let loc = occupied(&store.dense, &store.overflow, *id, idx)?;
+        if !store.read_at(&loc).is_some_and(pred) {
+            return None;
         }
+        store.write_at(&loc, None)
     }
 
     pub(super) fn retain(&self, mut f: impl FnMut(&i64, &mut T) -> bool) {
@@ -414,20 +439,35 @@ impl<T> IdVec<T> {
     pub(super) fn entry(&self, id: i64) -> Entry<'_, T> {
         let idx = index(id).expect("id fits an index");
         let mut guard = self.slots.write().expect("id store lock");
-        if let Some(loc) = occupied(&guard.dense, &guard.overflow, id, idx) {
-            return Entry::Occupied(Occupied { guard, loc });
+        match place(&mut guard, id, idx) {
+            Placed::Occupied(loc) => Entry::Occupied(Occupied { guard, loc }),
+            Placed::Vacant(loc) => Entry::Vacant(Vacant { guard, loc }),
         }
-        if try_grow(&mut guard.dense, idx) {
-            Entry::Vacant(Vacant {
-                guard,
-                loc: Loc::Dense(idx),
-            })
-        } else {
-            Entry::Vacant(Vacant {
-                guard,
-                loc: Loc::Overflow(id),
-            })
+    }
+
+    /// Install a batch of slots under one write lock, all or nothing.
+    /// `admit` sees every slot's current value (`None` when vacant) before
+    /// the first write, so an `Err` leaves the store as it was — not even a
+    /// grown dense array — and `Ok` over an empty batch stays the one empty
+    /// answer. A vacant slot takes the batch's value; an occupied one is
+    /// replaced.
+    pub(super) fn install_batch(
+        &self,
+        rows: Vec<(i64, T)>,
+        admit: impl Fn(Option<&T>) -> Result<()>,
+    ) -> Result<()> {
+        let mut store = self.slots.write().expect("id store lock");
+        for (id, _) in &rows {
+            let idx = index(*id).expect("id fits an index");
+            let previous = occupied(&store.dense, &store.overflow, *id, idx);
+            admit(previous.and_then(|loc| store.read_at(&loc)))?;
         }
+        for (id, value) in rows {
+            let idx = index(id).expect("id fits an index");
+            let loc = place(&mut store, id, idx).loc();
+            store.write_at(&loc, Some(value));
+        }
+        Ok(())
     }
 
     /// Occupied ids, copied so the caller can re-enter the store.
@@ -460,14 +500,38 @@ mod tests {
     }
 
     #[test]
-    fn growth_reserves_the_next_power_of_two() {
+    fn growth_reserves_the_dense_ladder() {
         let ids = IdVec::new();
         for id in 0..3 {
             ids.insert(id, id);
         }
         let store = ids.slots.read().unwrap();
         assert_eq!(store.dense.len(), 3);
-        assert_eq!(store.dense.capacity(), crate::memory::reserved_len(3));
+        assert_eq!(
+            store.dense.capacity(),
+            crate::memory::dense_reserved(3).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_span_just_past_a_power_of_two_stays_under_the_ladder() {
+        // 33 ids sit on the ladder's 40 rung — 7 spare slots, where the
+        // old doubling reserved 64 for 31 spare. The bound this pins is
+        // the ladder's: the reservation stays below 1.5x the span.
+        let ids = IdVec::new();
+        for id in 0..33 {
+            ids.insert(id, id);
+        }
+        // The guard is scoped to the capacity read: a store call (the
+        // array_bytes assert below) never nests inside a live read guard.
+        let reserved = ids.slots.read().unwrap().dense.capacity();
+        assert_eq!(reserved, 40);
+        assert!(reserved * 2 < 33 * 3, "the ladder stays under 1.5x");
+        let slot = size_of::<Option<i64>>() as u64;
+        assert_eq!(
+            ids.array_bytes(),
+            crate::memory::dense_span_bytes(33, slot).unwrap()
+        );
     }
 
     #[test]
@@ -556,6 +620,32 @@ mod tests {
         assert_eq!(*ids.get(&high).unwrap(), 5);
         assert_eq!(ids.remove_if(&high, |v| *v == 5), Some(5));
         assert!(ids.get(&high).is_none(), "the side entry goes too");
+    }
+
+    #[test]
+    fn a_refused_batch_leaves_the_store_untouched() {
+        let ids = IdVec::new();
+        ids.insert(0, "warm");
+        let refused =
+            ids.install_batch(
+                vec![(1, "a"), (2, "b"), (0, "refused")],
+                |previous| match previous {
+                    Some(value) if *value == "warm" => Err(relate_core::Error::storage("refused")),
+                    _ => Ok(()),
+                },
+            );
+        assert!(refused.is_err());
+        assert_eq!(*ids.get(&0).unwrap(), "warm");
+        assert!(ids.get(&1).is_none() && ids.get(&2).is_none());
+        assert_eq!(ids.span(), 1, "no row was planted, no slot was grown");
+
+        assert!(
+            ids.install_batch(Vec::new(), |_| Err(relate_core::Error::storage(
+                "never run"
+            )))
+            .is_ok(),
+            "an empty batch is not a refusal"
+        );
     }
 
     #[test]

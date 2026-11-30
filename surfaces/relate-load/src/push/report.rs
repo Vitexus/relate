@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value as Json};
 
-use super::plan::{EntityKind, PlannedEntity};
+use super::plan::PlannedEntity;
 use super::policy::UpdatePolicy;
 
 /// One push's whole outcome.
@@ -87,8 +87,8 @@ pub struct EntityReport {
     /// (unkeyed-skip, unkeyed-rel, dangling), which write nothing and so
     /// have no policy to report (LABS-932).
     pub policy: Option<UpdatePolicy>,
-    /// The statement shape (empty when nothing is written).
-    pub statement: String,
+    /// The statement shape (`None` when nothing is written).
+    pub statement: Option<String>,
     /// Write batches: the number of `--batch-size` slices the entity's
     /// apply rows were sent in (the planned slices in a dry run).
     pub batches: usize,
@@ -132,6 +132,19 @@ impl BatchSize {
     }
 }
 
+/// How one applying row was classified: the counter it adds to once its
+/// batch lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Absent on the remote — a new row.
+    Created,
+    /// Present on the remote; the scoped policy applies.
+    Updated,
+    /// Present, its `--updated-at` pair incomparable: applied with a
+    /// warning.
+    UpdatedIncomparable,
+}
+
 impl EntityReport {
     /// The report row for one planned entity, before any classification:
     /// all rows apply-or-not, totals filled, counters zeroed. `batches`
@@ -142,19 +155,16 @@ impl EntityReport {
     /// skipped-unkeyed and skipped-dangling counters, the merge key, the
     /// policy and the statement; a dry run then fills `created` (and the
     /// planned `batches`) because it cannot tell created from updated;
-    /// a real run's classification fills `created`, `updated`, the
-    /// policy/remote-newer skips and `incomparable`, and `batches` as
-    /// writes land. An entity no run reached keeps this shape — the
+    /// a real run's classification fills the policy/remote-newer skips,
+    /// and `created`, `updated`, `incomparable` and `batches` advance as
+    /// each batch lands. An entity no run reached keeps this shape — the
     /// zeroed counters and `batches == 0` name "never attempted".
     pub(crate) fn planned(entity: &PlannedEntity) -> Self {
         let kind = &entity.kind;
         Self {
             name: kind.display_name(),
-            is_rel: matches!(
-                kind,
-                EntityKind::Rel { .. } | EntityKind::RelSkipped { .. } | EntityKind::Dangling
-            ),
-            total: entity.rows.len() + entity.skipped_unkeyed + entity.skipped_dangling,
+            is_rel: kind.is_rel(),
+            total: entity.row_count() + entity.skipped_unkeyed + entity.skipped_dangling,
             created: 0,
             updated: 0,
             skipped_unkeyed: entity.skipped_unkeyed,
@@ -163,9 +173,26 @@ impl EntityReport {
             skipped_dangling: entity.skipped_dangling,
             incomparable: 0,
             merge_key: entity.merge_key.clone(),
-            policy: entity.policy,
-            statement: entity.statement.clone(),
+            policy: kind.policy(),
+            statement: kind.statement().map(str::to_string),
             batches: 0,
+        }
+    }
+
+    /// Count the rows one batch landed, by the classification each was
+    /// made with (ADR-0401 §4): `created`/`updated` (and the `--updated-at`
+    /// `incomparable` warning) describe writes that reached the remote, so
+    /// a mid-entity failure never counts rows that were never sent.
+    pub(crate) fn record_landed(&mut self, outcomes: impl IntoIterator<Item = Outcome>) {
+        for outcome in outcomes {
+            match outcome {
+                Outcome::Created => self.created += 1,
+                Outcome::Updated => self.updated += 1,
+                Outcome::UpdatedIncomparable => {
+                    self.updated += 1;
+                    self.incomparable += 1;
+                }
+            }
         }
     }
 
@@ -175,8 +202,9 @@ impl EntityReport {
     /// planned writes.
     pub(crate) fn dry_run(batch_size: BatchSize, entity: &PlannedEntity) -> Self {
         let mut planned = Self::planned(entity);
-        planned.created = entity.rows.len();
-        planned.batches = batch_size.batch_count(entity.rows.len());
+        let rows = entity.row_count();
+        planned.created = rows;
+        planned.batches = batch_size.batch_count(rows);
         planned
     }
 }
@@ -214,7 +242,8 @@ impl EntityReport {
             "mergeKey": self.merge_key,
             // Null for the counted buckets, which carry no policy.
             "policy": self.policy.map(UpdatePolicy::as_str),
-            "statement": self.statement,
+            // The wire spelling of "nothing written" stays the empty string.
+            "statement": self.statement.as_deref().unwrap_or(""),
             "batches": self.batches,
         })
     }
@@ -223,23 +252,22 @@ impl EntityReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::push::plan::EntityRow;
+    use crate::push::plan::{EntityKind, PlanRow};
     use std::collections::BTreeMap;
 
-    fn placeholder_row() -> EntityRow {
-        EntityRow::Node {
-            key: BTreeMap::new(),
-            props: BTreeMap::new(),
-        }
-    }
-
-    fn planned_entity(kind: EntityKind, rows: usize) -> PlannedEntity {
+    /// A keyed `Person` node group of `rows` placeholder rows.
+    fn person_entity(rows: usize) -> PlannedEntity {
         PlannedEntity {
-            kind,
-            policy: Some(UpdatePolicy::Add),
+            kind: EntityKind::NodeLabel {
+                labels: vec!["Person".into()],
+                keyed_label: "Person".into(),
+                policy: UpdatePolicy::Add,
+                statement: "UNWIND $rows AS row MERGE (n) SET n += row.props".to_string(),
+                rows: (0..rows)
+                    .map(|_| PlanRow::keyed_node(BTreeMap::new(), BTreeMap::new()))
+                    .collect(),
+            },
             merge_key: vec!["name".to_string()],
-            statement: "UNWIND $rows AS row MERGE (n) SET n += row.props".to_string(),
-            rows: (0..rows).map(|_| placeholder_row()).collect(),
             skipped_unkeyed: 0,
             skipped_dangling: 0,
         }
@@ -259,13 +287,7 @@ mod tests {
 
     #[test]
     fn planned_report_carries_totals_and_statement() {
-        let entity = planned_entity(
-            EntityKind::NodeLabel {
-                labels: vec!["Person".into()],
-                keyed_label: "Person".into(),
-            },
-            3,
-        );
+        let entity = person_entity(3);
         let report = EntityReport::planned(&entity);
         assert_eq!(report.name, "Person");
         assert!(!report.is_rel);
@@ -275,7 +297,24 @@ mod tests {
         // count what actually landed — zero until a write sends.
         assert_eq!(report.created, 0);
         assert_eq!(report.batches, 0);
-        assert_eq!(report.statement, entity.statement);
+        assert_eq!(report.statement.as_deref(), entity.kind.statement());
+    }
+
+    /// Counters advance only through landed outcomes (LABS-626): an
+    /// incomparable pair is an update and a warning at once.
+    #[test]
+    fn record_landed_counts_by_outcome() {
+        let entity = person_entity(3);
+        let mut report = EntityReport::planned(&entity);
+        report.record_landed([
+            Outcome::Created,
+            Outcome::Updated,
+            Outcome::UpdatedIncomparable,
+        ]);
+        assert_eq!(
+            (report.created, report.updated, report.incomparable),
+            (1, 2, 1)
+        );
     }
 
     /// A counted bucket writes nothing, so its report carries no policy:
@@ -285,10 +324,7 @@ mod tests {
     fn counted_bucket_report_has_no_policy() {
         let entity = PlannedEntity {
             kind: EntityKind::Dangling,
-            policy: None,
             merge_key: Vec::new(),
-            statement: String::new(),
-            rows: Vec::new(),
             skipped_unkeyed: 0,
             skipped_dangling: 3,
         };
@@ -303,13 +339,7 @@ mod tests {
     /// agents.
     #[test]
     fn json_form_carries_every_counter() {
-        let entity = planned_entity(
-            EntityKind::NodeLabel {
-                labels: vec!["Person".into()],
-                keyed_label: "Person".into(),
-            },
-            2,
-        );
+        let entity = person_entity(2);
         let mut report = EntityReport::dry_run(
             BatchSize::new(1000).expect("test batch size is positive"),
             &entity,

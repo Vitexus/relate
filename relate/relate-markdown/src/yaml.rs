@@ -38,8 +38,32 @@ fn yaml_error(message: impl Into<String>) -> Error {
 ///
 /// Empty input is the empty mapping (a node file without frontmatter
 /// content). Fails closed on anything the restricted grammar above does
-/// not admit.
+/// not admit — a document of comments only included.
 pub fn parse_yaml_value(text: &str) -> Result<serde_json::Value> {
+    match parse_yaml_document(text)? {
+        YamlDocument::Value(value) => Ok(value),
+        YamlDocument::Blank => Ok(serde_json::Value::Object(Default::default())),
+        YamlDocument::CommentsOnly => Err(yaml_error("no YAML value in document")),
+    }
+}
+
+/// What one YAML document holds — the grammar's own answer, so a caller
+/// maps it once instead of re-inspecting the input text.
+#[derive(Debug, PartialEq)]
+pub enum YamlDocument {
+    /// A value — the document declares something.
+    Value(serde_json::Value),
+    /// Nothing at all: empty or whitespace.
+    Blank,
+    /// Comments and whitespace only, no value.
+    CommentsOnly,
+}
+
+/// Parse a single YAML document into [`YamlDocument`] — for a caller
+/// whose format gives "declares nothing" a meaning (the store config's
+/// clear spelling, ADR-0719). Fails closed on anything the restricted
+/// grammar does not admit.
+pub fn parse_yaml_document(text: &str) -> Result<YamlDocument> {
     let mut parser = Parser::new_from_str(text);
     let mut stack: Vec<Frame> = vec![Frame::Root];
     let mut documents = 0usize;
@@ -147,16 +171,36 @@ pub fn parse_yaml_value(text: &str) -> Result<serde_json::Value> {
         return Err(yaml_error("unexpected end of YAML input"));
     }
     match done {
-        Some(value) => Ok(value),
-        None if text.trim().is_empty() => Ok(serde_json::Value::Object(Default::default())),
-        None => Err(yaml_error("no YAML value in document")),
+        Some(mut value) => {
+            // The one parse boundary every vault value crosses: object
+            // key order is canonicalized here, so every downstream
+            // consumer — the renderer, the checkpoint planner — sees one
+            // order whatever the file spelled. serde_json keeps
+            // insertion order under `preserve_order` (ADR-0634), so the
+            // sort is explicit — the primitive is serde_json's own
+            // `sort_all_objects` (a no-op without the feature); it
+            // restores the sorted order all consumers had before that
+            // feature made the file's spelling survive the parse.
+            value.sort_all_objects();
+            Ok(YamlDocument::Value(value))
+        }
+        None if text.trim().is_empty() => Ok(YamlDocument::Blank),
+        None => Ok(YamlDocument::CommentsOnly),
     }
 }
 
 /// Deterministically render ordered mapping entries as YAML block-style
-/// text, preserving the caller's key order (frontmatter order is part of
-/// the format contract; `serde_json::Map` would re-sort it).
-pub(crate) fn emit_yaml_entries(entries: &[(String, serde_json::Value)]) -> String {
+/// text, preserving the caller's top-level key order — frontmatter order
+/// is part of the format contract. Every nested object is canonicalized
+/// here (keys sorted, the one primitive): this is the boundary all
+/// emitted values cross, so a value built in code (the checkpoint
+/// planner's engine-order properties) and the same value re-read from a
+/// file render byte-identically — parse-then-render is a fixed point
+/// (ADR-0406 §2, ADR-0634).
+pub(crate) fn emit_yaml_entries(mut entries: Vec<(String, serde_json::Value)>) -> String {
+    for (_, value) in &mut entries {
+        value.sort_all_objects();
+    }
     let mut out = String::new();
     emit_mapping(entries.iter().map(|(k, v)| (k, v)), 0, &mut out);
     out
@@ -265,24 +309,39 @@ fn resolve_plain(raw: &str) -> Result<serde_json::Value> {
         "false" | "False" | "FALSE" => return Ok(serde_json::Value::Bool(false)),
         _ => {}
     }
-    if let Some(int) = parse_yaml_integer(raw) {
-        return Ok(serde_json::Value::Number(int));
+    if is_integer_literal(raw) {
+        // The one home of the integer-literal fact: an integer literal
+        // outside i64 must not fall through to the float parse, which
+        // would silently re-type it as f64 and lose digits.
+        return raw
+            .parse::<i64>()
+            .map(|int| serde_json::Value::Number(int.into()))
+            .map_err(|_| {
+                yaml_error(format!(
+                    "integer '{raw}' is outside the 64-bit signed range"
+                ))
+            });
     }
-    if let Some(float) = parse_yaml_float(raw) {
-        return serde_json::Number::from_f64(float)
-            .map(serde_json::Value::Number)
-            .ok_or_else(|| yaml_error(format!("number '{raw}' is not representable")));
+    if let Ok(float) = raw.parse::<f64>() {
+        if float.is_finite() {
+            return Ok(serde_json::Number::from_f64(float)
+                .map(serde_json::Value::Number)
+                .expect("finite f64 is representable"));
+        }
+        // `inf`/`nan` spellings carry no digit and stay strings; a
+        // numeric literal that overflows f64 is refused, not re-typed.
+        if raw.bytes().any(|b| b.is_ascii_digit()) {
+            return Err(yaml_error(format!(
+                "number '{raw}' is outside the finite 64-bit float range"
+            )));
+        }
     }
     Ok(serde_json::Value::String(raw.to_string()))
 }
 
-fn parse_yaml_integer(raw: &str) -> Option<serde_json::Number> {
-    raw.parse::<i64>().ok().map(serde_json::Number::from)
-}
-
-fn parse_yaml_float(raw: &str) -> Option<f64> {
-    let value: f64 = raw.parse().ok()?;
-    value.is_finite().then_some(value)
+fn is_integer_literal(raw: &str) -> bool {
+    let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Split a markdown file into its YAML frontmatter text and body.
@@ -389,25 +448,31 @@ fn emit_sequence(items: &[serde_json::Value], indent: usize, out: &mut String) {
         out.push_str("- ");
         match nested(item) {
             Nested::Mapping(inner) => {
-                let mut block = String::new();
-                emit_mapping(inner.iter(), indent + 2, &mut block);
-                out.push_str(inline_after_marker(&block, indent + 2));
+                push_inline_block(out, |block| emit_mapping(inner.iter(), indent + 2, block));
             }
             Nested::Sequence(inner) => {
-                let mut block = String::new();
-                emit_sequence(inner, indent + 2, &mut block);
-                out.push_str(inline_after_marker(&block, indent + 2));
+                push_inline_block(out, |block| emit_sequence(inner, indent + 2, block));
             }
             Nested::Flow => write_scalar(out, &emit_scalar(item), indent + 2),
         }
     }
 }
 
+/// Emit a nested block with `emit` and place it after the `- ` marker
+/// already in `out` — the one render-then-inline step both nested arms
+/// of a sequence item share.
+fn push_inline_block(out: &mut String, emit: impl FnOnce(&mut String)) {
+    let mut block = String::new();
+    emit(&mut block);
+    out.push_str(inline_after_marker(&block));
+}
+
 /// Place a nested block's first line inline after the `- ` marker: the
-/// block was emitted fully padded at `indent`, so exactly the first
-/// line's pad is sliced away (every emitted line begins with it).
-fn inline_after_marker(block: &str, indent: usize) -> &str {
-    block[indent..].trim_start_matches(' ')
+/// block was emitted fully padded, so the first line's pad is the
+/// leading run of spaces (an emitted key or marker never begins with
+/// one).
+fn inline_after_marker(block: &str) -> &str {
+    block.trim_start_matches(' ')
 }
 
 /// Write one scalar's text, indenting a block scalar's continuation
@@ -563,14 +628,11 @@ fn is_plain_safe(text: &str) -> bool {
     if text.contains(": ") || text.contains(" #") {
         return false;
     }
-    // A plain scalar that would resolve to null, a bool or a number on
-    // reload is a different value — quote it so it stays a string.
-    !matches!(
-        resolve_plain(text),
-        Ok(serde_json::Value::Null)
-            | Ok(serde_json::Value::Bool(_))
-            | Ok(serde_json::Value::Number(_))
-    )
+    // Only a scalar that reloads as the same string may stay plain: one
+    // that resolves to null, a bool or a number is a different value, and
+    // one the reader refuses (an out-of-range number) would write a file
+    // that cannot be read back — quote both.
+    matches!(resolve_plain(text), Ok(serde_json::Value::String(_)))
 }
 
 fn double_quoted(text: &str) -> String {

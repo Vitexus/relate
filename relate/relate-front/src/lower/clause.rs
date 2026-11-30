@@ -5,26 +5,32 @@ use relate_names::SmallName;
 
 pub(super) fn lower_clause(c: &cl::Clause) -> Result<mdb::Clause> {
     Ok(match c {
-        cl::Clause::Match(m) => mdb::Clause::Match {
-            optional: m.optional,
-            match_mode: match m.match_mode {
-                cl::MatchMode::DifferentRelationships => mdb::MatchMode::DifferentRelationships,
-                cl::MatchMode::RepeatableElements => mdb::MatchMode::RepeatableElements,
-            },
-            patterns: {
-                let mut patterns = lower_paths(&m.pattern)?;
-                apply_scan_hints(&mut patterns, &m.using_scan);
-                patterns
-            },
-            where_clause: m.where_expr.as_ref().map(lower_expr).transpose()?,
-            // Carried for the plan-time hint notifications (ADR-0363); the
-            // planner steers nothing by them.
-            using_index: m.using_index.clone(),
-            using_join: m.using_join.clone(),
-            search: lower_boxed(m.search.as_ref(), |search| {
-                lower_search_clause(search, &m.pattern)
-            })?,
-        },
+        cl::Clause::Match(m) => {
+            // ADR-0678's window split runs before the clause is built, so
+            // the SEARCH clause carries its own score half (the entity
+            // half stays the MATCH's `where_clause`).
+            let halves = split_match_where(m)?;
+            mdb::Clause::Match {
+                optional: m.optional,
+                match_mode: match m.match_mode {
+                    cl::MatchMode::DifferentRelationships => mdb::MatchMode::DifferentRelationships,
+                    cl::MatchMode::RepeatableElements => mdb::MatchMode::RepeatableElements,
+                },
+                patterns: {
+                    let mut patterns = lower_paths(&m.pattern)?;
+                    apply_scan_hints(&mut patterns, &m.using_scan);
+                    patterns
+                },
+                where_clause: halves.entity,
+                // Carried for the plan-time hint notifications (ADR-0363); the
+                // planner steers nothing by them.
+                using_index: m.using_index.clone(),
+                using_join: m.using_join.clone(),
+                search: lower_boxed(m.search.as_ref(), |search| {
+                    lower_search_clause(search, halves.score)
+                })?,
+            }
+        }
         cl::Clause::Create(cr) => mdb::Clause::Create {
             patterns: lower_paths(&cr.pattern)?,
         },
@@ -300,18 +306,34 @@ fn column_label(
     source_text: &Option<String>,
     lowered: &mdb::Expr,
 ) -> Option<String> {
+    let display = match lowered {
+        // CIP-128: aggregate aliases execute under their canonical name
+        // (`percentile_cont` → `percentileCont`); the column name follows.
+        // Scoped to the function-call arm: `RETURN (1 + 2)` keeps its
+        // parens in the column name, matching Neo4j.
+        mdb::Expr::Function { name, .. } => Some(name.to_string()),
+        _ => None,
+    };
+    call_label_or_source(parsed, source_text, display.as_deref())
+}
+
+/// The column-label policy's one core, shared by the lowering's
+/// [`column_label`] and its authored twin above: the verbatim source
+/// text, except for a function call whose column name follows its
+/// display spelling — `display` already resolved by the caller (the
+/// lowering's resolved name, the alias table's display spelling), and
+/// `unwrapped_call_source` splicing the argument-list source in
+/// lockstep with the AST (`Expr::Paren` is unwrapped by `lower_expr`,
+/// so the parsed side unwraps — and strips the matching outer parens
+/// from the text — in lockstep).
+fn call_label_or_source(
+    parsed: &cl::Expr,
+    source_text: &Option<String>,
+    display: Option<&str>,
+) -> Option<String> {
     let src = source_text.as_ref()?;
-    // CIP-128: aggregate aliases execute under their canonical name
-    // (`percentile_cont` → `percentileCont`); the column name follows.
-    // Scoped to the function-call arm: `RETURN (1 + 2)` keeps its parens
-    // in the column name, matching Neo4j. `Expr::Paren` is unwrapped by
-    // `lower_expr`, so unwrap it in the parsed AST too — and strip the
-    // matching outer parens from the source text in lockstep — before
-    // checking for the function call under the parens.
-    if let mdb::Expr::Function { name, .. } = lowered {
-        if let Some(args_src) = unwrapped_call_source(parsed, src) {
-            return Some(format!("{name}{args_src}"));
-        }
+    if let (Some(display), Some(args_src)) = (display, unwrapped_call_source(parsed, src)) {
+        return Some(format!("{display}{args_src}"));
     }
     Some(src.clone())
 }
@@ -337,7 +359,7 @@ fn unwrapped_call_source<'a>(parsed: &cl::Expr, src: &'a str) -> Option<&'a str>
     text.find('(').map(|open| &text[open..])
 }
 
-pub(super) fn lower_order(items: &[cl::OrderByItem]) -> Result<Vec<mdb::OrderItem>> {
+pub fn lower_order(items: &[cl::OrderByItem]) -> Result<Vec<mdb::OrderItem>> {
     items
         .iter()
         .map(|o| {
@@ -437,18 +459,81 @@ pub(super) fn lower_remove_items(items: &[cl::RemoveItem]) -> Result<Vec<mdb::Re
         .collect()
 }
 
+/// The two halves of a searching MATCH's outer WHERE (ADR-0678's window
+/// split), each a folded `AND` chain. Which half a conjunct belongs to,
+/// and why, is [`split_match_where`]'s one statement of the rule.
+struct MatchWhereHalves {
+    entity: Option<mdb::Expr>,
+    score: Option<mdb::Expr>,
+}
+
+/// ADR-0678's window split, one lowering for both halves: a searching
+/// MATCH's outer WHERE splits at its top-level `AND` conjuncts (the one
+/// canonical [`flatten_and`](super::expr::flatten_and), paren-transparent
+/// so `(a AND s)` splits like its paren-free spelling) — the conjuncts
+/// that never mention the `SCORE AS` variable stay the MATCH's
+/// `where_clause`, the mentioning ones become the SEARCH clause's
+/// `post_where`. Which half carries which conjunct, and why the score
+/// cannot join the window's count, is `SearchClause::post_where`'s
+/// contract — the one statement of the rule (ADR-0678). A MATCH with no
+/// SEARCH, no score variable, or a WHERE that never
+/// reads it lowers exactly as before — the whole WHERE restricts, no
+/// post-filter.
+fn split_match_where(m: &cl::MatchClause) -> Result<MatchWhereHalves> {
+    let Some(where_expr) = &m.where_expr else {
+        return Ok(MatchWhereHalves {
+            entity: None,
+            score: None,
+        });
+    };
+    let Some(score_var) = crate::ast::collect::search_score_var(m) else {
+        return Ok(MatchWhereHalves {
+            entity: Some(lower_expr(where_expr)?),
+            score: None,
+        });
+    };
+    let mut conjuncts = Vec::new();
+    super::expr::flatten_and(where_expr, &mut conjuncts);
+    // The score half is the whole-tree mention test (ADR-0678's split):
+    // a score reference inside a correlated subquery or comprehension
+    // body is still a score conjunct — the scope collector would miss
+    // it, and the pattern-side probe would then evaluate the conjunct
+    // with no score binding at all.
+    let (score_side, entity_side): (Vec<&cl::Expr>, Vec<&cl::Expr>) = conjuncts
+        .into_iter()
+        .partition(|conjunct| crate::ast::collect::expr_mentions_variable(conjunct, score_var));
+    // Each side folds back through the IR's one conjunction constructor
+    // (left-associative `AND`: each conjunct becomes the right child of
+    // the chain built so far); the folding never hits the
+    // absorbing-constant special case the canonical `binary_expr`
+    // carries — each part is a user conjunct, and the constants that
+    // case folds were single conjuncts before the split.
+    let lowered = |side: Vec<&cl::Expr>| -> Result<Option<mdb::Expr>> {
+        Ok(mdb::Expr::conjunction(
+            side.into_iter()
+                .map(lower_expr)
+                .collect::<Result<Vec<_>>>()?,
+        ))
+    };
+    Ok(MatchWhereHalves {
+        entity: lowered(entity_side)?,
+        score: lowered(score_side)?,
+    })
+}
+
 /// Lowers a CIP-278 `SEARCH` clause: the bound variable, its source
-/// specification, the score variable, and whether the MATCH's pattern is
-/// the gated complex shape (the executor's top-K rule keys on it).
+/// specification, the score variable, and the outer WHERE's
+/// score-referencing half (ADR-0678's window split — see
+/// [`split_match_where`]).
 fn lower_search_clause(
     search: &cl::SearchClause,
-    pattern: &[cl::PatternPath],
+    post_where: Option<mdb::Expr>,
 ) -> Result<mdb::SearchClause> {
     Ok(mdb::SearchClause {
         binding_var: search.binding_var.clone(),
         spec: lower_search_spec(&search.binding_var, &search.spec)?,
         score_var: search.score_var.clone(),
-        complex_pattern: crate::validate::search_pattern_is_complex(pattern),
+        post_where,
     })
 }
 
@@ -456,24 +541,29 @@ fn lower_search_clause(
 /// specification or a (possibly nested) combined one.
 fn lower_search_spec(binding_var: &SmallName, spec: &cl::SearchSpec) -> Result<mdb::SearchSpec> {
     Ok(match spec {
-        cl::SearchSpec::Index(spec) => mdb::SearchSpec::Index(Box::new(mdb::SearchIndexSpec {
-            kind: match spec.kind {
-                cl::SearchKind::Vector => mdb::SearchKind::Vector,
-                cl::SearchKind::Fulltext => mdb::SearchKind::Fulltext,
-            },
-            // Map-bridge feed: the IR's index name is catalog-facing
-            // (a stored index reference), rendered once here.
-            index_name: spec.index_name.to_string(),
-            for_expr: lower_expr(&spec.for_expr)?,
-            analyzer: lower_boxed(spec.analyzer.as_ref(), lower_expr)?,
-            filters: super::search_filter::lower_search_filters(
-                binding_var,
-                &spec.for_expr,
-                spec.inner_where.as_ref(),
-            )?,
-            offset_expr: lower_boxed(spec.offset_expr.as_ref(), lower_expr)?,
-            limit_expr: lower_expr(&spec.limit_expr)?,
-        })),
+        cl::SearchSpec::Index(spec) => {
+            // The kind rides both the IR (the executor's source dispatch)
+            // and the filter lowering (ADR-0714's per-kind predicate
+            // grammar) through the one `From` conversion (the
+            // `SearchOp`→`BinaryOp` idiom beside it).
+            let kind: mdb::SearchKind = spec.kind.into();
+            mdb::SearchSpec::Index(Box::new(mdb::SearchIndexSpec {
+                kind,
+                // Map-bridge feed: the IR's index name is catalog-facing
+                // (a stored index reference), rendered once here.
+                index_name: spec.index_name.to_string(),
+                for_expr: lower_expr(&spec.for_expr)?,
+                analyzer: lower_boxed(spec.analyzer.as_ref(), lower_expr)?,
+                filters: super::search_filter::lower_search_filters(
+                    binding_var,
+                    kind,
+                    &spec.for_expr,
+                    spec.inner_where.as_ref(),
+                )?,
+                offset_expr: lower_boxed(spec.offset_expr.as_ref(), lower_expr)?,
+                limit_expr: lower_expr(&spec.limit_expr)?,
+            }))
+        }
         cl::SearchSpec::Combine(spec) => mdb::SearchSpec::Combine(mdb::SearchCombineSpec {
             sources: spec
                 .sources

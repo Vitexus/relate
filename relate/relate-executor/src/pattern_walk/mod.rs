@@ -70,7 +70,7 @@
 //! ([`bind_path_names`]/[`binds::path_name_rung`]/[`memoized_path_rung`]),
 //! the path-value reconstruction's chunk walk
 //! ([`binds::walk_rel_chunks`]), the counted node-candidate funnel
-//! ([`node_candidates`] and its [`label_index_seekable`] criterion,
+//! ([`node_candidates`] and its `has_static_labels` criterion,
 //! [`leaf_seek`] recognizers, and the [`ServedIds`] exactness
 //! compositions every served fold reads), and
 //! the one binding-schema ladder ([`WalkLadder`], parameterized on the
@@ -114,19 +114,18 @@ mod probe;
 
 pub(crate) use admit::{
     admit_hop, bound_node, pattern_match_props, pattern_node_ok, pattern_props, rel_edge_ok,
-    rel_props_ok, static_rel_type_ok, walk_exact_trail, walk_var_length, PatternMapRole, RelFilter,
-    RelHop,
+    static_rel_type_ok, walk_exact_trail, walk_var_length, PatternMapRole, RelFilter, RelHop,
 };
 pub(crate) use binds::{
     bind_node_stub, bind_path_names, bind_pattern_node, bind_reconstructed_path, bind_rel_stub,
     bind_rel_stub_list, bind_rung_name, bind_trail, commit_trail, memoized_path_rung,
-    node_bind_name,
+    node_bind_name, SeatPrefixes,
 };
 pub(crate) use candidates::{
-    id_fn_conversion, label_index_seekable, leaf_seek, node_candidates, node_candidates_capped,
-    prepared, scan_answers_exactly, Capped, IdConversion, Prepared, Seek, ServedIds,
+    admitted, id_fn_conversion, leaf_seek, node_candidates, node_candidates_capped,
+    point_candidates_capped, Admitted, Capped, IdConversion, Seek, ServedIds,
 };
-pub(crate) use ladder::{Selection, WalkLadder};
+pub(crate) use ladder::{LadderArm, Selection, WalkLadder};
 pub(crate) use probe::resolved_endpoints_exist;
 
 /// The unbounded var-length hop cap: the default `max_hops` when a
@@ -254,6 +253,17 @@ pub(crate) fn rel_binding<'a>(rp: &'a RelPattern, row: &Row) -> RelBinding<'a> {
     classify(rp.variable.as_ref(), row, rel_id)
 }
 
+/// Whether `rp`'s variable is named by `row` — the gate every fast path
+/// that walks a hop without [`binds::bind_trail`]'s per-hop
+/// reconciliation must decline on. `Bound` carries the relationship,
+/// `Mismatch` the null or wrong-typed binding that matches nothing;
+/// `Unbound`/`Anonymous` are free. The anchored existence probe
+/// (`probe::probe_plan`) and the aggregate path fold
+/// (`exec::agg_fold`) read this one predicate.
+pub(crate) fn rel_variable_row_bound(rp: &RelPattern, row: &Row) -> bool {
+    matches!(rel_binding(rp, row), Binding::Bound(_) | Binding::Mismatch)
+}
+
 /// The trail a var-length binding carries: the id sequence of a list
 /// whose every element is a relationship. `None` for any other shape —
 /// null, a non-list, or a list holding a non-relationship element —
@@ -373,6 +383,11 @@ impl UsedRels {
     /// form's `len` answered.
     pub(crate) fn len(&self) -> usize {
         self.ids.len()
+    }
+
+    /// Whether none of the rels in this walk are present in `other`.
+    pub(crate) fn is_disjoint(&self, other: &UsedSet) -> bool {
+        !self.ids.iter().any(|r| other.contains(r))
     }
 }
 

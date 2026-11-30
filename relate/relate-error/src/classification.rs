@@ -16,11 +16,12 @@
 //! [`ErrorInfo`] cannot change what that surface sends today.
 
 use crate::nested_class::{
-    nested_error_class, stringly_gql_status, GQLSTATUS_CONSTRAINT_CREATION_FAILED,
-    GQLSTATUS_DATABASE_NOT_FOUND, GQLSTATUS_GENERAL, GQLSTATUS_INTERNAL,
-    GQLSTATUS_PARAMETER_MISSING, GQLSTATUS_SYNTAX, GQLSTATUS_TYPE,
+    nested_error_class, stringly_gql_status, NestedErrorClass,
+    GQLSTATUS_CONSTRAINT_CREATION_FAILED, GQLSTATUS_DATABASE_NOT_FOUND, GQLSTATUS_GENERAL,
+    GQLSTATUS_INTERNAL, GQLSTATUS_PARAMETER_MISSING, GQLSTATUS_PROCEDURE_CALL, GQLSTATUS_SYNTAX,
+    GQLSTATUS_TYPE,
 };
-use relate_core::{ArithmeticFailure, Error};
+use relate_core::{ArgumentFault, ArithmeticFailure, Error};
 
 /// The `code` of a statement the parser rejects (engine `Syntax`).
 pub const SYNTAX_ERROR_CODE: &str = "Neo.ClientError.Statement.SyntaxError";
@@ -29,6 +30,10 @@ pub const SYNTAX_ERROR_CODE: &str = "Neo.ClientError.Statement.SyntaxError";
 /// register (ADR-0138): neo4j-browser branches on the exact Neo4j code for
 /// its `dbms.clientConfig` → `dbms.listConfig` fallback.
 pub const PROCEDURE_NOT_FOUND_CODE: &str = "Neo.ClientError.Procedure.ProcedureNotFound";
+
+/// A registered call failing its own signature (live's
+/// `Neo.ClientError.Procedure.ProcedureCallFailed`, probed on 2026.10.1).
+pub const PROCEDURE_CALL_FAILED_CODE: &str = "Neo.ClientError.Procedure.ProcedureCallFailed";
 
 /// The `code` of a statement that references an absent parameter
 /// (ADR-0308).
@@ -40,6 +45,11 @@ pub const DATABASE_NOT_FOUND_CODE: &str = "Neo.ClientError.Database.DatabaseNotF
 /// The `code` of every other caller-facing `Semantic` and `Execution`
 /// engine error.
 pub const SEMANTIC_ERROR_CODE: &str = "Neo.ClientError.Statement.SemanticError";
+
+/// The `code` of a well-formed reference to something that does not exist
+/// (`EntityNotFound:` token): what Neo4j 2026.10.1 sends for
+/// `db.nameFromElementId` over an element id naming an unknown database.
+pub const ENTITY_NOT_FOUND_CODE: &str = "Neo.ClientError.Statement.EntityNotFound";
 
 /// The `code` of a type failure (`Type`, `TypeError`, `InvalidArgumentType`).
 pub const TYPE_ERROR_CODE: &str = "Neo.ClientError.Statement.TypeError";
@@ -55,6 +65,20 @@ pub const ARGUMENT_ERROR_CODE: &str = "Neo.ClientError.General.InvalidArguments"
 /// `ArgumentError` class as [`ARGUMENT_ERROR_CODE`], a different stage.
 pub const ARGUMENT_VALUE_ERROR_CODE: &str = "Neo.ClientError.Statement.ArgumentError";
 
+/// The GQLSTATUS of a run-time argument rejection's per-site fault — live's
+/// codes for `point()`'s in-map rejections (probed on 2026.09.0): the one
+/// table a site's code derives from.
+fn argument_fault_gql_status(fault: ArgumentFault) -> &'static str {
+    match fault {
+        ArgumentFault::InvalidDimension => "22N20",
+        ArgumentFault::UnknownCrs => "22N21",
+        ArgumentFault::InvalidLatitude => "22N23",
+        ArgumentFault::NonFiniteCoordinate => "22N24",
+        ArgumentFault::WrongType => GQLSTATUS_TYPE,
+        ArgumentFault::General(_) => GQLSTATUS_GENERAL,
+    }
+}
+
 /// The `code` of an arithmetic failure (`Arithmetic`: division or modulo by
 /// zero, rounding necessary).
 pub const ARITHMETIC_ERROR_CODE: &str = "Neo.ClientError.Statement.ArithmeticError";
@@ -66,6 +90,10 @@ pub const CONSTRAINT_VALIDATION_FAILED_CODE: &str =
 /// The `code` of a query stopped by `--query-timeout-secs` (the engine's
 /// `Cancelled`).
 pub const TRANSACTION_TIMED_OUT_CODE: &str = "Neo.ClientError.Transaction.TransactionTimedOut";
+/// A statement stopped by a deadline the request itself set (a driver's
+/// `tx_timeout`, an HTTP `maxExecutionTime`), ADR-0692.
+pub const TRANSACTION_TIMED_OUT_CLIENT_CONFIGURATION_CODE: &str =
+    "Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration";
 
 /// The `code` of a write-write conflict: a `TransientError`, so drivers'
 /// managed transactions retry it (the engine never does, ADR-0017).
@@ -272,9 +300,21 @@ pub fn error_info(e: &Error) -> ErrorInfo {
         // The function-argument validator's rejections share the DDL
         // argument class but are discovered while rows are produced, so live
         // fails the PULL — its own code and stage, not the DDL one's.
-        Error::ArgumentValue { .. } => ErrorInfo {
+        Error::ArgumentValue { fault, .. } => ErrorInfo {
             neo4j_code: ARGUMENT_VALUE_ERROR_CODE,
-            gql_status: GQLSTATUS_GENERAL,
+            gql_status: argument_fault_gql_status(*fault),
+            stage: Runtime,
+            retryable: false,
+        },
+        // A registered call failing its own signature: live fails the PULL
+        // with ProcedureCallFailed and its 42001 (probed 2026-11-20 on
+        // 2026.10.1 for both the temporal constructors' value rejections
+        // and `duration.between`'s non-temporal operands) — the one
+        // procedure-family site where the recorded GQLSTATUS is live's,
+        // not ADR-0565's compile-time syntax mapping.
+        Error::ProcedureCall(_) => ErrorInfo {
+            neo4j_code: PROCEDURE_CALL_FAILED_CODE,
+            gql_status: GQLSTATUS_PROCEDURE_CALL,
             stage: Runtime,
             retryable: false,
         },
@@ -313,6 +353,16 @@ pub fn error_info(e: &Error) -> ErrorInfo {
             stage: Runtime,
             retryable: false,
         },
+        Error::TimedOut { requested, .. } => ErrorInfo {
+            neo4j_code: if *requested {
+                TRANSACTION_TIMED_OUT_CLIENT_CONFIGURATION_CODE
+            } else {
+                TRANSACTION_TIMED_OUT_CODE
+            },
+            gql_status: GQLSTATUS_GENERAL,
+            stage: Runtime,
+            retryable: false,
+        },
         // A `TransientError` code: drivers' managed transactions retry it.
         Error::Conflict => ErrorInfo {
             neo4j_code: OUTDATED_CODE,
@@ -345,7 +395,10 @@ pub fn error_info(e: &Error) -> ErrorInfo {
         Error::Semantic(payload) | Error::Execution(payload) => {
             let nested = nested_error_class(payload);
             ErrorInfo {
-                neo4j_code: SEMANTIC_ERROR_CODE,
+                neo4j_code: match nested {
+                    Some(NestedErrorClass::EntityNotFound) => ENTITY_NOT_FOUND_CODE,
+                    _ => SEMANTIC_ERROR_CODE,
+                },
                 gql_status: stringly_gql_status(nested, GQLSTATUS_GENERAL),
                 stage: Runtime,
                 retryable: false,

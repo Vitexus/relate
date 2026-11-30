@@ -59,6 +59,7 @@ mod default_eval;
 mod derive;
 mod inherit;
 mod name;
+mod show_variants;
 mod storage_constraint;
 mod validate;
 mod validate_rules;
@@ -73,8 +74,10 @@ pub use relate_engine_api::graph_type::{
     canon_allows, canon_intersection, canonical_default_clause, DefaultValue, GraphTypeSpec,
     DEFAULT_ON_COMMIT_SEPARATOR,
 };
+pub(crate) use show_variants::apply_show_variant;
 pub(crate) use storage_constraint::{
-    render_storage_constraint, standalone_verb, storage_constraint_rank, StorageConstraintStyle,
+    render_storage_constraint, standalone_verb, storage_constraint_order, storage_constraint_rank,
+    StorageConstraintStyle,
 };
 pub(crate) use validate::*;
 
@@ -100,6 +103,18 @@ pub(crate) fn persisted_validation_error(error: relate_error::EngineError) -> re
     relate_core::Error::storage(format!(
         "persisted graph type carries an invalid default value: {error}"
     ))
+}
+
+/// A persisted spec's derived-constraint index, derived with the
+/// persisted-bytes error mapping — the one entry every site that derives
+/// from stored graph-type bytes consults (the fresh-install theater
+/// write, the persisted-spec restore, the replay path's plan, its
+/// checkpoint re-derive, and the redo preflight), so the
+/// derive-plus-map pair never re-spells per caller.
+pub(crate) fn persisted_derived_map(
+    spec: &GraphTypeSpec,
+) -> relate_core::Result<BTreeMap<String, Constraint>> {
+    derived_constraints_map(&spec.to_body()).map_err(persisted_derive_error)
 }
 
 #[cfg(test)]

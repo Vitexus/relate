@@ -32,6 +32,11 @@ fn every_engine_variant_carries_its_adr_0307_code_and_stage() {
             Compile,
         ),
         (
+            Error::procedure_call("Invalid call signature"),
+            PROCEDURE_CALL_FAILED_CODE,
+            Runtime,
+        ),
+        (
             Error::parameters_missing(["p"]),
             PARAMETER_MISSING_CODE,
             Compile,
@@ -75,6 +80,16 @@ fn every_engine_variant_carries_its_adr_0307_code_and_stage() {
             Runtime,
         ),
         (Error::cancelled(), TRANSACTION_TIMED_OUT_CODE, Runtime),
+        (
+            Error::timed_out(std::time::Duration::from_secs(30), false),
+            TRANSACTION_TIMED_OUT_CODE,
+            Runtime,
+        ),
+        (
+            Error::timed_out(std::time::Duration::from_secs(5), true),
+            TRANSACTION_TIMED_OUT_CLIENT_CONFIGURATION_CODE,
+            Runtime,
+        ),
         (Error::conflict(), OUTDATED_CODE, Runtime),
         (
             Error::capacity(7, 5),
@@ -131,6 +146,7 @@ fn only_the_transient_classes_are_retryable() {
         Error::semantic("x"),
         Error::argument_error("x"),
         Error::parameter_missing("x"),
+        Error::procedure_call("x"),
         Error::database_not_found("x"),
         Error::ty("x"),
         Error::arithmetic(ArithmeticFailure::RoundingNecessary),
@@ -169,6 +185,13 @@ fn gql_status_is_the_code_the_surfaces_emit_today() {
         // token keeps the syntax code (ADR-0307).
         (Error::syntax("ProcedureNotFound: dbms.x"), GQLSTATUS_SYNTAX),
         (Error::procedure_not_found("dbms.x"), GQLSTATUS_SYNTAX),
+        // A registered call failing its own signature is the one
+        // procedure-family site carrying live's 42001 (probed 2026-11-20
+        // on 2026.10.1).
+        (
+            Error::procedure_call("Invalid call signature"),
+            GQLSTATUS_PROCEDURE_CALL,
+        ),
         (Error::parameter_missing("p"), GQLSTATUS_PARAMETER_MISSING),
         (
             Error::database_not_found("movies"),
@@ -312,6 +335,10 @@ fn schema_condition_tokens_carry_their_documented_gql_status() {
             Error::execution("ElementIdUnexpectedFormat: Element ID has an unexpected format"),
             "50N00",
         ),
+        (
+            Error::execution("EntityNotFound: Database corresponding to element id not found: x"),
+            "42001",
+        ),
     ];
     for (e, status) in rows {
         let i = error_info(&e);
@@ -343,4 +370,15 @@ fn the_creation_condition_carries_its_own_row() {
         .neo4j_code,
         SEMANTIC_ERROR_CODE
     );
+}
+
+/// A well-formed reference to an absent entity (`db.nameFromElementId` over
+/// an unknown database) carries live's `EntityNotFound` client code; the
+/// malformed-id token keeps the semantic code.
+#[test]
+fn entity_not_found_token_carries_its_own_client_code() {
+    let missing = error_info(&Error::execution("EntityNotFound: no such database"));
+    assert_eq!(missing.neo4j_code, ENTITY_NOT_FOUND_CODE);
+    let malformed = error_info(&Error::execution("ElementIdUnexpectedFormat: bad"));
+    assert_eq!(malformed.neo4j_code, SEMANTIC_ERROR_CODE);
 }

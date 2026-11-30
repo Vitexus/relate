@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use relate_core::{ce_messages, Namespace};
 use relate_executor::ExecGraph;
@@ -14,13 +15,19 @@ use crate::{CancelToken, PullKind, QueryResult, Result, Shared, Value};
 
 mod admission;
 mod cache;
+mod columns;
+mod outcome;
 mod render;
+mod reservation;
 mod staged;
+mod stats_pump;
+mod stream;
 mod txn;
 mod worker;
 
 use cache::CacheUse;
-pub use dispatch::{Executed, ExecutionFailure};
+pub use outcome::{Executed, ExecutionFailure};
+pub use stream::StreamEvent;
 use txn::OpenTxn;
 
 /// Test hook for the processing-memory load test (ADR-0333). Unset in
@@ -58,6 +65,17 @@ fn log_logical_bytes(shared: &Shared) {
 pub struct Connection {
     pub(crate) inner: Arc<Shared>,
     pub(crate) txn: Option<OpenTxn>,
+    /// Whether a surface armed the pipelined write batch (ADR-0642): the
+    /// next eligible CREATE-only auto-commit statement opens the batch and
+    /// shares its commit. The Bolt session arms it per framed message batch.
+    pub(crate) write_batch_armed: bool,
+    /// The pipelined write batch's commit failure, if one is outstanding
+    /// (ADR-0642): a statement that could not join the batch ends it, and if
+    /// that commit fails the batch's earlier statements have already answered
+    /// SUCCESS on the wire — so the failure is not the joining statement's to
+    /// report alone. [`Connection::commit_write_batch`] re-reports it at the
+    /// batch's end, which is where the session closes the connection.
+    pub(crate) batch_commit_error: std::cell::RefCell<Option<relate_core::Error>>,
     /// ADR-0273: the authenticated principal a surface verified for this
     /// connection (the Bolt server sets it after a validated HELLO).
     /// Display-only: read by `dbms.showCurrentUser`; it confers no
@@ -78,29 +96,43 @@ pub struct Connection {
     /// the assertion method records nothing.
     #[cfg(not(target_arch = "wasm32"))]
     caller_stack_asserted: bool,
+    /// The wall-clock budget of each statement on this connection
+    /// (ADR-0692); `None` (the default) is no bound. The surfaces set it
+    /// per statement from their policy and the request.
+    statement_timeout: Option<relate_core::deadline::Limit>,
     /// How many times this connection has spawned its worker. One across
     /// every later statement, including after a caught worker panic.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     worker_spawns: u32,
+    /// How many statements the cache-hit inline route (ADR-0663) served
+    /// on the calling thread — the route's own observable, so tests pin
+    /// which statements it takes and which it leaves the worker.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    hit_inline_statements: u32,
 }
 
 mod dispatch;
 
-use dispatch::QueryOutcome;
+use outcome::QueryOutcome;
 
 /// A connection with no open transaction and no query worker yet.
 pub(crate) fn fresh(inner: Arc<Shared>, namespace: Namespace) -> Connection {
     Connection {
         inner,
         txn: None,
+        write_batch_armed: false,
+        batch_commit_error: std::cell::RefCell::new(None),
         principal: None,
         namespace,
         #[cfg(not(target_arch = "wasm32"))]
         query_worker: None,
         #[cfg(not(target_arch = "wasm32"))]
         caller_stack_asserted: false,
+        statement_timeout: None,
         #[cfg(all(test, not(target_arch = "wasm32")))]
         worker_spawns: 0,
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        hit_inline_statements: 0,
     }
 }
 
@@ -221,6 +253,42 @@ impl Connection {
         // runs on the caller's thread, so nothing is recorded.
     }
 
+    /// Bound each following statement on this connection to `limit`
+    /// (ADR-0692): past it the statement is cancelled and fails with
+    /// [`crate::Error::TimedOut`]. `None` (the default) is no bound.
+    /// The caller chose the value, so a timeout reports the
+    /// client-configuration code; a server policy's resolved answer goes
+    /// through [`Self::set_statement_limit`].
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// let db = relate::Database::open(":memory:").unwrap();
+    /// let mut conn = db.connect().unwrap();
+    /// conn.set_statement_timeout(Some(Duration::from_secs(5)));
+    /// assert!(conn.query("RETURN 1 AS n").is_ok());
+    /// ```
+    pub fn set_statement_timeout(&mut self, limit: Option<Duration>) {
+        self.statement_timeout =
+            limit
+                .filter(|budget| !budget.is_zero())
+                .map(|budget| relate_core::deadline::Limit {
+                    budget,
+                    requested: true,
+                });
+    }
+
+    /// [`Self::set_statement_timeout`] from a resolved
+    /// [`relate_core::deadline::Limit`] (a surface's `TimeoutPolicy::resolve`
+    /// answer): the one place the budget/requested split is owned.
+    pub fn set_statement_limit(&mut self, limit: Option<relate_core::deadline::Limit>) {
+        self.statement_timeout = limit.filter(|limit| !limit.budget.is_zero());
+    }
+
+    /// The statement budget set by [`Self::set_statement_timeout`].
+    pub fn statement_timeout(&self) -> Option<Duration> {
+        self.statement_timeout.map(|l| l.budget)
+    }
+
     pub fn query(&mut self, cypher: &str) -> Result<QueryResult> {
         self.query_with_params(cypher, BTreeMap::new())
     }
@@ -259,7 +327,7 @@ impl Connection {
     /// conn.set_namespace("neo4j").unwrap();
     /// ```
     pub fn set_namespace(&mut self, name: &str) -> Result<()> {
-        if self.txn.is_some() {
+        if self.in_transaction() {
             return Err(ce_messages::namespace_change_in_transaction());
         }
         let namespace = parse_session_namespace(name)?;
@@ -380,9 +448,10 @@ impl Connection {
         params: BTreeMap<String, Value>,
         token: &CancelToken,
         heartbeat: Option<Heartbeat<'_>>,
+        stream: Option<&mut stream::ConsumerStream<'_>>,
     ) -> QueryOutcome {
         drop(heartbeat);
-        self.run_query(cypher, params, token)
+        self.run_query(cypher, params, token, stream)
     }
 
     /// The plan body, run on the connection's worker thread (ADR-0259):
@@ -394,7 +463,8 @@ impl Connection {
     /// render `$__AUTO_*__` in its seek lines.
     fn plan_body(&mut self, cypher: &str) -> Result<crate::PlanNode> {
         let params = BTreeMap::new();
-        let admission = self.admit_statement(cypher, &params, CacheUse::Bypass)?;
+        let admission =
+            self.admit_statement(cypher, &params, CacheUse::Bypass, web_time::Instant::now())?;
         let _read = self.inner.read_guard()?;
         let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, &params);
         Ok(crate::plan_node::plan_tree(&admission.logical, &stats).root)
@@ -405,8 +475,7 @@ impl Connection {
         cypher: &str,
         params: BTreeMap<String, Value>,
     ) -> Result<QueryResult> {
-        self.run_cancellable(cypher, params, &CancelToken::new(), None)
-            .and_then(Executed::into_result)
+        self.query_collecting(cypher, params, &CancelToken::new())
     }
 
     /// Like [`Self::query_with_params`], but the query can be stopped by
@@ -441,8 +510,7 @@ impl Connection {
         params: BTreeMap<String, Value>,
         token: CancelToken,
     ) -> Result<QueryResult> {
-        self.run_cancellable(cypher, params, &token, None)
-            .and_then(Executed::into_result)
+        self.query_collecting(cypher, params, &token)
     }
 
     /// Shared worker-thread wrapper for every query entry point: the
@@ -455,6 +523,7 @@ impl Connection {
         params: BTreeMap<String, Value>,
         token: &CancelToken,
         heartbeat: Option<Heartbeat<'_>>,
+        stream: Option<&mut stream::ConsumerStream<'_>>,
     ) -> Result<Executed> {
         // ADR-0259: parse, front-end lowering/validation, planning, and
         // execution all recurse proportionally to input nesting, so the
@@ -468,7 +537,22 @@ impl Connection {
         // the fast path for a connection whose caller asserted the
         // worker's own stack budget, the worker body for every other — so
         // this shared epilogue stays mode-free.
-        let outcome = self.dispatch_query(cypher, params, token, heartbeat);
+        let _deadline = relate_core::deadline::arm(token, self.statement_timeout.map(|l| l.budget));
+        let mut outcome = self.dispatch_query(cypher, params, token, heartbeat, stream);
+        if let (true, Some(limit)) = (token.timed_out(), self.statement_timeout) {
+            // The deadline's cause rewrites the cancellation, whether the
+            // statement failed outright or as a staged execution failure.
+            let timed_out = || crate::Error::timed_out(limit.budget, limit.requested);
+            match &mut outcome.result {
+                Err(error @ crate::Error::Cancelled) => *error = timed_out(),
+                Ok(Executed::Failed(failure))
+                    if matches!(failure.error, crate::Error::Cancelled) =>
+                {
+                    failure.error = timed_out();
+                }
+                _ => {}
+            }
+        }
         if matches!(outcome.result, Ok(Executed::Rows(_))) {
             log_logical_bytes(&self.inner);
         }

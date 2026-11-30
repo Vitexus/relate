@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use relate::{Temporal, Value};
 use relate_core::PointValue;
 use relate_model::identifier::quote_identifier_always;
+use relate_model::Coord;
 use serde_json::Value as Json;
 
 use crate::LoadError;
@@ -78,12 +79,12 @@ fn envelope(tag: WireTag, payload: Json) -> Json {
 /// `Map` envelopes — containers are enveloped too (verified on Aura: a
 /// plain JSON array of envelope objects answers 400, the enveloped form
 /// 202).
-pub(crate) fn envelope_rows(batch: &[Json]) -> Json {
+pub(crate) fn envelope_rows<'a>(batch: impl IntoIterator<Item = &'a Json>) -> Json {
     envelope(
         WireTag::List,
         Json::Array(
             batch
-                .iter()
+                .into_iter()
                 .map(|row| envelope(WireTag::Map, row.clone()))
                 .collect(),
         ),
@@ -128,10 +129,18 @@ pub(crate) fn encode_value(value: &Value) -> Result<Json, LoadError> {
         Value::Temporal(t) => Ok(envelope(temporal_tag(t), Json::String(t.iso_string()))),
         Value::Point(p) => Ok(envelope(WireTag::Point, Json::String(point_ewkt(p)))),
         Value::Uuid(u) => Ok(envelope(WireTag::Uuid, Json::String(relate::uuid_hyphenated(*u)))),
-        Value::Vector { coord, values } => {
-            let coordinates: Vec<Json> = values
+        Value::Vector { coord, coords } => {
+            // The packed read (ADR-0706): each coordinate's decimal
+            // string, exactly as the per-`Value` walk spelled it.
+            let coordinates: Vec<Json> = coords
                 .iter()
-                .map(|v| decimal_string(v).map(Json::String))
+                .map(|c| {
+                    decimal_string(&match c {
+                        Coord::I(n) => Value::Int(n),
+                        Coord::F(f) => Value::Float(f),
+                    })
+                    .map(Json::String)
+                })
                 .collect::<Result<_, _>>()?;
             Ok(envelope(
                 WireTag::Vector,
@@ -189,17 +198,16 @@ fn temporal_tag(t: &Temporal) -> WireTag {
         Temporal::LocalDateTime(_) | Temporal::CivilDateTime { .. } => WireTag::LocalDateTime,
         Temporal::DateTime { zone: Some(_), .. } => WireTag::ZonedDateTime,
         Temporal::DateTime { zone: None, .. } => WireTag::OffsetDateTime,
+        Temporal::CivilZoned(fields) if fields.zone.is_some() => WireTag::ZonedDateTime,
+        Temporal::CivilZoned(_) => WireTag::OffsetDateTime,
         Temporal::Duration { .. } => WireTag::Duration,
     }
 }
 
-/// The EWKT point spelling the pull decodes (ADR-0181 item 5):
-/// `SRID=<i32>;POINT (<x> <y>)` or `SRID=<i32>;POINT Z (<x> <y> <z>)`.
+/// The EWKT point spelling the pull decodes (ADR-0181 item 5) — the one
+/// emitter beside the parser in [`relate_model::point`].
 fn point_ewkt(p: &PointValue) -> String {
-    match p.z {
-        Some(z) => format!("SRID={};POINT Z ({:?} {:?} {:?})", p.srid, p.x, p.y, z),
-        None => format!("SRID={};POINT ({:?} {:?})", p.srid, p.x, p.y),
-    }
+    relate_model::point::ewkt(p)
 }
 
 /// A float's wire spelling: the decimal string the pull's decoder parses
@@ -252,6 +260,7 @@ pub(crate) fn quote_ident(name: &str) -> Result<String, LoadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use relate_model::VectorCoords;
     use std::collections::BTreeMap;
 
     fn round_trips(value: Value) {
@@ -321,10 +330,10 @@ mod tests {
     /// the declared coordinate kind.
     #[test]
     fn vector_encodes_as_the_coordinates_object() {
-        let value = Value::Vector {
-            coord: relate_core::VectorCoordKind::Float64,
-            values: vec![Value::Float(0.5), Value::Float(-1.25)].into(),
-        };
+        let value = Value::vector(
+            relate_core::VectorCoordKind::Float64,
+            VectorCoords::from_f64(vec![0.5, -1.25]),
+        );
         let encoded = encode_value(&value).unwrap();
         assert_eq!(
             encoded,

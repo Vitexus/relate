@@ -281,10 +281,25 @@ fn has_duplicates<'a, T: Hash + Eq + 'a>(mut items: impl Iterator<Item = &'a T>)
     items.any(|item| !seen.insert(item))
 }
 
+/// The label text the catalog records for a `CREATE INDEX` clause — the
+/// one place the label-less rule lives. A LOOKUP index is the one
+/// label-less form (the legacy catalog encoding stores it with an empty
+/// label); every other kind must name a label or relationship type, a
+/// statement-shape `SyntaxError` — never a fabricated empty label.
+pub(crate) fn index_label(c: &relate_parser::CreateIndexClause) -> Result<String> {
+    match c.labels.first() {
+        Some(label) => Ok(label.to_string()),
+        None if c.kind == IndexKind::Lookup => Ok(String::new()),
+        None => Err(Error::syntax(
+            "a non-LOOKUP index must name a label or relationship type",
+        )),
+    }
+}
+
 /// The `CREATE INDEX` target-shape policy: the single-property kinds'
 /// property count and the duplicated-token rule (22N76 — the label and the
 /// property vocabularies are separate sets, each without duplicates, for
-/// every index kind). Runs before the OPTIONS shape so a target rejection
+/// every index kind), and the label-less rule (LOOKUP only). Runs before the OPTIONS shape so a target rejection
 /// wins over a config one.
 fn validate_index_target(c: &relate_parser::CreateIndexClause) -> Result<()> {
     if let Some(detail) = single_property_rejection(c.kind) {
@@ -292,12 +307,124 @@ fn validate_index_target(c: &relate_parser::CreateIndexClause) -> Result<()> {
             return Err(Error::syntax(detail));
         }
     }
+    // Raised before the conflict gate so `IF NOT EXISTS` can never mask it.
+    index_label(c)?;
     if has_duplicates(c.labels.iter())
         || has_duplicates(c.properties.iter().chain(&c.with_properties))
     {
         return Err(Error::semantic("IndexContainsDuplicatedTokens"));
     }
     Ok(())
+}
+
+/// The committed-schema path's per-kind index options resolution
+/// (ADR-0649 §6): the same per-kind `ConfigPolicy` a `CREATE INDEX`
+/// runs, over the flat option payload a committed ontology envelope
+/// carries. Nests the payload under `indexConfig` (the one key the
+/// engine's stored readers navigate), validates the kind's vocabulary
+/// and values — refusing what a CREATE would reject — and completes
+/// the kind's defaults, returning the resolved options map the
+/// catalog detail records. Public for the facade's open-tail
+/// application (`relate::committed`), the one external consumer: the
+/// committed file is untrusted input, and its option payloads get the
+/// DDL path's own validation rather than a parallel one.
+pub fn resolve_committed_index_options(
+    kind: crate::redo::IndexKindSpec,
+    flat: BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Value>> {
+    let mut options = BTreeMap::new();
+    options.insert(KEY_INDEX_CONFIG.to_string(), Value::Map(flat.into()));
+    ConfigPolicy::for_kind(kind.into()).validate(&mut options)?;
+    Ok(options)
+}
+
+/// One committed index as the facade's open tail hands it to the DDL
+/// home (ADR-0649 §6): the catalog row's identity, its typed detail,
+/// and its evaluated options — borrowed from the codec's carrier, so
+/// no second owned spelling of the carrier exists.
+pub struct CommittedIndexFact<'a> {
+    pub name: &'a str,
+    pub detail: &'a crate::redo::IndexDetailSpec,
+    pub options: &'a BTreeMap<String, Value>,
+}
+
+/// The committed schema's catalog redo group (ADR-0649 §6) — the DDL
+/// home's own construction, so the catalog policy (the op order, the
+/// detail shape, the option resolution, the held-row retirement) has
+/// one compiler-linked home with `CREATE INDEX`: a new index kind,
+/// WITH-property rule, or op order added to DDL reaches the store's
+/// open path through this function, never through a parallel
+/// assembly. Each committed index first retires every catalog row held
+/// under its name or its indexed pair (the committed file is the
+/// source and wins, ADR-0649 decision 2 — a file edit that retargets
+/// or renames an index overrides the machine's stale row the way any
+/// later commit would, instead of failing the open on the catalog's
+/// duplicate rules), then records the row and its typed detail in the
+/// DDL path's own order; the group ends at the current graph type.
+pub fn committed_catalog_ops(
+    held: &[relate_catalog::IndexDef],
+    indexes: &[CommittedIndexFact<'_>],
+    graph_type: &relate_engine_api::graph_type::GraphTypeSpec,
+) -> Result<Vec<crate::redo::RedoOp>> {
+    use crate::redo::RedoOp;
+    let mut ops = Vec::with_capacity(indexes.len() * 3 + 1);
+    for index in indexes {
+        // The carrier's stated contract (relate-storage's
+        // `CommittedIndex`): every producer refuses label-less and
+        // non-single-property entries — the typed refusal here is the
+        // boundary's own check, so a future producer that misses it
+        // fails the open, never panics it.
+        let [label] = index.detail.labels.as_slice() else {
+            return Err(Error::storage(format!(
+                "the committed schema's index '{}' declares no or multiple labels",
+                index.name
+            )));
+        };
+        let [property] = index.detail.properties.as_slice() else {
+            return Err(Error::storage(format!(
+                "the committed schema's index '{}' declares no or multiple properties",
+                index.name
+            )));
+        };
+        // The pair half is the one pair predicate
+        // (`holds_index_pair`: the legacy encoding's own decoder), so
+        // a row any producer wrote retires — a raw string equality
+        // would only ever match this function's own previous rows.
+        for stale in held.iter().filter(|held| {
+            held.name == index.name || crate::redo::holds_index_pair(held, label, property)
+        }) {
+            ops.push(RedoOp::DropIndex {
+                name: stale.name.clone(),
+            });
+        }
+        // The row records the same legacy-encoded property the DDL
+        // create side records (`legacy_property_encoding`), so a
+        // committed index and the equivalent `CREATE INDEX` install
+        // byte-identical catalog rows and the catalog's own
+        // pair-keyed comparisons see them as the same pair.
+        ops.push(RedoOp::CreateIndex {
+            name: index.name.to_string(),
+            label: label.clone(),
+            property: crate::redo::legacy_property_encoding(
+                property,
+                index.detail.kind,
+                index.name,
+            ),
+        });
+        // The option payloads get the per-kind resolution a CREATE
+        // INDEX runs — the committed file is untrusted input, and an
+        // option a CREATE would reject refuses here.
+        let options = resolve_committed_index_options(index.detail.kind, index.options.clone())?;
+        ops.push(crate::exec::ddl::index_detail_op(
+            index.name,
+            index.detail.clone(),
+            &options,
+        ));
+    }
+    ops.push(RedoOp::SetCurrentGraphType {
+        body: graph_type.clone(),
+    });
+    Ok(ops)
 }
 
 /// The `CREATE INDEX` options shape (ADR-0489), the `CREATE CONSTRAINT`
@@ -319,16 +446,8 @@ pub(crate) fn resolve_index_options(
         &ddl_option_key_policy(),
         "InvalidInputValue: OPTIONS parameter must be a MAP",
     )?;
+    // Validation and the kind's defaults are the one policy's two halves.
     ConfigPolicy::for_kind(c.kind).validate(&mut options)?;
-    // Point and fulltext indexes record their kind's default config so
-    // SHOW INDEXES' `options` and `createStatement` carry Neo4j's shape; a
-    // caller-supplied entry wins. The per-kind table is
-    // `IndexKindSpec::default_config`, not a match here.
-    if let Some(defaults) = crate::redo::IndexKindSpec::from(c.kind).default_config() {
-        let mut config = index_config(&options)?.cloned().unwrap_or_default();
-        defaults(&mut config);
-        options.insert(KEY_INDEX_CONFIG.into(), Value::Map(config.into()));
-    }
     Ok(options)
 }
 
@@ -415,32 +534,81 @@ const POINT_FAMILY: ConfigFamily = ConfigFamily {
 /// The `indexConfig` key naming a fulltext index's analyzer.
 pub(crate) const KEY_FULLTEXT_ANALYZER: &str = "fulltext.analyzer";
 
-/// The analyzer a stored fulltext index was created with: its
-/// [`KEY_FULLTEXT_ANALYZER`] setting, the standard analyzer when absent. A
-/// stored value the create-time validation would have rejected is catalog
-/// drift.
-pub(crate) fn index_analyzer(
+/// The one stored-setting reader every typed read-side reader is a single
+/// call of: navigate the outer `indexConfig` (the one [`index_config`]
+/// boundary, its non-map rejection mapped to the shared drift error),
+/// find the stored setting by key, then narrow — absent answers the
+/// caller's default, a value the caller's typed reading fails to narrow
+/// is the drift rejection. The create-time validation would have
+/// rejected a stored shape this reader cannot narrow, so the rejection
+/// is catalog drift, never a silently unconfigured index.
+fn stored_setting<T>(
     options: &BTreeMap<String, Value>,
     index_name: &str,
-) -> Result<Analyzer> {
+    key: &str,
+    default: T,
+    narrow: impl Fn(&Value) -> Option<T>,
+) -> Result<T> {
     let drift = || {
         Error::execution(format!(
             "InvalidIndexDefinition: fulltext index {index_name} has an invalid indexConfig option"
         ))
     };
     let config = index_config(options).map_err(|_| drift())?;
-    match config.and_then(|config| config.get(KEY_FULLTEXT_ANALYZER)) {
-        None => Ok(Analyzer::Standard),
-        Some(Value::String(name)) => Analyzer::from_name(name).ok_or_else(drift),
-        Some(_) => Err(drift()),
+    match config.and_then(|config| config.get(key)) {
+        None => Ok(default),
+        Some(value) => narrow(value).ok_or_else(drift),
     }
+}
+
+/// The analyzer a stored fulltext index was created with: its
+/// [`KEY_FULLTEXT_ANALYZER`] setting, the standard analyzer when absent.
+pub(crate) fn index_analyzer(
+    options: &BTreeMap<String, Value>,
+    index_name: &str,
+) -> Result<Analyzer> {
+    stored_setting(
+        options,
+        index_name,
+        KEY_FULLTEXT_ANALYZER,
+        Analyzer::Standard,
+        |value| match value {
+            Value::String(name) => Analyzer::from_name(name),
+            _ => None,
+        },
+    )
+}
+
+/// The `indexConfig` key naming a fulltext index's eventual consistency.
+pub(crate) const KEY_FULLTEXT_EVENTUALLY_CONSISTENT: &str = "fulltext.eventually_consistent";
+
+/// Whether a stored fulltext index was created eventually consistent: its
+/// [`KEY_FULLTEXT_EVENTUALLY_CONSISTENT`] setting, `false` when absent.
+/// The SEARCH clause rejects such an index (ADR-0680); the
+/// `db.index.fulltext.query*` procedures are its supported surface.
+pub(crate) fn index_eventually_consistent(
+    options: &BTreeMap<String, Value>,
+    index_name: &str,
+) -> Result<bool> {
+    stored_setting(
+        options,
+        index_name,
+        KEY_FULLTEXT_EVENTUALLY_CONSISTENT,
+        false,
+        |value| match value {
+            Value::Bool(eventually_consistent) => Some(*eventually_consistent),
+            _ => None,
+        },
+    )
 }
 
 /// The fulltext index's two `indexConfig` settings.
 const FULLTEXT_FAMILY: ConfigFamily = ConfigFamily {
+    // The key vocabulary is the read side's (these constants); the create
+    // side owns only the value shapes.
     keys: &[
         (KEY_FULLTEXT_ANALYZER, ValueShape::Analyzer),
-        ("fulltext.eventually_consistent", ValueShape::Boolean),
+        (KEY_FULLTEXT_EVENTUALLY_CONSISTENT, ValueShape::Boolean),
     ],
     foreign_prefixes: &["spatial.", "vector."],
     foreign_expected: "'fulltext.analyzer' or 'fulltext.eventually_consistent'",
@@ -457,7 +625,7 @@ const FULLTEXT_FAMILY: ConfigFamily = ConfigFamily {
 fn create_config(options: &BTreeMap<String, Value>) -> Result<Value> {
     let mut config = index_config(options)?.cloned().unwrap_or_default();
     let parsed = crate::vector_config::parse_config(&config)?;
-    crate::vector_config::apply_defaults(&mut config, parsed.metric, &parsed.quantization);
+    crate::vector_config::apply_defaults(&mut config, &parsed);
     Ok(Value::Map(config.into()))
 }
 
@@ -467,8 +635,15 @@ enum ConfigPolicy {
     /// The kind consumes no config: absent or empty is fine, anything else
     /// is rejected.
     Nothing { non_empty: &'static str },
-    /// A key/value family, validated by the shared loop.
-    Family(&'static ConfigFamily),
+    /// A key/value family, validated by the shared loop, then completed
+    /// with the kind's default config so SHOW INDEXES' `options` and
+    /// `createStatement` carry Neo4j's shape; a caller-supplied entry wins.
+    /// The per-kind table is `IndexKindSpec::default_config`, not a match
+    /// here.
+    Family {
+        family: &'static ConfigFamily,
+        kind: crate::redo::IndexKindSpec,
+    },
     /// VECTOR: the typed parse and the DDL defaults are
     /// [`create_config`]'s navigate-and-default pipeline.
     Vector,
@@ -484,8 +659,14 @@ impl ConfigPolicy {
             IndexKind::Range | IndexKind::Text => Self::Nothing {
                 non_empty: "InvalidIndexConfig",
             },
-            IndexKind::Point => Self::Family(&POINT_FAMILY),
-            IndexKind::Fulltext => Self::Family(&FULLTEXT_FAMILY),
+            IndexKind::Point => Self::Family {
+                family: &POINT_FAMILY,
+                kind: crate::redo::IndexKindSpec::from(kind),
+            },
+            IndexKind::Fulltext => Self::Family {
+                family: &FULLTEXT_FAMILY,
+                kind: crate::redo::IndexKindSpec::from(kind),
+            },
             IndexKind::Vector => Self::Vector,
         }
     }
@@ -501,10 +682,17 @@ impl ConfigPolicy {
                 Some(map) if map.is_empty() => Ok(()),
                 Some(_) => Err(Error::argument_error(*non_empty)),
             },
-            Self::Family(family) => match index_config(options)? {
-                None => Ok(()),
-                Some(map) => validate_config_family(map, family),
-            },
+            Self::Family { family, kind } => {
+                // One navigation: validate the working map, then complete
+                // it with the kind's defaults.
+                let mut config = index_config(options)?.cloned().unwrap_or_default();
+                validate_config_family(&config, family)?;
+                if let Some(defaults) = kind.default_config() {
+                    defaults(&mut config);
+                    options.insert(KEY_INDEX_CONFIG.into(), Value::Map(config.into()));
+                }
+                Ok(())
+            }
             Self::Vector => {
                 let config = create_config(options)?;
                 options.insert(KEY_INDEX_CONFIG.into(), config);
@@ -539,4 +727,38 @@ fn validate_config_family(map: &BTreeMap<String, Value>, family: &ConfigFamily) 
         shape.check(key, value)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relate_parser::SchemaEntityType;
+
+    fn clause(
+        kind: IndexKind,
+        labels: Vec<relate_names::SmallName>,
+    ) -> relate_parser::CreateIndexClause {
+        relate_parser::CreateIndexClause {
+            name: None,
+            entity_type: SchemaEntityType::Node,
+            labels,
+            properties: Vec::new(),
+            if_not_exists: true,
+            kind,
+            on_each: false,
+            with_properties: Vec::new(),
+            options: OptionsForm::Absent,
+        }
+    }
+
+    /// The label-less rejection is a statement-shape `SyntaxError`, raised by
+    /// the target-shape policy that runs ahead of the conflict gate (even
+    /// under `IF NOT EXISTS`); LOOKUP stays the one label-less form.
+    #[test]
+    fn a_label_less_non_lookup_index_is_a_syntax_error_before_the_gate() {
+        let err = validate_index_target(&clause(IndexKind::Range, Vec::new()))
+            .expect_err("label-less RANGE must be rejected");
+        assert!(matches!(err, Error::Syntax(_)), "{err:?}");
+        validate_index_target(&clause(IndexKind::Lookup, Vec::new())).unwrap();
+    }
 }

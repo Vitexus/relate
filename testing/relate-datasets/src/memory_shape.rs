@@ -25,10 +25,13 @@ use relate_test_support::relate_bin_or_default;
 
 mod progress;
 use crate::shapes::{
-    census, mid_degree_hops, rss_matrix, FillCursor, GraphShape, IndexCounts, ShapeScale,
-    DEFAULT_LOGICAL_TARGET_BYTES, DEFAULT_NODE_ATTRIBUTES,
+    mid_degree_hops, rss_matrix, FillCursor, GraphShape, IndexCounts, ShapeScale,
+    DEFAULT_LOGICAL_TARGET_BYTES, DEFAULT_NODE_ATTRIBUTES, MID_DEGREE_LARGE_NODES,
 };
-use progress::{abbreviate, clear_active, format_elapsed, mark, progress, Heartbeat, Live};
+use progress::{
+    abbreviate, begin_phase, begin_statement, clear_active, end_statement, format_elapsed, mark,
+    progress, Heartbeat, Live,
+};
 
 pub const REPORT_SCHEMA_VERSION: u32 = 2;
 const RSS_SAMPLES: usize = 5;
@@ -139,18 +142,8 @@ pub fn default_store_uri() -> PathBuf {
 }
 
 pub fn run(cfg: &MemoryShapeConfig) -> Result<MemoryShapeReport, String> {
-    if process_status(std::process::id()).is_none() {
-        return Err(
-            "memory-shape RSS sampling needs Linux /proc/<pid>/status (VmRSS and VmHWM)".into(),
-        );
-    }
+    crate::memory::require_loadtest_preflight("memory-shape", "relate serve", &cfg.bolt_bin)?;
     let store_root = store_root(&cfg.store)?;
-    if !cfg.bolt_bin.is_file() {
-        return Err(format!(
-            "relate serve binary not found at {} — build it before this loadtest",
-            cfg.bolt_bin.display()
-        ));
-    }
     let scale = ShapeScale::Large {
         logical_bytes: cfg.logical_target_bytes,
     };
@@ -254,7 +247,9 @@ fn measure_shape(
 
     let probe_started = Instant::now();
     let (logical_bytes, disk_bytes, nodes, relationships) =
-        probe_store(shape, attributes, indexes, limit, &store, live, true)?;
+        probe_store(shape, limit, &store, live, &mut |run_one| {
+            fill_to_target(shape, attributes, indexes, limit, live, "probe", run_one)
+        })?;
     progress(&format!(
         "      probe done   {nodes:>8} nodes   {relationships:>8} rels   logical {:>10}   disk {:>10}   {}",
         crate::memory_controls::format_mem(logical_bytes),
@@ -262,7 +257,7 @@ fn measure_shape(
         format_elapsed(probe_started.elapsed())
     ));
 
-    mark(live, "bolt", "starting relate serve");
+    mark(live, "bolt", "starting relate serve")?;
     progress("      bolt   starting relate serve");
     reset_store(&bolt_store)?;
     let server = ServeChild::spawn_bolt(&cfg.bolt_bin, &bolt_store, limit)?;
@@ -321,14 +316,20 @@ fn measure_shape(
     })
 }
 
+/// Fill the probe's store through `run_one`, one statement at a time.
+type ProbeFill<'a> =
+    &'a mut dyn FnMut(&mut dyn FnMut(&str) -> Result<(), String>) -> Result<Filled, String>;
+
+/// Open a fresh store under `limit`, fill it with `fill`, verify the counts,
+/// checkpoint, and measure it: `(used, disk, nodes, rels)`. The fill policy
+/// is the caller's: the run composes [`fill_to_target`], the capacity tests
+/// compose [`fill_until_capacity`].
 fn probe_store(
     shape: GraphShape,
-    attributes: u32,
-    indexes: IndexCounts,
     limit: u64,
     store: &Path,
     live: &Mutex<Live>,
-    fixed: bool,
+    fill: ProbeFill<'_>,
 ) -> Result<(u64, u64, u64, u64), String> {
     reset_store(store)?;
     let db = relate::Database::open_with(
@@ -341,16 +342,12 @@ fn probe_store(
     .map_err(|e| e.to_string())?;
     let filled = {
         let mut conn = db.connect().map_err(|e| e.to_string())?;
-        let run_one = |statement: &str| {
+        let mut run_one = |statement: &str| {
             conn.query(statement)
                 .map(|_| ())
                 .map_err(|e| format!("{statement}: {e}"))
         };
-        let filled = if fixed {
-            fill_to_target(shape, attributes, indexes, limit, live, "probe", run_one)?
-        } else {
-            fill_until_capacity(shape, attributes, indexes, limit, live, "probe", run_one)?
-        };
+        let filled = fill(&mut run_one)?;
         let nodes = scalar(&mut conn, "MATCH (n) RETURN count(n) AS n")?;
         let rels = scalar(&mut conn, "MATCH ()-[r]->() RETURN count(r) AS n")?;
         if nodes != filled.nodes || rels != filled.rels {
@@ -363,7 +360,7 @@ fn probe_store(
         }
         filled
     };
-    mark(live, "probe", "checkpoint snapshot");
+    mark(live, "probe", "checkpoint snapshot")?;
     progress("      probe  checkpoint snapshot");
     db.checkpoint().map_err(|e| e.to_string())?;
     clear_active(live);
@@ -446,17 +443,65 @@ fn shape_target(shape: GraphShape) -> ShapeTarget {
             nodes: 5_000,
             rels: 100_000,
         },
-        // 74 whole ladder groups: 1,184 nodes and exactly 96 × 1,184 hops —
-        // the census solver's own answer at the 32 MiB default, rounded to
-        // groups so the average-degree charge stays exact.
-        GraphShape::MidDegree => {
-            let nodes = 1_184u32;
-            ShapeTarget {
-                nodes: u64::from(nodes),
-                rels: mid_degree_hops(nodes),
-            }
-        }
+        // 77 whole ladder groups: the census solver's own answer at the
+        // 32 MiB default, rounded to groups so the average-degree charge
+        // stays exact.
+        GraphShape::MidDegree => ShapeTarget {
+            nodes: u64::from(MID_DEGREE_LARGE_NODES),
+            rels: mid_degree_hops(MID_DEGREE_LARGE_NODES),
+        },
     }
+}
+
+/// How one fill statement ended.
+enum StatementOutcome {
+    /// The statement committed and the cursor advanced.
+    Acked,
+    /// The database answered `capacity exceeded`; the cursor was rolled back
+    /// and the active-statement marker cleared.
+    CapacityRejected,
+}
+
+/// Execute one already-announced fill statement and settle the cursor: ack
+/// on success, nack on `capacity exceeded`. Any other failure is returned as
+/// is. The one place that classifies a statement's result.
+fn run_and_settle(
+    cursor: &mut FillCursor,
+    statement: &str,
+    run_one: &mut impl FnMut(&str) -> Result<(), String>,
+) -> Result<StatementOutcome, String> {
+    match run_one(statement) {
+        Ok(()) => {
+            cursor.ack()?;
+            Ok(StatementOutcome::Acked)
+        }
+        Err(err) if is_capacity(&err) => {
+            cursor.nack()?;
+            Ok(StatementOutcome::CapacityRejected)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Run one fill statement through the shared protocol: announce it, settle
+/// it with [`run_and_settle`], then mark it ended (or clear the marker on a
+/// capacity rejection).
+fn run_statement(
+    cursor: &mut FillCursor,
+    live: &Mutex<Live>,
+    phase: &'static str,
+    n: usize,
+    statement: &str,
+    run_one: &mut impl FnMut(&str) -> Result<(), String>,
+) -> Result<StatementOutcome, String> {
+    let label = abbreviate(statement);
+    begin_statement(live, phase, n, &label)?;
+    let outcome = run_and_settle(cursor, statement, run_one)?;
+    match outcome {
+        StatementOutcome::Acked => end_statement(live, phase, n, &label)?,
+        StatementOutcome::CapacityRejected => clear_active(live),
+    }
+    Ok(outcome)
 }
 
 /// Write batches until the shape reaches [`shape_target`].
@@ -474,13 +519,7 @@ fn fill_to_target(
     mut run_one: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<Filled, String> {
     let target = shape_target(shape);
-    if let Ok(mut guard) = live.lock() {
-        guard.phase = phase;
-        guard.index = 0;
-        guard.total = 0;
-        guard.phase_started = Instant::now();
-        guard.active = false;
-    }
+    begin_phase(live, phase)?;
     let mut cursor = FillCursor::new(shape, attributes, indexes);
     let mut n = 0usize;
     loop {
@@ -501,69 +540,20 @@ fn fill_to_target(
                 target.rels
             ));
         }
-        let statement = if cursor.nodes == target.nodes && cursor.rels + 1 == target.rels {
-            cursor.close_ring().ok_or_else(|| {
-                format!(
-                    "{} has {} nodes and {} relationships and no closing edge before {} relationships",
-                    shape.as_str(),
-                    cursor.nodes,
-                    cursor.rels,
-                    target.rels
-                )
-            })?
-        } else {
-            let Some(statement) = cursor.next_statement()? else {
-                return Err(format!(
-                    "{} stopped at {} nodes and {} relationships before {} nodes and {} relationships",
-                    shape.as_str(),
-                    cursor.nodes,
-                    cursor.rels,
-                    target.nodes,
-                    target.rels
-                ));
-            };
-            statement
+        let Some(statement) = cursor.next_statement_toward(target.nodes, target.rels)? else {
+            return Err(format!(
+                "{} stopped at {} nodes and {} relationships before {} nodes and {} relationships",
+                shape.as_str(),
+                cursor.nodes,
+                cursor.rels,
+                target.nodes,
+                target.rels
+            ));
         };
         n += 1;
-        let label = abbreviate(&statement);
-        {
-            let Ok(mut guard) = live.lock() else {
-                return Err("progress lock poisoned".into());
-            };
-            guard.phase = phase;
-            guard.index = n;
-            guard.total = 0;
-            guard.label.clone_from(&label);
-            guard.statement_started = Instant::now();
-            guard.active = true;
-        }
-        match run_one(&statement) {
-            Ok(()) => {
-                cursor.ack()?;
-                let Ok(mut guard) = live.lock() else {
-                    return Err("progress lock poisoned".into());
-                };
-                guard.active = false;
-                let elapsed = guard.statement_started.elapsed();
-                let phase_elapsed = guard.phase_started.elapsed();
-                let due = n == 1
-                    || elapsed >= Duration::from_secs(2)
-                    || n.is_multiple_of(25)
-                    || guard.last_print.elapsed() >= Duration::from_secs(10);
-                if due {
-                    let line = format!(
-                        "      {phase:<5} {n:>4}      {label:<52} {:>8}  total {}",
-                        format_elapsed(elapsed),
-                        format_elapsed(phase_elapsed)
-                    );
-                    guard.last_print = Instant::now();
-                    drop(guard);
-                    progress(&line);
-                }
-            }
-            Err(err) if is_capacity(&err) => {
-                cursor.nack()?;
-                clear_active(live);
+        match run_statement(&mut cursor, live, phase, n, &statement, &mut run_one)? {
+            StatementOutcome::Acked => {}
+            StatementOutcome::CapacityRejected => {
                 return Err(format!(
                     "{} reached the {limit} byte memory limit at {} nodes and {} relationships, before {} nodes and {} relationships",
                     shape.as_str(),
@@ -573,7 +563,6 @@ fn fill_to_target(
                     target.rels
                 ));
             }
-            Err(err) => return Err(err),
         }
     }
 }
@@ -582,6 +571,7 @@ fn fill_to_target(
 ///
 /// The rejected batch is not committed. A ring closes with one relationship
 /// when that still fits. `base` writes nothing and does not hit the limit.
+#[cfg(test)]
 fn fill_until_capacity(
     shape: GraphShape,
     attributes: u32,
@@ -592,70 +582,30 @@ fn fill_until_capacity(
     mut run_one: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<Filled, String> {
     let max_nodes = if shape == GraphShape::Base {
-        0
+        None
     } else {
-        census(
-            shape,
-            ShapeScale::Large {
-                logical_bytes: limit,
-            },
-            IndexCounts::NONE,
-            attributes,
-        )?
-        .nodes
-        .saturating_mul(8)
-        .max(1)
+        Some(
+            crate::shapes::census(
+                shape,
+                ShapeScale::Large {
+                    logical_bytes: limit,
+                },
+                IndexCounts::NONE,
+                attributes,
+            )?
+            .nodes
+            .saturating_mul(8)
+            .max(1),
+        )
     };
-    if let Ok(mut guard) = live.lock() {
-        guard.phase = phase;
-        guard.index = 0;
-        guard.total = 0;
-        guard.phase_started = Instant::now();
-        guard.active = false;
-    }
+    begin_phase(live, phase)?;
     let mut cursor = FillCursor::new(shape, attributes, indexes);
     let mut n = 0usize;
-    loop {
-        let Some(statement) = cursor.next_statement()? else {
-            break;
-        };
+    while let Some(statement) = cursor.next_statement()? {
         n += 1;
-        let label = abbreviate(&statement);
-        {
-            let Ok(mut guard) = live.lock() else {
-                return Err("progress lock poisoned".into());
-            };
-            guard.phase = phase;
-            guard.index = n;
-            guard.total = 0;
-            guard.label.clone_from(&label);
-            guard.statement_started = Instant::now();
-            guard.active = true;
-        }
-        match run_one(&statement) {
-            Ok(()) => {
-                cursor.ack()?;
-                let Ok(mut guard) = live.lock() else {
-                    return Err("progress lock poisoned".into());
-                };
-                guard.active = false;
-                let elapsed = guard.statement_started.elapsed();
-                let phase_elapsed = guard.phase_started.elapsed();
-                let due = n == 1
-                    || elapsed >= Duration::from_secs(2)
-                    || n.is_multiple_of(25)
-                    || guard.last_print.elapsed() >= Duration::from_secs(10);
-                if due {
-                    let line = format!(
-                        "      {phase:<5} {n:>4}      {label:<52} {:>8}  total {}",
-                        format_elapsed(elapsed),
-                        format_elapsed(phase_elapsed)
-                    );
-                    guard.last_print = Instant::now();
-                    drop(guard);
-                    progress(&line);
-                }
-                if max_nodes > 0 && cursor.nodes > max_nodes {
+        match run_statement(&mut cursor, live, phase, n, &statement, &mut run_one)? {
+            StatementOutcome::Acked => {
+                if max_nodes.is_some_and(|max| cursor.nodes > max) {
                     return Err(format!(
                         "{} reached {} nodes without the {limit} byte memory limit",
                         shape.as_str(),
@@ -663,17 +613,20 @@ fn fill_until_capacity(
                     ));
                 }
             }
-            Err(err) if is_capacity(&err) => {
-                cursor.nack()?;
-                clear_active(live);
+            StatementOutcome::CapacityRejected => {
                 progress(&format!(
                     "      {phase:<5} stopped at the memory limit after {n} statements"
                 ));
                 if let Some(wrap) = cursor.close_ring() {
-                    match run_one(&wrap) {
-                        Ok(()) => cursor.ack()?,
-                        Err(err) if is_capacity(&err) => cursor.nack()?,
-                        Err(err) => return Err(err),
+                    // A closing edge the limit also rejects is expected: the
+                    // cursor rolled it back and the ring stays open, which is
+                    // the measured shape at the limit.
+                    if let StatementOutcome::CapacityRejected =
+                        run_and_settle(&mut cursor, &wrap, &mut run_one)?
+                    {
+                        progress(&format!(
+                            "      {phase:<5} the ring's closing edge also hit the memory limit"
+                        ));
                     }
                 }
                 return Ok(Filled {
@@ -681,14 +634,16 @@ fn fill_until_capacity(
                     rels: cursor.rels,
                 });
             }
-            Err(err) => return Err(err),
         }
     }
     clear_active(live);
     if n == 0 {
         progress(&format!("      {phase:<5} no statements"));
     }
-    if shape != GraphShape::Base {
+    // `max_nodes` is the one carrier of "this shape is bounded" (decided
+    // once at construction): a bounded shape that stops before its census
+    // target is a fill failure, the unbounded probe shape is done.
+    if max_nodes.is_some() {
         return Err(format!(
             "{} produced no further statements before the {limit} byte memory limit",
             shape.as_str()

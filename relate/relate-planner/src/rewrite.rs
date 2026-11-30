@@ -2,13 +2,14 @@
 
 use std::collections::HashSet;
 
-use relate_ir::{BinaryOp, Clause, Expr, LabelExpr, NodePattern, PathPattern};
-use relate_names::{NamedToken, SmallName, Token};
+use relate_ir::{BinaryOp, Clause, Expr, LabelExpr, NodePattern, PathPattern, RelPattern};
+use relate_names::{NamedToken, SmallName};
 
 use crate::order::order_patterns;
 use crate::stats::PatternStats;
 
 pub fn rewrite_part(clauses: &mut [Clause], stats: &dyn PatternStats) {
+    hoist_match_inline_where(clauses);
     let introduced = push_match_where_down(clauses);
     let mut scope: Vec<String> = Vec::new();
     let mut bound = HashSet::new();
@@ -30,8 +31,78 @@ pub fn rewrite_part(clauses: &mut [Clause], stats: &dyn PatternStats) {
             // through `advance_scope` below).
             order_patterns(patterns, &bound, where_clause.as_ref(), stats);
         }
+        if let Clause::CallSubquery { query, .. } = clause {
+            for part in &mut query.parts {
+                rewrite_part(&mut part.clauses, stats);
+            }
+        }
         advance_scope(&mut scope, &mut bound, clause, &introduced[i]);
     }
+}
+
+/// Hoist inline `where_clause` from top-level non-quantified nodes with static labels
+/// into the enclosing MATCH clause's `where_clause`, provided the predicate does not
+/// reference any peer variable in the same pattern.
+fn hoist_match_inline_where(clauses: &mut [Clause]) {
+    for clause in clauses {
+        match clause {
+            Clause::Match {
+                patterns,
+                where_clause,
+                ..
+            } => {
+                let mut hoisted = Vec::new();
+                for p in patterns
+                    .iter_mut()
+                    .filter(|p| p.has_compact_alternating_elements())
+                {
+                    let peer_vars: Vec<SmallName> =
+                        relate_ir::path_pattern_vars(p).cloned().collect();
+                    let mut changed = false;
+                    for node in &mut p.nodes {
+                        if !node.labels.is_empty() && node.where_clause.is_some() {
+                            let w = node.where_clause.as_ref().unwrap();
+                            if is_self_contained(node.variable.as_ref(), w, &peer_vars) {
+                                let w = node.where_clause.take().unwrap();
+                                flatten_into(w, &mut hoisted);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        rebuild_elements(p);
+                    }
+                }
+                if !hoisted.is_empty() {
+                    let mut conjuncts = Vec::new();
+                    if let Some(e) = where_clause.take() {
+                        flatten_into(e, &mut conjuncts);
+                    }
+                    conjuncts.extend(hoisted);
+                    *where_clause = Expr::conjunction(conjuncts);
+                }
+            }
+            Clause::CallSubquery { query, .. } => {
+                for part in &mut query.parts {
+                    hoist_match_inline_where(&mut part.clauses);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_self_contained(node_var: Option<&SmallName>, expr: &Expr, peer_vars: &[SmallName]) -> bool {
+    let mut vars = HashSet::new();
+    relate_ir::expr_vars(expr, &mut vars);
+    if let Some(self_var) = node_var {
+        self_var.with_str(|s| {
+            vars.remove(s);
+        });
+    }
+    !vars
+        .iter()
+        .any(|v| peer_vars.iter().any(|pv| pv == v.as_str()))
 }
 
 /// Move each MATCH-level `WHERE` conjunct to the earliest clause of its run
@@ -157,7 +228,7 @@ fn commit_where_assignment(
         all.append(&mut incoming[i]);
         let where_clause = crossing_where_mut(&mut clauses[i])
             .expect("a participating clause is a crossing MATCH");
-        *where_clause = combine_and(all);
+        *where_clause = Expr::conjunction(all);
     }
 }
 
@@ -165,7 +236,7 @@ fn commit_where_assignment(
 /// bind already validated the query, so its error is an invariant here.
 /// The lazy scope is the pass's ordered running scope: the subquery arm
 /// seeds on it in declaration order.
-fn bindings_of(clause: &Clause, scope: &[String]) -> Vec<String> {
+pub(crate) fn bindings_of(clause: &Clause, scope: &[String]) -> Vec<String> {
     crate::names::clause_bindings(clause, || scope.to_vec()).expect("bind validated the query")
 }
 
@@ -174,7 +245,7 @@ fn bindings_of(clause: &Clause, scope: &[String]) -> Vec<String> {
 /// ordered list is the subquery seed's declaration order; the set is the
 /// membership index the placement tests read. `WITH` replaces both
 /// through the canonical projection fold.
-fn advance_scope(
+pub(crate) fn advance_scope(
     scope: &mut Vec<String>,
     bound: &mut HashSet<String>,
     clause: &Clause,
@@ -232,7 +303,7 @@ fn fold_where(
 ) -> Option<Expr> {
     // One conjunct list for the whole `AND` tree — the flattening this
     // used to do with a fresh `Vec` per leaf (and one per inner node's
-    // extend) drains into a single list, then `combine_and` re-associates
+    // extend) drains into a single list, then `Expr::conjunction` re-associates
     // the kept conjuncts exactly as before.
     let mut conjuncts = Vec::new();
     flatten_into(expr, &mut conjuncts);
@@ -256,7 +327,7 @@ fn fold_where(
             || !fold_conjunct(patterns, conjunct, bound, introduced)
     });
     conjuncts.retain(|conjunct| !fold_conjunct(patterns, conjunct, bound, introduced));
-    combine_and(conjuncts)
+    Expr::conjunction(conjuncts)
 }
 
 /// Flatten an owned `AND` tree into `out`, left to right — the conjunct
@@ -273,14 +344,6 @@ fn flatten_into(expr: Expr, out: &mut Vec<Expr>) {
         }
         other => out.push(other),
     }
-}
-
-fn combine_and(parts: Vec<Expr>) -> Option<Expr> {
-    parts.into_iter().reduce(|acc, p| Expr::Binary {
-        op: BinaryOp::And,
-        left: Box::new(acc),
-        right: Box::new(p),
-    })
 }
 
 fn fold_conjunct(
@@ -414,29 +477,86 @@ fn static_label_disjunction(expr: &LabelExpr) -> Option<Vec<SmallName>> {
 
 /// The folds' node-targeting walk, the one spelling of the scaffolding
 /// every fold shares (the label conjunction, the label disjunction, the
-/// property map): compact-view-only — a GPM pattern's `nodes`/`rels` may
-/// be cleared or duplicated beside the `elements` the GPM engine walks,
-/// so a fold landing in `nodes` could desync from them; such patterns
-/// are skipped and the conjunct stays in the WHERE clause. The walk
-/// yields every node carrying the variable (a cyclic pattern spells one
-/// variable on several entries); the fold that lands decides, and what
-/// each fold builds from the node stays at the fold (the conjunction
-/// fold keeps the plan-resolved tokens, the disjunction fold composes
-/// label expressions) — the walk is the shared policy, never the
-/// payload.
-fn fold_target_nodes<'a>(
-    patterns: &'a mut [PathPattern],
+/// property map): admits every pattern whose `nodes`/`rels` and `elements`
+/// are in 1-to-1 alternating correspondence (plain patterns and fixed-length
+/// patterns carrying inline `WHERE` predicates), and mirrors any accepted
+/// mutation into `elements[2 * i]` so the GPM walker sees the folded labels
+/// and properties too. Quantified or path-level GPM patterns (where `nodes`
+/// may be cleared or non-alternating) are skipped and their conjuncts stay
+/// in the `WHERE` clause.
+/// Try to fold a predicate into a pattern node or relationship with variable `var`.
+///
+/// Both `on_node` and `on_rel` return `Some(updated)` when accepted or `None`
+/// when declined. A declining fold leaves the element unchanged. On acceptance,
+/// the updated element replaces the old one and `p.elements` is rebuilt when
+/// present so the GPM walker sees the folded element too.
+fn try_fold_element(
+    patterns: &mut [PathPattern],
     var: &SmallName,
-) -> impl Iterator<Item = &'a mut NodePattern> {
-    // The variable is cloned into the filter so the returned iterator
-    // borrows nothing but the patterns (an `impl Iterator` return cannot
-    // carry the argument reference's lifetime).
-    let var = var.clone();
-    patterns
+    mut on_node: impl FnMut(&NodePattern) -> Option<NodePattern>,
+    mut on_rel: impl FnMut(&RelPattern) -> Option<RelPattern>,
+) -> bool {
+    for p in patterns
         .iter_mut()
-        .filter(|p| !p.needs_gpm())
-        .flat_map(|p| p.nodes.iter_mut())
-        .filter(move |n| n.variable.as_ref() == Some(&var))
+        .filter(|p| p.has_compact_alternating_elements())
+    {
+        for node in &mut p.nodes {
+            if node.variable.as_ref() == Some(var) {
+                if let Some(updated) = on_node(node) {
+                    *node = updated;
+                    rebuild_elements(p);
+                    return true;
+                }
+            }
+        }
+        for rel in &mut p.rels {
+            if rel.variable.as_ref() == Some(var) {
+                if let Some(updated) = on_rel(rel) {
+                    *rel = updated;
+                    rebuild_elements(p);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Rebuild `p.elements` from `p.nodes` and `p.rels` when the pattern carries
+/// an alternating element list.
+fn rebuild_elements(p: &mut PathPattern) {
+    if p.elements.is_empty() {
+        return;
+    }
+    let mut elements = Vec::with_capacity(p.nodes.len() + p.rels.len());
+    let mut rels = p.rels.iter().cloned();
+    for node in &p.nodes {
+        elements.push(relate_ir::PatternElement::Node(node.clone()));
+        if let Some(rel) = rels.next() {
+            elements.push(relate_ir::PatternElement::Relationship(rel));
+        }
+    }
+    p.elements = elements;
+}
+
+fn try_fold_node(
+    patterns: &mut [PathPattern],
+    var: &SmallName,
+    mut fold: impl FnMut(&mut NodePattern) -> bool,
+) -> bool {
+    try_fold_element(
+        patterns,
+        var,
+        |node| {
+            let mut candidate = node.clone();
+            if fold(&mut candidate) {
+                Some(candidate)
+            } else {
+                None
+            }
+        },
+        |_| None,
+    )
 }
 
 /// Fold a static label disjunction on an introduced, unbound variable
@@ -452,7 +572,7 @@ fn add_label_disjunction(
     var: &SmallName,
     disjuncts: &[SmallName],
 ) -> bool {
-    for n in fold_target_nodes(patterns, var) {
+    try_fold_node(patterns, var, |n| {
         // Same faithfulness guard as `add_labels`: a non-static existing
         // label expression is left alone (this candidate declines, a
         // later one may still take the fold). The base stays names —
@@ -463,7 +583,7 @@ fn add_label_disjunction(
             None => n.label_names().cloned().collect(),
             Some(expr) => match static_labels(expr) {
                 Some(labels) => labels,
-                None => continue,
+                None => return false,
             },
         };
         // One disjunct the node already carries as a conjunction
@@ -480,9 +600,8 @@ fn add_label_disjunction(
         } else {
             LabelExpr::And(base.into_iter().map(LabelExpr::Label).chain([or]).collect())
         });
-        return true;
-    }
-    false
+        true
+    })
 }
 
 /// The flat label set of a static conjunction (`A`, `A&B`, `(A&B)&C`), or
@@ -530,7 +649,7 @@ fn eq_prop(expr: &Expr) -> Option<(SmallName, NamedToken, Expr)> {
 }
 
 fn add_labels(patterns: &mut [PathPattern], var: &SmallName, labels: &[SmallName]) -> bool {
-    for n in fold_target_nodes(patterns, var) {
+    try_fold_node(patterns, var, |n| {
         // The rebuild below replaces `label_expr` with the pattern's
         // own static label set plus the folded conjunct, so it is only
         // faithful when that set holds every label the pattern needs: a
@@ -543,15 +662,12 @@ fn add_labels(patterns: &mut [PathPattern], var: &SmallName, labels: &[SmallName
                 Some(labels) => labels
                     .into_iter()
                     .map(|label| {
-                        let token = n
-                            .labels
-                            .iter()
-                            .find(|(x, _)| *x == label)
-                            .map_or(Token::Unresolved, |(_, token)| *token);
+                        let (_, token) =
+                            label.with_str(|name| relate_ir::named_token(&n.labels, name));
                         (label, token)
                     })
                     .collect(),
-                None => continue,
+                None => return false,
             },
         };
         // A label folded in from the WHERE has no token yet: resolution
@@ -559,39 +675,48 @@ fn add_labels(patterns: &mut [PathPattern], var: &SmallName, labels: &[SmallName
         // consumers look it up by name (`Token::Unresolved`).
         for l in labels {
             if !folded.iter().any(|(x, _)| x == l) {
-                folded.push((l.clone(), Token::Unresolved));
+                folded.push(relate_names::unresolved(l.clone()));
             }
         }
         n.labels = folded;
         n.label_expr = Some(LabelExpr::And(
             n.label_names().cloned().map(LabelExpr::Label).collect(),
         ));
-        return true;
-    }
-    false
+        true
+    })
 }
 
 fn add_prop(patterns: &mut [PathPattern], var: &SmallName, key: NamedToken, val: Expr) -> bool {
-    // Same compact-view-only scope as the label folds
-    // ([`fold_target_nodes`]'s doc) — spelled here rather than shared,
-    // because this fold targets relationships too (a variable may name
-    // one), and a relationship's match inside its pattern comes after
-    // that pattern's nodes.
-    for p in patterns.iter_mut().filter(|p| !p.needs_gpm()) {
-        for n in &mut p.nodes {
-            if n.variable.as_ref() == Some(var) {
-                // Map-bridge feed: IR map keys are value-domain
-                // (runtime `Value::Map`), rendered once here.
-                return merge_prop_map(&mut n.properties, &mut n.prop_keys, key, val);
+    try_fold_element(
+        patterns,
+        var,
+        |node| {
+            let mut candidate = node.clone();
+            if merge_prop_map(
+                &mut candidate.properties,
+                &mut candidate.prop_keys,
+                key.clone(),
+                val.clone(),
+            ) {
+                Some(candidate)
+            } else {
+                None
             }
-        }
-        for r in &mut p.rels {
-            if r.variable.as_ref() == Some(var) {
-                return merge_prop_map(&mut r.properties, &mut r.prop_keys, key, val);
+        },
+        |rel| {
+            let mut candidate = rel.clone();
+            if merge_prop_map(
+                &mut candidate.properties,
+                &mut candidate.prop_keys,
+                key.clone(),
+                val.clone(),
+            ) {
+                Some(candidate)
+            } else {
+                None
             }
-        }
-    }
-    false
+        },
+    )
 }
 
 /// Fold one `var.key = val` conjunct into the element's property map;

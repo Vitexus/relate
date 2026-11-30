@@ -30,7 +30,7 @@ handshake is not implemented (ADR-0484).
 > uniquely exposed — TLS (`--tls-cert`/`--tls-key`/`--tls-client-ca`),
 > `--load-csv-dir`, `--no-websocket`,
 > `--allow-plaintext`, `--handshake-timeout-secs`/`--idle-timeout-secs`/
-> `--query-timeout-secs`, `--max-result-bytes`,
+> `--max-result-bytes`,
 > `--checkpoint-interval-secs`, `--wal-dir` — are
 > **library-level only** (embed `relate_bolt::serve`); a follow-up ADR
 > may give serve flags. `--logical-graph-size-limit` is on `relate serve`
@@ -48,12 +48,12 @@ shares one `Arc<Database>`), not `serve`, which opens a store itself.
 | Message | Support |
 | --- | --- |
 | HELLO | The extra map must carry a string `user_agent`; a HELLO without one is rejected before any auth check, at either version (see [HELLO](#hello-adr-0293-adr-0312-adr-0313)). At 4.4 the auth token rides in the HELLO map, per [Authentication](#authentication-adr-0126). SUCCESS metadata: `server` (the agent string — default `"Relate/<version>"` single-sourced from the crate's `CARGO_PKG_VERSION`, overridable with `--identity`/`RELATE_IDENTITY`, ADR-0293), `connection_id` (`conn-N`, unique per listener — required by the Java driver's HelloResponseHandler) and `hints: {"connection.recv_timeout_seconds": 120}` (ADR-0312), plus `patch_bolt: ["utc"]` when the extra's `patch_bolt` asks for the utc patch (see [patch_bolt utc](#patch_bolt-utc-adr-0329)). At 5.4 (ADR-0484) the HELLO does not authenticate: a `bolt_agent` map of string keys and string values is required beside `user_agent`, the auth fields (`scheme`/`principal`/`credentials`) and `patch_bolt` are silently ignored — no acknowledgment key — the hints add `telemetry.enabled: false`, and the session stays in the AUTHENTICATION state until LOGON opens it; the notifications filter keys are accepted in the extra there (see [Notifications](#notifications-adr-0363)). |
-| RUN | `RUN cypher [params] [extra]` then `PULL`/`DISCARD`. The statement field is required: a RUN whose first field is absent or not a string answers FAILURE `Neo.ClientError.Request.Invalid` (`missing RUN statement …` / `unsupported request value for statement: <kind> …`) and enters the failed state (ADR-0342). The extra's `db` selects the namespace for that auto-commit query (ADR-0117 §7); see [Namespace selection](#namespace-selection-adr-0117). The extra's `bookmarks` are accepted and ignored (ADR-0310). Parameter values are decoded per [Parameter value decoding](#parameter-value-decoding-adr-0177). The RUN SUCCESS carries `fields` (the result column names), `columnTypes` (the per-column type names, a Relate extension key; see [Column types](#column-types-adr-0224)), `t_first` (whole milliseconds until the buffered result was available) and, inside an explicit transaction, `qid` (ADR-0311). An `EXPLAIN`/`PROFILE` statement's structured plan rides the **final PULL SUCCESS** instead — Neo4j's placement, so strict clients (cypher-shell) read it (see [Structured plan](#structured-plan-adr-0344-0345-adr-0357)) — and so do the statement's `notifications` when it has any (see [Notifications](#notifications-adr-0363)). See [Results and summaries](#results-and-summaries-adr-0309-adr-0311). |
+| RUN | `RUN cypher [params] [extra]` then `PULL`/`DISCARD`. The statement field is required: a RUN whose first field is absent or not a string answers FAILURE `Neo.ClientError.Request.Invalid` (`missing RUN statement …` / `unsupported request value for statement: <kind> …`) and enters the failed state (ADR-0342). The extra's `db` selects the namespace for that auto-commit query (ADR-0117 §7); see [Namespace selection](#namespace-selection-adr-0117). The extra's `bookmarks` are accepted and ignored (ADR-0310). The extra's `tx_timeout` (integer milliseconds) is the statement's time budget ([Timeouts](#timeouts-adr-0110-adr-0141), ADR-0692). Parameter values are decoded per [Parameter value decoding](#parameter-value-decoding-adr-0177). The RUN SUCCESS carries `fields` (the result column names), `columnTypes` (the per-column type names, a Relate extension key; see [Column types](#column-types-adr-0224)), `t_first` (whole milliseconds until the buffered result was available) and, inside an explicit transaction, `qid` (ADR-0311). An `EXPLAIN`/`PROFILE` statement's structured plan rides the **final PULL SUCCESS** instead — Neo4j's placement, so strict clients (cypher-shell) read it (see [Structured plan](#structured-plan-adr-0344-0345-adr-0357)) — and so do the statement's `notifications` when it has any (see [Notifications](#notifications-adr-0363)). See [Results and summaries](#results-and-summaries-adr-0309-adr-0311). |
 | PULL | `PULL {n, qid}` returns at most `n` buffered RECORD(s) of the result `qid` addresses (`n = -1` drains; `qid` absent or `-1` is the most recent RUN's result). A `n` or `qid` that is present but malformed — not an Int, or an `n` outside `-1` and the non-negative Ints — is a FAILURE `Neo.ClientError.Request.Invalid` and the failed state (ADR-0342); the `-1` defaults apply only when the key is absent, so a present out-of-range `n` (e.g. `-5`) fails instead of draining. A page that leaves records answers exactly `{has_more: true}`; the PULL that takes the last record answers the [ending summary](#results-and-summaries-adr-0309-adr-0311), which carries the `EXPLAIN`/`PROFILE` plan under `plan`/`profile` (ADR-0357, Neo4j's placement) and the statement's `notifications` when it has any (ADR-0363). |
 | DISCARD | `DISCARD {n, qid}` drops at most `n` rows of the addressed result (`n = -1` drops the rest) and answers like PULL: `{has_more: true}` while rows remain, else the ending summary — with the same `plan`/`profile` pair (ADR-0357) and `notifications` list (ADR-0363). A malformed `n` or `qid` is the same FAILURE as PULL (ADR-0342). |
 | RESET | Clears failed state (rolling back an open transaction first) and drops every open result. A failed rollback is a FAILURE — the failed state stays set, so a retrying RESET gets another attempt; it is never reported as a clean reset. A RESET pipelined behind other messages interrupts them: see [RESET priority](#reset-priority-adr-0317). |
 | GOODBYE | Close |
-| BEGIN | Starts an explicit transaction on the session connection (ADR-0028). The extra's `db` selects the transaction's namespace (ADR-0117 §7); its `bookmarks` are accepted and ignored (ADR-0310). BEGIN inside an open transaction is a [protocol breach](#protocol-breaches-adr-0314). |
+| BEGIN | Starts an explicit transaction on the session connection (ADR-0028). The extra's `db` selects the transaction's namespace (ADR-0117 §7); its `bookmarks` are accepted and ignored (ADR-0310); its `tx_timeout` (integer milliseconds) is the time budget of each statement of the transaction (ADR-0692). BEGIN inside an open transaction is a [protocol breach](#protocol-breaches-adr-0314). |
 | COMMIT | One WAL commit of that transaction; SUCCESS is `{bookmark}`, the engine's commit sequence, or `{}` when the transaction wrote nothing (ADR-0310, ADR-0502 §7). Results still open are dropped. COMMIT without a transaction is a [protocol breach](#protocol-breaches-adr-0314). |
 | ROLLBACK | Discard uncommitted writes and every open result; SUCCESS is `{}`. ROLLBACK without a transaction is a [protocol breach](#protocol-breaches-adr-0314). |
 | ROUTE | Single-server self routing table (ADR-0269, ADR-0318): SUCCESS with `rt: {servers: [{addresses: [<self>], role: "WRITE"}, {…, role: "READ"}, {…, role: "ROUTE"}], ttl: 300, db: <db>}`, the roles in that order. `db` is the extra's `db` when it names one, else the home database `"neo4j"`. `<self>` is the routing-context `address` the client dialed when present and non-empty, else the connection's own local socket address (ADR-0140); an operator-set `--advertised-address` is the recorded future step, not a flag today. Answered regardless of the failed state; the auth gate still applies. |
@@ -154,14 +154,23 @@ RUN SUCCESS, so clients that read only the pull summary (cypher-shell)
 render it. The summary is a dict in the Neo4j structured-plan field
 shape: `operatorType` (string), `args` (map: `Id` the pre-order operator
 number, `Details` the one-line details string, `EstimatedRows` when the
-estimate phase filled it — a float, Neo4j's form — and on PROFILE trees the
+estimate phase filled it — a float, Neo4j's form — with `EstimateProvenance`
+(`measured`, `sampled`, `statistic` or `defaulted`, ADR-0708) beside it, and on PROFILE trees the
 metrics set `Rows` + `TimeNs` + `DbHits` + `MemoryBytes` +
-`ExpressionBuiltBytes`, always together;
+`ExpressionBuiltBytes`, always together, and — only on an operator whose
+expression memos (ADR-0640) were probed (ADR-0654) — the memo group
+`MemoProbes` + `MemoHits` + `MemoInserts` + `MemoRefused` + `MemoBytes` +
+`MemoDisabledCount`, together, with the root's `MemoKinds` (list of
+strings: `node-label`, `datetime`); `MemoBytes` is never part of
+`MemoryBytes`;
 when admission produced a receipt the same args also carry `PeakLogicalBytes`
 (ADR-0501); on a `MATCH` operator `PatternEngine` names the store's
 `RELATE_PATTERN_ENGINE` mode, and a PROFILE tree's served `MATCH` clause
 also carries `KernelRung` — `chain` (with `KernelHops`), `hub-star`,
-`frontier-nfa`, or `walker` — the ADR-0538 traversal-rung fact),
+`frontier-nfa`, or `walker` — the ADR-0538 traversal-rung fact; and on an
+operator that ran a vector similarity scan, `VectorScanMatrix` +
+`VectorScanValue` together — the scans the packed matrix and the `Value`
+sweep each served, ADR-0705),
 `identifiers` (list of strings, possibly empty), `children` (list of child
 dicts, absent when the operator has none), and `warnings` (list of warning
 names — `EstimationMiss`, `CartesianProduct`, `AllNodesScan`,
@@ -208,6 +217,9 @@ client-integration-test example for this key; the truncation marker by
 `pull_success_marks_a_depth_truncated_plan` beside it, and the seek
 operators by `an_index_backed_start_narrates_the_seek_on_the_bolt_wire`
 beside those.
+
+A seek-started `MATCH` with at least one relationship nests display-only
+children (ADR-0622): a fused virtual child (ADR-0622) is an ordinary child node whose args carry `FusedInto` (the parent operator's `Id`; the key's presence is what marks the node fused) and, only on the seek step of a PROFILE tree, the pair `SeekTimeNs` + `NodeReads`. It never carries `Rows`/`TimeNs`/`DbHits`/`MemoryBytes`/`ExpressionBuiltBytes`: those stay the parent clause's totals. A hop `Expand` child carries no metrics (no per-hop counter exists). Execution is unchanged; clients counting executed operators skip nodes carrying `FusedInto`.
 
 ### Notifications (ADR-0363)
 
@@ -358,19 +370,26 @@ fail as syntax errors naming the exceeded limit.
 
 Those limits bound static shape; nesting multiplies dynamically. Per
 ADR-0395, every top-level statement also carries a **nested evaluation
-budget of 100 000 nested clause-engine part passes**. The counting rule: per
+budget of 1 000 000 nested clause-engine part passes** (ADR-0395,
+raised from 100 000 by ADR-0670). The counting rule: per
 top-level statement, the engine counts one nested clause-engine part pass
 for every nested body run — each `CALL { … }` body once per imported row
-**per UNION part of the body** (every `CALL … IN TRANSACTIONS` row
-included), each taken conditional branch body once, each
+**per UNION part of the body** — except that a `CALL … IN
+TRANSACTIONS` body that is a single flat non-projecting part free of
+`WITH` and schema/admin DDL ticks **once per batch**, not once per row
+(ADR-0669), each taken conditional branch body once, each
 `EXISTS { … }` / `COUNT { … }` / `COLLECT { … }` subquery once per outer
 row, each `FOREACH` clause list once per list item per row, and each
 chained NEXT-stage statement once — and a statement whose next pass would
-take the count past 100 000 fails instead of running that pass. A wide body
+take the count past 1 000 000 fails instead of running that pass. A wide body
 costs its part count, so the rows × parts product lands on the budget, not
 just the row axis. There is no knob: a statement whose legitimate nested
 fan would exceed the budget must split into separate top-level statements,
-each of which gets its own. Exceeding it is an execution failure reported at the
+each of which gets its own. The budget is the one per-statement bound on
+nested clause-engine work on every surface alike (Bolt, HTTP, embedded);
+for deployments facing untrusted clients its 1 000 000-pass magnitude is
+the accepted per-statement work ceiling (ADR-0670) — no wall-clock
+companion cap exists. Exceeding it is an execution failure reported at the
 first PULL or DISCARD of that result ([Execution
 failures](#execution-failures-adr-0319)) with code
 `Neo.ClientError.Statement.SemanticError` — the `Execution` mapping in
@@ -378,7 +397,7 @@ failures](#execution-failures-adr-0319)) with code
 verbatim:
 
 ```text
-NestedEvaluationBudgetExceeded: nested evaluation exceeds 100000 passes per statement; nested subqueries compound per level (security budget).
+NestedEvaluationBudgetExceeded: nested evaluation exceeds 1000000 passes per statement; nested subqueries compound per level (security budget).
 ```
 
 Runtime values are capped independently at **500 container levels**
@@ -456,14 +475,16 @@ engine's own text, verbatim. An engine error maps by its typed
 | --- | --- |
 | `Syntax` (parse error, ADR-0257 input limit; an undefined variable, ADR-0335; the traversal-depth admission limit, LABS-610/ADR-0466; every rejection the statement text decides — a literal argument of the wrong type or outside its domain, a literal that cannot parse, call arity, a statically non-boolean predicate, ADR-0566) | `Neo.ClientError.Statement.SyntaxError` |
 | `ProcedureNotFound` (a call to an unregistered procedure, ADR-0138) | `Neo.ClientError.Procedure.ProcedureNotFound` |
+| `ProcedureCall` (a registered call failing its own signature at runtime — the temporal family's `Invalid call signature` rejections, ADR-0639) | `Neo.ClientError.Procedure.ProcedureCallFailed` |
 | `ParameterMissing` (ADR-0308) | `Neo.ClientError.Statement.ParameterMissing` |
 | `Type`, `TypeError`, `InvalidArgumentType` (a type fault only a per-row value reveals, ADR-0566) | `Neo.ClientError.Statement.TypeError` |
 | `ArgumentError` (a DDL `OPTIONS`/`indexConfig` value rejection, ADR-0489) | `Neo.ClientError.General.InvalidArguments` |
-| `ArgumentValue` (a run-time function-argument value rejection — `range()`'s zero step, the `substring()`/`left()`/`right()` range checks, list-slice bounds, `point()`'s in-map values, `bar()`'s width, the percentile aggregates' argument, the vector similarity/distance and `vector()` dimension faults, `round()`'s precision/mode checks, `replace()`'s limit, the `trim()` single-character rule and a zero `CALL … IN TRANSACTIONS` batch size; ADR-0559, ADR-0565) | `Neo.ClientError.Statement.ArgumentError` |
+| `ArgumentValue` (a run-time function-argument value rejection — `range()`'s zero step, the `substring()`/`left()`/`right()` range checks, list-slice bounds, `point()`'s in-map values, `bar()`'s width, the percentile aggregates' argument, the vector similarity/distance and `vector()` dimension faults, `round()`'s precision/mode checks, `replace()`'s limit, the `trim()` single-character rule and a `CALL … IN TRANSACTIONS` batch-size parameter that is not a positive INTEGER (a FLOAT, whole or not, or an integer outside the range; live's 22N03, ADR-0565 — the float *literal* is the plan-time `InvalidArgumentType` syntax rejection, never this variant); ADR-0559, ADR-0565; `point()` rejections carry the site's GQLSTATUS: 22N20, 22N21, 22N23, 22N24, 22G03) | `Neo.ClientError.Statement.ArgumentError` |
 | `Arithmetic` (`/ by zero`, `% by zero`, `ArithmeticError: rounding necessary`) | `Neo.ClientError.Statement.ArithmeticError` |
 | `DatabaseNotFound` (unknown `db` extra or `USE` target) | `Neo.ClientError.Database.DatabaseNotFound` |
 | `UniquenessViolation` | `Neo.ClientError.Schema.ConstraintValidationFailed` |
-| `Cancelled` (`--query-timeout-secs` expired) | `Neo.ClientError.Transaction.TransactionTimedOut` |
+| `TimedOut` (the statement's deadline passed, ADR-0692) | `Neo.ClientError.Transaction.TransactionTimedOut` (the server default or ceiling set the budget) or `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration` (the request's `tx_timeout` did) |
+| `Cancelled` (the caller's own `CancelToken`) | `Neo.ClientError.Transaction.TransactionTimedOut` |
 | `Conflict` (`write-write conflict`) | `Neo.TransientError.Transaction.Outdated` (retryable) |
 | `Capacity` — the `--logical-graph-size-limit` cap (`capacity exceeded: used=… limit=…`), the per-allocation 256 MiB expression cap (ADR-0463, plain-language detail line), or the per-commit 64 MiB WAL payload cap (ADR-0494, plain-language detail line naming the record and the cap; inside an explicit transaction the refusal arrives with the statement that takes the transaction's redo over it, ADR-0604) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
 | every other `Semantic` and `Execution` | `Neo.ClientError.Statement.SemanticError` |
@@ -480,7 +501,7 @@ The server's own failures:
 | A HELLO without a non-empty string `user_agent` (ADR-0313, ADR-0342), or — at 5.4 — without a valid `bolt_agent` map (ADR-0484) | `Neo.ClientError.Request.Invalid` |
 | A protocol breach ([Protocol breaches](#protocol-breaches-adr-0314)) | `Neo.ClientError.Request.Invalid` |
 | A PULL or DISCARD whose `qid` names no open result (ADR-0311) | `Neo.ClientError.Request.Invalid` |
-| A result over `--max-result-bytes` (`query result exceeds max-result-bytes limit of <N> bytes`) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
+| A result over `--max-result-bytes` (`query result exceeds max-result-bytes limit of <N> bytes`), or a streamed batch over it (ADR-0682) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
 | A failed or missing auth token — in the HELLO at 4.4, in LOGON at 5.4 (ADR-0126, ADR-0484) | `Neo.ClientError.Security.Unauthorized` |
 
 A message that is not a request the negotiated version speaks (not a
@@ -565,7 +586,8 @@ retain their own error messages.
 | `--concurrent-logical-workspace-limit <SIZE>` | unset (`RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT`; omit leaves admission off) | Pool capacity in logical bytes (ADR-0452). A positive value turns admission on; the engine does not default a pool. `SIZE` uses the `--logical-graph-size-limit` grammar. `0` is rejected. Off, overlap is not refused and responses carry no workspace receipt fields. On, charges round up to 4096-byte quanta (`CHARGE_QUANTUM_BYTES`); a new admission reserves at least 4096 logical bytes. A new reservation must leave one eighth of the pool free (`reserved + cost + tail <= capacity`, `tail = capacity / 8`). The next reservation that does not fit returns retryable `resource limit exceeded: concurrent-logical-workspace-limit limit=<N>`. A running query may grow into that tail. A set `RELATE_TOKEN_ADMISSION` fails open. |
 | `--handshake-timeout-secs <N>` | `5` | Seconds for the whole connection negotiation: one wall-clock deadline computed at accept, spanning the first-byte read, TLS handshake, post-TLS first-byte peek, WebSocket upgrade read, and Bolt magic/version exchange (ADR-0110, ADR-0141); every read in those loops re-arms the remaining budget, so a client trickling a byte per read window still dies at the deadline. After the version exchange it discharges into the idle timeout. `0` disables the bound. |
 | `--idle-timeout-secs <N>` | `300` | Seconds a connection may stall waiting for the next chunk of a Bolt message before it is closed (ADR-0110). The same budget also bounds the whole window one message may take: the deadline is armed when the message read starts and re-armed per chunk, so a byte-at-a-time trickle cannot hold a message open indefinitely. `0` disables the idle timeout. |
-| `--query-timeout-secs <N>` | `0` (off) | Seconds a single `RUN` query may execute before it is cancelled through the engine's `CancelToken` (ADR-0110/0111). On expiry the server sends `FAILURE` with message `query cancelled` under `Neo.ClientError.Transaction.TransactionTimedOut` (ADR-0307) and the session stays usable; `0` disables the bound. |
+| `--query-timeout-secs <N>` | `30` | The default statement budget in seconds (ADR-0692): used when a `RUN` or `BEGIN` carries no `tx_timeout`. A statement running longer is cancelled through the engine's `CancelToken` and the server sends `FAILURE` with message `query timed out after <N>s` under `Neo.ClientError.Transaction.TransactionTimedOut`; the session stays usable. `0` disables the default. Library-level (`relate serve` has the same flag, also `RELATE_QUERY_TIMEOUT_SECS`). |
+| `--query-timeout-max-secs <N>` | `0` (no ceiling) | Ceiling in seconds over every statement budget, a request's `tx_timeout` and its "no bound" (`tx_timeout: 0`) included (ADR-0692). `0` sets no ceiling. |
 | `--expression-memory-limit <SIZE>` | `256 MiB` (`RELATE_EXPRESSION_MEMORY_LIMIT`; `none` or `0` disables) | Per-allocation expression cap (ADR-0463). `SIZE` uses the `--logical-graph-size-limit` grammar, plus `none` for the explicit opt-out. One value an expression builds may not exceed the cap, and a retaining container's running total is checked too; a long streaming load of many small values is not charged a statement total. Omitted or unset keeps the engine default (256 MiB). |
 | `--max-result-bytes <SIZE>` | `256 MiB` (`268435456`) | Maximum retained bytes per open result before RUN returns a FAILURE naming the limit under `Neo.ClientError.General.TransactionOutOfMemoryError` (ADR-0307): the rows' `Value::logical_bytes()` plus the retained RUN statement text (ADR-0357); the result is discarded (ADR-0110). `SIZE` uses the `--logical-graph-size-limit` grammar (`mb`/`mib`/`gb`/`gib`). `0` disables the cap. |
 | `--identity <STRING>` | `Relate/<version>` (`RELATE_IDENTITY`) | The HELLO SUCCESS `server` agent string (ADR-0293), sent verbatim. The honest default reports Relate; set a Neo4j-shaped value (e.g. `Neo4j/5.26.0`) for tooling like cypher-shell that hard-checks the identity. A spoofed identity may unlock tooling behaviors the server does not implement — it is a compatibility shim, not a Neo4j feature-parity claim. |
@@ -754,6 +776,15 @@ Unset, the server generates a token and prints it in the startup banner —
 in a container, `docker logs` is where to read it; it is also persisted
 as a `<uri>.auth-token` sibling (on the `/data` volume for the default
 URI) and reused across restarts.
+
+The per-surface startup lines in `docker logs` match the Neo4j image's
+format (REL8-1762): `Bolt enabled on 0.0.0.0:7687.` and `HTTP enabled on
+0.0.0.0:7474.` (timestamps excepted), so tooling that waits on the Neo4j
+image's logs — testcontainers' Neo4j support and friends — treats the
+image as a drop-in replacement. The MCP surface's line keeps the Relate
+notice shape (`serve: MCP (streamable HTTP) listening on …`; Neo4j has
+no MCP surface to match), and the auth story rides the banner's own
+lines, never the startup lines.
 
 `INSTANCES=N` runs a test fleet — N serve processes, every surface's
 port stepping from its base (instance *i*: base+*i*−1). Unset
@@ -1009,11 +1040,11 @@ placeholder; the engine tracks no creation time). This resolves
 [LABS-139](https://linear.app/neo4j/issue/LABS-139). SHOW DATABASES rows
 carry concrete values instead of nulls (ADR-0142), in both the `neo4j` and
 `system` namespaces (ADR-0116): `access` `'read-write'`, `address`
-`'localhost:7687'` (ADR-0142; Desktop builds the instance id `name@address`
-and rejects an empty address), `role` `'primary'`,
+the Bolt listener's bound `host:port` (ADR-0729; a store served over Bolt
+or HTTP advertises its listener, an embedded store reports null), `role` `'primary'`,
 `requestedStatus`/`currentStatus` `'online'`, `statusMessage` `''`, `writer`
 `true`, and `default`/`home` `true` for `neo4j` and `false` for `system`.
-These are fixed constants, not live status — Relate is a single-node
+The remaining values are fixed constants, not live status — Relate is a single-node
 embedded engine — and they exist so Neo4j Desktop's record codec accepts the
 rows and lets its embedded Browser connect.
 
@@ -1135,19 +1166,38 @@ defaults apply on every serve-run Bolt surface.
   message open indefinitely. A connection that stalls mid-message — for
   example, declaring a chunk length and then sending fewer bytes — is
   disconnected instead of pinning its thread indefinitely.
-- **Query timeout** (default `0`, off, `--query-timeout-secs`): bounds one
-  `RUN` query. When set, the query runs on the connection's own thread
-  against the engine's `CancelToken` (ADR-0111) while a watchdog thread
-  sleeps the budget (ADR-0233). On
-  expiry the watchdog calls `CancelToken::cancel`; the engine observes the
-  cancellation, returns its typed error (`Cancelled`) promptly, and the
-  server sends `FAILURE` with message `query cancelled` under
-  `Neo.ClientError.Transaction.TransactionTimedOut` (ADR-0307) — at the
-  first PULL or DISCARD of that statement, since cancellation happens while
-  the planned statement executes (ADR-0319). The connection — and its engine
-  `Connection` — survive, so the session stays usable after a `RESET`.
-  `BEGIN`/`COMMIT`/`ROLLBACK` are not bounded; the timeout applies to `RUN`
-  only.
+- **Statement timeout** (default `30` s, `--query-timeout-secs`, ceiling
+  `--query-timeout-max-secs`; ADR-0692): bounds one statement. The budget is
+  the request's `tx_timeout` (integer milliseconds in the `RUN` extra, or in
+  the `BEGIN` extra for every statement of that transaction, each with its
+  own clock), else the server default, under the ceiling when one is set.
+  `tx_timeout: 0` asks for no bound; a negative or non-Int value is a
+  `Neo.ClientError.Request.Invalid` FAILURE and nothing executes. A request
+  may extend the default as well as shorten it (as in Neo4j), so an
+  operator who needs a hard bound sets the ceiling. The engine enforces it
+  through the `CancelToken` (ADR-0111): on expiry the engine returns its
+  typed `TimedOut` error and the server sends `FAILURE` with message
+  `query timed out after <N>s|<N>ms` under
+  `Neo.ClientError.Transaction.TransactionTimedOut`, or
+  `…TransactionTimedOutClientConfiguration` when the request set the budget
+  — at the first PULL or DISCARD of that statement, since the statement
+  fails while executing (ADR-0319). The clock covers the whole statement:
+  for a streamed result (ADR-0682) it keeps running while the worker waits
+  for the next PULL, so a client that stops pulling loses the statement at
+  its budget and the PULL that comes later answers the FAILURE. Inside
+  `CALL { … } IN TRANSACTIONS` the budget covers all batches; the in-flight
+  batch is rolled back, committed batches stay, and `ON ERROR CONTINUE` does
+  not absorb the timeout. The connection — and its engine `Connection` —
+  survive, so the session stays usable after a `RESET`.
+  `BEGIN`/`COMMIT`/`ROLLBACK` are not themselves bounded.
+- **PULL idle timeout** (default: the idle read timeout, library-level
+  `ConnLimits::pull_idle_timeout`, not a command-line flag): a streamed
+  statement waits for the PULL that wants its next batch; after this long
+  without one the server stops the statement and frees its engine state.
+  Rows already delivered still page out; the PULL that needs more answers
+  FAILURE `Neo.ClientError.Transaction.TransactionTimedOut`
+  (`result stream abandoned: no PULL arrived within the idle timeout`) and
+  the failed state. `None` waits indefinitely.
 - **Keep-alive** (60 s, not configurable from the command line): HELLO
   SUCCESS advertises `hints: {"connection.recv_timeout_seconds": 120}`,
   twice the interval, and while a RUN's execution or a COMMIT has gone one
@@ -1160,9 +1210,21 @@ defaults apply on every serve-run Bolt surface.
 
 ### Results and summaries (ADR-0309, ADR-0311)
 
-`RUN` executes the statement and buffers its result (ADR-0110); true
-executor streaming remains deferred per ADR-0082. In auto-commit there is
-one open result: a new `RUN` replaces it. Inside an explicit transaction
+An auto-commit `RUN` **streams** its result (ADR-0682): the statement runs on
+a worker that owns the engine connection and hands the session bounded
+batches (at most 1024 rows) as `PULL` asks for them, so a result of any row
+count is never held whole. The RUN SUCCESS waits for the columns and the
+first batch (its first row stamps `columnTypes`, ADR-0224) or the
+statement's end. A `PULL {n}` is served from the batch in hand and fetches
+the next only while it wants more; once a batch is spent the server learns
+whether the result has more, so the page that takes the last row carries the
+ending summary. `DISCARD` of the rest lets the statement finish without
+encoding or sending a row. A `RUN`, `RESET`, `BEGIN` or any other message
+that needs the connection stops an unfinished stream and takes the
+connection back. A statement inside an explicit transaction, and every
+statement of a pipelined write batch (ADR-0642), runs whole and buffers its
+result (ADR-0110). In auto-commit there is one open result: a new `RUN`
+replaces it. Inside an explicit transaction
 every `RUN` opens its own result under a `qid` — 0 for the first RUN after
 BEGIN, one more per RUN — and a later RUN never discards an earlier one.
 `PULL {n, qid}` and `DISCARD {n, qid}` address the result with that `qid`;
@@ -1198,8 +1260,8 @@ follows:
   zero on `EXPLAIN`, whose render is itself its result generation), each
   Float seconds — the plan-cache outcome `plan_cache` (a String:
   `miss` / `hit-raw-fastpath` / `hit-template` /
-  `replan-generation-mismatch` / `bypassed`) and `db` (the namespace it
-  ran in). It adds `stats` when any
+  `replan` / `bypassed`, the vocabulary of ADR-0687) and `db` (the
+  namespace it ran in). It adds `stats` when any
   counter is non-zero, `bookmark` after an auto-commit statement that
   committed a write ([Bookmarks](#bookmarks-adr-0310)), the query `notifications` when the
   statement has any ([Notifications](#notifications-adr-0363)), and the
@@ -1246,6 +1308,24 @@ client sends in the BEGIN or RUN `bookmarks` list are accepted and ignored:
 this is one embedded store, and every committed transaction is visible to
 the next statement on any connection, so every bookmark is already
 satisfied.
+
+### Pipelined write batches (ADR-0642)
+
+A framed message batch that carries two or more RUNs is served as a
+pipelined write batch: its consecutive `CREATE`-only auto-commit statements
+(no other write clause, no procedure call, no `RETURN`) commit together,
+once, when the batch ends, so a pipelined import pays one durability
+barrier per batch instead of one per statement. A statement that is not
+`CREATE`-only ends the batch first — the earlier statements commit, and it
+runs on their committed state — and the rest of that batch commits per
+statement. A failing batched statement loses only its own writes; the
+statements before it stay committed. Because a batched statement commits
+nothing at its own boundary, its ending summary carries **no** `bookmark`,
+and the batch's own commit is not reported on the wire: a client that needs
+a bookmark for a write runs it outside a pipeline. A framed batch with a
+single RUN is not pipelined and keeps its per-statement commit and
+bookmark. If the batch's commit fails (storage, capacity, or a write-write
+conflict with a concurrent commit) the connection closes.
 
 ### Execution failures (ADR-0319)
 
@@ -1322,7 +1402,11 @@ flag; embed `relate_bolt::serve` to change the 256 MiB default).
 
 When a `RUN` query finishes, the server checks its result against
 `--max-result-bytes` (default 256 MiB) on the connection's own thread, in
-the same thread as the query. The cap bounds the sum of every result open on
+the same thread as the query. A streamed result (ADR-0682) is never held
+whole, so the cap bounds what it retains: each delivered batch of at most
+1024 rows — the first at the RUN, each later one as it arrives at a PULL —
+is held to the cap, and an over-cap batch fails the RUN or that PULL with
+the same FAILURE. The cap bounds the sum of every result open on
 the connection (ADR-0311): inside an explicit transaction a RUN whose result
 would push the open results past the cap fails. The check adds
 up `Value::logical_bytes()` row by row and stops as soon as the running total
@@ -1355,9 +1439,11 @@ environment. Server-side LOAD CSV (`--load-csv-dir` and the env var) is
 and `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` (`0` or absent means unlimited) are the other
 database-open fallbacks. With the root configured, relative paths and local
 `file:///` paths must resolve to regular files within it; traversal, symlink
-escapes, other URLs and unavailable files return a generic Bolt FAILURE
+escapes, other schemes and unavailable files return a generic Bolt FAILURE
 `LOAD CSV file unavailable`, and a file over 8,388,608 bytes returns
-`LOAD CSV file exceeds byte limit`. No path or OS error is included.
+`LOAD CSV file exceeds byte limit`. An `http`/`https` source returns
+`LOAD CSV remote sources are not enabled`: the server never fetches on a
+client's behalf (ADR-0723). No path or OS error is included.
 Sources are memoized per statement.
 
 ## Compatibility

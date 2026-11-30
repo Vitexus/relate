@@ -12,6 +12,19 @@
 
 use serde::Deserialize;
 
+/// What a source adapter hands back before the install stamps the tier
+/// (ADR-0431 §7): the pin a `--github` install resolved, and the source
+/// reference the marker records. The tier is the source's own
+/// ([`crate::extensions::source::InstallSource::tier`]) and is stamped by
+/// the caller, so the variant→tier mapping has one home.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourceFacts {
+    /// The resolved pin, for a `--github` install.
+    pub(crate) pin: Option<Pin>,
+    /// The source reference the marker records.
+    pub(crate) source: String,
+}
+
 /// The provenance marker's filename, beside `extension.json` in the
 /// package directory (ADR-0431 §7).
 pub(crate) const MARKER_FILE: &str = ".relate-provenance.json";
@@ -203,6 +216,22 @@ impl Provenance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The listing label and the marker's serde spelling are one
+    /// vocabulary: each tier's `as_str` decodes back to the same tier, so
+    /// the hand table cannot drift from the derive.
+    #[test]
+    fn a_tiers_label_is_its_serde_spelling() {
+        for tier in [
+            Tier::FirstParty,
+            Tier::GithubPin,
+            Tier::ThirdParty,
+            Tier::Local,
+        ] {
+            let decoded: Tier = serde_json::from_str(&format!("\"{}\"", tier.as_str())).unwrap();
+            assert_eq!(decoded, tier);
+        }
+    }
 
     /// A package directory under `tmp` with a manifest and optional marker.
     fn package(tmp: &tempfile::TempDir, marker: Option<&str>) -> std::path::PathBuf {

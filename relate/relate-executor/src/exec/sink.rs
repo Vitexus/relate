@@ -9,13 +9,14 @@
 use std::collections::{BTreeMap, HashSet};
 
 use relate_core::{Result, Value};
-use relate_ir::{Clause, Projection};
+use relate_ir::Clause;
 
 use crate::eval::{eval, expr_within, is_agg_expr};
 use crate::overlay::ExecGraph;
 use crate::row::{Row, RowNames};
 
 use super::classification::pages_eagerly;
+use super::expr_safety::{cannot_fail_on, cannot_fail_over_node, id_call_variable};
 use super::order::{parked_values, OrderKeys};
 use super::scope::{
     is_star_item, projection_collides_with_internal_names, projection_names,
@@ -27,42 +28,140 @@ use super::scope::{
 /// Eager `SKIP`/`LIMIT` (no `ORDER BY`, `DISTINCT`, or `WITH` filter) stays
 /// on the ordinary projection so a later row's error is not raised (CIP-27).
 pub(crate) struct SinkProjection<'a> {
-    items: &'a [Projection],
+    fields: ProjectionFields<'a>,
     /// The clause's `ORDER BY` keys, parked per row by
     /// [`finish_match_row`]. The sink declines an explicit `GROUP BY` and an
     /// aggregate item, so it only ever sees the implicit-grouping decision.
     order: OrderKeys<'a>,
     names: RowNames,
+    /// Whether every order key reads only the incoming row's bindings: none
+    /// names a projected column, so a key evaluated against the incoming row
+    /// answers what the projected scope would (a verbatim key's item is the
+    /// same expression, evaluated on the same incoming row). Decided once
+    /// here; with it the window path keys a candidate before projecting it.
+    keys_read_incoming: bool,
+    /// The variable the clause orders by, ascending, as its one key
+    /// `id(var)` — the order an id-ascending scan of `var` already
+    /// delivers, so a full window can stop it.
+    ascending_id_of: Option<relate_names::SmallName>,
 }
 
 impl<'a> SinkProjection<'a> {
-    fn new(items: &'a [Projection], order: &'a [relate_ir::OrderItem]) -> Self {
+    pub(crate) fn fields(&self) -> &ProjectionFields<'a> {
+        &self.fields
+    }
+
+    fn new(graph: &ExecGraph<'_>, fields: ProjectionFields<'a>) -> Self {
+        let items = fields.items;
+        let order_items = fields.order;
         // The sink declines a `*` item and any repeated resolved name, so the
         // filtered name list aligns with `items` index for index and the
         // output schema opens with the items' columns in that order.
         let mut names = projection_names(items);
         debug_assert_eq!(names.len(), items.len());
-        let order = OrderKeys::new(order, items, false);
+        let order = OrderKeys::new(graph, order_items, items, false);
         for index in 0..order.len() {
             names.push(order.name(index).to_string());
         }
+        let item_names = projection_names(items);
+        let keys_read_incoming = !order.is_empty()
+            && order.exprs().all(|expr| {
+                let mut vars = HashSet::new();
+                relate_ir::expr_vars(expr, &mut vars);
+                vars.iter().all(|var| !item_names.contains(var))
+            });
+        // Only when every item and the key read nothing but that node (or a
+        // literal): the scan stops reading rows past the page, so an
+        // expression that could raise on one of them must keep the full scan.
+        let ascending_id_of = match order_items {
+            [key] if key.ascending && keys_read_incoming => id_call_variable(&key.expr)
+                .filter(|var| {
+                    items
+                        .iter()
+                        .all(|item| cannot_fail_over_node(&item.expr, var))
+                })
+                .cloned(),
+            _ => None,
+        };
         Self {
-            items,
+            fields,
             order,
             names: RowNames::new(&names),
+            keys_read_incoming,
+            ascending_id_of,
         }
+    }
+
+    /// Whether the clause's whole order is `id(var)` ascending.
+    pub(crate) fn orders_ascending_by_id_of(&self, var: &relate_names::SmallName) -> bool {
+        self.ascending_id_of.as_ref() == Some(var)
+    }
+
+    /// Whether a window may key `row` before projecting it: the keys read
+    /// the incoming row alone, and every item and key is an expression whose
+    /// evaluation cannot fail on this row ([`cannot_fail_on`]), so a row the
+    /// window rejects raises exactly what projecting it first would have
+    /// raised: nothing.
+    pub(crate) fn keys_before_projection(&self, graph: &ExecGraph<'_>, row: &Row) -> bool {
+        self.keys_read_incoming
+            && self
+                .fields
+                .items
+                .iter()
+                .all(|item| cannot_fail_on(&item.expr, row, graph))
+            && self
+                .order
+                .exprs()
+                .all(|expr| cannot_fail_on(expr, row, graph))
+    }
+
+    /// Write the order keys' values for `row` into `out`, evaluated against
+    /// the incoming bindings: the sort's parked columns in key order, without
+    /// the projected scope row [`finish_match_row`] builds for them.
+    pub(crate) fn fill_key_values(
+        &self,
+        graph: &ExecGraph<'_>,
+        row: &Row,
+        params: &BTreeMap<String, Value>,
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
+        for expr in self.order.exprs() {
+            out.push(eval(graph, row, expr, params)?);
+        }
+        Ok(())
+    }
+
+    /// The projected output row for `row` with its already-computed `keys`
+    /// parked after the items: what [`finish_match_row`] returns, built only
+    /// for a row the window kept.
+    pub(crate) fn row_with_keys(
+        &self,
+        graph: &ExecGraph<'_>,
+        row: &Row,
+        keys: Vec<Value>,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<Row> {
+        let mut values = Vec::with_capacity(self.names.names().len());
+        for item in self.fields.items {
+            values.push(eval(graph, row, &item.expr, params)?);
+        }
+        values.extend(keys);
+        Ok(Row::from_names(&self.names, values))
     }
 
     /// The projected items' columns: the output schema's leading
     /// `items.len()` names, in item order — the split [`Self::new`] builds.
     fn item_names(&self) -> &[String] {
-        &self.names.names()[..self.items.len()]
+        &self.names.names()[..self.fields.items.len()]
     }
 }
 
 /// The projection a `MATCH` may finish in its sink, when the next clause
 /// is a non-aggregate `RETURN` or `WITH`.
-pub(crate) fn sinkable_projection(clause: &Clause) -> Option<SinkProjection<'_>> {
+pub(crate) fn sinkable_projection<'c>(
+    graph: &ExecGraph<'_>,
+    clause: &'c Clause,
+) -> Option<SinkProjection<'c>> {
     let fields = ProjectionFields::from_clause(clause)?;
     let ProjectionFields {
         items,
@@ -106,7 +205,7 @@ pub(crate) fn sinkable_projection(clause: &Clause) -> Option<SinkProjection<'_>>
     if pages_eagerly(&fields) {
         return None;
     }
-    Some(SinkProjection::new(items, order))
+    Some(SinkProjection::new(graph, fields))
 }
 
 /// Evaluate `projection` against `row` and keep only those values, plus the
@@ -124,7 +223,7 @@ pub(crate) fn finish_match_row(
     // first push of a `Value` then allocates four slots. A one-column
     // expand kept the spare three, which the ledger does not charge.
     let mut values = Vec::with_capacity(projection.names.names().len());
-    for item in projection.items {
+    for item in projection.fields.items {
         values.push(eval(graph, row, &item.expr, params)?);
     }
     // `ORDER BY` keys read the projected row: the incoming bindings with
@@ -163,7 +262,9 @@ mod tests {
     /// The sink projection a lone `RETURN` clause yields — the shape the
     /// match sink finishes each row with.
     fn projection_of(query: &Query) -> SinkProjection<'_> {
-        sinkable_projection(&query.parts[0].clauses[0]).expect("the RETURN clause is sinkable")
+        let g = Graph::default();
+        sinkable_projection(&ExecGraph::read(&g), &query.parts[0].clauses[0])
+            .expect("the RETURN clause is sinkable")
     }
 
     /// A row binding `n` to a map with the given properties.
@@ -294,36 +395,39 @@ mod tests {
         );
     }
 
-    /// The documented counterpart: the `ORDER BY` path builds a scope row
-    /// whose schema extends the incoming row's, so it interns once per row
-    /// per new-name item. Pinned so the shortcut is a known cost, and the
-    /// test flips if the deferred per-sink scope cache lands.
+    /// The `ORDER BY` path builds a scope row whose schema extends the
+    /// incoming row's. The schema's append-link cache (REL8-2242) serves
+    /// every row after the first, so a thousand rows intern the schema
+    /// at most once — it was once per row per new-name item.
     #[test]
-    fn an_ordered_projection_row_interns_its_scope_schema() {
-        assert_eq!(
-            interning_rows("RETURN n.a AS a ORDER BY n.b", 1_000),
-            1_000,
-            "the ordered scope row's schema is the documented per-row cost"
+    fn an_ordered_projection_row_interns_its_scope_schema_once() {
+        let interned = interning_rows("RETURN n.a AS a ORDER BY n.b", 1_000);
+        assert!(
+            interned <= 1,
+            "the ordered scope row's schema is served by the append link, interned {interned}"
         );
     }
 
-    /// `n.name` and `` n.`name` `` differ verbatim, so the front-end's
-    /// ColumnNameConflict check passes them, but they resolve to one output
-    /// name. The sink must decline rather than write both over one row.
+    /// `n.name` and `` n.`name` `` are two distinct columns — Neo4j
+    /// (probed live 2026.10) names an unaliased property access by its
+    /// verbatim source text, so the two spellings never share one output
+    /// name: the projection is a plain two-column projection (sinkable
+    /// like any other), and the end-to-end answer carries both columns
+    /// with their verbatim names. Only an exact-text duplicate conflicts,
+    /// and the front-end's ColumnNameConflict check rejects that before
+    /// the sink ever sees it — so the old decline premise ("one resolved
+    /// column name twice") no longer arises from the grammar.
     #[test]
-    fn a_projection_repeating_a_resolved_column_name_declines_the_sink() {
+    fn two_spellings_of_one_property_are_two_columns() {
         let query = parse_and_lower("RETURN n.name, n.`name`").unwrap();
+        let g = Graph::default();
         assert!(
-            sinkable_projection(&query.parts[0].clauses[0]).is_none(),
-            "the sink must decline a projection with one resolved column name twice"
+            sinkable_projection(&ExecGraph::read(&g), &query.parts[0].clauses[0]).is_some(),
+            "two verbatim names are two columns: an ordinary sinkable projection"
         );
 
-        // The ordinary projection answers the query instead. Its result
-        // shape is not this path's: the shared result-column dedup
-        // (`return_columns`) already keeps one column for a repeated
-        // resolved name, and the collapse downstream of it is the
-        // pre-existing LABS-1135 bug, not the sink's. Pinned here only so
-        // the decline's end-to-end answer stays visible.
+        // The end-to-end answer keeps both columns, verbatim names
+        // included — the Neo4j parity pin for the naming rule.
         let graph = Graph::default();
         graph.begin_write().unwrap();
         graph
@@ -334,7 +438,7 @@ mod tests {
             .unwrap();
         graph.commit_write();
         let result = exec_cypher(&graph, "MATCH (n:A) RETURN n.name, n.`name`");
-        assert_eq!(result.columns, ["n.name"]);
+        assert_eq!(result.columns, ["n.name", "n.`name`"]);
         assert_eq!(result.rows.len(), 1);
     }
 }

@@ -142,6 +142,31 @@ pub fn clauses_not_allowed_on_system_database(clauses: &str) -> Error {
     ))
 }
 
+/// `SHOW CURRENT GRAPH TYPE` composed with another command on the `system`
+/// database: it describes one graph's type, which `system` has none of, so
+/// it runs there alone. Live corpus `CombineMultipleCommands` ("Should fail
+/// to show current graph type together with other commands on system
+/// database") pins GQLSTATUS 42001 in the syntax class; the typed kind
+/// carries the `NotAllowedOnSystemDatabase` composition token.
+pub fn graph_type_composed_on_system_database() -> Error {
+    Error::syntax(format!(
+        "{}: {}",
+        ErrorKind::InvalidClauseComposition.as_str(),
+        not_allowed_on_system_database_text(
+            "SHOW CURRENT GRAPH TYPE describes a graph and cannot be composed with \
+             other commands on the system database"
+        )
+    ))
+}
+
+/// The `NotAllowedOnSystemDatabase: {reason}` composition-family text — the
+/// one spelling of the token, shared by the front end's pre-plan rejection
+/// (`relate_front`'s schema-catalog rule, an `InvalidClauseComposition`
+/// `EngineError`) and the plan gate's [`graph_type_composed_on_system_database`].
+pub fn not_allowed_on_system_database_text(reason: &str) -> String {
+    format!("NotAllowedOnSystemDatabase: {reason}")
+}
+
 /// ADR-0116 §2, amended 2026-11-04: a `USE` clause targeting a non-system
 /// namespace on a statement headed by a database-administration command —
 /// CE's auto-routing rejection (GQLSTATUS 42N79,
@@ -203,6 +228,20 @@ pub fn read_only_write() -> Error {
     ))
 }
 
+/// ADR-0649: `db.ontology.set`/`drop` (procedure or API) on a store
+/// whose ontology document comes from the vault's committed ontology
+/// file — the file is the document's source, so the swap is refused;
+/// edit the file and reopen. The write-policy twin of
+/// [`read_only_write`]: a statement-level semantic rejection, never a
+/// storage failure.
+pub fn committed_ontology_immutable() -> Error {
+    Error::semantic(format!(
+        "{}: the store's ontology document comes from the committed ontology file \
+         (ADR-0649); edit the file and reopen",
+        ErrorKind::CommittedOntologyImmutable.as_str()
+    ))
+}
+
 /// ADR-0116 §2: `ALTER DATABASE` of a name that is not a fixed namespace
 /// (without `IF EXISTS`).
 pub fn alter_unknown_database(name: &str) -> Error {
@@ -223,7 +262,7 @@ pub fn database_does_not_exist(name: &str) -> Error {
     graph_not_found(name)
 }
 
-/// ADR-0121 §2 as amended by ADR-0227 §1 (CIP-287): the `db.ontology.*`
+/// ADR-0121 §2 as amended by ADR-0227 §1: the `db.ontology.*`
 /// procedures act on the session/`USE`-target database, which must be
 /// `neo4j`. Raised at the facade's target-namespace check when a statement
 /// calling one of them resolves to another namespace and no earlier
@@ -235,15 +274,23 @@ pub fn ontology_neo4j_only() -> Error {
     ))
 }
 
-/// ADR-0121 §3: `db.ontology.set`/`db.ontology.drop` run only in implicit
-/// (auto-commit) transactions. The wording follows Neo4j's error for
-/// `CALL { … } IN TRANSACTIONS`; `procedure` is the called name
-/// (`db.ontology.set` or `db.ontology.drop`).
-pub fn ontology_implicit_transaction_only(procedure: &str) -> Error {
+/// ADR-0121 §3 as amended by ADR-0667: an ontology write (`set`, `drop`,
+/// `apply`) is a schema update, so it may not run in a transaction that
+/// has already performed data updates.
+pub fn ontology_schema_after_data() -> Error {
     Error::semantic(format!(
-        "{}: '{procedure}' can only be executed in an implicit transaction, \
-         but tried to execute in an explicit transaction.",
-        TckErrorClass::SemanticError.as_str()
+        "{}: Cannot perform schema updates in a transaction that has performed data updates",
+        ErrorKind::TransactionError.as_str()
+    ))
+}
+
+/// ADR-0121 §3 as amended by ADR-0667: a data update may not run in a
+/// transaction that has already performed an ontology write (`set`,
+/// `drop`, `apply`) — the write is a schema update.
+pub fn ontology_data_after_schema() -> Error {
+    Error::semantic(format!(
+        "{}: Cannot perform data updates in a transaction that has performed schema updates",
+        ErrorKind::TransactionError.as_str()
     ))
 }
 
@@ -258,6 +305,20 @@ pub fn call_in_transactions_implicit_only() -> Error {
         "{}: A query with 'CALL {{ ... }} IN TRANSACTIONS' can only be executed \
          in an implicit transaction, but tried to execute in an explicit transaction.",
         ErrorKind::TransactionError.as_str()
+    ))
+}
+
+/// `TERMINATE TRANSACTIONS` with an id argument that names no transaction at
+/// all — the empty list, literal or parameter — instead of succeeding with
+/// zero rows (GQLSTATUS 22N06, "required input missing"). Live CE 2026.10.1
+/// raises it; a NULL id is not this case (it is one absent id and gets a
+/// row). Authored text from that probe, not CE-pinned: the fixture
+/// (`testdata/ce-errors/neo4j-ce.json`) carries no `TERMINATE TRANSACTIONS`
+/// case, so this wording is the source of truth.
+pub fn missing_transaction_id() -> Error {
+    Error::semantic(format!(
+        "{}: Missing transaction id to terminate, the transaction id can be found using `SHOW TRANSACTIONS`.",
+        TckErrorClass::SemanticError.as_str()
     ))
 }
 
@@ -282,6 +343,15 @@ pub fn namespace_change_in_transaction() -> Error {
 mod tests {
     use super::*;
 
+    /// The `Display` suffix assertion both class checks share.
+    fn assert_display_ends_with(error: &Error, expected_suffix: &str) {
+        let display = error.to_string();
+        assert!(
+            display.ends_with(expected_suffix),
+            "Display {display:?} does not end with {expected_suffix:?}"
+        );
+    }
+
     /// Every formatter returns a `Semantic` error whose `Display` ends with
     /// `"<Kind>: <CE text>"` (the variant prefix is `"semantic error: "`).
     fn assert_ce_text(error: &Error, expected_suffix: &str) {
@@ -289,11 +359,7 @@ mod tests {
             matches!(error, Error::Semantic(_)),
             "expected Error::Semantic, got {error:?}"
         );
-        let display = error.to_string();
-        assert!(
-            display.ends_with(expected_suffix),
-            "Display {display:?} does not end with {expected_suffix:?}"
-        );
+        assert_display_ends_with(error, expected_suffix);
     }
 
     /// A formatter whose CE class is Statement.SyntaxError (42NA5's
@@ -304,11 +370,7 @@ mod tests {
             matches!(error, Error::Syntax(_)),
             "expected Error::Syntax, got {error:?}"
         );
-        let display = error.to_string();
-        assert!(
-            display.ends_with(expected_suffix),
-            "Display {display:?} does not end with {expected_suffix:?}"
-        );
+        assert_display_ends_with(error, expected_suffix);
     }
 
     #[test]
@@ -316,6 +378,18 @@ mod tests {
         assert_ce_text(
             &unsupported_administration_command("CREATE DATABASE foo"),
             "UnsupportedAdministrationCommand: Unsupported administration command: CREATE DATABASE foo",
+        );
+    }
+
+    /// The missing-transaction-id text carries the class-level
+    /// `SemanticError` token, the same shape every other class-level CE text
+    /// here has.
+    #[test]
+    fn missing_transaction_id_is_the_22n06_text() {
+        assert_ce_text(
+            &missing_transaction_id(),
+            "SemanticError: Missing transaction id to terminate, the transaction id can be \
+             found using `SHOW TRANSACTIONS`.",
         );
     }
 
@@ -429,6 +503,24 @@ mod tests {
         );
     }
 
+    /// The graph-type composition rejection: a `Syntax` error (the class the
+    /// live corpus pins for 42001) carrying the typed composition kind and
+    /// the `NotAllowedOnSystemDatabase` token.
+    #[test]
+    fn graph_type_composed_on_system_database_is_a_syntax_error() {
+        let error = graph_type_composed_on_system_database();
+        assert!(
+            matches!(error, Error::Syntax(_)),
+            "expected Error::Syntax, got {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("InvalidClauseComposition: NotAllowedOnSystemDatabase"),
+            "{error}"
+        );
+    }
+
     /// The 42N79 auto-routing rejection: a `Syntax` error (CE's
     /// `Neo.ClientError.Statement.SyntaxError`) whose payload carries the
     /// typed kind token.
@@ -490,12 +582,12 @@ mod tests {
             "SemanticError: Ontologies can only be stored for the user database 'neo4j'.",
         );
         assert_ce_text(
-            &ontology_implicit_transaction_only("db.ontology.set"),
-            "SemanticError: 'db.ontology.set' can only be executed in an implicit transaction, but tried to execute in an explicit transaction.",
+            &ontology_schema_after_data(),
+            "TransactionError: Cannot perform schema updates in a transaction that has performed data updates",
         );
         assert_ce_text(
-            &ontology_implicit_transaction_only("db.ontology.drop"),
-            "SemanticError: 'db.ontology.drop' can only be executed in an implicit transaction, but tried to execute in an explicit transaction.",
+            &ontology_data_after_schema(),
+            "TransactionError: Cannot perform data updates in a transaction that has performed schema updates",
         );
         assert_ce_text(
             &cross_database_write(),

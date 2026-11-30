@@ -8,6 +8,7 @@ reader, err := relate.OpenReadOnly(":memory:")
 conn, err := db.Connect()
 conn, err := db.ConnectNamespace("system") // ADR-0117; Connect is ConnectNamespace("neo4j")
 err = conn.SetNamespace("neo4j")           // case-insensitive; only between transactions
+err = conn.SetStatementTimeout(5 * time.Second) // ADR-0692; 0 clears; a statement past it returns an *Error (TransactionTimedOutClientConfiguration)
 err = db.Checkpoint()
 err = conn.Begin()
 bookmark, err := conn.Commit()  // "relate:<n>", or "" when nothing committed (ADR-0502 §7)
@@ -111,7 +112,7 @@ maps to one Go type:
 | `DATETIME` | `relate.DateTime{Year…Nanosecond, OffsetSeconds int64, Zone string}` |
 | `LOCAL_DATETIME` | `relate.LocalDateTime{Year…Nanosecond int64}` |
 | `DURATION` | `relate.Duration{Months, Days, Seconds, Nanos int64}` |
-| `VECTOR` | `relate.Vector{DType string, Ints []int64, Floats []float64}` (the slice for the other family is nil) |
+| `VECTOR` | `relate.IntVector{DType string, Ints []int64}` for the `INTEGER*` dtypes, `relate.FloatVector{DType string, Floats []float64}` for the `FLOAT*` ones |
 
 Temporals are components. The zoned kinds report their local wall clock; `Zone`
 is the IANA id, or `""` when the value carries only an offset. Byte arrays come
@@ -135,11 +136,30 @@ value maps to one value kind:
 | `nil`, a nil pointer, interface, slice or map | `NULL` |
 | `bool` | `BOOL` |
 | any signed or unsigned integer | `INT` (an unsigned value above `MaxInt64` is refused) |
-| `float32`, `float64` | `FLOAT` |
+| `float32`, `float64` | `FLOAT` (NaN and ±Inf included) |
 | `string` | `STRING` (an interior NUL is kept) |
 | slice or array (`[]byte` included) | `LIST` |
 | `map[string]T` (string keys) | `MAP`, keys sorted before binding |
-| struct | `MAP` of its exported fields, keyed by the `json` tag name; `json:"-"` is skipped and `omitempty` drops a zero value |
+| `Date`, `LocalTime`, `Time`, `LocalDateTime`, `DateTime`, `Duration` | the matching temporal kind, from components — never ISO text |
+| `Point` | `POINT` (z crosses only when `Dimension` is 3) |
+| `IntVector`, `FloatVector` | `VECTOR` — `IntVector` through the integer putter, `FloatVector` through the floating one |
+| struct (any other) | `MAP` of its exported fields, keyed by the `json` tag name; `json:"-"` is skipped and `omitempty` drops a zero value |
+
+The client's own scalar value types (the structs a result decodes into,
+above) bind through the typed putters — the walker's exact reverse — so a
+value read from a result passes back as a parameter of the same kind, at
+any depth (a list item, a map value, a struct field, behind a pointer). A
+`DateTime` with a non-empty `Zone` binds by that zone: the engine keeps
+the zone and resolves the offset at that wall clock, ignoring the
+`OffsetSeconds` the struct carried; an empty `Zone` binds offset-only. A
+`Time` binds offset-only — the kind keeps no zone id. A `Point` refuses a
+`Dimension` outside {2, 3}. A vector's coordinate family is its Go type
+(`IntVector` or `FloatVector`), which picks the putter; a nil coordinate
+slice binds a zero-dimension vector, as the walker decodes one. A dtype
+of the other family is refused by the engine. Entities — `Node`, `Relationship`, `Path` — do not bind as
+parameters (no putter carries them, and a reflected struct MAP of their
+fields is a shape no query expects): pass `Node.Properties` /
+`Relationship.Properties`, or a path's elements, explicitly.
 
 A value the builder cannot bind is refused before the statement runs, as a
 plain `error` (not `*Error`). The message names the parameter, prefixed
@@ -149,9 +169,17 @@ plain `error` (not `*Error`). The message names the parameter, prefixed
 | Case | Message (after the prefix) |
 | --- | --- |
 | unsigned integer above `MaxInt64` | `unsigned value N exceeds the INT range` |
-| map whose key type is not a string | `map key type K is not a string` |
+| map whose key type is not a string (a nil map is null whatever its key type) | `map key type K is not a string` |
 | struct with no exported fields (`time.Time` among them) | `struct type T has no exported fields to bind` |
+| `Point` with a `Dimension` outside {2, 3} | `point dimension N is neither 2 nor 3` |
+| entity value (`Node`, `Relationship`, `Path`) | `entity type T does not bind as a parameter; pass its Properties (a Path: its elements) explicitly` |
+| a value nesting deeper than 100 levels (a cyclic value — a map holding itself, a self-referential struct pointer — reaches the same refusal) | `value nests deeper than 100 levels` |
 | any other type (channel, function, complex, …) | `unsupported parameter type T` |
+
+What a typed putter itself validates — a bad component date, a DST-gap
+wall clock, an srid that is no `point()` coordinate system, a coordinate
+outside the dtype's width — is the engine's refusal and comes back as a
+typed `*Error`, like any statement failure.
 
 A name, not a value, is refused outside that prefix shape: a parameter,
 key or field name holding an interior NUL never crosses the C boundary —
@@ -199,7 +227,7 @@ alive:
   place.
 - `Result.Plan` — the statement's structured plan (LABS-418, ADR-0381) as typed
   values: `*PlanDocument` (`Schema`, `Profiled`, `Statement`, `Root`), `PlanNode`
-  (`Operator`, `Details`, `Identifiers`, `EstimatedRows`, `Actual`, `Children`,
+  (`Operator`, `Details`, `Identifiers`, `EstimatedRows`, `EstimateProvenance`, `Actual`, `Children`,
   `Warnings`), `PlanActual` (the PROFILE metrics) and `PlanStart`; `nil` on a plain
   run. Each node's `Warnings` carry the operator's remedy-bearing notifications
   (ADR-0363), joined by operator id.
@@ -289,6 +317,16 @@ export CGO_LDFLAGS="-L/opt/relate-ffi"
 go build ./...
 # run: LD_LIBRARY_PATH=/opt/relate-ffi (DYLD_LIBRARY_PATH on macOS)
 ```
+
+`CGO_LDFLAGS` carries only the `-L` directory: the module's own cgo
+directives add `-lrelate_ffi` and the include path for its header copy,
+so no `CGO_CFLAGS` is needed (the run-time loader path above is the
+other half of the recipe). This recipe is proven in CI
+(`scripts/check-go-standalone.sh`, run by `make test-go`): the module
+copied outside the repository — the module-cache situation, where the
+directives' `-L${SRCDIR}/../../target` paths resolve nothing — builds
+and runs the documented create_match example against the staged library
+with `CGO_LDFLAGS="-L<dir>"` alone.
 
 **Building inside the repository.** Build the library with
 `cargo build --release -p relate-ffi` from the repository root; the cgo

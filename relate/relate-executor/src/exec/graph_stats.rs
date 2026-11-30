@@ -4,15 +4,46 @@
 //! one implementation answers both consumers.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use relate_core::Value;
-use relate_ir::{BinaryOp, Expr, NodePattern, RelPattern};
+use relate_ir::{BinaryOp, Expr, NodePattern, PathPattern, RelPattern};
 use relate_names::{NamedToken, SmallName, Token, TokenResolver};
 use relate_planner::{
-    endpoint_estimate, seed_on_rel_start, walk_cost, Bound, ContainsCount, DegreeMoments,
+    endpoint_estimate, seed_on_rel_start, walk_cost, Basis, Bound, ContainsCount, DegreeMoments,
+    KeyStats, Provenance, RowEstimate,
 };
 
-use crate::graph::Graph;
+use crate::graph::{key_heavy_count, key_value_admitted, Graph};
+
+/// A start's walked row estimate with the trust of the figure it was
+/// walked from (ADR-0694's provenance): the rows are what strategies
+/// compare, the basis only gates a strategy or breaks a tie between
+/// prices that are equal, never overrides a strictly cheaper row count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StartEstimate {
+    pub(crate) rows: u64,
+    pub(crate) basis: Basis,
+}
+
+impl StartEstimate {
+    /// The one price ordering: fewer rows first, then the more
+    /// trustworthy basis. Every start choice ranks by it, so no chooser
+    /// carries its own tie policy.
+    pub(super) fn key(self) -> (u64, std::cmp::Reverse<Basis>) {
+        (self.rows, std::cmp::Reverse(self.basis))
+    }
+
+    /// The cheaper of two prices; an equal price keeps the more
+    /// trustworthy basis (a tie-break, never an override of fewer rows).
+    pub(super) fn cheaper(self, other: StartEstimate) -> StartEstimate {
+        if other.key() < self.key() {
+            other
+        } else {
+            self
+        }
+    }
+}
 
 /// Construction goes through [`GraphStats::new`] (the ADR-0218 one-
 /// construction idiom the sibling plan-time stats impls use), so an
@@ -50,8 +81,9 @@ impl<'a> GraphStats<'a> {
         where_conjuncts: impl Iterator<Item = &'c Expr> + Clone,
         first_hop: Option<&RelPattern>,
         reversed: bool,
-    ) -> u64 {
+    ) -> StartEstimate {
         let estimate = endpoint_estimate(np, bound, where_conjuncts, self);
+        let basis = estimate.basis();
         // Two local facts: the orientation flag is the caller's derived
         // one (the forward walker passes false, the backward walker's
         // k > 0 pivots pass true — LABS-426), and the walk prices this
@@ -65,8 +97,39 @@ impl<'a> GraphStats<'a> {
                 .map(|rel| (np, rel, seed_on_rel_start(rel, reversed))),
             self,
         );
-        rows.min(u64::MAX as u128) as u64
+        StartEstimate {
+            rows: rows.min(u64::MAX as u128) as u64,
+            basis,
+        }
     }
+}
+
+/// One element's degree-scaled start estimate with its adjacent first
+/// hop — the comparison both start selections run, spelled once
+/// (stellar F-1-1/F-1-2/F-1-4): the bound-pivot gate and
+/// `cheapest_start` rank candidates with the same numbers. Element 0's
+/// first hop is the path's first rel; element k walks `rels[k - 1]`
+/// backward. Element 0 is the start node the parsed-pattern invariant
+/// guarantees (F-8-4's boundary, stated once here). `choose_start`'s ranker and the hub join's cost gate are
+/// its callers, and the hub join's cost gate prices a pair's side B with it.
+pub(super) fn element_estimate<'a>(
+    stats: &GraphStats<'_>,
+    path: &'a PathPattern,
+    bound: relate_planner::Bound<'_>,
+    conjuncts: impl Iterator<Item = &'a relate_ir::Expr> + Clone,
+    k: usize,
+) -> StartEstimate {
+    // The walk, derived once (round 2, F-2-1: one branch on `k == 0`, not
+    // three spellings of it): k == 0 is the forward walker (seed
+    // nodes[0], hop rels[0]); k > 0 is the backward walker's pivot
+    // candidate — the walk from nodes[k] back through rels[k-1], the
+    // reversed evaluation of the planned spelling (LABS-426).
+    // `nodes[k]` exists for every k the callers pass (the parsed-pattern
+    // invariant: one more node than rels, index 0 the start node).
+    let np = &path.nodes[k];
+    let first_hop = path.rels.get(k.saturating_sub(1));
+    let reversed = k > 0;
+    stats.estimate(np, bound, conjuncts, first_hop, reversed)
 }
 
 impl GraphStats<'_> {
@@ -76,6 +139,65 @@ impl GraphStats<'_> {
     /// carries the name.
     fn id_of(&self, name: &SmallName, token: Token) -> Option<u32> {
         token.id_or_else(|| name.with_str(|text| self.graph.resolve(text).id()))
+    }
+
+    /// The interned `(label, property)` ids of a value-keyed consult; `None`
+    /// when either side was never interned.
+    fn pair_ids(&self, label: &NamedToken, property: &NamedToken) -> Option<(u32, u32)> {
+        Some((
+            self.id_of(&label.0, label.1)?,
+            self.id_of(&property.0, property.1)?,
+        ))
+    }
+
+    /// A declared index's posting length for the equality: its postings
+    /// are a superset of the live values (ADR-0018: superseded versions
+    /// stay until the next prune), so an upper bound.
+    fn index_estimate(&self, lid: u32, kid: u32, value: &Value) -> Option<RowEstimate> {
+        let rows = self.graph.pattern_equality_rows_by_id(lid, kid, value)?;
+        Some(RowEstimate {
+            rows,
+            provenance: Provenance::UpperBound,
+        })
+    }
+
+    /// The key's sketches: a heavy value answers with its own count and any
+    /// other with the admitted values spread over the distinct count. A
+    /// value the type gate declines (a null, a NaN, long text, a list) is
+    /// unmeasured: the sketches never saw such a value.
+    fn sketch_estimate(&self, lid: u32, kid: u32, value: &Value) -> Option<RowEstimate> {
+        if !key_value_admitted(value) {
+            return None;
+        }
+        let stats = self.graph.key_stats(lid, kid)?;
+        let rows = stats.equality_rows(
+            key_heavy_count(&stats, value),
+            self.graph.label_count_by_id(lid),
+        );
+        Some(RowEstimate {
+            rows,
+            provenance: stats.provenance,
+        })
+    }
+
+    /// The one by-name read of a (label, property) pair: the pair as text
+    /// for the name-keyed store path, or `None` for an `Absent` label (a
+    /// plan-time fact: the store never interned it) before any store read.
+    /// The caller picks what an absent label means for its figure.
+    fn with_label_property<R>(
+        &self,
+        (label, label_token): &NamedToken,
+        property: &NamedToken,
+        read: impl FnOnce(&str, &str) -> R,
+    ) -> Option<R> {
+        if *label_token == Token::Absent {
+            return None;
+        }
+        Some(label.with_str(|label_text| {
+            property
+                .0
+                .with_str(|property_text| read(label_text, property_text))
+        }))
     }
 
     /// The interned ids of `rel_types`; a name the store never interned
@@ -147,7 +269,7 @@ impl relate_planner::PatternStats for GraphStats<'_> {
     /// plan-time estimate's).
     fn range_rows(
         &self,
-        (label, label_token): &NamedToken,
+        label: &NamedToken,
         property: &NamedToken,
         op: BinaryOp,
         bound: &Expr,
@@ -156,15 +278,11 @@ impl relate_planner::PatternStats for GraphStats<'_> {
         // The one by-name fallback: the range seek's owned forms are
         // names, so a resolved label still reads through the name-keyed
         // store path; an `Absent` label declines before any store read.
-        if *label_token == Token::Absent {
-            return None;
-        }
-        label.with_str(|label_text| {
-            property.0.with_str(|property_text| {
-                self.graph
-                    .pattern_range_rows(label_text, property_text, op, &bound)
-            })
+        self.with_label_property(label, property, |label_text, property_text| {
+            self.graph
+                .pattern_range_rows(label_text, property_text, op, &bound)
         })
+        .flatten()
     }
 
     /// LABS-643: the count is always measurable — the TEXT index's exact
@@ -178,7 +296,7 @@ impl relate_planner::PatternStats for GraphStats<'_> {
     /// never interned.
     fn contains_rows(
         &self,
-        (label, label_token): &NamedToken,
+        label: &NamedToken,
         property: &NamedToken,
         needle: &Expr,
     ) -> Option<ContainsCount> {
@@ -186,17 +304,37 @@ impl relate_planner::PatternStats for GraphStats<'_> {
         let Value::String(needle) = needle else {
             return None;
         };
-        if *label_token == Token::Absent {
-            return Some(ContainsCount::SampleScan { rows: 0, scan: 0 });
-        }
-        label.with_str(|label_text| {
-            property.0.with_str(|property_text| {
-                Some(
-                    self.graph
-                        .pattern_contains_rows(label_text, property_text, &needle),
-                )
+        Some(
+            self.with_label_property(label, property, |label_text, property_text| {
+                self.graph
+                    .pattern_contains_rows(label_text, property_text, &needle)
             })
-        })
+            .unwrap_or(ContainsCount::SampleScan { rows: 0, scan: 0 }),
+        )
+    }
+
+    /// The per-key statistics of the `(label, property)` pair, shared with
+    /// the graph's published entry; `None` while the label's statistics are
+    /// unbuilt (a consult records the build request, the pump serves it).
+    fn key_stats(&self, label: &NamedToken, property: &NamedToken) -> Option<Arc<KeyStats>> {
+        let (lid, kid) = self.pair_ids(label, property)?;
+        self.graph.key_stats(lid, kid)
+    }
+
+    /// An equality's row estimate with provenance, resolved the
+    /// `equality_rows` way (literals and parameters only). The sources
+    /// are ordered here and nowhere else: a declared index's postings
+    /// first, then the key's sketches.
+    fn equality_estimate(
+        &self,
+        label: &NamedToken,
+        property: &NamedToken,
+        value: &Expr,
+    ) -> Option<RowEstimate> {
+        let value = value.seek_value(self.params)?;
+        let (lid, kid) = self.pair_ids(label, property)?;
+        self.index_estimate(lid, kid, &value)
+            .or_else(|| self.sketch_estimate(lid, kid, &value))
     }
 
     fn rel_type_rows(&self, (name, token): &NamedToken) -> Option<u64> {

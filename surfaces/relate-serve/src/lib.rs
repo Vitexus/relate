@@ -37,10 +37,12 @@
 //!   for surfaces whose heavy work (query execution) already rides the
 //!   engine's own 64 MiB worker thread; a surface that parses deeply on
 //!   the connection thread (Bolt's protocol work) passes its own size.
-//! - [`signal::wait_shutdown_signal`] — the one shutdown-signal wait
-//!   (SIGINT/SIGTERM on unix, Ctrl-C elsewhere), so no surface hand-rolls
-//!   its own. The accept loop itself stays std-only; this is the crate's
-//!   only dependency beyond std.
+//! - [`signal::install_or_report`] / [`signal::ShutdownSignals::wait`] — the one
+//!   shutdown-signal policy (SIGINT/SIGTERM on unix, Ctrl-C elsewhere),
+//!   split so a surface can arm before it binds and block when its work
+//!   is dispatched; no surface hand-rolls its own. The accept loop
+//!   itself stays std-only; this is the crate's only dependency beyond
+//!   std.
 
 pub mod origin;
 pub mod signal;
@@ -213,6 +215,21 @@ pub fn resolve_ws_connection_cap(flag: Option<u64>) -> Result<usize, String> {
         DEFAULT_WS_MAX_CONNECTIONS,
         "ws-max-connections",
     )
+}
+
+/// `--query-timeout-secs`, else `RELATE_QUERY_TIMEOUT_SECS`, else
+/// `default_secs` (the statement deadline's default budget, ADR-0692; the
+/// caller owns the default, as this crate does not link the engine). A
+/// blank environment value is omitted. `0` disables the default.
+pub fn resolve_query_timeout_secs(flag: Option<u64>, default_secs: u64) -> Result<u64, String> {
+    resolve_flag_or_env(flag, "RELATE_QUERY_TIMEOUT_SECS", default_secs)
+}
+
+/// `--query-timeout-max-secs`, else `RELATE_QUERY_TIMEOUT_MAX_SECS`, else
+/// `0` (no ceiling; ADR-0692): the operator's bound over every statement
+/// budget, a request's included.
+pub fn resolve_query_timeout_max_secs(flag: Option<u64>) -> Result<u64, String> {
+    resolve_flag_or_env(flag, "RELATE_QUERY_TIMEOUT_MAX_SECS", 0)
 }
 
 /// `--header-deadline-secs`, else `RELATE_HEADER_DEADLINE_SECS`, else

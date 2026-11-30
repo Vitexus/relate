@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::{Classification, CorpusQuery};
+use super::{Classification, CorpusQuery, Workload};
 use crate::workload::ScaleFactor;
 use crate::{read, Result};
 
@@ -144,6 +144,11 @@ pub(super) struct OracleFile<V = OracleEntry> {
 }
 
 impl<V> OracleFile<V> {
+    /// Pair a table with the file it came from.
+    pub(super) fn new(table: BTreeMap<String, V>, path: PathBuf) -> Self {
+        Self { table, path }
+    }
+
     /// One row of the table, looked up by query id — the ONE lookup and
     /// miss text every oracle-owning lane resolves through (the fraud
     /// lane's check rows, the rows-oracle lanes' verified rows), shared
@@ -153,6 +158,28 @@ impl<V> OracleFile<V> {
         self.table
             .get(id)
             .ok_or_else(|| format!("{id}: no oracle row in {}", self.path.display()))
+    }
+}
+
+impl OracleFile {
+    /// The rows-oracle build sequence every lane runs: derive the
+    /// workload's oracle path ([`Workload::oracle_path`], the one home of
+    /// the convention), load the table ([`load_rows_oracle`]) and validate
+    /// the workload against it ([`validate_rows_oracle`]). One home, so no
+    /// lane — and no test lane — can derive, load or validate differently
+    /// from another; a workload that carries no oracle file fails loudly
+    /// here rather than at the call site.
+    pub(super) fn load(
+        workload: Workload,
+        sf: ScaleFactor,
+        queries: &[CorpusQuery],
+    ) -> Result<Self> {
+        let path = workload
+            .oracle_path(sf)
+            .ok_or_else(|| format!("the {workload} workload carries no rows oracle"))?;
+        let oracle = load_rows_oracle(&path)?;
+        validate_rows_oracle(&oracle, queries)?;
+        Ok(oracle)
     }
 }
 
@@ -189,10 +216,7 @@ pub(super) fn load_rows_oracle(path: &Path) -> Result<OracleFile> {
             },
         );
     }
-    Ok(OracleFile {
-        table: oracle,
-        path: path.to_path_buf(),
-    })
+    Ok(OracleFile::new(oracle, path.to_path_buf()))
 }
 
 /// A side-table id naming no query file is stale entry data riding
@@ -214,6 +238,17 @@ pub(super) fn refuse_stale_ids<'a>(
     Ok(())
 }
 
+/// Whether an entry of this classification carries a machine-readable
+/// answer check in its oracle: the executable (`ok`) entries do — they
+/// run and are answer-checked — while the non-executing ones (`kept`,
+/// `error-pin`) carry none. The ONE statement of the
+/// oracle↔classification bijection, read by [`validate_rows_oracle`] and
+/// the fraud lane's build check alike, so the rule is never restated per
+/// lane.
+pub(super) fn oracle_carries_check(classification: &Classification) -> bool {
+    matches!(classification, Classification::Ok)
+}
+
 /// A rows oracle's contract with its workload's query files, both
 /// directions, stated ONCE for every rows-oracle lane (ukrailway,
 /// agg-stress): every oracle row names a query file (the shared
@@ -222,7 +257,8 @@ pub(super) fn refuse_stale_ids<'a>(
 /// one lookup, [`OracleFile::row`]), and no kept or pin entry carries one (neither
 /// ever executes, so a row for it is stale data riding along unvalidated
 /// — the presence probe is the table's own `contains_key`, never the
-/// lookup's miss error constructed and discarded).
+/// lookup's miss error constructed and discarded). The
+/// executable-carries-a-check half is [`oracle_carries_check`]'s rule.
 pub(super) fn validate_rows_oracle(oracle: &OracleFile, queries: &[CorpusQuery]) -> Result<()> {
     let path = &oracle.path;
     refuse_stale_ids(
@@ -231,31 +267,26 @@ pub(super) fn validate_rows_oracle(oracle: &OracleFile, queries: &[CorpusQuery])
         "an oracle entry",
     )?;
     for q in queries {
-        match &q.classification {
-            Classification::Ok => {
-                let entry = oracle.row(&q.id)?;
-                // The text-freshness comparison, where the entry and its
-                // query are already paired: an edited query must not
-                // ride a stale answer (the graph-benchmark-ldbc lane's guard).
-                if entry.query_sha256 != q.sha256 {
-                    return Err(format!(
-                        "{}: {}'s oracle was generated for a different text (recorded {}, file is {}); \
-                         regenerate the oracle for the edited query",
-                        path.display(),
-                        q.id,
-                        entry.query_sha256,
-                        q.sha256
-                    ));
-                }
+        if oracle_carries_check(&q.classification) {
+            let entry = oracle.row(&q.id)?;
+            // The text-freshness comparison, where the entry and its
+            // query are already paired: an edited query must not
+            // ride a stale answer (the graph-benchmark-ldbc lane's guard).
+            if entry.query_sha256 != q.sha256 {
+                return Err(format!(
+                    "{}: {}'s oracle was generated for a different text (recorded {}, file is {}); \
+                     regenerate the oracle for the edited query",
+                    path.display(),
+                    q.id,
+                    entry.query_sha256,
+                    q.sha256
+                ));
             }
-            Classification::Kept | Classification::ErrorPin { .. } => {
-                if oracle.table.contains_key(&q.id) {
-                    return Err(format!(
-                        "{}: a kept or pin entry never executes; its oracle row is stale data",
-                        q.id
-                    ));
-                }
-            }
+        } else if oracle.table.contains_key(&q.id) {
+            return Err(format!(
+                "{}: a kept or pin entry never executes; its oracle row is stale data",
+                q.id
+            ));
         }
     }
     Ok(())
@@ -392,10 +423,10 @@ mod tests {
             },
             query_sha256: String::new(),
         };
-        let oracle = OracleFile {
-            table: Oracle::from([("q1".to_string(), entry()), ("q2".to_string(), entry())]),
-            path: PathBuf::from("oracle.json"),
-        };
+        let oracle = OracleFile::new(
+            Oracle::from([("q1".to_string(), entry()), ("q2".to_string(), entry())]),
+            PathBuf::from("oracle.json"),
+        );
         // A workload covering every oracle row, one entry per row, with
         // each case's mutation applied — the base the refusals below
         // mutate, so the stale-id check (which runs first) never masks

@@ -163,6 +163,23 @@ fn common_segments() -> Vec<CommonSegment> {
             relate_serve::DEFAULT_MAX_CONNECTIONS
         ),
     });
+    segments.push(CommonSegment {
+        usage: "",
+        flags: &["--query-timeout-secs", "--query-timeout-max-secs"],
+        rows: format!(
+            "  --query-timeout-secs N
+                   Default statement budget on every surface (Bolt, HTTP,
+                   MCP): a statement running longer is cancelled and fails
+                   with a timeout. A request's own value (Bolt tx_timeout,
+                   HTTP maxExecutionTime) replaces it. Default:
+                   RELATE_QUERY_TIMEOUT_SECS, else {}. 0 disables the default
+  --query-timeout-max-secs N
+                   Ceiling over every statement budget, a request's
+                   included. Default: RELATE_QUERY_TIMEOUT_MAX_SECS, else
+                   0 (no ceiling)",
+            relate::DEFAULT_STATEMENT_TIMEOUT_SECS
+        ),
+    });
     // The HTTP/MCP-only admission deadlines: neither has a meaning for
     // Bolt's handshake (ADR-0141 owns that bar), so the rows compile with
     // the surfaces that read them.
@@ -233,6 +250,19 @@ fn common_segments() -> Vec<CommonSegment> {
                        negates an enabled environment default"
             .to_string(),
     });
+    #[cfg(feature = "vortex-store")]
+    segments.push(CommonSegment {
+        usage: " [--vortex-store]",
+        flags: &["--vortex-store"],
+        rows: "  --vortex-store
+                       Attach the experimental Vortex columnar property
+                       store (ADR-0665/0703) at the serve open: every
+                       served surface reads through it, answers and the
+                       dialect unchanged. Needs the vortex-store build
+                       feature; the same opt-in is
+                       RELATE_PREVIEW=vortex-store"
+            .to_string(),
+    });
     segments.push(CommonSegment {
         usage: " [--logical-graph-size-limit SIZE]",
         flags: &["--logical-graph-size-limit"],
@@ -271,6 +301,16 @@ fn common_segments() -> Vec<CommonSegment> {
             f = crate::flags::codec_names("|"),
         ),
     });
+    segments.push(CommonSegment {
+        usage: " [--preview NAME[,NAME]]",
+        flags: &["--preview"],
+        rows: "  --preview NAME[,NAME]
+                       Preview feature opt-in for the served store's
+                       clients — the same grammar as the query session's
+                       flag and RELATE_PREVIEW; additive with both and
+                       the store's relate.yaml preview list"
+            .to_string(),
+    });
     segments
 }
 
@@ -295,8 +335,8 @@ pub(super) fn serve_usage() -> String {
 /// the admission deadlines (ADR-0451, compiled with the HTTP-based
 /// surfaces), `--concurrent-logical-workspace-limit` (ADR-0452),
 /// `--max-traversal-depth` (LABS-610), `--safe`/`--no-safe` (LABS-680),
-/// `--logical-graph-size-limit` (ADR-0390), and `--durability-mode`
-/// (ADR-0470). Plainly built per call — the
+/// `--logical-graph-size-limit` (ADR-0390), `--durability-mode`
+/// (ADR-0470), and `--preview` (ADR-0719). Plainly built per call — the
 /// spec's `flags` field is a `Cow` for exactly this (as `usage` already
 /// is).
 pub(super) fn serve_flags() -> Vec<&'static str> {

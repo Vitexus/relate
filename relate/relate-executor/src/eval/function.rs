@@ -8,7 +8,6 @@ use std::sync::Arc;
 use relate_core::{Error, Result, Value};
 use relate_ir::Expr;
 
-use crate::exec::{eval_shortest, ShortestWant};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
@@ -16,8 +15,9 @@ use super::eval;
 
 mod bar;
 mod convert;
-mod entity;
+pub(super) mod entity;
 mod list;
+mod load_csv;
 pub(crate) use list::{RangePlan, RangeValues};
 mod math;
 mod property;
@@ -29,7 +29,7 @@ mod temporal;
 mod vector;
 
 pub(super) use entity::entity_backing_map;
-pub(crate) use registry::is_nondeterministic;
+pub(crate) use registry::is_row_unstable_node;
 use registry::{arity_rejection, lookup_builtin, Applied, BuiltinImplementation, BuiltinRow};
 
 /// The one resolution of a call against the builtin table, shared by both
@@ -48,6 +48,16 @@ fn resolve_call(n: &str, args: &[Expr]) -> Result<Option<&'static BuiltinRow>> {
     Ok(Some(builtin))
 }
 
+/// The lower-cased call name, borrowed when it already is lower case (the
+/// common spelling), so a call allocates no `String` per evaluation.
+fn lowercase_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
+}
+
 /// The `range(...)` call an `UNWIND` can walk without building its list:
 /// resolves the call exactly as [`function`] does — through the one
 /// [`resolve_call`] both spellings read, then the arguments in order —
@@ -60,8 +70,9 @@ pub(crate) fn lazy_range(
     name: &str,
     args: &[Expr],
 ) -> Result<Option<RangePlan>> {
-    let n = name.to_ascii_lowercase();
-    let Some(builtin) = resolve_call(&n, args)? else {
+    let n = lowercase_name(name);
+    let n: &str = &n;
+    let Some(builtin) = resolve_call(n, args)? else {
         return Ok(None);
     };
     // The resolved row's registered name is the registry's own canonical
@@ -82,23 +93,16 @@ pub(crate) fn function(
     _distinct: bool,
     args: &[Expr],
 ) -> Result<Value> {
-    let n = name.to_ascii_lowercase();
-    if n == "length" {
-        if let Some(Expr::ShortestPath {
-            all: false, path, ..
-        }) = args.first()
-        {
-            return eval_shortest(graph, row, params, false, path, ShortestWant::Length);
-        }
-    }
+    let n = lowercase_name(name);
+    let n: &str = &n;
     // Resolve the row and validate the call's shape before evaluating any
     // argument: a malformed call reports its arity (LABS-667, Neo4j 42I13:
     // "does not provide the required number of arguments"), never an
     // argument's own error, and the evaluator does no work for it. The row
     // owns the contract, so registering a builtin is the one decision
     // point.
-    let Some(builtin) = resolve_call(&n, args)? else {
-        if relate_front::agg::is_aggregate_name(&n) {
+    let Some(builtin) = resolve_call(n, args)? else {
+        if relate_front::agg::is_aggregate_name(n) {
             // 42I24: an aggregate call outside an aggregation context is a
             // compile-time `SyntaxError` in Neo4j, not a semantic error — the
             // front end rejects the contexts it owns, and this scalar-eval
@@ -110,7 +114,7 @@ pub(crate) fn function(
         }
         // 42N48 "no such function" is a SyntaxError-class error in Neo4j,
         // not a semantic one; the kind token carries the class.
-        return Err(Error::unknown_function(&n));
+        return Err(Error::unknown_function(n));
     };
     match builtin.implementation {
         // The form rows receive the *unevaluated* arguments: their
@@ -124,7 +128,7 @@ pub(crate) fn function(
         BuiltinImplementation::Applied(applied) => {
             let vals = eval_args(graph, row, params, args)?;
             match applied {
-                Applied::Plain(implementation) => implementation(graph, n.as_str(), vals),
+                Applied::Plain(implementation) => implementation(graph, n, vals),
                 // The clock-access spelling's kind and mode come from the
                 // row, so the implementation never re-parses the call
                 // name; its argument is a timezone (never a value), and
@@ -134,13 +138,13 @@ pub(crate) fn function(
                 }
                 Applied::Truncate(kind) => temporal::truncate_call(kind, vals),
                 // The between family's unit comes from the row and its two
-                // operands are the row's arity contract; `n` is the called
-                // spelling its messages name.
-                Applied::Between(unit) => {
-                    let [a, b] = <[Value; 2]>::try_from(vals)
-                        .expect("the between row's arity is exactly two");
-                    temporal::between_call(unit, n.as_str(), [a, b])
-                }
+                // operands are the row's arity contract; the message names
+                // the signature, never the called spelling (every spelling
+                // prints `Between`, probed live).
+                Applied::Between(unit) => temporal::between_call(
+                    unit,
+                    <[Value; 2]>::try_from(vals).expect("the between row's arity is exactly two"),
+                ),
             }
         }
     }
@@ -185,24 +189,25 @@ fn render_scalar(v: &Value) -> Option<Arc<str>> {
         // A STRING passes through as the same shared payload (no copy).
         Value::String(_)
         // Every other accepted scalar renders through the one display
-        // policy (temporals at full precision, ADR-0448).
+        // policy (temporals at full precision, ADR-0448) — a VECTOR
+        // included: its display form is the same one rendering, not a
+        // per-caller special case.
         | Value::Bool(_)
         | Value::Int(_)
         | Value::Float(_)
         | Value::Temporal(_)
         | Value::Point(_)
-        | Value::Uuid(_) => Some(render_accepted_scalar(v)),
-        // The declined vocabulary, spelled: the containers and graph
-        // values each caller routes on its own, and the Vector the two
-        // toString paths render differently.
+        | Value::Uuid(_)
+        | Value::Vector { .. } => Some(render_accepted_scalar(v)),
+        // The declined vocabulary, spelled: NULL, BYTES, the containers and
+        // the graph values, each caller routing them on its own.
         Value::Null
         | Value::Bytes(_)
         | Value::List(_)
         | Value::Map(_)
         | Value::Node(_)
         | Value::Relationship(_)
-        | Value::Path(_)
-        | Value::Vector { .. } => None,
+        | Value::Path(_) => None,
     }
 }
 
@@ -210,7 +215,8 @@ fn render_scalar(v: &Value) -> Option<Arc<str>> {
 mod tests {
     use super::convert::{bi_tostring, bi_tostringornull};
     use super::registry::{
-        builtins, Arity, ARITY_AT_LEAST_ONE, ARITY_AT_MOST_ONE, ARITY_EXACTLY_FOUR_ENGINE_ONLY,
+        builtins, is_nondeterministic, Arity, ARITY_AT_LEAST_ONE, ARITY_AT_MOST_ONE,
+        ARITY_EXACTLY_FOUR_ENGINE_ONLY,
     };
     use super::string::bi_string_interp;
     use super::*;

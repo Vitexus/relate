@@ -11,7 +11,7 @@ store's recorded codec pick the form.
 | --- | --- | --- | --- |
 | **Parquet** (default) | directory | machine-efficient storage: columnar shards, compact, fast bulk reload | `manifest.json`, `nodes/*.parquet`, `relationships/*.parquet` |
 | **JSON** | directory | human-readable snapshots with no build feature required | `manifest.json`, `graph.json` |
-| **Markdown vault** | directory (the vault) | human-authorable knowledge bases — OKF notes, Obsidian vaults, git-diffable text | `Label/name.md` files + regenerated `index.md`/`log.md` views + `.cypherlite/` engine sidecar |
+| **Markdown vault** | directory (the vault) | human-authorable knowledge bases — OKF notes, Obsidian vaults, git-diffable text | `Label/name.md` files + regenerated `index.md`/`log.md` views + `.relate/` engine sidecar |
 | **`.rl` bundle** | any path ending in `.rl` (legacy `.cl` still opens) | single-file stores: copy, attach, archive | one file (a zip of the store) |
 
 ## Choosing
@@ -29,7 +29,7 @@ store's recorded codec pick the form.
   tool), edit notes by hand while the database is closed, and the next open
   picks the edits up; `index.md` and `log.md` views are regenerated at every
   checkpoint. Machine state (WAL, manifest, journal) hides under
-  `.cypherlite/`. Which properties render as the body — the first one
+  `.relate/`. Which properties render as the body — the first one
   bare, the rest as `## <property>` sections — is configured per label
   with `--markdown-body-properties`
   ([ADR-0460](../adr/0460-markdown-body-properties.md)); unconfigured,
@@ -67,12 +67,20 @@ either way.
 One codec per directory: mixing forms' files is an error, as is opening a
 directory whose files name a different codec than requested.
 
-## Frozen on-disk names
+## On-disk names
 
 The rename changes names, not stored bytes. A store's marker files
-(`.cypherlite.lock`, `.cypherlite.writer`), the markdown vault's
-`.cypherlite/` sidecar (with its `.cypherlite/schema/` mirror), and the
-`MDBWAL01` / `MDBWAL02` / `MDBCLB01` magics keep their exact spelling and
-bytes, so every store written by v0.8.0 through v0.16.x opens unchanged
-([ADR-0517 §4](../adr/0517-rename-to-relate.md)). They deliberately carry
-the old product spelling as frozen compatibility markers.
+are `.relate.lock` and `.relate.writer` with `RELATE-LOCK-v1 root|wal`
+role bytes ([ADR-0738](../adr/0738-ownership-marker-rename.md)): a
+writable open adopts a store still carrying the pre-rename
+`.cypherlite.*` spellings in place — one rename per file, the typed
+roles retyped, both spellings present refused with the hand repair,
+and a read-only open of an un-adopted store refused naming the one
+writable open that adopts it. The markdown vault's `.relate/` sidecar
+(with its `.relate/schema/` mirror) follows the same adoption shape
+([ADR-0623](../adr/0623-engine-sidecar-dir-rename.md)), and the
+`MDBWAL01` / `MDBWAL02` / `MDBCLB01` magics keep their exact spelling
+and bytes, so every store written by v0.8.0 through v0.16.x opens
+unchanged ([ADR-0517 §4](../adr/0517-rename-to-relate.md)). The magics
+deliberately carry the pre-rename vocabulary as frozen compatibility
+markers.

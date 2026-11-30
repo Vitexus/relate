@@ -13,6 +13,35 @@ use super::exact;
 /// same constant instead of restating the literal.
 pub(super) const MONTHS_PER_YEAR: i128 = 12;
 pub(super) const MONTHS_PER_QUARTER: i128 = 3;
+
+/// The constant's u32 view, cast once like the f64 sites above; every
+/// quarter relation below reads it.
+const MPQ: u32 = MONTHS_PER_QUARTER as u32;
+
+/// The first month of the 1-based `quarter` — the one arithmetic of the
+/// quarter→month relation, no range gate.
+fn quarter_start(quarter: u32) -> u32 {
+    (quarter - 1) * MPQ + 1
+}
+
+/// The first month of `quarter` (1-4), `None` outside it — the quarter date
+/// form's parser and any consumer naming a quarter's start.
+pub(super) fn first_month_of_quarter(quarter: u32) -> Option<u32> {
+    (1..=4).contains(&quarter).then(|| quarter_start(quarter))
+}
+
+/// The quarter (1-4) a month (1-12) falls in — the inverse of
+/// [`first_month_of_quarter`].
+pub(super) fn quarter_of_month(month: u32) -> u32 {
+    (month - 1) / MPQ + 1
+}
+
+/// The first month of the quarter a month (1-12) falls in — total over every
+/// valid month, unlike [`first_month_of_quarter`], which names a quarter.
+pub(super) fn quarter_start_month(month: u32) -> u32 {
+    quarter_start(quarter_of_month(month))
+}
+
 pub(super) const DAYS_PER_WEEK: i128 = 7;
 pub(super) const NANOS_PER_DAY: i128 = 24 * NANOS_PER_HOUR;
 pub(super) const NANOS_PER_HOUR: i128 = 3_600_000_000_000;
@@ -92,13 +121,10 @@ impl DurationLane {
 }
 
 /// A duration field's landing slot (see [`DurationField::slot`]): the
-/// accumulator its components sum into, the unit scale of that sum, and the
-/// field's unit in its storage lane (the width a pattern component is
-/// checked against in `i64`).
+/// accumulator its components sum into and the unit scale of that sum.
 pub(super) struct FieldSlot<'a> {
     pub(super) accumulator: &'a mut exact::ExactAccumulator,
     pub(super) scale: i128,
-    pub(super) lane_unit: i128,
 }
 
 /// One resolved CIP-223 duration-pattern spelling: either a duration field
@@ -106,7 +132,7 @@ pub(super) struct FieldSlot<'a> {
 /// digits. The pattern alphabet resolves each letter to this once, so the
 /// tokenizer, the token's field projection and the renderer never re-decide
 /// what a letter means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum PatternSymbol {
     Field(DurationField),
     /// Sub-second fraction digits (`n`, `S`) — not a field's cascade share.
@@ -146,8 +172,10 @@ impl DurationField {
     ];
 
     /// The duration-map spelling of this field — the inverse of
-    /// [`Self::from_map_key`], so a checked-lane overflow can name its field
-    /// without a per-call-site string.
+    /// [`Self::from_map_key`] over the map-admitted vocabulary (every
+    /// field but `Quarters`, which the map rejects and the pattern and
+    /// accessor keep, REL8-1063) — so a checked-lane overflow can name
+    /// its field without a per-call-site string.
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Years => "years",
@@ -198,23 +226,18 @@ impl DurationField {
         }
     }
 
-    /// Where a component of this field lands: its accumulator in `tiers`,
-    /// its unit scale and its lane unit, from one read of the field table —
-    /// no caller runs [`Self::tier_and_scale`] and [`Self::lane_and_unit`]
-    /// separately for the same field.
+    /// Where a component of this field lands: its accumulator in `tiers`
+    /// and its unit scale, from one read of the field table.
     pub(super) fn slot(self, tiers: &mut exact::DurationTiers) -> FieldSlot<'_> {
-        let (tier, scale) = self.tier_and_scale();
-        let (_, lane_unit) = self.lane_and_unit();
-        let accumulator = match tier {
-            DurationTier::Months => &mut tiers.months,
-            DurationTier::Days => &mut tiers.days,
-            DurationTier::Nanos => &mut tiers.nanos,
+        let (lane, _) = self.lane_and_unit();
+        let (_, scale) = self.tier_and_scale();
+        let accumulator = match lane {
+            DurationLane::Months => &mut tiers.months,
+            DurationLane::Days => &mut tiers.days,
+            DurationLane::Seconds => &mut tiers.seconds,
+            DurationLane::SubSecond => &mut tiers.sub_second,
         };
-        FieldSlot {
-            accumulator,
-            scale,
-            lane_unit,
-        }
+        FieldSlot { accumulator, scale }
     }
 
     /// The CIP-223 pattern spelling of this field — the one letter table the
@@ -240,9 +263,17 @@ impl DurationField {
     /// The duration-map field spelling of this field — the map-key sibling
     /// of [`Self::pattern_symbol`]. `None` for a key that does not name
     /// a duration field, so the map constructor reads one spelling table.
-    /// Derived from [`Self::name`], its inverse.
+    /// Derived from [`Self::name`], its inverse, minus `Quarters`: Neo4j's
+    /// duration map rejects `quarters` with `Unknown field: quarters`
+    /// (22G0I, REL8-1063) while the `q`/`Q` pattern spelling, the
+    /// `d.quarters` accessor and the CIP-223 formatter keep the field —
+    /// so the map-key vocabulary is the cascade filtered, never a second
+    /// name table.
     pub(super) fn from_map_key(key: &str) -> Option<Self> {
-        Self::CASCADE.into_iter().find(|field| field.name() == key)
+        Self::CASCADE
+            .into_iter()
+            .filter(|field| !matches!(field, Self::Quarters))
+            .find(|field| field.name() == key)
     }
 }
 
@@ -258,54 +289,27 @@ mod tests {
         assert_eq!(AVG_NANOS_PER_MONTH, 2.629_746e15);
     }
 
-    /// The map-key spelling is a bijection over the vocabulary in declaration
-    /// order: every field resolves from its own key, and a non-field key
-    /// resolves to nothing.
+    /// The map-key spelling derives from the cascade: every field but
+    /// `Quarters` resolves from its own name, `quarters` resolves to
+    /// nothing with the other non-field keys (REL8-1063) while its
+    /// `q`/`Q` pattern spelling still resolves, and the cascade order
+    /// keeps each tier contiguous — one test, one derivation, no
+    /// hand-maintained key list.
     #[test]
-    fn map_keys_name_every_field_once() {
-        let keys = [
-            "years",
-            "quarters",
-            "months",
-            "weeks",
-            "days",
-            "hours",
-            "minutes",
-            "seconds",
-            "milliseconds",
-            "microseconds",
-            "nanoseconds",
-        ];
-        let resolved: Vec<DurationField> = keys
-            .iter()
-            .map(|key| DurationField::from_map_key(key).expect("a duration map key"))
-            .collect();
-        assert_eq!(
-            resolved,
-            vec![
-                DurationField::Years,
-                DurationField::Quarters,
-                DurationField::Months,
-                DurationField::Weeks,
-                DurationField::Days,
-                DurationField::Hours,
-                DurationField::Minutes,
-                DurationField::Seconds,
-                DurationField::Millis,
-                DurationField::Micros,
-                DurationField::Nanos,
-            ]
-        );
-        assert_eq!(DurationField::from_map_key("fortnights"), None);
-    }
-
-    /// `name` and `from_map_key` are inverses over the vocabulary, and the
-    /// cascade order keeps each tier contiguous.
-    #[test]
-    fn cascade_orders_every_tier_and_names_round_trip() {
+    fn map_admits_every_cascade_field_but_quarters() {
         for field in DurationField::CASCADE {
-            assert_eq!(DurationField::from_map_key(field.name()), Some(field));
+            assert_eq!(
+                DurationField::from_map_key(field.name()),
+                (field != DurationField::Quarters).then_some(field),
+                "the map admits every cascade field but quarters"
+            );
         }
+        assert_eq!(DurationField::from_map_key("quarters"), None);
+        assert_eq!(DurationField::from_map_key("fortnights"), None);
+        assert!(matches!(
+            DurationField::pattern_symbol('q'),
+            Some(PatternSymbol::Field(DurationField::Quarters))
+        ));
         let mut tiers: Vec<DurationTier> = DurationField::CASCADE
             .iter()
             .map(|field| field.tier_and_scale().0)

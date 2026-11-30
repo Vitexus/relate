@@ -7,6 +7,47 @@ use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The per-site fault of a run-time argument rejection
+/// ([`Error::ArgumentValue`]): either one of the sites whose live GQLSTATUS
+/// is its own, or [`Self::General`] for the kind-carrying sites that keep
+/// the general one. Live Neo4j (2026.09/2026.10) reports `point()`'s in-map
+/// rejections under one `ArgumentError` class but a code per rejection
+/// site; the classifier maps each variant to that code, so the code is
+/// data the site names, never recovered from the message text. The fault
+/// also fixes the detail token's [`ErrorKind`] ([`Self::kind`]), so the
+/// two cannot disagree, and the variant carries no second copy of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgumentFault {
+    /// The srid does not match the coordinate dimension (22N20).
+    InvalidDimension,
+    /// An unknown srid code or crs name (22N21).
+    UnknownCrs,
+    /// A latitude outside `[-90, 90]` (22N23).
+    InvalidLatitude,
+    /// A NaN or infinite coordinate (22N24).
+    NonFiniteCoordinate,
+    /// A wrong-typed argument (22N27, classified under the type family's
+    /// 22G03).
+    WrongType,
+    /// A site with no GQLSTATUS of its own: the detail token names `kind`
+    /// and the classifier keeps the general status.
+    General(ErrorKind),
+}
+
+impl ArgumentFault {
+    /// The detail token's kind: a value domain, or a wrong type.
+    pub fn kind(self) -> ErrorKind {
+        match self {
+            Self::WrongType => ErrorKind::InvalidArgumentType,
+            Self::InvalidDimension
+            | Self::UnknownCrs
+            | Self::InvalidLatitude
+            | Self::NonFiniteCoordinate => ErrorKind::InvalidArgumentValue,
+            Self::General(kind) => kind,
+        }
+    }
+}
+
 /// Which capacity contract a [`Error::Capacity`] refusal belongs to
 /// (ADR-0042/ADR-0307 vs ADR-0463 vs ADR-0494). Public so a consumer can
 /// render the class without parsing the message; the Display already
@@ -17,9 +58,10 @@ pub enum CapacityKind {
     Graph,
     /// One expression-built allocation over the per-value cap (ADR-0463).
     Expression,
-    /// The per-record WAL payload cap (ADR-0086, ADR-0494): one commit
-    /// record whose serialized payload crosses
-    /// [`Error::WAL_PAYLOAD_CAP_BYTES`], refused mid-serialization before
+    /// The per-record WAL payload cap (ADR-0650, ADR-0494): one commit
+    /// record whose serialized payload crosses the store's resolved cap
+    /// (`OpenOptions::wal_payload_limit`, defaulting to
+    /// [`Error::WAL_PAYLOAD_CAP_BYTES`]), refused mid-serialization before
     /// any frame is written. `used` is the counted byte total at which
     /// the bounded serializer stopped — a lower bound of the record the
     /// statement tried to commit, never its final size.
@@ -29,6 +71,25 @@ pub enum CapacityKind {
     /// the match count at which the bounded scan stopped — a lower bound,
     /// never the full match count — and `limit` the cap it consulted.
     SeekCandidates,
+    /// The sealed adjacency tier's per-node type cap (ADR-0599): one node
+    /// holds at most `u16::MAX` distinct relationship types in one
+    /// direction — the span-length field's structural bound, refused at
+    /// admission before the redo is logged. `used` is the distinct-type
+    /// count the node would reach, `limit` the bound.
+    AdjacencyTypes,
+    /// The sealed adjacency tier's stream cap (ADR-0599): one direction's
+    /// arena holds at most `u32::MAX` bytes of encoded hop streams — the
+    /// entry-offset field's structural bound, refused at admission.
+    /// `used` is the arena-plus-live-charge bound at which the batch was
+    /// refused, `limit` the bound.
+    SealedArena,
+    /// The plan-wire budget (ADR-0628, the rust round's refinement): an
+    /// EXPLAIN/PROFILE plan tree nested past
+    /// [`crate::MAX_PLAN_WIRE_DEPTH`](crate::convert::MAX_PLAN_WIRE_DEPTH)
+    /// container levels, refused at the plan-wire crossing before any
+    /// consumer walk recurses. `used` is the level the crossing stopped at
+    /// — a lower bound of the plan's true depth — and `limit` the budget.
+    PlanWire,
 }
 
 /// The one rendering of the three capacity contracts: the graph line is
@@ -45,17 +106,18 @@ fn capacity_detail(kind: CapacityKind, used: u64, limit: u64) -> String {
              it with --expression-memory-limit.",
             human_bytes(used)
         ),
-        // The cap is named in the binary unit ADR-0086 states it in
-        // (`64 MiB`), so the message and the spec agree; the remedy names
-        // the batching forms that stay under it.
+        // The cap is named in the binary unit ADR-0650 states it in, as
+        // rendered from the `limit` the check consulted (the resolved cap,
+        // not a re-spelled constant), so the message and the spec agree;
+        // the remedy names the batching forms that stay under it.
         CapacityKind::WalPayload => format!(
             "This statement tried to commit a single WAL record of at \
              least {}. This is a safety limit protecting against memory \
-             exhaustion — the per-commit WAL payload cap is {} (ADR-0086); \
+             exhaustion — the per-commit WAL payload cap is {} (ADR-0650); \
              commit the data in smaller transactions (CALL {{ … }} IN \
              TRANSACTIONS OF n ROWS, or client-side batches).",
-            wal_mib(used),
-            wal_mib(limit)
+            human_bytes(used),
+            human_bytes(limit)
         ),
         CapacityKind::SeekCandidates => format!(
             "A shortest-path endpoint pattern matches at least {used} nodes; \
@@ -63,17 +125,29 @@ fn capacity_detail(kind: CapacityKind, used: u64, limit: u64) -> String {
              safety limit protecting against memory exhaustion — bind the \
              endpoint or narrow it with an indexed property."
         ),
+        CapacityKind::AdjacencyTypes => format!(
+            "One node would hold {used} distinct relationship types in a \
+             single direction; the in-memory adjacency arena addresses at \
+             most {limit}. This is a structural bound of the store, not a \
+             tunable limit — reduce the distinct relationship types on the \
+             node."
+        ),
+        CapacityKind::SealedArena => format!(
+            "One direction's in-memory adjacency arena holds at most {} of \
+             encoded relationship streams; this write would take it to {}. \
+             This embedded store is not built for that scale — keep the \
+             graph's adjacency under the bound.",
+            human_bytes(limit),
+            human_bytes(used)
+        ),
+        CapacityKind::PlanWire => format!(
+            "This statement's query plan nests at least {used} container \
+             levels; the plan-wire budget is {limit}. This is a safety limit \
+             protecting against stack exhaustion — the statement itself \
+             executed; only its plan document is refused. Split the \
+             statement into shorter clause chains to see the plan."
+        ),
     }
-}
-
-/// A WAL-cap figure in whole MiB, rounded down so an "at least" lower bound
-/// never overstates the record. Both callers' figures are at or above the
-/// 64 MiB cap (the cap itself and the byte count where the bounded
-/// serializer stopped), so no sub-MiB form exists; it is not
-/// [`human_bytes`] because the cap is stated in the binary unit (ADR-0086),
-/// which `human_bytes` renders as `MB`.
-fn wal_mib(bytes: u64) -> String {
-    format!("{} MiB", bytes / (1024 * 1024))
 }
 
 /// A user-facing byte size: MB/GB at whole units, never the raw byte count.
@@ -122,8 +196,13 @@ pub enum Error {
     /// analyzer option) are not migrated here: they carry ADR-0489's
     /// `InvalidArguments` class today, and moving them would change the
     /// Neo4j code they report. They stay a separate decision (ADR-0559).
-    #[error("semantic error: {}", kind_prefixed(*kind, detail.as_str()))]
-    ArgumentValue { kind: ErrorKind, detail: String },
+    #[error("semantic error: {}", kind_prefixed(fault.kind(), detail.as_str()))]
+    ArgumentValue {
+        /// The site's fault: it fixes the detail token's kind
+        /// ([`ArgumentFault::kind`]) and the GQLSTATUS the classifier sends.
+        fault: ArgumentFault,
+        detail: String,
+    },
     /// A uniqueness-constraint violation raised by constraint validation,
     /// carrying the violated constraint's name typed, so consumers match the
     /// class and read the name without parsing the rendered message. The
@@ -151,6 +230,17 @@ pub enum Error {
     /// not move.
     #[error("syntax error: ProcedureNotFound: {name}")]
     ProcedureNotFound { name: String },
+    /// A registered function or procedure call whose argument values fail
+    /// the call's signature at runtime — Neo4j's `ProcedureCallFailed`
+    /// (42001): every runtime `Invalid call signature` rejection the
+    /// temporal family raises (the constructors' non-temporal and duration
+    /// operands, the `(value, pattern)` value side, `duration.between`/
+    /// `duration.in*`'s non-temporal operands, and the timezone STRING
+    /// reading — each live-probed on 2026.10.1). Live fails these at PULL
+    /// with the procedure class, unlike the `InvalidArgumentType`
+    /// rejections that stay the TypeError class.
+    #[error("ProcedureError: {0}")]
+    ProcedureCall(String),
     /// An argument of the wrong static or runtime type, carrying the detail
     /// text typed, so consumers match the class without scanning the
     /// rendered message. The Display text is byte-identical to the
@@ -191,6 +281,14 @@ pub enum Error {
     /// `Execution("query cancelled")` rendering.
     #[error("query cancelled")]
     Cancelled,
+    /// A statement stopped because its deadline passed (the statement
+    /// timeout, ADR-0692). `requested` is true when the limit came from
+    /// the request (a driver's `tx_timeout`, an HTTP `maxExecutionTime`)
+    /// rather than the server default; surfaces map it to
+    /// `TransactionTimedOutClientConfiguration` against
+    /// `TransactionTimedOut`.
+    #[error("query timed out after {}", crate::deadline::format_limit(*.limit_ms))]
+    TimedOut { limit_ms: u64, requested: bool },
     #[error("write-write conflict")]
     Conflict,
     /// A capacity refusal. `kind` selects the user-facing detail: the
@@ -248,15 +346,18 @@ impl Error {
     /// and opens a new one; this process does not load a second graph.
     pub const FOLLOW_GAP: &'static str = "follow-gap";
 
-    /// The per-record WAL payload cap (ADR-0086): one commit record whose
-    /// serialized JSON crosses this many bytes is refused with
+    /// The **default** per-record WAL payload cap (ADR-0650): one commit
+    /// record whose serialized JSON crosses this many bytes is refused with
     /// [`Self::Capacity`] in the [`CapacityKind::WalPayload`] kind
-    /// (ADR-0494) before any frame is written. The one source of the
-    /// number — the refusal carries it as `limit`, and the storage
-    /// crate's WAL encoder and scanner both consume it, so the rendered
-    /// message, the write refusal and the recovery bound cannot drift
-    /// apart (ADR-0492).
-    pub const WAL_PAYLOAD_CAP_BYTES: u64 = 64 * 1024 * 1024;
+    /// (ADR-0494) before any frame is written. The *resolved* cap is an
+    /// open-time knob (`OpenOptions::wal_payload_limit`,
+    /// `RELATE_WAL_PAYLOAD_LIMIT`) — this constant is its unset default,
+    /// and the resolved value is the one source the refusal carries as
+    /// `limit` and the storage crate's WAL encoder consumes, so the
+    /// rendered message and the write refusal cannot drift apart
+    /// (ADR-0492; the replay scanner's frame bound is the segment
+    /// format's own, ADR-0650).
+    pub const WAL_PAYLOAD_CAP_BYTES: u64 = 256 * 1024 * 1024;
 
     pub fn syntax(msg: impl Into<String>) -> Self {
         Self::Syntax(msg.into())
@@ -287,8 +388,17 @@ impl Error {
     /// with. Distinct from [`Self::argument_error`] by *stage*: this one is
     /// discovered while producing rows.
     pub fn argument_value_kind(kind: ErrorKind, detail: impl Into<String>) -> Self {
+        Self::argument_value_fault(ArgumentFault::General(kind), detail)
+    }
+
+    /// A run-time argument rejection at a site with its own live GQLSTATUS
+    /// (`point()`'s in-map rejections): the `fault` names the site and
+    /// fixes the kind token ([`ArgumentFault::kind`]), so the classifier
+    /// sends the site's code while the class, code and stage stay those of
+    /// [`Self::argument_value_kind`].
+    pub fn argument_value_fault(fault: ArgumentFault, detail: impl Into<String>) -> Self {
         Self::ArgumentValue {
-            kind,
+            fault,
             detail: detail.into(),
         }
     }
@@ -313,6 +423,13 @@ impl Error {
     /// (ADR-0138).
     pub fn procedure_not_found(name: impl Into<String>) -> Self {
         Self::ProcedureNotFound { name: name.into() }
+    }
+
+    /// A registered call failing its own signature at runtime — the typed
+    /// counterpart of the temporal family's `Invalid call signature`
+    /// rejections, carrying live's `ProcedureCallFailed` class.
+    pub fn procedure_call(detail: impl Into<String>) -> Self {
+        Self::ProcedureCall(detail.into())
     }
 
     /// A call to a function the engine does not register, naming it — the
@@ -478,6 +595,15 @@ impl Error {
         Self::Cancelled
     }
 
+    /// The statement-deadline error (see [`crate::deadline`]).
+    pub fn timed_out(limit: std::time::Duration, requested: bool) -> Self {
+        Self::TimedOut {
+            // Rounded up, so a sub-millisecond budget reads `1ms`, never `0s`.
+            limit_ms: u64::try_from(limit.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX),
+            requested,
+        }
+    }
+
     pub fn conflict() -> Self {
         Self::Conflict
     }
@@ -505,7 +631,8 @@ impl Error {
     /// The ADR-0494 per-record WAL payload cap refusal: the bounded
     /// serializer stopped at `counted` bytes — a lower bound of the record
     /// the statement tried to commit — against the `limit` the check
-    /// consulted (`WAL_PAYLOAD_CAP_BYTES` at both refusal sites).
+    /// consulted (the store's resolved `wal_payload_limit`, defaulting to
+    /// [`Self::WAL_PAYLOAD_CAP_BYTES`], ADR-0650).
     pub fn capacity_wal_payload(counted: u64, limit: u64) -> Self {
         Self::Capacity {
             used: counted,
@@ -522,6 +649,41 @@ impl Error {
             used: counted,
             limit,
             kind: CapacityKind::SeekCandidates,
+        }
+    }
+
+    /// The ADR-0599 per-node type refusal: one node would reach `counted`
+    /// distinct relationship types in a single direction, over the span
+    /// length's structural `limit`.
+    pub fn capacity_adjacency_types(counted: u64, limit: u64) -> Self {
+        Self::Capacity {
+            used: counted,
+            limit,
+            kind: CapacityKind::AdjacencyTypes,
+        }
+    }
+
+    /// The ADR-0599 sealed-arena refusal: one direction's arena streams
+    /// plus the batch's growth stand at `counted`, over the entry offset's
+    /// structural `limit`.
+    pub fn capacity_sealed_arena(counted: u64, limit: u64) -> Self {
+        Self::Capacity {
+            used: counted,
+            limit,
+            kind: CapacityKind::SealedArena,
+        }
+    }
+
+    /// The ADR-0628 plan-wire budget refusal: a plan tree nesting past
+    /// [`MAX_PLAN_WIRE_DEPTH`](crate::convert::MAX_PLAN_WIRE_DEPTH)
+    /// container levels, refused at the plan-wire crossing. `used` is the
+    /// level the crossing stopped at (a lower bound of the plan's true
+    /// depth), `limit` the budget.
+    pub fn capacity_plan_wire(used: u64, limit: u64) -> Self {
+        Self::Capacity {
+            used,
+            limit,
+            kind: CapacityKind::PlanWire,
         }
     }
 
@@ -593,8 +755,8 @@ impl Error {
                 CONSTRAINT_VALIDATION_FAILED,
                 Cow::Owned(uniqueness_detail(name)),
             )),
-            Error::ArgumentValue { kind, detail } => {
-                Some((kind.as_str(), Cow::Borrowed(detail.as_str())))
+            Error::ArgumentValue { fault, detail } => {
+                Some((fault.kind().as_str(), Cow::Borrowed(detail.as_str())))
             }
             Error::DatabaseNotFound { name } => Some((
                 ErrorKind::DatabaseNotFound.as_str(),
@@ -665,6 +827,23 @@ pub fn negative_page_bound_text() -> String {
         ErrorKind::NegativeIntegerArgument,
         NEGATIVE_PAGE_BOUND_DETAIL,
     )
+}
+
+/// A `CALL { … } IN TRANSACTIONS` modifier's positive-integer sentence
+/// ([`crate::integer_args`]) under the pinned `InvalidArgument` token —
+/// the one composition the planner's non-positive literal arms call (the
+/// SKIP/LIMIT shape: the token's single home is here, the layer that
+/// fires decides only the class).
+pub fn invalid_argument_text(detail: impl Into<String>) -> String {
+    format!("InvalidArgument: {}", detail.into())
+}
+
+/// A modifier's range sentence under the pinned `NumberOutOfRange` token —
+/// the sibling of [`invalid_argument_text`] for the sites whose plan-time
+/// rejection carries that token (the retry duration); the layer that fires
+/// decides only the class.
+pub fn number_out_of_range_text(detail: impl Into<String>) -> String {
+    kind_prefixed(ErrorKind::NumberOutOfRange, detail)
 }
 
 /// The one spelling of the wrong-type sentence the 22N01 argument errors

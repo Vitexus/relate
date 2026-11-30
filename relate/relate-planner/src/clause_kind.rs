@@ -75,6 +75,15 @@ pub(crate) fn clause_is_routing(clause: &relate_ir::Clause) -> bool {
     matches!(clause, relate_ir::Clause::Use { .. })
 }
 
+/// A part's substantive clauses: every clause but routing
+/// ([`clause_is_routing`]). The one count the composition rules read —
+/// the DDL-standalone rule and the standalone call form alike.
+pub(crate) fn query_clause_count(part: &[relate_ir::Clause]) -> usize {
+    part.iter()
+        .filter(|clause| !clause_is_routing(clause))
+        .count()
+}
+
 /// The grammar-ending DDL family: the commands whose own grammar ends at
 /// its `OPTIONS`/EOF, so no continuation may follow them. Membership is
 /// decided here, explicitly — not through `clause_class`, which is the
@@ -95,7 +104,7 @@ pub(crate) fn clause_is_routing(clause: &relate_ir::Clause) -> bool {
 /// `YIELD … RETURN` and UNION arms — so they are not members either. The
 /// standalone rule ([`crate::validate`]) reads this one answer instead of
 /// assembling the family at its use site.
-pub(crate) fn clause_is_ddl_command(clause: &relate_ir::Clause) -> bool {
+pub fn clause_is_ddl_command(clause: &relate_ir::Clause) -> bool {
     use relate_ir::Clause as Ir;
     clause_class(clause) == ClauseClass::Schema
         || matches!(
@@ -118,6 +127,24 @@ pub(crate) fn clause_is_ddl_command(clause: &relate_ir::Clause) -> bool {
 pub(crate) fn clause_cannot_join_union(clause: &relate_ir::Clause) -> bool {
     use relate_ir::Clause as Ir;
     clause_is_ddl_command(clause) || matches!(clause, Ir::ShowIndexes)
+}
+
+/// The family that cannot conclude a part: the read pipeline's feeding
+/// clauses — the interior `MATCH`/`WITH`/`UNWIND` and the routing
+/// `USE`, the clauses that carry the row stream forward without
+/// producing a statement result of their own or mutating the store.
+/// Membership has one home: the create-only gate's role table spells
+/// this family as its `Neutral` arm ([`clause_create_only_role`] — the
+/// same derivation shape [`clause_mutates_store`] takes from
+/// [`clause_class`]), compile-forced when the IR grows a variant, so no
+/// consumer re-lists the members. A part must end in a `RETURN`,
+/// `FINISH`, an update, or a nested body (`CALL { … }` / `WHEN`) whose
+/// own concluding clause the row-production classification judges
+/// ([`clause_projects_rows`] and the shared body-descent skeleton,
+/// ADR-0740); the stage validator's concluding-composition rule reads
+/// this one answer instead of assembling the family at its use site.
+pub(crate) fn clause_cannot_conclude_part(clause: &relate_ir::Clause) -> bool {
+    clause_create_only_role(clause) == CreateOnlyRole::Neutral
 }
 
 /// Classify one parser catalog command — the `Ir::Catalog` arm of
@@ -284,19 +311,77 @@ pub fn clause_mutates_store(clause: &relate_ir::Clause) -> bool {
     )
 }
 
+/// Whether `clause` mutates the store as the composition rules and the
+/// executor read it: the clause table's answer ([`clause_mutates_store`])
+/// minus `LOAD CSV`, which only reads a file — the table classes it `Write`
+/// for the conservative access fold (ADR-0332), but it never makes a part
+/// (or stage) a writing one. The ONE home of that "LOAD CSV is not a store
+/// mutation" fact, beside the table it refines; the 42I25 composition rule
+/// and the executor's per-clause write-attempt answer both read it.
+/// `CALL` stays `Read` here: the registry's writes flag is the caller's
+/// layer's fact.
+pub fn clause_writes_store(clause: &relate_ir::Clause) -> bool {
+    clause_mutates_store(clause) && !matches!(clause, relate_ir::Clause::LoadCsv { .. })
+}
+
+/// How one clause participates in the pipelined write batch's create-only
+/// gate ([`crate::plan::plan_is_create_only`], ADR-0642): beside
+/// [`clause_mutates_store`] and [`clause_projects_rows`], the table the gate
+/// folds instead of re-listing the eligible clauses at its use site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreateOnlyRole {
+    /// A `CREATE` — the statement must carry at least one.
+    Create,
+    /// A clause that reshapes the input stream into the create **without
+    /// materializing the statement's own result rows or mutating**: the
+    /// routing `USE` and the feeding `MATCH`/`WITH`/`UNWIND`. These DO project
+    /// rows per [`clause_projects_rows`] — the gate's axis is the statement's
+    /// final result set and stream shape, not per-clause row projection.
+    Neutral,
+    /// Anything else refuses the statement: a second write flavor
+    /// (`MERGE`/`SET`/`REMOVE`/`DELETE`/`FOREACH`/`LOAD CSV`), a `RETURN`
+    /// (whose result rows would be held past the statement boundary), a
+    /// `CALL` (a writes-flagged procedure is a mutation the fold cannot see),
+    /// schema DDL, and the nested `CALL { … }`/`WHEN` bodies.
+    Refuse,
+}
+
+/// The per-clause verdict of [`CreateOnlyRole`]. Exhaustive over the IR
+/// enum, no `_ =>`: a new variant must state whether it may join a batch.
+pub(crate) fn clause_create_only_role(clause: &relate_ir::Clause) -> CreateOnlyRole {
+    use relate_ir::Clause as Ir;
+    match clause {
+        Ir::Create { .. } => CreateOnlyRole::Create,
+        // The feeding family — the one home of its membership
+        // ([`clause_cannot_conclude_part`] reads this arm).
+        Ir::Match { .. } | Ir::With { .. } | Ir::Unwind { .. } | Ir::Use { .. } => {
+            CreateOnlyRole::Neutral
+        }
+        Ir::Merge { .. }
+        | Ir::Delete { .. }
+        | Ir::Set { .. }
+        | Ir::Remove { .. }
+        | Ir::Return { .. }
+        | Ir::Call { .. }
+        | Ir::Finish
+        | Ir::CreateIndex { .. }
+        | Ir::DropIndex { .. }
+        | Ir::ShowIndexes
+        | Ir::LoadCsv { .. }
+        | Ir::CallSubquery { .. }
+        | Ir::Conditional { .. }
+        | Ir::Foreach { .. }
+        | Ir::Catalog(_) => CreateOnlyRole::Refuse,
+    }
+}
+
 /// ADR-0210: whether one clause is a `CALL { … } IN TRANSACTIONS` — the single
 /// spelling both in-transactions classifiers
 /// ([`crate::plan::plan_contains_in_transactions`],
 /// [`crate::validate`]'s nested-call rule) ride, so neither layer has to
 /// reach into the other for a per-clause reading.
 pub(crate) fn clause_is_in_transactions(clause: &relate_ir::Clause) -> bool {
-    matches!(
-        clause,
-        relate_ir::Clause::CallSubquery {
-            in_transactions: Some(_),
-            ..
-        }
-    )
+    clause.in_transactions_body().is_some()
 }
 
 #[cfg(test)]

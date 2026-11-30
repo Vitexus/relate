@@ -29,10 +29,11 @@ use crate::shape_size::{
 /// One synthetic graph. `Base` is empty. `Ring` is a directed cycle.
 /// `Fanout` is hubs and leaves. `Flat` is nodes with no relationships.
 /// `DenseRing` is a directed cycle where each node also skips ahead.
-/// `MidDegree` is the degree-32–512 ladder: every node's out-degree sits
-/// above the adjacency seal floor (`COMPACTION_DELTA_FLOOR` = 32 hops,
-/// ADR-0551), so it is the one shape whose adjacency chunks actually seal
-/// in the RSS rig — the degrees the sealed-delta tier was built for.
+/// `MidDegree` is the degree-8–512 ladder straddling both seal floors: the
+/// rungs at or above the knee (`COMPACTION_DELTA_FLOOR` = 32 hops,
+/// ADR-0551) seal at a checkpoint, the sub-knee rungs (16, 8) seal through
+/// the adaptive stability floor (REL8-280) — the degrees the sealed-delta
+/// tier was built for, and the band it used to leave delta forever.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GraphShape {
     Base,
@@ -73,19 +74,26 @@ pub struct ShapeCensus {
 /// Rows per statement batch for every filled shape.
 const BATCH: u32 = 2_000;
 
-/// `(start, last)` inclusive id windows of at most [`BATCH`].
-fn batch_ranges(total: u32) -> impl Iterator<Item = (u32, u32)> {
+/// `(start, last)` inclusive id windows of at most `width` rows — the one
+/// windowing contract every statement shape reads (short final window).
+/// `batch_ranges` is the [`BATCH`]-width spelling.
+fn batch_ranges_of(total: u32, width: u32) -> impl Iterator<Item = (u32, u32)> {
     let mut start = 0u32;
     std::iter::from_fn(move || {
         if start >= total {
             return None;
         }
-        let end = (start + BATCH).min(total);
+        let end = (start + width).min(total);
         let last = end - 1;
         let window = (start, last);
         start = end;
         Some(window)
     })
+}
+
+/// `(start, last)` inclusive id windows of at most [`BATCH`].
+fn batch_ranges(total: u32) -> impl Iterator<Item = (u32, u32)> {
+    batch_ranges_of(total, BATCH)
 }
 /// Integer properties on every node. The first is `id`. Default is one.
 pub const DEFAULT_NODE_ATTRIBUTES: u32 = 1;
@@ -397,38 +405,37 @@ fn dense_statements(nodes: u32, degree: u32, attributes: u32, indexes: IndexCoun
         })
         .collect();
     // Source windows of `BATCH / degree` keep each statement at or under
-    // BATCH relationship rows, the same cap as a ring batch.
-    let width = if degree == 0 {
-        nodes
-    } else {
-        (BATCH / degree).max(1)
-    };
-    let mut start = 0u32;
-    while start < nodes {
-        let last = (start + width).min(nodes) - 1;
-        out.push(format!(
+    // BATCH relationship rows, the same cap as a ring batch. `degree` is
+    // dense_counts' 8 or 20, so the window is never empty — the assert is
+    // the one carrier of that, and the division stays straight.
+    debug_assert!(degree > 0 && degree <= BATCH);
+    let width = BATCH / degree;
+    out.extend(batch_ranges_of(nodes, width).map(|(start, last)| {
+        format!(
             "UNWIND range({start}, {last}) AS i \
              UNWIND range(1, {degree}) AS d \
              WITH i, (i + d) % {nodes} AS j \
              MATCH (a:DenseRing {{id: i}}), (b:DenseRing {{id: j}}) \
              CREATE (a)-[:LINK]->(b)"
-        ));
-        start = last + 1;
-    }
+        )
+    }));
     out
 }
 
 /// The mid-degree ladder: the out-degree of mid-degree node `i` is
 /// [`MID_DEGREE_LADDER`]`[i % MID_DEGREE_GROUP]`. Every rung is a power of
 /// two, so the logical model's `reserved()` capacity charge is exact — no
-/// padding term — and every rung is at least the adjacency seal floor
-/// ([`MID_DEGREE_FLOOR`], 32 hops, ADR-0551), so a mid-degree out-chunk
-/// always seals at a checkpoint. The pattern repeats per group instead of
-/// concentrating the hubs in one global head: the loadtest fills to a
-/// memory limit, not a known node count, and a head-only ladder would make
-/// the measured degree mix depend on how far the fill got.
+/// padding term. The ladder straddles both seal floors (REL8-280): the
+/// rungs at and above the knee (`COMPACTION_DELTA_FLOOR`, 32 hops,
+/// ADR-0551) seal at a checkpoint, the sub-knee rungs (16, 8 — at or above
+/// [`MID_DEGREE_FLOOR`], the stability floor) seal through the adaptive
+/// floor's held-length rule, the population the shape exists to measure.
+/// The pattern repeats per group instead of concentrating the hubs in one
+/// global head: the loadtest fills to a memory limit, not a known node
+/// count, and a head-only ladder would make the measured degree mix depend
+/// on how far the fill got.
 const MID_DEGREE_LADDER: [u32; 16] = [
-    512, 256, 128, 128, 64, 64, 64, 64, 32, 32, 32, 32, 32, 32, 32, 32,
+    512, 256, 128, 128, 64, 64, 64, 64, 32, 32, 32, 32, 16, 16, 8, 8,
 ];
 
 /// Every fact derived from the ladder is computed from the table here —
@@ -464,8 +471,17 @@ const MID_DEGREE_GROUP_HOPS: u32 = ladder_sum(&MID_DEGREE_LADDER);
 /// The exact average out-degree: whole groups carry
 /// [`MID_DEGREE_GROUP_HOPS`] over [`MID_DEGREE_GROUP`] nodes.
 pub(crate) const MID_DEGREE_AVG: u64 = MID_DEGREE_GROUP_HOPS as u64 / MID_DEGREE_GROUP as u64;
-/// The ladder's floor rung — the seal floor the shape exists to cross.
+/// The ladder's floor rung — the stability seal floor's minimum, the rung
+/// the shape's sub-knee population sits at or above so the adaptive floor
+/// (not the knee) is what seals it.
 const MID_DEGREE_FLOOR: u32 = ladder_min(&MID_DEGREE_LADDER);
+
+/// The mid-degree shape's node count at [`ShapeScale::Large`] with
+/// [`DEFAULT_LOGICAL_TARGET_BYTES`] — the census solver's own answer at
+/// that target, rounded down to whole ladder groups so the average-degree
+/// charge stays exact. The one home of the number: the loadtest's fill
+/// target and the census pin both read it.
+pub(crate) const MID_DEGREE_LARGE_NODES: u32 = 1_232;
 
 /// The mid-degree relationships over `nodes` nodes: whole groups at
 /// [`MID_DEGREE_GROUP_HOPS`] plus the head slice of a trailing partial

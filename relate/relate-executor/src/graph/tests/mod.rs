@@ -1,4 +1,5 @@
 use super::*;
+use crate::redo::PullKind;
 use relate_names::SmallName;
 use relate_planner::DegreeMoments;
 
@@ -6,13 +7,21 @@ mod accounting;
 mod adjacency;
 mod adjacency_model_proptest;
 mod chain;
+mod correctness;
+mod index_lookup;
 mod label_set_counts;
 mod pattern_stats;
 mod point;
 mod poisoned;
+mod prop_store;
+mod range;
+mod rebuild;
 mod restore;
+mod sealed;
+mod sealed_arena;
 mod services;
 mod spatial_profile;
+mod token_changes;
 
 #[test]
 fn schema_capture_never_waits_for_theater_while_holding_catalog() {
@@ -834,6 +843,33 @@ fn string_index_is_lazy_until_first_seek() {
 }
 
 #[test]
+fn an_unaddressable_in_list_answers_empty_without_building_the_pair() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    g.create_node(
+        vec!["C".into()],
+        BTreeMap::from([("k".into(), Value::Int(1))]),
+    )
+    .unwrap();
+    g.commit_write();
+    let lid = g.interner.get_id("C").unwrap();
+    let kid = g.interner.get_id("k").unwrap();
+    let labels = ["C".to_string()];
+    let ts = g.commit_ts();
+    assert!(g.equality_postings_values(&labels, "k", &[], ts).is_empty());
+    assert!(g
+        .equality_postings_values(&labels, "k", &[Value::Float(f64::NAN)], ts)
+        .is_empty());
+    assert!(!g.prop_pair_built((lid, kid)), "no probe, no build");
+    assert_eq!(
+        g.equality_postings_values(&labels, "k", &[Value::Int(1)], ts)
+            .len(),
+        1
+    );
+    assert!(g.prop_pair_built((lid, kid)));
+}
+
+#[test]
 fn string_index_dirty_catchup_after_writes() {
     let g = Graph::default();
     g.begin_write().unwrap();
@@ -993,87 +1029,6 @@ fn string_index_star_pair_covers_all_labels() {
         .lookup_string_contains_at(&["B".into()], "name", "needle", g.commit_ts())
         .unwrap();
     assert_eq!(ids, vec![b]);
-}
-
-#[test]
-fn range_index_orders_numbers_and_prefix() {
-    let g = Graph::default();
-    g.begin_write().unwrap();
-    let low = g
-        .create_node(
-            vec!["N".into()],
-            BTreeMap::from([("x".into(), Value::Int(1))]),
-        )
-        .unwrap();
-    let high = g
-        .create_node(
-            vec!["N".into()],
-            BTreeMap::from([("x".into(), Value::Int(5))]),
-        )
-        .unwrap();
-    g.commit_write();
-    assert!(g
-        .lookup_range_seek(
-            &["N".into()],
-            "x",
-            &RangeSeek::Cmp {
-                op: relate_ir::BinaryOp::Gt,
-                bound: Value::Int(1),
-            },
-            g.commit_ts(),
-        )
-        .is_none());
-    g.materialize_range_index("N", "x");
-    let ids = g
-        .lookup_range_seek(
-            &["N".into()],
-            "x",
-            &RangeSeek::Cmp {
-                op: relate_ir::BinaryOp::Gt,
-                bound: Value::Int(1),
-            },
-            g.commit_ts(),
-        )
-        .unwrap();
-    assert_eq!(ids, vec![high]);
-    let ids = g
-        .lookup_nodes(
-            &["N".into()],
-            &BTreeMap::from([("x".into(), Value::Int(1))]),
-        )
-        .unwrap();
-    assert_eq!(ids, vec![low]);
-}
-
-#[test]
-fn range_seek_scans_when_a_datetime_does_not_fit_the_order_key() {
-    use chrono::NaiveDate;
-    use relate_core::Temporal;
-
-    let g = Graph::default();
-    g.begin_write().unwrap();
-    let far = NaiveDate::from_ymd_opt(9999, 1, 1)
-        .unwrap()
-        .and_hms_opt(0, 0, 0)
-        .unwrap();
-    g.create_node(
-        vec!["N".into()],
-        BTreeMap::from([("t".into(), Value::Temporal(Temporal::LocalDateTime(far)))]),
-    )
-    .unwrap();
-    g.commit_write();
-    g.materialize_range_index("N", "t");
-    assert!(g
-        .lookup_range_seek(
-            &["N".into()],
-            "t",
-            &RangeSeek::Cmp {
-                op: relate_ir::BinaryOp::Gt,
-                bound: Value::Int(0),
-            },
-            g.commit_ts(),
-        )
-        .is_none());
 }
 
 #[test]

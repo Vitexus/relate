@@ -6,17 +6,19 @@
 //! bind, WITH/RETURN project, `*` passes through) and report the names the
 //! terminal projection would emit; [`local_stage_output_vars`] is the
 //! single-stage base case. The scope validator's `CallSubquery` importing
-//! WITH check and [`crate::call_scope`] build their rules on this family.
+//! WITH check consumes this family; [`crate::call_scope`] and this module
+//! are mutually recursive by nature (a CALL body's exports are its own
+//! terminal projection, and a stage's CALL clause binds those exports), so
+//! the one scope-lifecycle fold ([`crate::call_scope::advance_scope`]) lives
+//! with `call_scope` and this module calls into it.
 
-use crate::ident_hash::{IdentBuildHasher, IdentHashSet};
+use crate::ident_hash::IdentHashSet;
 use relate_names::SmallName;
 
 use relate_parser::{Clause, Statement};
 
-use crate::ast::collect::{
-    bind_pattern_vars, is_updating_clause, projected_names, search_score_var,
-};
-use crate::show_columns::{catalog_output_names, is_catalog_clause};
+use crate::ast::collect::{clause_introduced_names, is_updating_clause, projected_names};
+use crate::show_columns::is_catalog_clause;
 
 /// Simulates the column-name evolution through `stmt`'s own MATCH/WITH/
 /// UNWIND/RETURN clauses to determine what its terminal projection (last
@@ -62,58 +64,43 @@ fn local_stage_output_vars(
     let mut bound: IdentHashSet<SmallName> = seed.clone();
     let mut last_projection: Option<IdentHashSet<SmallName>> = None;
     for clause in &stmt.clauses {
-        match clause {
-            Clause::Match(mc) => {
-                bind_pattern_vars(&mc.pattern, &mut bound);
-                if let Some(sv) = search_score_var(mc) {
-                    bound.insert(sv.clone());
-                }
-                last_projection = None;
+        // Each arm yields the projection standing after its clause: a
+        // binding clause voids it (`None`), a projecting clause sets it, and
+        // a clause this stage ignores leaves it as it was.
+        last_projection = match clause {
+            // Every binding clause rides the one scope-lifecycle fold
+            // ([`crate::call_scope::advance_scope`]): MATCH (pattern and
+            // SCORE variable), UNWIND, a CALL subquery's exports, and every
+            // updating clause (CREATE/MERGE bind; DELETE/SET/REMOVE/FOREACH
+            // introduce nothing) bind and void the projection. A write
+            // clause after the last projection means the body does not
+            // conclude with that projection: `WITH n DETACH DELETE n` (the
+            // legacy importing-WITH idiom, ADR-0210) exports nothing, so the
+            // importing WITH must not be mistaken for the terminal
+            // projection -- otherwise the CALL collision check reports the
+            // imported name as re-exported (`VariableAlreadyBound`). The
+            // updating set is the shared classification, never a hand-listed
+            // subset of it.
+            Clause::Match(_) | Clause::Unwind(_) | Clause::CallSubquery(_) => {
+                crate::call_scope::advance_scope(&mut bound, clause);
+                None
             }
-            Clause::With(wc) => {
-                let projected = projected_names(&wc.items, &bound);
-                bound = projected.clone();
-                last_projection = Some(projected);
+            c if is_updating_clause(c) => {
+                crate::call_scope::advance_scope(&mut bound, clause);
+                None
             }
-            Clause::Unwind(uw) => {
-                bound.insert(uw.alias.clone());
-                last_projection = None;
+            // A WITH replaces the scope (the fold's projection arm) and
+            // is itself the standing projection.
+            Clause::With(_) => {
+                crate::call_scope::advance_scope(&mut bound, clause);
+                Some(bound.clone())
             }
-            Clause::Return(rc) => {
-                last_projection = Some(projected_names(&rc.items, &bound));
-            }
+            Clause::Return(rc) => Some(projected_names(&rc.items, &bound)),
             // CIP-140/CIP-213: FINISH is always terminal (enforced
             // elsewhere) and exports nothing -- neither back into an
             // enclosing CALL's outer scope, nor (CIP-213) forward into a
             // following NEXT stage.
-            Clause::Finish => {
-                last_projection = Some(IdentHashSet::default());
-            }
-            Clause::Create(cc) => {
-                bind_pattern_vars(&cc.pattern, &mut bound);
-                last_projection = None;
-            }
-            Clause::Merge(mc) => {
-                bind_pattern_vars(std::slice::from_ref(&mc.pattern), &mut bound);
-                last_projection = None;
-            }
-            Clause::CallSubquery(csq) => {
-                let exports = crate::call_scope::call_subquery_exports(csq, &bound);
-                bound.extend(exports);
-                last_projection = None;
-            }
-            // A write clause after the last projection means the body does
-            // not conclude with that projection: `WITH n DETACH DELETE n`
-            // (the legacy importing-WITH idiom, ADR-0210) exports nothing,
-            // so the importing WITH must not be mistaken for the terminal
-            // projection -- otherwise the CALL collision check reports the
-            // imported name as re-exported (`VariableAlreadyBound`). Matches
-            // the Create/Merge arms above. The shared updating-clause
-            // classification (the Create/Merge arms above handle their
-            // bindings first), never a hand-listed subset of it.
-            c if is_updating_clause(c) => {
-                last_projection = None;
-            }
+            Clause::Finish => Some(IdentHashSet::default()),
             // CIP-46/CIP-187: a SHOW clause introduces its YIELD'd (or,
             // bare/`YIELD *`, its default/full catalog) column names into
             // scope, same as `call_subquery_exports`'s identical handling
@@ -123,14 +110,9 @@ fn local_stage_output_vars(
             // CALL exports, rather than nothing (`CALL {
             // SHOW CONSTRAINTS } RETURN name, enforcedLabel`).
             c if is_catalog_clause(c) => {
-                // Pre-sized (ADR-0505 §4): the catalog column list is the
-                // exact final size.
-                let columns = catalog_output_names(c);
-                let mut cols: IdentHashSet<SmallName> =
-                    IdentHashSet::with_capacity_and_hasher(columns.len(), IdentBuildHasher);
-                cols.extend(columns);
+                let cols = clause_introduced_names(c);
                 bound.extend(cols.iter().cloned());
-                last_projection = Some(cols);
+                Some(cols)
             }
             // CIP-135: a conditional clause is always the sole clause of
             // its list, so `bound` here is exactly `seed`. Every
@@ -138,16 +120,11 @@ fn local_stage_output_vars(
             // separately), so any one of them (preferring the first WHEN branch,
             // falling back to ELSE) represents the whole clause's output.
             Clause::Conditional(cc) => {
-                let inner = cc
-                    .branches
-                    .first()
-                    .map(|b| &b.body)
-                    .or(cc.else_body.as_ref());
-                last_projection =
-                    inner.and_then(|s| compute_subquery_output_vars_seeded(s, &bound));
+                let inner = cc.representative_body();
+                inner.and_then(|s| compute_subquery_output_vars_seeded(s, &bound))
             }
-            _ => {}
-        }
+            _ => last_projection.take(),
+        };
     }
     last_projection
 }

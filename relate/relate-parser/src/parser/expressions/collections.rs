@@ -1,5 +1,7 @@
 //! List, map, comprehension and `reduce` expressions.
 
+use super::super::comprehension_where::ComprehensionWhereContext;
+use super::super::BracketSet;
 use super::*;
 
 /// `parse_reduce_head`'s result: the `( acc = init, var IN list | expr`
@@ -15,6 +17,10 @@ struct ReduceHead {
 impl<'a> Parser<'a> {
     pub(in crate::parser) fn parse_list_literal(&mut self) -> ParseResult<Expr> {
         self.next_token(); // consume [
+                           // The opener's token index — the comprehension-WHERE context's
+                           // scan span for the list and pattern comprehension forms this
+                           // bracket may turn out to open.
+        let opener = self.pos - 1;
 
         if self.peek_type() == TokenType::RightBracket {
             self.next_token();
@@ -44,14 +50,15 @@ impl<'a> Parser<'a> {
                 if self.peek_type() == TokenType::Comma {
                     self.restore_pos(first_pos);
                 } else {
-                    let where_expr = if self.peek_type() == TokenType::WHERE {
-                        self.next_token();
-                        // A list comprehension may omit its map expression, so
-                        // a trailing `]` does not disambiguate a `|`.
-                        Some(self.parse_comprehension_where_expr(false)?)
-                    } else {
-                        None
-                    };
+                    // A list comprehension may omit its map expression, so
+                    // a trailing `]` does not disambiguate a `|`: the
+                    // closer token names the form (the optionality is
+                    // nothing any classification reads anymore).
+                    let where_expr =
+                        self.parse_optional_comprehension_where(ComprehensionWhereContext {
+                            closer: TokenType::RightBracket,
+                            opener,
+                        })?;
 
                     let map_expr = if self.peek_type() == TokenType::Pipe {
                         self.next_token();
@@ -84,7 +91,7 @@ impl<'a> Parser<'a> {
                 {
                     let path_var = SmallName::from_name(&first.literal);
                     self.next_token(); // consume =
-                    return self.parse_pattern_comprehension_body(Some(path_var));
+                    return self.parse_pattern_comprehension_body(Some(path_var), opener);
                 }
 
                 // Not a list comprehension, backup and parse as regular list
@@ -97,7 +104,7 @@ impl<'a> Parser<'a> {
             // Use lookahead to check if this looks like a pattern comprehension.
             // A pattern comprehension starts with a node pattern (a) followed by a relationship.
             if self.node_pattern_precedes_relationship() {
-                return self.parse_pattern_comprehension_body(None);
+                return self.parse_pattern_comprehension_body(None, opener);
             }
         }
 
@@ -127,131 +134,54 @@ impl<'a> Parser<'a> {
     ///
     /// The probe is invisible when it does not commit: the token position
     /// and every clause-level side-effect flag the parse can set (the
-    /// `label_saw_*`/`quantifier_saw_*` mixing flags) are restored before
+    /// label-mixing and quantifier-form accumulators) are restored before
     /// returning, so a negative verdict leaves the list-literal reading to
-    /// run exactly as if the probe never happened. A positive verdict is
-    /// re-parsed for real by the caller (`parse_pattern_comprehension_body`),
-    /// which re-applies those side effects.
+    /// run exactly as if the probe never happened. A positive verdict's
+    /// tokens are re-entered by the caller's committing parse
+    /// (`parse_pattern_comprehension_body`), which re-applies those side
+    /// effects — directly, or through the tree cache's take where the
+    /// probe's node-pattern trees serve the commit.
     ///
-    /// The verdict is memoized per `=` token position
-    /// (`Parser::pattern_comprehension_probe_memo`): it depends only on
-    /// that position, and without the memo a nested
+    /// The verdict is memoized per `=` token position through
+    /// [`Parser::probe_verdict`] (the `(position, gate)` memo the
+    /// speculation kit owns): it depends only on that position, and
+    /// without the memo a nested
     /// `[v = (n {p: ...}) | ...]` shape re-probes the whole nested term at
     /// every level -- 2^k parse cost on a sub-KB query (LABS-183).
     pub(super) fn pattern_comprehension_follows_equals(&mut self) -> bool {
         debug_assert_eq!(self.peek_type(), TokenType::Equals);
-        let key = self.pos;
-        if let Some(&verdict) = self.pattern_comprehension_probe_memo.get(&key) {
-            return verdict;
-        }
-        let saved_pos = self.save_pos();
-        let saved_flags = self.side_effects;
-        self.next_token(); // consume =
-        let probe = self.parse_pattern_path();
-        let is_comprehension =
-            probe.is_ok() && matches!(self.peek_type(), TokenType::Pipe | TokenType::WHERE);
-        self.restore_pos(saved_pos);
-        self.side_effects = saved_flags;
-        self.pattern_comprehension_probe_memo
-            .insert(key, is_comprehension);
-        is_comprehension
+        self.probe_verdict(ProbeGate::EqualsComprehension, |parser| {
+            parser.next_token(); // consume =
+            parser.parse_pattern_path().is_ok()
+                && matches!(parser.peek_type(), TokenType::Pipe | TokenType::WHERE)
+        })
     }
 
     /// Lookahead from a `(` without consuming tokens: true when the tokens at
-    /// the current position form a node pattern `( var? (:label)* {…}? )`
-    /// followed by `-` or `<-`. That relationship start is what tells a
-    /// pattern (a pattern comprehension after `[`, a pattern predicate such
-    /// as `WHERE (n)-->()`) apart from a bracketed or parenthesized
-    /// expression.
-    pub(in crate::parser) fn node_pattern_precedes_relationship(&self) -> bool {
-        self.node_pattern_precedes_relationship_at(0)
-    }
-
-    /// [`node_pattern_precedes_relationship`] starting `offset` tokens ahead
-    /// of the current position (0 == the current token).
-    pub(super) fn node_pattern_precedes_relationship_at(&self, offset: usize) -> bool {
-        let mut pos = self.pos + offset;
-
-        // Must start with (
-        if pos >= self.tokens.len() || self.tokens[pos].ty != TokenType::LeftParen {
-            return false;
-        }
-        pos += 1;
-
-        // Skip optional variable. ADR-0191: a keyword spelling is a node
-        // variable too, so this mirrors the reader (`parse_node_pattern`),
-        // including the `WHERE`/`IS` one-token lookahead that keeps their
-        // inline-predicate / label-introducer meanings.
-        // (`peek_pattern_name_is_variable` folds in the symbolic-name check.)
-        if self.peek_pattern_name_is_variable(pos - self.pos) {
-            pos += 1;
-        }
-
-        // Skip labels (a keyword is a label name too, ADR-0169)
-        while pos < self.tokens.len() && self.tokens[pos].ty == TokenType::Colon {
-            pos += 1;
-            if pos < self.tokens.len() && self.tokens[pos].ty.is_schema_name() {
-                pos += 1;
-            } else {
-                return false;
-            }
-        }
-
-        // Skip optional properties { ... }
-        if pos < self.tokens.len() && self.tokens[pos].ty == TokenType::LeftBrace {
-            let mut depth = 1;
-            pos += 1;
-            while depth > 0 && pos < self.tokens.len() {
-                match self.tokens[pos].ty {
-                    TokenType::LeftBrace => depth += 1,
-                    TokenType::RightBrace => depth -= 1,
-                    TokenType::EOF => return false,
-                    _ => {}
-                }
-                pos += 1;
-            }
-        }
-
-        // Skip an optional inline WHERE predicate (CIP-17/CIP-18), e.g.
-        // `(a:A WHERE a.prop > x)`. The predicate runs to the node
-        // pattern's own closing `)`, so scan there while balancing every
-        // nested bracket kind; a `)` at depth zero ends the node pattern.
-        if pos < self.tokens.len() && self.tokens[pos].ty == TokenType::WHERE {
-            pos += 1;
-            let mut depth = 0usize;
-            loop {
-                match self.tokens.get(pos).map(|t| t.ty) {
-                    Some(TokenType::LeftParen | TokenType::LeftBracket | TokenType::LeftBrace) => {
-                        depth += 1
-                    }
-                    Some(TokenType::RightParen) if depth == 0 => break,
-                    Some(
-                        TokenType::RightParen | TokenType::RightBracket | TokenType::RightBrace,
-                    ) => {
-                        if depth == 0 {
-                            return false;
-                        }
-                        depth -= 1;
-                    }
-                    Some(TokenType::EOF) | None => return false,
-                    Some(_) => {}
-                }
-                pos += 1;
-            }
-        }
-
-        // Must see )
-        if pos >= self.tokens.len() || self.tokens[pos].ty != TokenType::RightParen {
-            return false;
-        }
-        pos += 1;
-
-        // After ), must see - or <- (indicating a relationship/pattern)
-        if pos < self.tokens.len() {
-            matches!(self.tokens[pos].ty, TokenType::Dash | TokenType::ArrowLeft)
-        } else {
-            false
-        }
+    /// the current position form a node pattern followed by `-` or `<-`. That
+    /// relationship start is what tells a pattern (a pattern comprehension
+    /// after `[`, a pattern predicate such as `WHERE (n)-->()`) apart from a
+    /// bracketed or parenthesized expression.
+    ///
+    /// The probe runs the real reader — `parse_node_pattern` under the
+    /// one [`Parser::probe`] save/restore policy, its verdict memoized
+    /// through [`Parser::probe_verdict`] (LABS-183's shape: a node
+    /// pattern's inline WHERE or property map can itself hold a pattern
+    /// predicate, so probe-plus-commit doubles the work per nesting
+    /// level without the memo) — and checks the relationship start after it, so the
+    /// node-pattern forms recognized here are the reader's by
+    /// construction. A hand-rolled token mirror of the same extent
+    /// drifted twice (the inline-WHERE scan, then the label grammar —
+    /// the LABS-1603 discrepancy), and each reader-accepted form it
+    /// missed (`$param` whole-map shorthand, `IS`-introduced label
+    /// specs) re-opened the MATCH-vs-predicate dialect split.
+    pub(in crate::parser) fn node_pattern_precedes_relationship(&mut self) -> bool {
+        debug_assert_eq!(self.peek_type(), TokenType::LeftParen);
+        self.probe_verdict(ProbeGate::LeftParenNodePattern, |parser| {
+            parser
+                .parse_node_pattern()
+                .is_ok_and(|_| parser.peek_type().is_relationship_start())
+        })
     }
 
     /// Lookahead from the argument-start position without consuming tokens:
@@ -267,6 +197,7 @@ impl<'a> Parser<'a> {
     pub(in crate::parser) fn parse_pattern_comprehension_body(
         &mut self,
         path_var: Option<SmallName>,
+        opener: usize,
     ) -> ParseResult<Expr> {
         // A pattern comprehension's inner pattern is its own pattern
         // context for the quantifier-mixing check: its quantifier forms
@@ -283,14 +214,15 @@ impl<'a> Parser<'a> {
         self.side_effects.comprehension_quantifiers.absorb(inner);
         let pattern = pattern?;
 
-        let where_expr = if self.peek_type() == TokenType::WHERE {
-            self.next_token();
-            // A pattern comprehension always needs `| <map>`, so a `]` right
-            // after the scanned label chain proves `|` was the separator.
-            Some(self.parse_comprehension_where_expr(true)?)
-        } else {
-            None
-        };
+        // A pattern comprehension always needs `| <map>`, so a `]` right
+        // after the scanned label chain proves `|` was the separator.
+        let where_expr = self.parse_optional_comprehension_where(ComprehensionWhereContext {
+            // The pattern form's closer; its map expression is required,
+            // which no classification reads anymore — same yield as the
+            // list form's single pipe.
+            closer: TokenType::RightBracket,
+            opener,
+        })?;
 
         self.expect(TokenType::Pipe)?;
         let map_expr = self.parse_expression()?;
@@ -306,32 +238,49 @@ impl<'a> Parser<'a> {
         )))
     }
 
-    /// Parses the `WHERE`-part expression of a list/pattern comprehension
-    /// with `comprehension_where_ambiguous_pipe` set, so a trailing `|` that
-    /// can't validly continue a label-expression disjunction is left for the
-    /// comprehension's own map-separator grammar instead of being consumed
-    /// as part of the expression. See `label_or_pipe_is_ambiguous`.
+    /// Parses an expression that sits inside a comprehension whose
+    /// trailing `|` may be that comprehension's own separator rather than
+    /// an expression continuation — entered through
+    /// [`Parser::with_comprehension_where`] with the comprehension form's
+    /// [`ComprehensionWhereContext`], so a `|` that can't validly continue a
+    /// label-expression disjunction or a `<value type>` union is left for
+    /// the comprehension's own map-separator grammar instead of being
+    /// consumed as part of the expression. The direct site is the CIP-272
+    /// map form's `IN` source expression, which must stop at the same
+    /// `|`; the `WHERE`-part expression of all three comprehension forms
+    /// arrives through the optional-WHERE entry below.
     pub(in crate::parser) fn parse_comprehension_where_expr(
         &mut self,
-        map_required: bool,
+        context: ComprehensionWhereContext,
     ) -> ParseResult<Expr> {
-        let saved_flag = self.comprehension_where_ambiguous_pipe;
-        let saved_map = self.comprehension_where_map_required;
-        self.comprehension_where_ambiguous_pipe = true;
-        self.comprehension_where_map_required = map_required;
-        let result = self.parse_expression();
-        self.comprehension_where_ambiguous_pipe = saved_flag;
-        self.comprehension_where_map_required = saved_map;
-        result
+        self.with_comprehension_where(Some(context), Self::parse_expression)
+    }
+
+    /// The optional `WHERE` entry of a comprehension body: consumes the
+    /// `WHERE` when present and parses its expression inside the
+    /// comprehension-WHERE context through
+    /// [`Parser::parse_comprehension_where_expr`] — the one spelling the
+    /// list, pattern and CIP-272 map forms' optional WHERE share.
+    pub(in crate::parser) fn parse_optional_comprehension_where(
+        &mut self,
+        context: ComprehensionWhereContext,
+    ) -> ParseResult<Option<Expr>> {
+        if self.peek_type() != TokenType::WHERE {
+            return Ok(None);
+        }
+        self.next_token();
+        self.parse_comprehension_where_expr(context).map(Some)
     }
 
     /// CIP-272 map comprehension, attempted from the `{` of a primary
-    /// expression. Returns `Ok(None)` (position restored) when the tokens do
-    /// not form one, so the caller falls back to the map-literal parse.
+    /// expression. Returns `None` (position restored) when the tokens do
+    /// not form one, so the caller falls back to the map-literal parse —
+    /// the signature states the whole contract: either a comprehension or
+    /// the caller re-parses the tokens as a map literal, never an error.
     /// Shapes: `{ident IN <src> [WHERE p] | <key> : <value>}` (list source)
     /// and `{ident : ident IN <src> [WHERE p] | <key> : <value>}` (map
     /// source, distinguished by the second ident before `IN`).
-    pub(in crate::parser) fn try_parse_map_comprehension(&mut self) -> ParseResult<Option<Expr>> {
+    pub(in crate::parser) fn try_parse_map_comprehension(&mut self) -> Option<Expr> {
         let start = self.save_pos();
         self.next_token(); // consume '{'
 
@@ -340,7 +289,7 @@ impl<'a> Parser<'a> {
         // spelling works unquoted too (ADR-0191).
         if !first.ty.is_schema_name() {
             self.restore_pos(start);
-            return Ok(None);
+            return None;
         }
         self.next_token(); // consume the binding identifier
 
@@ -372,7 +321,7 @@ impl<'a> Parser<'a> {
         }
 
         self.restore_pos(start);
-        Ok(None)
+        None
     }
 
     /// True when a `|` at the current brace nesting depth appears before the
@@ -387,16 +336,22 @@ impl<'a> Parser<'a> {
     }
 
     /// Shared tail of both CIP-272 shapes: the binding variable(s) and `IN`
-    /// are consumed; parse source, optional WHERE, the `| key : value`
-    /// projection, and the closing brace. Any structural mismatch restores
-    /// the start position and yields `None` (the map-literal parse then
-    /// reports its own error for genuinely malformed input).
+    /// are consumed; fail fast on the separator scan, then run the whole
+    /// speculative body (source, WHERE, `| key : value` projection,
+    /// closing brace) through [`Parser::map_comprehension_tail`]. Every
+    /// failure — the scan's or the tail's — falls through to the single
+    /// rewind at the end: the position returns to `start` and the
+    /// map-literal fallback re-parses the same tokens (reporting its own
+    /// error for genuinely malformed input), so this function, like its
+    /// caller, never errors. Only the position rewinds: the side-effect
+    /// flags a failed speculation noted survive, today's semantics,
+    /// preserved by the one rewind this owns.
     pub(in crate::parser) fn finish_map_comprehension(
         &mut self,
         start: usize,
         key_var: Option<SmallName>,
         value_var: SmallName,
-    ) -> ParseResult<Option<Expr>> {
+    ) -> Option<Expr> {
         // Fail fast before the speculative parse below. The whole shape hinges on
         // a top-level `|` separating the source from the projection; when no such
         // token exists the speculative parse can only rewind and let the
@@ -407,84 +362,71 @@ impl<'a> Parser<'a> {
         // scans once and then parses once, exactly as before. A brace that does
         // carry a top-level `|` still takes the speculative path: the scan cannot
         // tell a well-formed projection from one with a malformed tail.
-        if !self.has_pipe_before_matching_brace() {
-            self.restore_pos(start);
-            return Ok(None);
+        if self.has_pipe_before_matching_brace() {
+            #[cfg(test)]
+            SPECULATIVE_COMPREHENSION_PARSES.with(|c| c.set(c.get() + 1));
+            // The saved start is the brace's own index (it was saved
+            // before the `{` was consumed) — the comprehension-WHERE
+            // context's scan span begins exactly there.
+            if let Ok(comprehension) = self.map_comprehension_tail(key_var, value_var, start) {
+                return Some(Expr::MapComprehension(Box::new(comprehension)));
+            }
         }
-        #[cfg(test)]
-        SPECULATIVE_COMPREHENSION_PARSES.with(|c| c.set(c.get() + 1));
+        // The one rewind: every failure above falls through to here.
+        self.restore_pos(start);
+        None
+    }
 
+    /// The speculative body of a CIP-272 map comprehension, entered with
+    /// the binding variable(s) and `IN` consumed and a top-level `|`
+    /// known to exist before the closing brace: the source expression,
+    /// the optional WHERE, the `| key : value` projection and the
+    /// closing brace, spelled through the parser's canonical helpers.
+    /// Every failure — a sub-parse error or an `expect` mismatch —
+    /// propagates as `Err`; the caller's single rewind folds all of
+    /// them, so this tail owns no rewind of its own.
+    fn map_comprehension_tail(
+        &mut self,
+        key_var: Option<SmallName>,
+        value_var: SmallName,
+        opener: usize,
+    ) -> ParseResult<MapComprehensionExpr> {
         // The source expression must stop at the comprehension's `|`: the
-        // flag-guarded parse (same as a comprehension WHERE) refuses an
-        // ambiguous trailing pipe, so `{k : v IN m | k : v}` does not try
-        // to read `m | k` as a label disjunction.
-        let source_expr = match self.parse_comprehension_where_expr(false) {
-            Ok(e) => e,
-            Err(_) => {
-                self.restore_pos(start);
-                return Ok(None);
-            }
+        // comprehension-WHERE context parse refuses an ambiguous trailing
+        // pipe, so `{k : v IN m | k : v}` does not try to read `m | k` as
+        // a label disjunction. Both the source and the WHERE pass the
+        // inner-bracket-only proof: the map form's closer is `}`, so
+        // every `]` inside it belongs to an inner bracket.
+        let context = ComprehensionWhereContext {
+            // The map form's closer: every `]` inside it belongs to an
+            // inner bracket.
+            closer: TokenType::RightBrace,
+            opener,
         };
+        let source_expr = self.parse_comprehension_where_expr(context)?;
 
-        let where_expr = if self.peek_type() == TokenType::WHERE {
-            self.next_token();
-            match self.parse_comprehension_where_expr(false) {
-                Ok(e) => Some(e),
-                Err(_) => {
-                    self.restore_pos(start);
-                    return Ok(None);
-                }
-            }
-        } else {
-            None
-        };
+        let where_expr = self.parse_optional_comprehension_where(context)?;
 
-        if self.peek_type() != TokenType::Pipe {
-            self.restore_pos(start);
-            return Ok(None);
-        }
-        self.next_token();
+        self.expect(TokenType::Pipe)?;
 
         // The key expression is parsed at the arithmetic level
         // (`<arithmetic value expression>` in the CIP-272 grammar): a full
         // expression would swallow the `:` as the CIP-14 label predicate
         // (`'k': i` = HasLabel), which is exactly the ambiguity the CIP
         // resolves by restricting the key grammar.
-        let key_expr = match self.parse_add_sub() {
-            Ok(e) => e,
-            Err(_) => {
-                self.restore_pos(start);
-                return Ok(None);
-            }
-        };
-        if self.peek_type() != TokenType::Colon {
-            self.restore_pos(start);
-            return Ok(None);
-        }
-        self.next_token();
-        let value_expr = match self.parse_expression() {
-            Ok(e) => e,
-            Err(_) => {
-                self.restore_pos(start);
-                return Ok(None);
-            }
-        };
-        if self.peek_type() != TokenType::RightBrace {
-            self.restore_pos(start);
-            return Ok(None);
-        }
-        self.next_token();
+        let key_expr = self.parse_add_sub()?;
+        self.expect(TokenType::Colon)?;
+        let value_expr = self.parse_expression()?;
+        self.expect(TokenType::RightBrace)?;
 
-        Ok(Some(Expr::MapComprehension(Box::new(
-            MapComprehensionExpr {
-                key_var,
-                value_var,
-                source_expr,
-                where_expr,
-                key_expr,
-                value_expr,
-            },
-        ))))
+        Ok(MapComprehensionExpr {
+            key_var,
+            value_var,
+            source_expr,
+            where_expr,
+            key_expr,
+            value_expr,
+        })
     }
 
     pub(in crate::parser) fn parse_map_literal(&mut self) -> ParseResult<Vec<MapPair>> {

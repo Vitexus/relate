@@ -26,16 +26,33 @@ use crate::exec_query::{self, RenderOpts};
 use crate::VERSION;
 use crate::{errors, exit_flushed, print_error, repl, telemetry, zero_effect};
 
+/// The experimental-store attachment fact, spelled once for the whole
+/// CLI: every surface that announces it (the query session's stderr
+/// note, the serve banner) prefixes this one text. This module is
+/// always compiled, so the fact reaches every bundle.
+pub(crate) const VORTEX_STORE_NOTE: &str = "the experimental Vortex property store is attached \
+     (--vortex-store / RELATE_PREVIEW=vortex-store); answers and \
+     the Cypher dialect are unchanged";
+
 /// The final-checkpoint policy shared by [`exit_closed`] and the extension
-/// persist path: a persistent, writable database checkpoints before exit; a
+/// persist path: a persistent database checkpoints before exit; a
 /// checkpoint failure is reported and forces a non-zero exit code.
+///
+/// The close shape is [`Database::checkpoint_if_pending`] (ADR-0646), not
+/// the explicit `checkpoint()`: a session whose WAL holds nothing
+/// uncheckpointed over the published snapshot writes nothing — for a
+/// markdown vault the difference between exiting and re-rendering every
+/// file — while a session that committed, or replayed a pending tail,
+/// publishes exactly like an explicit ask. The read-only verdict is the
+/// callee's: `checkpoint_if_pending` succeeds without writing on a
+/// read-only handle, so the gate here is the CLI's own persistence fact.
 pub(crate) fn final_checkpoint(
     db: &relate::Database,
     storage: telemetry::StorageKind,
     code: i32,
 ) -> i32 {
-    if storage.is_persistent() && !db.is_read_only() {
-        if let Err(e) = db.checkpoint() {
+    if storage.is_persistent() {
+        if let Err(e) = db.checkpoint_if_pending() {
             print_error(format_args!("Error: final checkpoint failed: {e}"));
             return code.max(1);
         }
@@ -314,6 +331,13 @@ pub(crate) fn run_relate(opts: RunOpts<'_>) -> ! {
     // on the mode this run opened with — the same key `serve`'s post-open
     // site uses.
     crate::load::release_source_after_open(open_mode);
+    // ADR-0703 §4: an open that attached the experimental vortex store
+    // says so — stderr, so the row streams (jsonl, timings) stay pure.
+    // The fact is spelled once (below); the serve banner prefixes the
+    // same text.
+    if db.vortex_store_attached() {
+        eprintln!("note: {VORTEX_STORE_NOTE}");
+    }
     let namespace = opts.namespace.unwrap_or(relate::Namespace::Neo4j);
     let conn = match db.connect_typed(namespace) {
         Ok(c) => c,
@@ -423,6 +447,7 @@ fn exec_relate_stmt(exec: &mut Exec<'_>, stmt: &str, at: Option<errors::Position
             println!("  .begin / .commit / .rollback / .checkpoint");
             println!("  .info");
             println!("  .timer on|off");
+            println!("  .timeout [DURATION|off]");
             println!("  .quit");
             0
         }
@@ -437,6 +462,32 @@ fn exec_relate_stmt(exec: &mut Exec<'_>, stmt: &str, at: Option<errors::Position
                     println!("Timer: off");
                 }
                 _ => println!("Usage: .timer on|off"),
+            }
+            0
+        }
+        ".timeout" => {
+            // ADR-0692: show, set or clear the per-statement budget, with
+            // the same value grammar as `--timeout`.
+            match stmt.split_whitespace().nth(1) {
+                None => match exec.timeout.filter(|limit| !limit.is_zero()) {
+                    Some(limit) => println!("Timeout: {limit:?}"),
+                    None => println!("Timeout: off"),
+                },
+                Some("off") => {
+                    exec.timeout = None;
+                    println!("Timeout: off");
+                }
+                Some(value) => match crate::timeout::parse_timeout(value) {
+                    Ok(limit) if limit.is_zero() => {
+                        exec.timeout = None;
+                        println!("Timeout: off");
+                    }
+                    Ok(limit) => {
+                        exec.timeout = Some(limit);
+                        println!("Timeout: {limit:?}");
+                    }
+                    Err(message) => println!("Usage: .timeout [DURATION|off] ({message})"),
+                },
             }
             0
         }
@@ -492,9 +543,14 @@ impl Exec<'_> {
         // bookmark; the shell's `.commit` reports success only — no
         // bookmark echo is printed.
         let code = report(self.conn.commit().map(|_| ()));
-        if let Some(note) = zero_effect::commit_note(code, self.query_ctx.source, self.txn_ledger) {
-            print_error(note);
-        }
+        // A proceeding run's summary is an advisory, not a diagnostic: the
+        // one emission, so it never spends the agent-feedback hint's
+        // once-per-run latch.
+        crate::print_advisory_note(zero_effect::commit_note(
+            code,
+            self.query_ctx.source,
+            self.txn_ledger,
+        ));
         self.reset_ledger(code);
         code
     }
@@ -541,11 +597,10 @@ impl Exec<'_> {
             },
         );
         let code = run.code;
-        if let Some(note) =
-            zero_effect::note_run(&mut self.txn_ledger, self.query_ctx.source, &run, at)
-        {
-            print_error(note);
-        }
+        // A proceeding run's note is an advisory: the one emission.
+        crate::print_advisory_note(
+            zero_effect::note_run(&mut self.txn_ledger, self.query_ctx.source, &run, at).as_deref(),
+        );
         code
     }
 

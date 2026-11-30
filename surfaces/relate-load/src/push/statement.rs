@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 
 use relate::Value;
 
-use super::plan::{EntityKind, EntityRow, PlannedEntity};
-use super::policy::{RelMode, UpdatePolicy};
+use super::plan::{IdentityField, PlanRow};
+use super::policy::UpdatePolicy;
 use super::wire::{encode_props, quote_ident};
 use serde_json::Value as Json;
 
@@ -59,6 +59,21 @@ fn node_pattern(labels: &[String], key_map: Option<&str>) -> Result<String, Load
 /// `(n)`.
 pub(crate) fn label_pattern(labels: &[String]) -> Result<String, LoadError> {
     node_pattern(labels, None)
+}
+
+/// The pre-read's relationship pattern `(a:`S`)-[r:`T`]->(b:`E`)` — the
+/// grammar's one home beside the write statements' endpoint matches.
+pub(crate) fn rel_pattern(
+    rel_type: &str,
+    start_label: &str,
+    end_label: &str,
+) -> Result<String, LoadError> {
+    Ok(format!(
+        "(a:{})-[r:{}]->(b:{})",
+        quote_ident(start_label)?,
+        quote_ident(rel_type)?,
+        quote_ident(end_label)?
+    ))
 }
 
 /// The whole SET clause from its comma-joined items — statement.rs
@@ -133,16 +148,38 @@ pub(crate) fn node_create_statement(
     ))
 }
 
+/// How a rel group is written (ADR-0401 §2/§5), the mode and the
+/// resolved key collapsed into the three shapes the statement spells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelWrite<'a> {
+    /// `CREATE` — the non-idempotent escape hatch.
+    Create,
+    /// `MERGE` on the type's key properties (keyed mode, a key resolved:
+    /// override or constraint).
+    MergeOnKey(&'a [String]),
+    /// `MERGE` on the endpoint pair alone (structural mode, or keyed with
+    /// no resolved key — the structural fallback, ADR-0401 §5).
+    MergeOnPair,
+}
+
+impl<'a> RelWrite<'a> {
+    /// The key properties the write merges on, when it has any.
+    pub(crate) fn key(self) -> Option<&'a [String]> {
+        match self {
+            RelWrite::MergeOnKey(key) => Some(key),
+            RelWrite::Create | RelWrite::MergeOnPair => None,
+        }
+    }
+}
+
 /// The rel statement (ADR-0401 §2/§5): endpoints matched by their locally
-/// resolved keys, then merged structurally, on the type's key properties
-/// (keyed with a resolved key), or created.
-#[allow(clippy::too_many_arguments)]
+/// resolved keys, then merged structurally, on the type's key properties,
+/// or created.
 pub(crate) fn rel_statement(
     rel_type: &str,
     start: (&str, &[String]),
     end: (&str, &[String]),
-    rel_key: Option<&[String]>,
-    mode: RelMode,
+    write: RelWrite<'_>,
     policy: UpdatePolicy,
 ) -> Result<String, LoadError> {
     // The endpoint MATCH binds `a`/`b` but reads the row's `start`/`end`
@@ -155,18 +192,15 @@ pub(crate) fn rel_statement(
                 key_map(field, key)?
             ))
         };
-    // The mode decides two independent facts — the verb (`CREATE` for
-    // the non-idempotent escape hatch, `MERGE` otherwise) and whether
-    // the property-key map is spelled (keyed mode with a resolved key:
-    // override or constraint; keyed with none is the structural
-    // fallback, ADR-0401 §5) — so the pattern is spelled once.
-    let verb = match mode {
-        RelMode::Create => "CREATE",
-        RelMode::Structural | RelMode::Keyed => "MERGE",
+    // The write decides two independent facts — the verb and whether the
+    // property-key map is spelled — so the pattern is spelled once.
+    let verb = match write {
+        RelWrite::Create => "CREATE",
+        RelWrite::MergeOnKey(_) | RelWrite::MergeOnPair => "MERGE",
     };
-    let key = match (mode, rel_key) {
-        (RelMode::Keyed, Some(key)) => format!(" {{{}}}", key_map("key", key)?),
-        _ => String::new(),
+    let key = match write.key() {
+        Some(key) => format!(" {{{}}}", key_map("key", key)?),
+        None => String::new(),
     };
     let merge = format!("{verb} (a)-[r:{}{key}]->(b)", quote_ident(rel_type)?);
     Ok(format!(
@@ -179,9 +213,9 @@ pub(crate) fn rel_statement(
 
 /// The parameter row one applying planned row becomes (ADR-0401 §2): every
 /// value a typed parameter envelope; keys, endpoints, and the payload in
-/// the maps the statement reads.
-pub(crate) fn write_row(entity: &PlannedEntity, row: &EntityRow) -> Result<Json, LoadError> {
-    let name = entity.kind.display_name();
+/// the maps the statement reads. `name` is the entity's display name,
+/// carried into encoding errors.
+pub(crate) fn write_row(name: &str, row: &PlanRow) -> Result<Json, LoadError> {
     // Every container in a typed request body is itself an envelope: the
     // row's inner maps (key, props, start, end) travel as `Map` envelopes,
     // their values as typed envelopes (verified on Aura — a plain JSON
@@ -190,43 +224,21 @@ pub(crate) fn write_row(entity: &PlannedEntity, row: &EntityRow) -> Result<Json,
     let enc = |props: &BTreeMap<String, Value>| {
         encode_props(props).map_err(|e| e.with_context(&format!("entity {name}: ")))
     };
-    let props = enc(row.props())?;
-    Ok(match (&entity.kind, row) {
-        (EntityKind::NodeLabel { .. }, EntityRow::Node { key, .. }) => serde_json::json!({
-            "key": enc(key)?,
-            "props": props,
-        }),
-        (EntityKind::NodeCreate { .. }, EntityRow::Node { .. }) => {
-            serde_json::json!({ "props": props })
+    let mut body = serde_json::Map::new();
+    // Each map the row's shape carries is a field the statement reads:
+    // the endpoints of a rel, then the merge key (a keyed node, or the
+    // keyed mode's resolved rel key — the only shapes reading row.key).
+    for (field, identity) in [
+        ("start", IdentityField::Start),
+        ("end", IdentityField::End),
+        ("key", IdentityField::Key),
+    ] {
+        if let Some(map) = row.identity_map(identity) {
+            body.insert(field.into(), enc(map)?);
         }
-        (
-            EntityKind::Rel { .. },
-            EntityRow::Rel {
-                start, end, key, ..
-            },
-        ) => {
-            let mut body = serde_json::Map::new();
-            body.insert("start".into(), enc(start)?);
-            body.insert("end".into(), enc(end)?);
-            // The keyed mode resolved a key — the only statement shape
-            // reading row.key.
-            body.insert("key".into(), enc(key)?);
-            body.insert("props".into(), props);
-            Json::Object(body)
-        }
-        (EntityKind::Rel { .. }, EntityRow::RelUnkeyed { start, end, .. }) => {
-            let mut body = serde_json::Map::new();
-            body.insert("start".into(), enc(start)?);
-            body.insert("end".into(), enc(end)?);
-            body.insert("props".into(), props);
-            Json::Object(body)
-        }
-        _ => {
-            return Err(LoadError::Push(format!(
-                "entity {name}: a row shape its kind does not take"
-            )))
-        }
-    })
+    }
+    body.insert("props".into(), enc(&row.props)?);
+    Ok(Json::Object(body))
 }
 
 #[cfg(test)]
@@ -334,27 +346,79 @@ mod tests {
         let compound = &["tenant".to_string(), "slot".to_string()][..];
         // Keyed (the default) with a resolved key: property-keyed MERGE.
         assert_eq!(
-            rel_statement("SPOKE_AT", start, end, Some(rel_key), RelMode::Keyed, UpdatePolicy::Add).unwrap(),
+            rel_statement(
+                "SPOKE_AT",
+                start,
+                end,
+                RelWrite::MergeOnKey(rel_key),
+                UpdatePolicy::Add,
+            )
+            .unwrap(),
             "UNWIND $rows AS row MATCH (a:`Person` {`name`: row.start.`name`}) MATCH (b:`Event` {`tenant`: row.end.`tenant`, `code`: row.end.`code`}) MERGE (a)-[r:`SPOKE_AT` {`slot`: row.key.`slot`}]->(b) SET r += row.props"
         );
         // Keyed with a compound key: every key property in the MERGE map.
         assert_eq!(
-            rel_statement("SPOKE_AT", start, end, Some(compound), RelMode::Keyed, UpdatePolicy::Add).unwrap(),
+            rel_statement(
+                "SPOKE_AT",
+                start,
+                end,
+                RelWrite::MergeOnKey(compound),
+                UpdatePolicy::Add,
+            )
+            .unwrap(),
             "UNWIND $rows AS row MATCH (a:`Person` {`name`: row.start.`name`}) MATCH (b:`Event` {`tenant`: row.end.`tenant`, `code`: row.end.`code`}) MERGE (a)-[r:`SPOKE_AT` {`tenant`: row.key.`tenant`, `slot`: row.key.`slot`}]->(b) SET r += row.props"
         );
         // Keyed with no resolved key: the structural fallback (no error).
         assert_eq!(
-            rel_statement("SPOKE_AT", start, end, None, RelMode::Keyed, UpdatePolicy::Add).unwrap(),
+            rel_statement(
+                "SPOKE_AT",
+                start,
+                end,
+                RelWrite::MergeOnPair,
+                UpdatePolicy::Add,
+            )
+            .unwrap(),
             "UNWIND $rows AS row MATCH (a:`Person` {`name`: row.start.`name`}) MATCH (b:`Event` {`tenant`: row.end.`tenant`, `code`: row.end.`code`}) MERGE (a)-[r:`SPOKE_AT`]->(b) SET r += row.props"
         );
-        // Structural forces the pair even when a key exists.
         assert_eq!(
-            rel_statement("SPOKE_AT", start, end, Some(rel_key), RelMode::Structural, UpdatePolicy::Add).unwrap(),
-            "UNWIND $rows AS row MATCH (a:`Person` {`name`: row.start.`name`}) MATCH (b:`Event` {`tenant`: row.end.`tenant`, `code`: row.end.`code`}) MERGE (a)-[r:`SPOKE_AT`]->(b) SET r += row.props"
-        );
-        assert_eq!(
-            rel_statement("SPOKE_AT", start, end, Some(rel_key), RelMode::Create, UpdatePolicy::Replace).unwrap(),
+            rel_statement(
+                "SPOKE_AT",
+                start,
+                end,
+                RelWrite::Create,
+                UpdatePolicy::Replace,
+            )
+            .unwrap(),
             "UNWIND $rows AS row MATCH (a:`Person` {`name`: row.start.`name`}) MATCH (b:`Event` {`tenant`: row.end.`tenant`, `code`: row.end.`code`}) CREATE (a)-[r:`SPOKE_AT`]->(b) SET r = row.props"
+        );
+    }
+
+    /// A row body carries exactly the maps its shape has: a keyed node
+    /// `key` + `props`, a created node `props`, a pair rel `start` + `end`
+    /// + `props`, a keyed rel all four.
+    #[test]
+    fn write_row_carries_the_maps_of_the_row_shape() {
+        let map = |k: &str| BTreeMap::from([(k.to_string(), Value::Int(1))]);
+        let fields = |row: PlanRow| -> Vec<String> {
+            let Json::Object(body) = write_row("e", &row).unwrap() else {
+                panic!("a row body is an object");
+            };
+            let mut names: Vec<String> = body.keys().cloned().collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            fields(PlanRow::keyed_node(map("k"), map("p"))),
+            ["key", "props"]
+        );
+        assert_eq!(fields(PlanRow::created_node(map("p"))), ["props"]);
+        assert_eq!(
+            fields(PlanRow::pair_rel(map("a"), map("b"), map("p"))),
+            ["end", "props", "start"]
+        );
+        assert_eq!(
+            fields(PlanRow::keyed_rel(map("a"), map("b"), map("k"), map("p"))),
+            ["end", "key", "props", "start"]
         );
     }
 }

@@ -2,6 +2,27 @@
 
 use super::*;
 
+/// The `trim(<spec> ...)` direction word of the keyword spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::parser) enum TrimSpec {
+    Both,
+    Leading,
+    Trailing,
+}
+
+impl TrimSpec {
+    /// The direction a `trim(...)` word spells, ASCII case-insensitively.
+    fn from_ident(word: &str) -> Option<TrimSpec> {
+        [
+            ("BOTH", TrimSpec::Both),
+            ("LEADING", TrimSpec::Leading),
+            ("TRAILING", TrimSpec::Trailing),
+        ]
+        .into_iter()
+        .find_map(|(spelling, spec)| word.eq_ignore_ascii_case(spelling).then_some(spec))
+    }
+}
+
 impl<'a> Parser<'a> {
     /// The comma spelling's lowered form: the specification is an ordinary
     /// expression, so the direction cannot be baked into the dispatch name
@@ -9,24 +30,16 @@ impl<'a> Parser<'a> {
     /// selects the direction (and the strict single-character rule of the
     /// direction-named entries) during evaluation.
     pub(in crate::parser) fn build_trim_spec_call(args: Vec<Expr>) -> Expr {
-        Expr::FunctionCall(FunctionCallExpr {
-            name: SmallName::from_name("trim_spec"),
-            args,
-            distinct: false,
-        })
+        Expr::call("trim_spec", args)
     }
 
-    pub(in crate::parser) fn build_trim_call(spec: Option<&'static str>, args: Vec<Expr>) -> Expr {
+    pub(in crate::parser) fn build_trim_call(spec: TrimSpec, args: Vec<Expr>) -> Expr {
         let name = match spec {
-            Some("LEADING") => "trim_leading",
-            Some("TRAILING") => "trim_trailing",
-            _ => "trim",
+            TrimSpec::Leading => "trim_leading",
+            TrimSpec::Trailing => "trim_trailing",
+            TrimSpec::Both => "trim",
         };
-        Expr::FunctionCall(FunctionCallExpr {
-            name: SmallName::from_name(name),
-            args,
-            distinct: false,
-        })
+        Expr::call(name, args)
     }
 
     /// Parses `normalize(input)` or `normalize(input, normalForm)`. The
@@ -59,11 +72,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenType::RightParen)?;
-        Ok(Expr::FunctionCall(FunctionCallExpr {
-            name: SmallName::from_name("normalize"),
-            args,
-            distinct: false,
-        }))
+        Ok(Expr::call("normalize", args))
     }
 
     /// Parses the GQL TRIM special form (CIP-149):
@@ -99,38 +108,49 @@ impl<'a> Parser<'a> {
         // at this trim call's own paren depth. If none exists this is
         // necessarily the plain `trim(input)` form — parse it directly with
         // no speculation (this is what keeps deeply nested trim() linear).
-        if !self.trim_args_have_top_level_from() {
-            let first = self.parse_expression()?;
-            if self.peek_type() != TokenType::Comma {
-                self.expect(TokenType::RightParen)?;
-                return Ok(Self::build_trim_call(None, vec![first]));
-            }
-            self.next_token(); // consume ,
-            let second = self.parse_expression()?;
-            let mut args = vec![first, second];
-            if self.peek_type() == TokenType::Comma {
-                self.next_token();
-                args.push(self.parse_expression()?);
-            }
-            self.expect(TokenType::RightParen)?;
-            return Ok(Self::build_trim_spec_call(args));
+        if self.trim_args_have_top_level_from() {
+            self.parse_trim_from_forms()
+        } else {
+            self.parse_plain_trim_call()
         }
+    }
 
+    /// The plain `trim(input)` / `trim(spec, input[, chars])` argument
+    /// lists, after the opening paren, when no top-level `FROM` exists.
+    fn parse_plain_trim_call(&mut self) -> ParseResult<Expr> {
+        let first = self.parse_expression()?;
+        if self.peek_type() != TokenType::Comma {
+            self.expect(TokenType::RightParen)?;
+            return Ok(Self::build_trim_call(TrimSpec::Both, vec![first]));
+        }
+        self.next_token(); // consume ,
+        let second = self.parse_expression()?;
+        let mut args = vec![first, second];
+        if self.peek_type() == TokenType::Comma {
+            self.next_token();
+            args.push(self.parse_expression()?);
+        }
+        self.expect(TokenType::RightParen)?;
+        Ok(Self::build_trim_spec_call(args))
+    }
+
+    /// The `[spec] [chars] FROM input` forms, after the opening paren,
+    /// reached only when a top-level `FROM` exists.
+    fn parse_trim_from_forms(&mut self) -> ParseResult<Expr> {
         let start = self.save_pos();
 
-        let mut spec: Option<&'static str> = None;
-        let peek = self.peek().clone();
-        if peek.ty == TokenType::Identifier {
-            spec = match peek.literal.to_ascii_uppercase().as_str() {
-                "BOTH" => Some("BOTH"),
-                "LEADING" => Some("LEADING"),
-                "TRAILING" => Some("TRAILING"),
-                _ => None,
-            };
-            if spec.is_some() {
-                self.next_token();
+        let spec_word = {
+            let peek = self.peek();
+            if peek.ty == TokenType::Identifier {
+                TrimSpec::from_ident(&peek.literal)
+            } else {
+                None
             }
+        };
+        if spec_word.is_some() {
+            self.next_token();
         }
+        let spec = spec_word.unwrap_or(TrimSpec::Both);
 
         // `[spec] FROM input` — no trim character string given.
         if self.peek_type() == TokenType::FROM {
@@ -148,18 +168,15 @@ impl<'a> Parser<'a> {
                 self.expect(TokenType::RightParen)?;
                 Ok(Self::build_trim_call(spec, vec![input, chars_expr]))
             }
-            Ok(chars_expr) if spec.is_none() => {
-                // No spec word was consumed, so the already-parsed expression
-                // *is* the plain trim(input) argument: a re-parse from
-                // `start` would see the identical token stream, so reuse the
-                // result instead of backtracking.
+            parsed if spec_word.is_none() => {
+                // No spec word was consumed, so the already-parsed
+                // expression *is* the plain trim(input) argument and a
+                // failure would repeat identically: a re-parse from `start`
+                // would see the identical token stream, so reuse the result
+                // instead of backtracking.
+                let chars_expr = parsed?;
                 self.expect(TokenType::RightParen)?;
-                Ok(Self::build_trim_call(None, vec![chars_expr]))
-            }
-            Err(e) if spec.is_none() => {
-                // Same reasoning: with nothing consumed since `start`, a
-                // re-parse would fail identically — propagate directly.
-                Err(e)
+                Ok(Self::build_trim_call(TrimSpec::Both, vec![chars_expr]))
             }
             Ok(_) | Err(_) => {
                 // A spec word (BOTH/LEADING/TRAILING) was tentatively
@@ -172,46 +189,9 @@ impl<'a> Parser<'a> {
                 self.restore_pos(start);
                 let input = self.parse_expression()?;
                 self.expect(TokenType::RightParen)?;
-                Ok(Self::build_trim_call(None, vec![input]))
+                Ok(Self::build_trim_call(TrimSpec::Both, vec![input]))
             }
         }
-    }
-
-    /// Lookahead from `self.pos` without consuming tokens: true when
-    /// `target` appears at depth 0 before the closer that ends the
-    /// construct opened just before `self.pos` (the caller has already
-    /// consumed the opener). Only the bracket kinds in `brackets` count
-    /// toward the depth, so a paren-only scan (inside a call's argument
-    /// list) and an all-bracket scan (inside a comprehension brace, whose
-    /// source expression can nest brackets and parens) are explicit
-    /// per-site choices. The one scan behind
-    /// [`Parser::trim_args_have_top_level_from`],
-    /// [`Parser::pipe_before_closing_paren`], and
-    /// [`Parser::has_pipe_before_matching_brace`].
-    pub(super) fn top_level_token_before_matching_close(
-        &self,
-        target: TokenType,
-        brackets: BracketSet,
-    ) -> bool {
-        let mut depth = 0usize;
-        let mut pos = self.pos;
-        while pos < self.tokens.len() {
-            let ty = self.tokens[pos].ty;
-            if brackets.opens(ty) {
-                depth += 1;
-            } else if brackets.closes(ty) {
-                if depth == 0 {
-                    return false; // the construct's own closer
-                }
-                depth -= 1;
-            } else if ty == TokenType::EOF {
-                return false;
-            } else if ty == target && depth == 0 {
-                return true;
-            }
-            pos += 1;
-        }
-        false
     }
 
     /// Returns true if a `FROM` keyword token appears at this trim call's own
@@ -264,14 +244,13 @@ impl<'a> Parser<'a> {
             ));
         }
         self.next_token(); // consume )
-        Ok(Expr::FunctionCall(FunctionCallExpr {
-            name: SmallName::from_name("property_exists"),
-            args: vec![
+        Ok(Expr::call(
+            "property_exists",
+            vec![
                 Expr::Variable(var_name),
                 Expr::Literal(LiteralValue::String(prop_tok.literal.into_owned())),
             ],
-            distinct: false,
-        }))
+        ))
     }
 
     /// Parses `vector(list)` or `vector(list, dimension, coordType)`
@@ -312,47 +291,6 @@ impl<'a> Parser<'a> {
             args.push(Expr::Literal(LiteralValue::String(coord_name)));
         }
         self.expect(TokenType::RightParen)?;
-        Ok(Expr::FunctionCall(FunctionCallExpr {
-            name: SmallName::from_name("vector"),
-            args,
-            distinct: false,
-        }))
-    }
-}
-
-/// The bracket kinds that count toward nesting in
-/// [`Parser::top_level_token_before_matching_close`] — an explicit,
-/// per-site choice, so a paren-only scan (a call's argument list) and an
-/// all-bracket scan (a comprehension brace) cannot be silently confused.
-#[derive(Clone, Copy)]
-pub(in crate::parser) enum BracketSet {
-    /// Only `(` / `)` nest: the scan runs inside a call's argument list.
-    Parens,
-    /// `{`, `[`, and `(` all nest: the scan runs inside a comprehension
-    /// brace, whose source expression can contain brackets and parens.
-    AllBrackets,
-}
-
-impl BracketSet {
-    /// True when `ty` is an opening bracket of one of this set's kinds.
-    pub(in crate::parser) fn opens(self, ty: TokenType) -> bool {
-        match self {
-            BracketSet::Parens => ty == TokenType::LeftParen,
-            BracketSet::AllBrackets => matches!(
-                ty,
-                TokenType::LeftBrace | TokenType::LeftBracket | TokenType::LeftParen
-            ),
-        }
-    }
-
-    /// True when `ty` is a closing bracket of one of this set's kinds.
-    pub(in crate::parser) fn closes(self, ty: TokenType) -> bool {
-        match self {
-            BracketSet::Parens => ty == TokenType::RightParen,
-            BracketSet::AllBrackets => matches!(
-                ty,
-                TokenType::RightBrace | TokenType::RightBracket | TokenType::RightParen
-            ),
-        }
+        Ok(Expr::call("vector", args))
     }
 }

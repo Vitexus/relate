@@ -257,8 +257,37 @@ pub(crate) fn reload(shared: &Shared) -> Result<()> {
     }
     // The replacement is private until the swap. Queries keep reading the
     // installed graph for the whole disk load.
-    let (graph, wal, ontology) = crate::open::open_store_readonly_screened(&shared.store)?;
+    let (
+        crate::open::ScreenedOpen {
+            graph,
+            wal,
+            ontology,
+            committed,
+            // ADR-0719: the reload's load re-read the config for the
+            // locator (the discovery above consumed it); the preview
+            // declaration is deliberately not re-consulted — the
+            // dialect set is the open's own, carried frozen on the
+            // services bundle, so a config edit mid-follow changes
+            // the next open, never this session.
+            config: _,
+        },
+        peak,
+    ) = crate::open::open_store_scoped(
+        &shared.store,
+        crate::OpenMode::ReadOnly,
+        shared.resolved.wal_payload_limit,
+        shared.resolved.load_threads,
+    )?;
     crate::check_loaded_graph(&graph)?;
+    // ADR-0703: a reload builds a fresh graph — the resolved opt-in
+    // re-attaches the store here, or the banner's attached claim would
+    // silently stop being true after the first gap the follower reloads
+    // through. The quiescence is the reload's own (queries keep reading
+    // the installed graph until the swap). A refusal degrades —
+    // [`reattach_resolved_store`] owns that policy and its note.
+    if let Some(note) = crate::open::reattach_resolved_store(&graph, shared.resolved.vortex_store) {
+        eprintln!("note: {note}");
+    }
     // An open statement or explicit transaction holds a pin after it has
     // dropped `read_guard`. Wait until those pins are gone, and hold the
     // publication write lock across the swap so a new pin cannot start.
@@ -266,7 +295,31 @@ pub(crate) fn reload(shared: &Shared) -> Result<()> {
         wait_for_unpinned_publication(shared, "follow reload is waiting for a snapshot pin")?;
     // `install_reloaded` carries the services bundle, catalog, and the
     // checkpoint's ontology document; see its doc.
-    shared.install_reloaded(&publication, graph, wal, ontology)?;
+    // The reload re-applies the committed schema (ADR-0649): the file
+    // may have changed while following, and the reloaded graph carries
+    // only the checkpointed state. The facts run against the
+    // replacement graph BEFORE the swap — a failing application
+    // refuses the reload with the old graph still serving, never a
+    // half-applied state. The swap itself is the one both arms share;
+    // the committed state follows it — installed when the file is
+    // present, cleared when the reload read none — so the flag always
+    // mirrors the store the handle serves.
+    // ADR-0719's re-cut, the reload arm: the document half decides
+    // over the open's own resolved set — carried frozen on the services
+    // bundle, never re-resolved by a reload.
+    let committed =
+        committed.map(|committed| crate::committed::resolve(committed, shared.graph.preview()));
+    if let Some(committed) = &committed {
+        committed.apply_facts(&graph)?;
+    }
+    // The reloaded document state is decided before the swap and
+    // installed with the WAL's segment magic by the one paired installer.
+    let installed = crate::committed::installed_document(committed.as_ref(), ontology);
+    shared.install_reloaded(&publication, graph, wal, installed)?;
+    shared
+        .open_peak_transient_bytes
+        .store(peak, std::sync::atomic::Ordering::Relaxed);
+    crate::ontology::set_committed_source(shared, committed.is_some());
     // Count before the write unlock. A query that then observes the new
     // graph happens-after this increment.
     #[cfg(test)]

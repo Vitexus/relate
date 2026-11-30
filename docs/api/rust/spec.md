@@ -6,23 +6,26 @@ Crate: `relate`. Errors: `relate::Error` / `relate::Result<T>`.
 
 | Method | Contract |
 | --- | --- |
-| `Database::open(uri)` | Open `:memory:`, a filesystem path, or `file://…`. `s3://` is rejected (ADR-0044). Always materializes the live graph from the snapshot (if any) plus WAL replay (ADR-0014); corrupt JSON snapshot values, unsupported stored Geometry or unsupported `value_encoding` return `Error::Storage` instead of exposing a partially decoded graph (ADR-0087). The snapshot's format marker is validated before WAL recovery (ADR-0114): a Parquet manifest `format_version` of 1 to 6 is accepted (`unsupported snapshot version N` otherwise; 4 is a v3 manifest plus `ontology_path` selecting the store's immutable `ontology/<128-bit-hex>.json` object, ADR-0120 §5; 5 and 6 record the wide-column part encoding (ADR-0534) — one typed column per promoted property key plus a residual tagged-JSON tail — 6 being 5 plus `ontology_path`), and JSON `graph.json` must have `value_encoding` absent, 2 or 3 (`unsupported graph value encoding: N`; 3 is encoding 2 plus the inline `ontology` document field, ADR-0120 §6) and `read_only` false (`read-only snapshot not supported`); such a failure leaves every WAL segment unchanged. A supported-older store (Parquet manifest `format_version` 1 or 2, JSON `value_encoding` absent) is migrated to the current format in place before the first query is served — legacy-reader load, WAL replay, checkpoint at the current format, WAL rotated to a fresh current-magic segment — with no user action and no downgrade path (ADR-0127; see [Store version compatibility](#store-version-compatibility-adr-0127)). `OpenOptions.read_only` serves that legacy reader and does not rewrite the store (ADR-0136). A store holding an ontology — committed or still pending in the WAL — has `MDBWAL02` WAL segments where a store without one has `MDBWAL01`; both magics are readable and the WAL never migrates (ADR-0120 §4). Open loads the stored document (nothing is derived from it, ADR-0229 §3 — the document is reachable only through the `db.ontology.*` procedures), a `db.ontology.set` committed but not yet checkpointed survives reopen through WAL replay (ADR-0120 §2), and open still screens the folded document's syntax and value model — never the version gate or the schema validator — so a corrupt record fails open while a pre-bump document stays readable (ADR-0364 §4). An existing store keeps the codec its files record (`manifest.json` / `graph.json`); a manifest without a `codec` field means Parquet (ADR-0050). A new store uses Parquet when the `parquet` feature is compiled in and JSON otherwise. `OpenOptions.snapshot_codec: Some(SnapshotCodecKind::Markdown)` (ADR-0406) makes a directory an Obsidian-compatible vault — the markdown files with YAML frontmatter are the durable snapshot read at open and written at checkpoint, the WAL and engine state live under the vault's hidden `.cypherlite/` directory, and a fresh external vault bootstraps its schema (per-label key properties, the relationship-type vocabulary) into the sidecar on first open.  A store that resolves to Parquet, or an explicit Parquet request, fails here with `Error::Storage` in a build without that feature (see [Cargo features](#cargo-features), ADR-0105). `RELATE_SNAPSHOT_FORMAT` applies only to empty URIs. Storage I/O goes through a synchronous VFS (ADR-0072): `:memory:` is an in-process `MemoryVfs` (process-ephemeral); a path ending in `.rl` is a single-file `BundleVfs` (ADR-0074; `.cl` stays accepted as the legacy extension, ADR-0517 §5); other path/`file://` URIs are `NativeVfs` directories. Persistent ownership is acquired before bundle initialization or WAL recovery (ADR-0097). Negative or `i64::MAX` node/relationship IDs, relationship endpoints, and pull-identity local IDs in WAL, or pull-identity snapshot maps, return `Error::Storage` without applying the invalid record/map; the `i64::MAX` sentinel is also rejected in persisted Parquet and JSON graph IDs (ADR-0086). Persistent URIs start a checkpoint timer (ADR-0041) at `RELATE_CHECKPOINT_INTERVAL_SECS` (default 300; `0` off). Honors `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` (`SIZE`: bytes or `mb`/`mib`/`gb`/`gib`; ADR-0042). Local `LOAD CSV` is denied unless `RELATE_LOAD_CSV_DIR` explicitly enables it (ADR-0081). `RELATE_PATTERN_ENGINE` (ADR-0519) is the diagnostic pattern-engine switch, read once here: `auto` (unset or blank) routes as today, `nfa` forces the frontier NFA rung (ADR-0478) onto every frontier-compilable clause, `walk` stands the traversal kernels down to the per-row walker; a value that is not `auto`/`nfa`/`walk` is `Error::Semantic` failing the open (`invalid RELATE_PATTERN_ENGINE: … expected auto, nfa, or walk`) — never a silent default. Diagnostic-only, never Cypher syntax; no stability promise. |
-| `Database::open_with(uri, OpenOptions)` | Same as `open`, with `wal_dir`, `checkpoint_interval`, `durability_mode`, `logical_graph_size_limit`, `concurrent_logical_workspace_limit`, `max_traversal_depth`, `safe_mode`, `snapshot_codec`, `markdown_body_properties`, `load_csv_dir`, and `load_csv_max_bytes`. The Parquet codec's checkpoint format is the wide-column part encoding (ADR-0553): every Parquet store writes wide parts — one typed column per promoted property key beside a residual tagged-JSON tail — and a `format_version` 5 manifest (6 while the store holds an ontology). A legacy-encoded store (a pre-ADR-0553 manifest at 3/4) is readable as is and upgrades at its next checkpoint, one re-encode, never the reverse. `durability_mode: None` uses `RELATE_DURABILITY_MODE` (full/everysecond/snapshot; a bad value is `Error::Semantic` failing the open) or `Full`; `Some(mode)` wins and is not persisted. `snapshot_codec: None` uses `RELATE_SNAPSHOT_FORMAT` or the build's default for empty URIs; existing directories must match. `Some(SnapshotCodecKind::Parquet)` in a build without the `parquet` feature is `Error::Storage`, never a JSON fallback. `load_csv_dir: Some(path)` overrides `RELATE_LOAD_CSV_DIR`; `None` uses it or denies local files. `safe_mode: true` (LABS-680, ADR-0477) refuses the agent-typical shapes listed under [`Database::is_safe_mode()`]. |
- `durability_mode: None` uses `RELATE_DURABILITY_MODE` (full/everysecond/snapshot; a bad value is `Error::Semantic` failing the open) or `Full`; `Some(mode)` wins and is not persisted. `snapshot_codec: None` uses `RELATE_SNAPSHOT_FORMAT` or the build's default for empty URIs; existing directories must match. `Some(SnapshotCodecKind::Parquet)` in a build without the `parquet` feature is `Error::Storage`, never a JSON fallback. `load_csv_dir: Some(path)` overrides `RELATE_LOAD_CSV_DIR`; `None` uses it or denies local files. |
+| `Database::open(uri)` | Open `:memory:`, a filesystem path, or `file://…`. `s3://` is rejected (ADR-0044). Always materializes the live graph from the snapshot (if any) plus WAL replay (ADR-0014); corrupt JSON snapshot values, unsupported stored Geometry or unsupported `value_encoding` return `Error::Storage` instead of exposing a partially decoded graph (ADR-0087). The snapshot's format marker is validated before WAL recovery (ADR-0114): a Parquet manifest `format_version` of 1 to 6 is accepted (`unsupported snapshot version N` otherwise; 4 is a v3 manifest plus `ontology_path` selecting the store's immutable `ontology/<128-bit-hex>.json` object, ADR-0120 §5; 5 and 6 record the wide-column part encoding (ADR-0534) — one typed column per promoted property key plus a residual tagged-JSON tail — 6 being 5 plus `ontology_path`), and JSON `graph.json` must have `value_encoding` absent, 2 or 3 (`unsupported graph value encoding: N`; 3 is encoding 2 plus the inline `ontology` document field, ADR-0120 §6) and `read_only` false (`read-only snapshot not supported`); such a failure leaves every WAL segment unchanged. A supported-older store (Parquet manifest `format_version` 1 or 2, JSON `value_encoding` absent) is migrated to the current format in place before the first query is served — legacy-reader load, WAL replay, checkpoint at the current format, WAL rotated to a fresh current-magic segment — with no user action and no downgrade path (ADR-0127; see [Store version compatibility](#store-version-compatibility-adr-0127)). `OpenOptions.read_only` serves that legacy reader and does not rewrite the store (ADR-0136). A store holding an ontology — committed or still pending in the WAL — has `MDBWAL02` WAL segments where a store without one has `MDBWAL01`; both magics are readable and the WAL never migrates (ADR-0120 §4). Open loads the stored document (nothing is derived from it, ADR-0229 §3 — the document is reachable only through the `db.ontology.*` procedures), a `db.ontology.set` committed but not yet checkpointed survives reopen through WAL replay (ADR-0120 §2), and open still screens the folded document's syntax and value model — never the version gate or the schema validator — so a corrupt record fails open while a pre-bump document stays readable (ADR-0364 §4). An existing store keeps the codec its files record (`manifest.json` / `graph.json`); a manifest without a `codec` field means Parquet (ADR-0050). A new store uses Parquet when the `parquet` feature is compiled in and JSON otherwise. `OpenOptions.snapshot_codec: Some(SnapshotCodecKind::Markdown)` (ADR-0406) makes a directory an Obsidian-compatible vault — the markdown files with YAML frontmatter are the durable snapshot read at open and written at checkpoint, the WAL and engine state live under the vault's hidden `.relate/` directory, and a fresh external vault bootstraps its schema (per-label key properties, the relationship-type vocabulary) into the sidecar on first open. A writable open of a store still carrying the legacy `.cypherlite/` engine directory adopts it with one directory rename as the last step before the lease — an open refused by any earlier check never renames it; a read-only open refuses a legacy markdown sidecar closed, naming that one writable pass (ADR-0623).  A store that resolves to Parquet, or an explicit Parquet request, fails here with `Error::Storage` in a build without that feature (see [Cargo features](#cargo-features), ADR-0105). `RELATE_SNAPSHOT_FORMAT` applies only to empty URIs. Storage I/O goes through a synchronous VFS (ADR-0072): `:memory:` is an in-process `MemoryVfs` (process-ephemeral); a path ending in `.rl` is a single-file `BundleVfs` (ADR-0074; `.cl` stays accepted as the legacy extension, ADR-0517 §5); other path/`file://` URIs are `NativeVfs` directories. Persistent ownership is acquired before bundle initialization or WAL recovery (ADR-0097). Negative or `i64::MAX` node/relationship IDs, relationship endpoints, and pull-identity local IDs in WAL, or pull-identity snapshot maps, return `Error::Storage` without applying the invalid record/map; the `i64::MAX` sentinel is also rejected in persisted Parquet and JSON graph IDs (ADR-0086). Persistent URIs start a checkpoint timer (ADR-0041) at `RELATE_CHECKPOINT_INTERVAL_SECS` (default 300; `0` off). Honors `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` (`SIZE`: bytes or `mb`/`mib`/`gb`/`gib`; ADR-0042). Local `LOAD CSV` is denied unless `RELATE_LOAD_CSV_DIR` explicitly enables it (ADR-0081). `RELATE_PATTERN_ENGINE` (ADR-0519) is the diagnostic pattern-engine switch, read once here: `auto` (unset or blank) routes as today, `nfa` forces the frontier NFA rung (ADR-0478) onto every frontier-compilable clause, `walk` stands the traversal kernels down to the per-row walker; a value that is not `auto`/`nfa`/`walk` is `Error::Semantic` failing the open (`invalid RELATE_PATTERN_ENGINE: … expected auto, nfa, or walk`) — never a silent default. Diagnostic-only, never Cypher syntax; no stability promise. |
+| `Database::open_with(uri, OpenOptions)` | Same as `open`, with `wal_dir`, `checkpoint_interval`, `durability_mode`, `logical_graph_size_limit`, `concurrent_logical_workspace_limit`, `wal_payload_limit`, `expression_memo_budget`, `max_traversal_depth`, `safe_mode`, `vortex_store`, `preview`, `snapshot_codec`, `markdown_body_properties`, `load_csv_dir`, `load_csv_max_bytes`, `load_csv_remote`, `advertised_address`, and `load_threads`. The Parquet codec's checkpoint format is the wide-column part encoding (ADR-0553): every Parquet store writes wide parts — one typed column per promoted property key beside a residual tagged-JSON tail — and a `format_version` 5 manifest (6 while the store holds an ontology). A legacy-encoded store (a pre-ADR-0553 manifest at 3/4) is readable as is and upgrades at its next checkpoint, one re-encode, never the reverse. `durability_mode: None` uses `RELATE_DURABILITY_MODE` (full/everysecond/snapshot; a bad value is `Error::Semantic` failing the open) or `Full`; `Some(mode)` wins and is not persisted. `snapshot_codec: None` uses `RELATE_SNAPSHOT_FORMAT` or the build's default for empty URIs; existing directories must match. `Some(SnapshotCodecKind::Parquet)` in a build without the `parquet` feature is `Error::Storage`, never a JSON fallback. `load_csv_dir: Some(path)` overrides `RELATE_LOAD_CSV_DIR`; `None` uses it or denies local files. `safe_mode: true` (LABS-680, ADR-0477) refuses the agent-typical shapes listed under [`Database::is_safe_mode()`]. |
 | `Database::snapshot_data_bytes()` | Sum of the latest snapshot objects (`manifest.json` plus Parquet parts and the selected immutable pull-identity map, or `graph.json`). Legacy v3 manifests without a selector count the optional `pull-identity.json` sidecar. WAL is excluded. `0` if no checkpoint has been written. On `:memory:` only an explicit `checkpoint()` writes a snapshot, so the value stays `0` until one runs (see `checkpoint()`). A missing manifest-referenced part or selected map is `Error::Storage`; absent v1/v2 monoliths and unreferenced files are excluded. A failed metadata lookup for a present object is an error; JSON manifest and pull-map objects are capped at 16 MiB by VFS metadata and opened-handle length. |
-| `Database::checkpoint()` | Write codec-owned store files for rows visible at a pinned `snapshot_ts`, including named schema and validated typed SHOW theater state (index details/options, the fixed namespaces' settings rows (ADR-0116 §8), graph types, derived constraints and enforced labels; ADR-0095). Theater-absent legacy Parquet/JSON snapshots or WAL replay with historically unknown enforced labels keep the theater field absent on checkpoint, preserving known legacy behavior through WAL recycling; a fully complete candidate emits the typed field. A new incomplete named label-existence constraint returns `Error::Storage` before writing any shard, map, graph or manifest. A commit or replication append waits for any admitted checkpoint to finish publication and recycle before the first frame write; new checkpoints wait during physical publication and fail closed while the handle is fenced (ADR-0094). Parquet rewrites dirty id windows under immutable generation-unique part paths (ADR-0022, ADR-0089); invalid persisted part metrics or a theater image that makes the manifest exceed 16 MiB return `Error::Storage` before replacing the checkpoint. Manifest serialization stops at the 16 MiB cap instead of allocating an unbounded JSON buffer. JSON rewrites `graph.json` in full (ADR-0050), including the inline `pull_identity` map (ADR-0106), rejecting negative next-ID counters, pull-identity local IDs outside `0..i64::MAX`, and unrepresentable core temporal properties or other invalid persisted values with `Error::Storage` before writing `graph.json` or advancing its manifest (ADR-0087). A store holding an ontology checkpoints it too (ADR-0120 §5/§6): Parquet writes the document as one immutable `ontology/<128-bit-hex>.json` object and publishes a manifest selecting it with `ontology_path` at `format_version: 4`, retiring the old object only after publication; JSON carries the document as the inline `graph.json` `ontology` string, written with `value_encoding: 3`. A store without an ontology keeps manifest v3 / `value_encoding` 2, so after a `db.ontology.drop()` and a checkpoint the store returns to the pre-ontology format (WAL segments return to `MDBWAL01` once the `MDBWAL02` segments are recycled), and a store that never set an ontology is byte-for-byte unchanged (ADR-0120 §8). Every checkpoint also rewrites the store's schema text mirror under `.cypherlite/schema/` inside the store directory (ADR-0481, unconditional, no flag): `graph-type.cypher` — the canonical graph type body, absent when the store has no graph type; `ontology.json` / `ontology.yaml` — the ontology document verbatim under the extension naming its format, at most one, both absent when none is set; and `schema.cypher` — one `CREATE INDEX` / `CREATE CONSTRAINT` statement per renderable catalog entry in the catalog's name order (entries with no standalone `CREATE` form are omitted, not fabricated), each the `SHOW INDEXES` / `SHOW CONSTRAINTS` `createStatement` rendering, always present and empty for a schema-less catalog. The manifest and the WAL stay authoritative; the text set is a mirror never re-parsed at open — when the folder exists, open verifies it against the checkpointed state and any drift (changed, missing, or extra file) fails closed with `Error::Storage` naming the file; schema changes still WAL-pending are not drift. Recycle closed WAL only after successful durable manifest publication (ADR-0020, ADR-0045). An explicit `checkpoint()` always writes a snapshot with the store's codec, `:memory:` included. Automatic checkpoints (WAL rotation and close/persist-on-drop) of a non-durable store (`:memory:`) write no snapshot: they only recycle closed WAL up to the checkpoint LSN and GC old versions, on every target and in every build (ADR-0105). Durable stores (directories, `.rl` bundles) always dump before recycling. |
+| `Database::checkpoint()` | Write codec-owned store files for rows visible at a pinned `snapshot_ts`, including named schema and validated typed SHOW theater state (index details/options, the fixed namespaces' settings rows (ADR-0116 §8), graph types, derived constraints and enforced labels; ADR-0095). Theater-absent legacy Parquet/JSON snapshots or WAL replay with historically unknown enforced labels keep the theater field absent on checkpoint, preserving known legacy behavior through WAL recycling; a fully complete candidate emits the typed field. A new incomplete named label-existence constraint returns `Error::Storage` before writing any shard, map, graph or manifest. A commit or replication append never waits for a checkpoint under the closed-segment budget: the checkpoint freezes its cut (WAL pin, snapshot pin, schema and dirty-id image) under the publication boundary a commit also takes, then dumps beside commits (ADR-0643); over the budget a commit group waits for the in-flight checkpoint and its recycle (ADR-0644). A checkpoint waits for an in-flight checkpoint, and checkpoints fail closed while the handle is fenced (ADR-0094). A failed checkpoint's dirty ids are handed back so the next one covers them. Parquet rewrites dirty id windows under immutable generation-unique part paths (ADR-0022, ADR-0089); invalid persisted part metrics or a theater image that makes the manifest exceed 16 MiB return `Error::Storage` before replacing the checkpoint. Manifest serialization stops at the 16 MiB cap instead of allocating an unbounded JSON buffer. JSON rewrites `graph.json` in full (ADR-0050), including the inline `pull_identity` map (ADR-0106), rejecting negative next-ID counters, pull-identity local IDs outside `0..i64::MAX`, and unrepresentable core temporal properties or other invalid persisted values with `Error::Storage` before writing `graph.json` or advancing its manifest (ADR-0087). A store holding an ontology checkpoints it too (ADR-0120 §5/§6): Parquet writes the document as one immutable `ontology/<128-bit-hex>.json` object and publishes a manifest selecting it with `ontology_path` at `format_version: 4`, retiring the old object only after publication; JSON carries the document as the inline `graph.json` `ontology` string, written with `value_encoding: 3`. A store without an ontology keeps manifest v3 / `value_encoding` 2, so after a `db.ontology.drop()` and a checkpoint the store returns to the pre-ontology format (WAL segments return to `MDBWAL01` once the `MDBWAL02` segments are recycled), and a store that never set an ontology is byte-for-byte unchanged (ADR-0120 §8). Every checkpoint also rewrites the store's schema text mirror under `.relate/schema/` inside the store directory (ADR-0481, unconditional, no flag): `graph-type.cypher` — the canonical graph type body, absent when the store has no graph type; `ontology.json` / `ontology.yaml` — the ontology document verbatim under the extension naming its format, at most one, both absent when none is set; and `schema.cypher` — one `CREATE INDEX` / `CREATE CONSTRAINT` statement per renderable catalog entry in the catalog's name order (entries with no standalone `CREATE` form are omitted, not fabricated), each the `SHOW INDEXES` / `SHOW CONSTRAINTS` `createStatement` rendering, always present and empty for a schema-less catalog. The manifest and the WAL stay authoritative; the text set is a mirror never re-parsed at open — when the folder exists, open verifies it against the checkpointed state and any drift (changed, missing, or extra file) fails closed with `Error::Storage` naming the file; schema changes still WAL-pending are not drift. Recycle closed WAL only after successful durable manifest publication (ADR-0020, ADR-0045). An explicit `checkpoint()` always writes a snapshot with the store's codec, `:memory:` included. Automatic checkpoints (WAL rotation and close/persist-on-drop) of a non-durable store (`:memory:`) write no snapshot: they only recycle closed WAL up to the checkpoint LSN and GC old versions, on every target and in every build (ADR-0105). Durable stores (directories, `.rl` bundles) dump before recycling whenever there is anything to publish: a checkpoint whose WAL holds no uncheckpointed work over an already-published snapshot writes nothing at all — no image rewrite, no recycle, no GC (ADR-0646). That skip covers every automatic and close-path trigger; an explicit `checkpoint()` never takes it, keeping the codec validations that run only on an explicit dump (e.g. the Parquet part-metrics refusal above) and the always-writes contract. |
+
+| `Database::checkpoint_if_pending()` | The close-path checkpoint shape (ADR-0646): exactly [`Database::checkpoint()`](#databasecheckpoint)'s publication for a session that committed or replayed a pending WAL tail, and nothing at all — no byte rewritten — for a session whose WAL is clean over an already-published snapshot. The CLI's final checkpoint and every served-surface close call this; `:memory:` follows ADR-0105's automatic shape (recycle-only), so on `:memory:` use the explicit `checkpoint()` when a snapshot dump is wanted. A read-only handle succeeds without writing (the `checkpoint_if_writable` shape); a fenced handle keeps `checkpoint()`'s typed errors. |
 | `Database::is_read_only()` | `true` when the handle was opened with `OpenMode::ReadOnly` or `OpenMode::Follow` (ADR-0136). Surfaces use it to skip their own close-time checkpoint. |
 | `Database::is_safe_mode()` | `true` when the handle was opened with `OpenOptions::safe_mode` (LABS-680, ADR-0477); fixed for the life of the handle and never auto-detected. Safe mode refuses, at admission, two agent-typical shapes as a `Syntax` error carrying `SafeModeViolation` (CLI exit 6, Bolt `Neo.ClientError.Statement.SyntaxError`, HTTP 400/`42N06`): a `CREATE`/`MERGE` of a new named node without a label; and an unbounded read (a `MATCH` body whose final `RETURN`/`WITH` has no `LIMIT` and no reducing aggregate — `collect()` does not count). |
 | `Database::needs_reopen()` | `true` after a [`FollowGapPolicy::Yield`] follower hits a checkpoint gap or a torn WAL apply (ADR-0441). `connect` then returns `Error::ResourceLimit` named `follow-gap` with `retryable: true` (HTTP 429, `metrics.retryable: true`). The loaded graph is left in place. [`FollowGapPolicy::Reload`] never sets this. |
 | `Database::clone(source, dest, CloneOptions)` | Copy a database into a new store across the full dir/`.rl` matrix (ADR-0156, ADR-0282). The format of each side is inferred from its path — a `.rl` suffix names a single-file bundle, anything else a native directory (the same classification `Database::open` applies) — so there is no format flag. `CloneOptions` is `wal_dir` plus `to_snapshot_format`; the source is opened `ReadOnly` (not `Follow`) at the LSN that load observes, then `checkpoint_at` and an empty WAL are published into `dest`. `to_snapshot_format: None` (the default) keeps the source's snapshot codec — json stays json, parquet stays parquet; `Some(kind)` transcodes the destination checkpoint to `kind` (ADR-0163). A requested codec not compiled into this build is `Error::Storage` from the storage layer's availability check, raised before the destination is created — no partial destination is left behind. Does not append, checkpoint, migrate, trim, or recycle `source`. A directory destination's WAL is always `<dest>/wal`. `wal_dir` with a `.rl` source is `Error::Storage` from the storage layer (`wal_dir is not supported for .rl single-file databases`, ADR-0074) — a bundle embeds its WAL (ADR-0160, ADR-0163). A `:memory:` or empty source or destination is `Error::Storage`. A writer-held `.rl` source is `Error::Locked`. An existing destination, or a directory destination that is the source directory, is `Error::Storage`. Destination creation is exclusive (ADR-0161): a destination that appears concurrently — including a symlinked final component, which is never followed — is refused (`clone destination already exists`), never adopted, and never deleted. A failure after the destination file or directory is created deletes it; a removal failure is folded into the returned error. The next commit on the clone is the loaded LSN plus one. |
-| `Database::open_with_wal_dir(uri, wal_dir)` | Same as `open`, with an explicit local WAL directory. Ignored for `:memory:`. Native directory URIs default to `<dir>/wal`. Rejected for `.rl` bundle URIs (ADR-0074). |
-| `Database::open_vfs(vfs, OpenOptions)` | Open on a caller-supplied `Vfs` (ADR-0145). Snapshot and WAL share that VFS; the WAL prefix is `wal`. There is no native directory: `wal_dir` is ignored and `OpenMode::Follow` is `Error::Semantic` (`live freshness (WAL follow) is only supported for native directory databases`). `snapshot_codec: None` uses `SnapshotCodecKind::default()` (JSON on wasm32). `opfs://` is not parsed here; `Database::open("opfs://…")` stays a rejected remote scheme. |
-| `StoreTarget::engine_dir()` | The directory holding engine state: `Some(".cypherlite")` for a markdown-codec store, `None` — never a sentinel string — for the snapshot-file codecs, whose engine state lives at the store root. |
-| `StoreTarget::from_vfs(vfs)` / `from_vfs_with_codec(vfs, codec)` | Build that store without opening it. `from_vfs` uses `SnapshotCodecKind::default()` and cannot fail. `from_vfs_with_codec` returns `Error::Storage` when the codec is not compiled into this build. |
-| `relate_storage::store_info(path)` / `store_info_uri(uri)` | Cold store-metadata read (ADR-0165): answer "what is in this store?" without opening it — no WAL open or replay, no shard load, no lock acquisition — for a native directory or a `.rl` bundle (`StoreInfo::layout`, `total_bytes`, `wal_segments`). The snapshot half is the public `StoreSnapshot`: `Parquet(Manifest)` for a Parquet store (the same manifest reader and version gate as open), `Envelope { codec, checkpoint_lsn, commit_ts }` for an envelope-only codec store — JSON (ADR-0050) or Markdown (ADR-0406, read from the `.cypherlite/` sidecar, bounded by the 16 MiB sidecar metadata limit checked from VFS metadata before any read, failing closed when the sidecar does not name the markdown codec) — and `None` for a fresh store before its first checkpoint, a state, not an error. `store_info_uri` accepts `file://`, rejects remote schemes and `:memory:` with `Error::Storage`. Other failures (missing database, corrupt `manifest.json`, unreadable `format_version`) are typed `Error::Storage` values, never panics. |
+| `Database::open_with_wal_dir(uri, wal_dir)` | Same as `open`, with an explicit local WAL directory. Ignored for `:memory:`. Native directory URIs default to `<dir>/wal`. Rejected for `.rl` bundle URIs (ADR-0074). A `wal_dir` under the legacy `.cypherlite/` engine spelling means "the engine's WAL directory" and follows the adopted `.relate/` spelling when the store adopts (ADR-0623) — on a fresh vault and a legacy one alike; a WAL location outside the engine directory is used verbatim. |
+| `Database::open_vfs(vfs, OpenOptions)` | Open on a caller-supplied `Vfs` (ADR-0145). Snapshot and WAL share that VFS; the WAL prefix is `wal`. There is no native directory: `wal_dir` is ignored and `OpenMode::Follow` is `Error::Semantic` (`live freshness (WAL follow) is only supported for native directory databases`). `snapshot_codec: None` uses `SnapshotCodecKind::default()` (JSON on wasm32). `opfs://` is not parsed here; `Database::open("opfs://…")` stays a rejected remote scheme. ADR-0623 is mode-aware in the construction: a writable open adopts a legacy `.cypherlite/` engine directory on the VFS through one `Vfs::rename` before the store is built; a read-only open never adopts — it refuses an un-adopted legacy markdown sidecar with `Error::Storage` naming the one writable pass that adopts it, and a legacy `.cypherlite/` without the manifest (a classic store's schema mirror alone) is inert, opened unchanged with nothing renamed. |
+| `StoreTarget::engine_dir()` | The directory holding engine state: `Some(".relate")` for a markdown-codec store, `None` — never a sentinel string — for the snapshot-file codecs, whose engine state lives at the store root. |
+| `StoreTarget::from_vfs(vfs)` / `from_vfs_with_codec(vfs, codec)` | Build that store without opening it. `from_vfs` uses `SnapshotCodecKind::default()` and cannot fail. `from_vfs_with_codec` returns `Error::Storage` when the codec is not compiled into this build, and is ADR-0623's writable pass on a caller-supplied VFS: a legacy `.cypherlite/` engine directory is adopted through one `Vfs::rename` — the same shape classification and the same refusals as the native adoption — before the sidecar is first read; a backend whose `rename` moves single entries fails closed through the rename's error, never leaving both spellings. `from_vfs` never adopts, so cold reads keep their refusal. |
+| `StoreTarget::from_vfs_with_codec_opening(vfs, codec, mode, config)` | [`from_vfs_with_codec`](#storetargetfrom_vfsvfs--from_vfs_with_codecvfs-codec) carrying the open's mode and codec-specific open-time configuration (the `parse_uri_opening_with_config` shape, [`relate_storage::OpenMode`], [`CodecOpenConfig`](#codecopenconfig)): the configuration is gated **before** ADR-0623's pre-read step, so a config-refused construction never reaches the writable leg's adoption rename — the native leg's fail-before-mutation order (every refusing check first, the rename last), shared by both legs. The pre-read step then runs mode-aware inside the construction, so the mode threads past the refusal into the adoption — no writability bool at this boundary. `OpenOrCreate` adopts as above; `ReadOnly` never reaches the adoption — it refuses an un-adopted legacy markdown sidecar with the same adopt-once verdict the native read-only open raises, and a legacy `.cypherlite/` without the manifest (a classic store's schema mirror alone) is inert: the store constructs unchanged, nothing renamed; `CreateExclusive` is left untouched, mirroring the native entry. `Database::open_vfs` constructs through it, mapping its own mode once and threading its configuration. The step itself (`codec::markdown::prepare_legacy_engine_dir_vfs`) is the twin of the native open's pre-lease legs and stays crate-internal — this constructor is the one public path. `None` configures nothing and gates nothing. No writer lease exists on a caller-supplied VFS — its caller owns its concurrency. Wasm-safe. |
+| `relate_storage::store_info(path)` / `store_info_uri(uri)` | Cold store-metadata read (ADR-0165): answer "what is in this store?" without opening it — no WAL open or replay, no shard load, no lock acquisition — for a native directory or a `.rl` bundle (`StoreInfo::layout`, `total_bytes`, `wal_segments`). The snapshot half is the public `StoreSnapshot`: `Parquet(Manifest)` for a Parquet store (the same manifest reader and version gate as open), `Envelope { codec, checkpoint_lsn, commit_ts }` for an envelope-only codec store — JSON (ADR-0050) or Markdown (ADR-0406, read from the `.relate/` sidecar, bounded by the sidecar's own 256 MiB metadata limit — the sidecar is engine-authored and scales with the vault, ADR-0648; wasm keeps the 16 MiB ADR-0086 ceiling — checked from VFS metadata before any read, failing closed when the sidecar does not name the markdown codec) — and `None` for a fresh store before its first checkpoint, a state, not an error. `store_info_uri` accepts `file://`, rejects remote schemes and `:memory:` with `Error::Storage`. Other failures (missing database, corrupt `manifest.json`, unreadable `format_version`) are typed `Error::Storage` values, never panics. |
 | `Database::memory_usage()` | `Result<(used, limit)>`. `used` is the live logical size. `limit` is `None` when unlimited. Acquires the publication read guard (ADR-0094): a poisoned/fenced handle returns `Error::Storage` rather than reporting an empty, unlimited graph (ADR-0099). |
+| `Database::open_peak_transient_bytes()` | `u64`. The most temporary memory, in bytes, the latest load held at once beyond the graph it produced: the snapshot decode and the adjacency rebuild, charged to one per-open tracker. `0` for an empty `:memory:` store; positive for a populated, checkpointed open. A `Follow` handle replaces it with the peak of each gap reload. A measurement, never a limit — `logical_graph_size_limit` does not count it (ADR-0664). |
 | `Database::connect()` | New connection sharing the in-memory graph. Read-only queries check health, pin `commit_ts`, and copy named indexes, constraints and theater state (including the fixed namespaces' settings, ADR-0116 §8) under a short publication read guard, then execute without holding that guard (ADR-0013, ADR-0018, ADR-0094). A concurrent schema commit cannot change admitted SHOW INDEXES / SHOW CONSTRAINTS / SHOW GRAPH TYPE / SHOW CURRENT GRAPH TYPE / SHOW DATABASES rows. Writes execute on a private overlay of their snapshot (ADR-0016); `commit_ts` is assigned after conflict/capacity selection. Independent eligible waiters share one `sync_all`; success follows sync and application (ADR-0019). In `Full`, independent waiters share one barrier and SUCCESS waits for it; relaxed modes acknowledge after apply and rely on the later barrier/checkpoint (ADR-0077). |
-| `Database::apply_replicated(record)` | Replica write path. Under the exclusive publication boundary, checks the prospective destination LSN, advancing nonzero source `commit_ts` (below `u64::MAX`), all persisted IDs, exact bounded WAL JSON and ordered graph/catalog applicability before append; a missing or previously deleted relationship endpoint, duplicate schema or invalid options rejects the entire record with its typed graph error, unchanged WAL and graph. A new named node/relationship label-existence constraint requires matching nonempty derived enforcement metadata in the same record or existing theater; missing/mismatched metadata returns `Error::Storage` before append, leaving the WAL unchanged. Historical WAL replay still accepts old unaccompanied constraints. Invalid IDs/timestamps return `Error::Storage`, and a record over the per-record 64 MiB WAL payload cap returns the capacity refusal `Error::Capacity { kind: CapacityKind::WalPayload, .. }` (ADR-0492, reclassified ADR-0494); missing endpoints return `Error::Semantic`. Then follows the configured durability mode: appends once, barriers once for `Full` (relaxed modes acknowledge after apply and use the later barrier/checkpoint), and applies the same redo, including pull identities. Returns the assigned destination LSN. Growing redo can return `Error::Capacity`; Physical write, barrier, rotation or unexpected post-sync apply errors fence the handle with a distinguishable `Error::Storage` containing `uncertain WAL outcome`; close and reopen rather than retry in-process (ADR-0094). |
+| `Database::apply_replicated(commit_ts, ops)` | Replica write path: the source commit timestamp and its redo. Under the exclusive publication boundary, checks the prospective destination LSN, advancing nonzero source `commit_ts` (below `u64::MAX`), all persisted IDs, exact bounded WAL JSON and ordered graph/catalog applicability before append; a missing or previously deleted relationship endpoint, duplicate schema or invalid options rejects the entire record with its typed graph error, unchanged WAL and graph. A new named node/relationship label-existence constraint requires matching nonempty derived enforcement metadata in the same record or existing theater; missing/mismatched metadata returns `Error::Storage` before append, leaving the WAL unchanged. Historical WAL replay still accepts old unaccompanied constraints. Invalid IDs/timestamps return `Error::Storage`, and a record over the per-record 64 MiB WAL payload cap returns the capacity refusal `Error::Capacity { kind: CapacityKind::WalPayload, .. }` (ADR-0492, reclassified ADR-0494); missing endpoints return `Error::Semantic`. Then follows the configured durability mode: appends once, barriers once for `Full` (relaxed modes acknowledge after apply and use the later barrier/checkpoint), and applies the same redo, including pull identities. Returns the assigned destination LSN. Growing redo can return `Error::Capacity`; Physical write, barrier, rotation or unexpected post-sync apply errors fence the handle with a distinguishable `Error::Storage` containing `uncertain WAL outcome`; close and reopen rather than retry in-process (ADR-0094). |
 | `Database::register_procedure(proc)` | Register a TCK / user procedure visible to later `query` calls. The registry is store-level (ADR-0116 §10): the procedure is callable from every namespace session. |
 | `Database::connect_namespace(name)` | New connection whose session namespace is `name` (ADR-0117 §2): `neo4j`, `system` or `system_ontologies` (ADR-0116 §1), matched case-insensitively. Any other name is `Error::DatabaseNotFound { name }`, whose `Display` is `semantic error: DatabaseNotFound: Graph not found: <name>` (ADR-0146, ADR-0307). `system_ontologies` is visible only under `RELATE_PREVIEW=ontology` (ADR-0593): without the opt-in the connect fails with the same `DatabaseNotFound` rejection, indistinguishable from an unknown name. Parses `name`, then delegates to `connect_typed`. See the [runnable namespace example](examples/namespace.md). |
 | `Database::connect_typed(namespace)` | New connection in the typed session namespace (ADR-0150): no parsing — but a namespace gated invisible by the preview set (ADR-0593: `system_ontologies` while the `ontology` opt-in is off) still fails with `Error::DatabaseNotFound`, indistinguishable from an unknown name. The canonical constructor — `connect()` is `connect_typed(Namespace::Neo4j)`. |
@@ -40,12 +43,17 @@ stderr on last handle drop unless already reported.
 | `query(cypher)` | Parse, plan, execute. Auto-commit unless `begin` is open. Conflicts (`Error::Conflict`) and memory capacity (`Error::Capacity`) exclude individual waiters; exact WAL size, LSN/timestamp and ordered redo applicability are checked for **all** eligible slots before any group frame is written. Any deterministic preflight failure rejects every eligible waiter without appending; a passing group has one durability barrier and ordered apply. A read already admitted on a pinned safe snapshot may finish after a later physical WAL uncertainty; subsequent queries, including reads and queries in an open transaction, fail admission with `Error::Storage("uncertain WAL outcome…")` until reopen (ADR-0094). At the next node or relationship ID `i64::MAX`, CREATE returns `Error::Execution` before WAL append. Inside an explicit transaction, writes remain in the overlay until `commit` (ADR-0028). |
 | `query_with_params(cypher, params)` | `$name` parameters from a `BTreeMap<String, Value>`. Every parameter the planned statement references must be supplied (a `null` value is fine): a missing one fails the statement before anything executes with `Error::ParameterMissing`, `Display` `semantic error: ParameterMissing: Expected parameter(s): <names>` — each missing name once, in order of first appearance, joined by `, ` (ADR-0308). `EXPLAIN` plans without parameter values. In an explicit transaction the failure needs a rollback like any statement error. |
 | `query_with_params_cancellable(cypher, params, token)` | Same as `query_with_params`, but a clone of `token` can stop the running query from another thread (ADR-0111). The executor checks the token at row-production points and inside its long loops. A cancelled query returns `Error::Cancelled`, whose `Display` is `query cancelled` (ADR-0307); the connection remains usable and a later query on it runs normally. The uncancelled `query` / `query_with_params` paths use a token that is never cancelled, so their signatures and behavior are unchanged. Two related entry points serve network transports: `query_staged(cypher, params, token, heartbeat)` reports whether a failure came before or during execution (ADR-0319), and `commit_with_heartbeat(heartbeat)` commits while ticking a caller-side keep-alive (ADR-0312) and returns the bookmark like `commit` (ADR-0502 §7); see [Staged runs and heartbeats](staged.md). |
+| `set_statement_timeout(limit: Option<Duration>)` / `set_statement_limit(limit: Option<StatementLimit>)` / `statement_timeout() -> Option<Duration>` | The connection's per-statement wall-clock budget (ADR-0692); `None` (the default — the embedded engine applies no default timeout) is no bound. A statement still running past its budget is cancelled through its `CancelToken` and fails with `Error::TimedOut { limit_ms, requested }`, `Display` `query timed out after <N>s` (or `<N>ms`); `set_statement_timeout` is the caller's own choice (`requested: true`, the `…TimedOutClientConfiguration` code); `set_statement_limit` takes a `TimeoutPolicy::resolve` answer, which records whether the request or a server default chose it. The clock covers the whole statement — including the time a streamed result waits on its consumer — and a statement in an explicit transaction gets its own clock. A caller's own `CancelToken::cancel` stays `Error::Cancelled`. Inside `CALL { … } IN TRANSACTIONS` the budget covers all batches: the in-flight batch is rolled back, batches that already committed stay committed, and `ON ERROR CONTINUE` / `BREAK` never absorb the timeout. The connection remains usable. On wasm32 there is no timer thread, so the budget is recorded but never fires. See the [example](#statement-timeout-adr-0692) below. |
 | `assume_worker_stack_on_caller_thread()` | The connection-thread fast path (ADR-0504, the follow-up to ADR-0233's connection-thread-waits-on-the-worker shape): the caller asserts that every later call into this connection happens on a thread whose stack carries the engine query worker's own provision — 64 MiB, ADR-0259 — for the connection's remaining lifetime. With the assertion, a statement whose plan is bounded READ work (point and joined reads, catalog/admin commands, plain projections — no variable-length or quantified paths, no GPM patterns, no vector search, no cartesian multi-pattern MATCH, no `UNWIND`, `FOREACH`, `CALL {}`/`WHEN` branches, procedures, `LOAD CSV` or pattern expressions, and **no write clause of any kind**: an auto-commit write must never commit after its client gave up waiting, and writes already pay WAL/commit latency that dwarfs the handoff) runs **inline on the calling thread**: no worker handoff, no context switches. Everything else escalates to the connection's 64 MiB query worker exactly as an unasserted connection's statements do, preserving the `Heartbeat` wait shape (ADR-0312) for the statements that can outlive its interval. **The caller owns the guarantee**: the engine cannot check a thread's stack size, and a caller asserting from a smaller stack reintroduces the pre-ADR-0259 exposure for its own process (a deeply nested statement can abort it — the ADR-0257 depth cap is calibrated for ≥ 64 MiB). Parse, lowering, planning and execution recursion is as safe on an honestly asserted thread as on the worker because it is the same stack budget with the same margin; a panicking statement is contained to the same typed internal-error class on both paths, and cancellation behaves identically. One-way (there is no un-assert); the default is unset, and every statement runs on the worker. On wasm32 there is no worker — statements already run on the caller's thread — so the assertion changes nothing. |
+| `query_streaming(cypher, params, token, on_batch)` | Run a statement with a batch consumer instead of buffering its answer (ADR-0682). `on_batch: impl FnMut(StreamEvent) -> Result<BatchFlow> + Send` sees `StreamEvent::Columns(Vec<String>)` exactly once, then one `StreamEvent::Batch(Vec<Vec<Value>>)` per bounded batch of result rows (at most `relate_executor::BATCH_ROWS` = 1024), in row order; the call returns the statement's summary as a `QueryResult` whose `rows` are empty (stats, plan, notifications, timings, effect and bookmark are populated as ever). A statement whose terminal `RETURN` maps each row — no aggregation, `DISTINCT`, `ORDER BY`, `SKIP` or `LIMIT`, and no `UNION` or `NEXT` — streams: the terminal pulls the next batch only after the consumer returns, so peak memory is independent of the row count. Every other statement (a `UNION`, a breaker, a write, `EXPLAIN`, a catalog command, a statement in an explicit transaction, `PROFILE`) runs materialized and replays through the same consumer after the run. The consumer runs on the statement's own thread — the connection's query worker, or the caller's thread where the statement runs inline (ADR-0504/ADR-0663). A consumer answering `BatchFlow::Stop` ends the walk and cancels the statement: the call fails with `Error::Cancelled` (`Display` `query cancelled`) and the connection remains usable; `token` cancels from another thread as in `query_with_params_cancellable`. An execution error after the first batch ends the statement at the pull that hit it; batches already delivered are not retracted. `query` / `query_with_params` are this call with a collecting consumer. |
+| `query_streaming_staged(cypher, params, token, on_batch)` | `query_streaming` that tells the failure phases apart like `query_staged` (ADR-0319, ADR-0682): `Result<Executed>`, where `Err` is a failure before execution, `Ok(Executed::Failed(ExecutionFailure))` a failure while executing — with the planned result `header` (output `columns`, `query_type`, `namespace`) however many batches the consumer had already received — and `Ok(Executed::Rows(result))` the statement summary with empty `rows`. A network surface uses it to announce the planned columns before it reports a deferred error. |
 | `execute(cypher)` | Same as `query`; alias for mutation-style calls. |
-| `begin()` | Start an explicit transaction: pin entity `snapshot_ts` under the publication guard, allocate `txn_id`. Each later statement checks health and captures the named schema and full theater state under that short guard, then executes without holding it, using the begin-pinned entity view and its own uncommitted overlay. Schema is consistent per statement (changes committed between statements may become visible), not frozen at transaction begin. CREATE/DROP INDEX details, graph types, namespace settings (ADR-0116 §8) and derived constraint SHOW metadata remain private until commit; rollback discards them. Nested `begin` is `already in a transaction`. |
+| `begin()` | Start an explicit transaction: pin entity `snapshot_ts` under the publication guard, allocate `txn_id`. Each later statement checks health and captures the named schema and full theater state under that short guard, then executes without holding it, using the begin-pinned entity view and its own uncommitted overlay. Schema is consistent per statement (changes committed between statements may become visible), not frozen at transaction begin. CREATE/DROP INDEX details, graph types, namespace settings (ADR-0116 §8) and derived constraint SHOW metadata remain private until commit; rollback discards them. An armed pipelined write batch (ADR-0642) commits first, so its statements are durable before the transaction starts. Nested `begin` is `already in a transaction`. `begin()` also captures the transaction's clock instant: every statement in the transaction reads that one instant from `date.transaction()`, `time.transaction()`, `localtime.transaction()`, `datetime.transaction()` and `localdatetime.transaction()`, while `<kind>.statement()`, the default `date()`/`datetime()`/… constructors and `timestamp()` read each statement's own instant and `<kind>.realtime()` the wall clock per call. An autocommit statement is its own transaction, so its `.transaction` and `.statement` instants coincide. |
 | `commit() -> Result<Option<String>>` | Publish accumulated redo as one WAL record and one `commit_ts`, and return the commit's bookmark (ADR-0502 §7): ADR-0310's string form `relate:<n>`, where `n` is the store's commit sequence — monotonically increasing across every connection and surface, so a bookmark from a later commit always sorts after an earlier one's. Empty redo is a no-op that returns `Ok(None)`: no bookmark is fabricated for a commit that crossed no WAL boundary. Without `begin`: `no transaction`. Failed txn: `transaction failed; rollback required`. Conflict discards the overlay (`Error::Conflict`). Deterministic invalid redo rejects the eligible group without WAL bytes; uncertain physical outcomes fence reads/writes, checkpoints and drop persistence until reopen (ADR-0094). |
 | `rollback()` | Discard the overlay. Connection drop is implicit rollback. Without `begin`: `no transaction`. |
-| `in_transaction()` | `true` after `begin` until `commit`, `rollback`, or drop. |
+| `begin_write_batch()` | Arm the pipelined write batch (ADR-0642): the eligible `CREATE`-only auto-commit statements run from here until `commit_write_batch` share one WAL commit instead of committing one per statement. Infallible and inert — the batch opens on the first eligible statement, a statement whose only mutating clause is `CREATE` (no procedure call, no `RETURN`, single part). The batch is not a transaction: `in_transaction()` stays false, `begin` commits it before starting, and a failing batched statement loses only its own writes. Armed by the Bolt server for a framed message batch carrying two or more RUNs. |
+| `commit_write_batch() -> Result<Option<String>>` | End the armed pipelined write batch and commit its statements' redo as one WAL record, returning its bookmark like `commit`; `Ok(None)` when no statement joined it or when no batch is armed. An open explicit transaction is untouched. A statement the batch cannot absorb commits the batch first, so it runs on the committed state it expects. |
+| `in_transaction()` | `true` after `begin` until `commit`, `rollback`, or drop. A pipelined write batch (ADR-0642) is not a transaction and leaves it `false`. |
 | `set_principal(principal: Option<&str>)` | Set (or clear, with `None`) the connection's authenticated principal (ADR-0273). **Display-only**: reported as the `username` column of `dbms.showCurrentUser()`; confers no authorization — Relate has no engine-level access control. Set it only with an identity the caller has itself verified (the Bolt server sets it after a validated HELLO); surfaces with no notion of identity never call it. `Database::connect()` yields a principal-less connection. |
 | `principal() -> Option<&str>` | The principal set on this connection, if any. When unset, `dbms.showCurrentUser()` reports the documented placeholder `'relate'`. |
 | `namespace()` | The session namespace, typed `Namespace` (ADR-0147): `Namespace::Neo4j`, `Namespace::System` or `Namespace::SystemOntologies` (ADR-0117 §2). A statement without a `USE` clause runs in this namespace. |
@@ -66,11 +74,37 @@ Standalone Cypher. Engine label / equality / prefix / trigram indexes stay alway
 
 Must be the only clause in the query part. Durable via WAL + `manifest.json` `indexes`.
 
+### `SHOW CURRENT GRAPH TYPE` display variants (ADR-0638)
+
+`SHOW CURRENT GRAPH TYPE [AS CONSOLIDATED | AS FLATTENED] [AS GRAPH [SINGLE | SEPARATE]] [YIELD … [WHERE …]]`
+(CIP-275). Both variants sit behind the `graph-type-show-variants` preview
+feature (ADR-0371); the result columns are the plain ones (`specification`,
+or `nodes` and `relationships` with `AS GRAPH`). The variants are written
+before `AS GRAPH`, are mutually exclusive, and `CONSOLIDATED` / `FLATTENED`
+are contextual words (identifiers everywhere else); both words, or a
+repeated variant, is a parse error.
+
+| Form | Contract |
+| --- | --- |
+| `AS CONSOLIDATED` | Each independent property-existence / property-type constraint (a single-property one on a label or relationship type that identifies no element type) becomes a property of an element type for its label, created when the label has none: a type constraint is `p :: T`, an existence constraint `p :: ANY NOT NULL`, both `p :: T NOT NULL`. With `AS GRAPH`, such a `NodeLabel` / `RELATIONSHIP_TYPE` becomes a `NodeElementType` / `RELATIONSHIP_ELEMENT_TYPE` carrying the properties. The consolidated constraints' names are dropped. Key and unique constraints (undesignated) stay constraints, now with `=>` when their label became an element type. A second, different type for one property cannot be said as one definition and stays a constraint. |
+| `AS FLATTENED` | Node element types only. Each shows its own rules plus everything inherited through its implied labels, transitively: the full implied-label set; the effective properties (a child's own declaration wins, a diamond intersects, a default the child does not state is inherited); independent constraints on non-identifying implied labels as if dependent; and the undesignated constraints of every ancestor, unnamed so they render with their generated names. Edge element types, relationship endpoints and the constraints a label already has stay as they are. |
+| neither | The stored graph type, unchanged. |
+
+Both are display transforms of the stored body and the constraints created
+outside it: nothing is altered, created or persisted, and the plain `SHOW`
+is identical before and after. The result may be a graph type `ALTER CURRENT
+GRAPH TYPE SET` would reject (conflicting inlined rules). Ungated, either
+variant fails with `Error::Semantic` ending `SemanticError: preview feature
+'graph-type-show-variants' is not enabled: set
+RELATE_PREVIEW=graph-type-show-variants`. See the [runnable
+example](examples/graph_type_show_variants.md).
+
 ## Types
 
 | Type | Contract |
 | --- | --- |
-| `OpenOptions` | `wal_dir: Option<PathBuf>`, `checkpoint_interval: Option<Duration>`, `durability_mode: Option<DurabilityMode>` (`None` reads `RELATE_DURABILITY_MODE` (`full`/`everysecond`/`snapshot`); unset or blank is `Full`; a value that does not parse is `Error::Semantic` naming the variable — ADR-0470), `logical_graph_size_limit: Option<u64>` (`None` reads `RELATE_LOGICAL_GRAPH_SIZE_LIMIT`; an unparseable value is `Error::Semantic` from `parse_memory_limit`, not unlimited; `Some(0)` is unlimited), `concurrent_logical_workspace_limit: Option<u64>` (`None` reads `RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT` with the same `SIZE` grammar as `logical_graph_size_limit`; unset or blank leaves admission off; a positive value turns admission on at that pool capacity and does not read the environment; `Some(0)` and a zero or unparseable value are `Error::Semantic`. A set `RELATE_TOKEN_ADMISSION` is `Error::Semantic` naming `RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT`. ADR-0452), `snapshot_codec: Option<SnapshotCodecKind>`, `markdown_body_properties: Option<MarkdownBodyProperties>` (`None` reads `RELATE_MARKDOWN_BODY_PROPERTIES` (the `--markdown-body-properties` grammar) or, for a markdown vault, the sidecar's recorded configuration; the unconfigured form is the single `body` property — ADR-0460: the list's first entry renders as the note body, each subsequent one as a `## <property>` section; a set configuration on a store whose codec is not markdown is `Error::Semantic`), `load_csv_dir: Option<PathBuf>`, `load_csv_max_bytes: Option<u64>`, `mode: OpenMode` (`Writable` default, `ReadOnly`, `Follow`, `Ephemeral` — LABS-903, ADR-0500: the turn-into, a read-only open that loads and then releases the source, so nothing is held open or locked and the source can be deleted or opened writable underneath; `Database::open_ephemeral(uri)` is the convenience twin; on `:memory:` it is the plain memory open). `ReadOnly` and `Follow` load once and refuse writes, checkpoints, and `apply_replicated` (`Error::Semantic`, `database is read-only`). They do not create a missing store, migrate, sweep orphans, or trim a torn WAL tail (ADR-0136). `Follow` is refused when the store has no native directory (`:memory:` and `.rl`); it tails a native WAL and reloads across a checkpoint or trim gap (ADR-0137). `follow_gap: FollowGapPolicy` defaults to `Reload`. `Yield` does not load a second graph: it latches `follow-gap` and [`Database::needs_reopen`] becomes true (ADR-0441). See `open_with`, ADR-0077, ADR-0050, and ADR-0081. |
+| `OpenOptions` | `wal_dir: Option<PathBuf>`, `checkpoint_interval: Option<Duration>`, `durability_mode: Option<DurabilityMode>` (`None` reads `RELATE_DURABILITY_MODE` (`full`/`everysecond`/`snapshot`); unset or blank is `Full`; a value that does not parse is `Error::Semantic` naming the variable — ADR-0470), `logical_graph_size_limit: Option<u64>` (`None` reads `RELATE_LOGICAL_GRAPH_SIZE_LIMIT`; an unparseable value is `Error::Semantic` from `parse_memory_limit`, not unlimited; `Some(0)` is unlimited), `concurrent_logical_workspace_limit: Option<u64>` (`None` reads `RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT` with the same `SIZE` grammar as `logical_graph_size_limit`; unset or blank leaves admission off; a positive value turns admission on at that pool capacity and does not read the environment; `Some(0)` and a zero or unparseable value are `Error::Semantic`. A set `RELATE_TOKEN_ADMISSION` is `Error::Semantic` naming `RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT`. ADR-0452), `wal_payload_limit: Option<u64>` (`None` reads `RELATE_WAL_PAYLOAD_LIMIT` with the same `SIZE` grammar; unset or blank keeps the 256 MiB default; a positive value sets the per-commit WAL record cap; `Some(0)` and a zero or unparseable value are `Error::Semantic` naming the variable. Independent of the workspace limit, which bounds how many large commits may be in flight — this bounds how large each record may be. ADR-0650), `expression_memo_budget: Option<u64>` (whole MiB, the shared live-bytes budget of the executor's memo tables for one statement; `None` reads `RELATE_EXPRESSION_MEMO_BUDGET`, a plain non-negative integer with no sign or unit, and unset or blank keeps the default 16; each table's ceiling is half the budget. `Some(0)` or `0` allocates no budgeted table, so every pure check runs as it would without a memo; the compiled-regex cache and the `IN`-list membership index stay on. The node-label memo is a budgeted table too, so it is off at zero. `.realtime` clock reads, `rand()` and `randomUUID()` are never memoised. A negative, unparsable or byte-overflowing value is `Error::Semantic` naming the option or the variable, before the store lease; it never falls back to the default. Speed and memory only: every budget returns the same rows. ADR-0657; [runnable example](examples/memo_budget.md)), `vortex_store: bool` (default `false`; ADR-0703) attaches the experimental Vortex columnar property store (ADR-0665) at open — point reads and the equality/aggregate lookups route to it, writes publish through its delta overlay; answers, the Cypher dialect and the checkpoint format are unchanged. The `RELATE_PREVIEW=vortex-store` row turns it on for every open in the process; `false` keeps the compact records. Served only by a build carrying the `vortex-store` cargo feature: the opt-in on any other build fails the open with `Error::Storage` (`vortex property store is not compiled into this build (enable the "vortex-store" cargo feature)`), never silently ignored. See [the experimental open option](#the-vortex_store-open-option-adr-0703)), `preview: PreviewFeatures` (default `PreviewFeatures::none()`; ADR-0719) — the typed preview opt-in, an already-resolved set: the embedder parses its own spelling once, at its own boundary, with `PreviewFeatures::parse_named(source, raw)` (the comma-separated kebab-case grammar of `RELATE_PREVIEW`; a bad name is `Error::Semantic` naming `source` and the known features), so a bad name refuses where it was written, before any open. Unioned once at open with the variable and the store-committed `relate.yaml` `preview:` list (a directory store's root, or a `.rl` bundle's in-band copy — a writable open (`OpenMode::Writable`) imports a `relate.yaml` beside the bundle into it and renames the host file `relate.loaded.yaml`, a file with no YAML content clearing the bundle's copy; an invalid one fails the open naming the host file, and every other mode ignores it) — additive, never a removal; no runtime surface reads or writes the set afterwards, and `SHOW SETTINGS` reports the resolved rows (`relate.preview.<name>`, enabled features only, as a database-administration command from any namespace, each row's description naming the sources that enabled it — `RELATE_PREVIEW`, the store's `relate.yaml`, or the typed opt-in). The file's format ships a published JSON Schema (draft 2020-12) for editor validation — `relate/relate-storage/schema/relate-yaml-1.schema.json` — it pins the file's shape — keys, value types, the closed vocabulary at every level — and a drift-guard test checks each against the reader; feature names and the locator's path bound stay the engine's alone (the schema carries no pattern), whose refusals name the known features and the file. The embedder's source, and the only one a wasm host has ([runnable example](examples/preview_opt_in.md)), `snapshot_codec: Option<SnapshotCodecKind>`, `markdown_body_properties: Option<MarkdownBodyProperties>` (`None` reads `RELATE_MARKDOWN_BODY_PROPERTIES` (the `--markdown-body-properties` grammar) or, for a markdown vault, the sidecar's recorded configuration; the unconfigured form is the single `body` property — ADR-0460: the list's first entry renders as the note body, each subsequent one as a `## <property>` section; a set configuration on a store whose codec is not markdown is `Error::Semantic`), `load_csv_dir: Option<PathBuf>`, `load_csv_max_bytes: Option<u64>`, `load_csv_remote: Option<Arc<dyn CsvRemote>>` (the host's fetcher for http(s) `LOAD CSV` sources, ADR-0723; `None`, the default, denies them (no environment variable supplies a fetcher); independent of `load_csv_dir`; see [Remote `LOAD CSV` sources](#remote-load-csv-sources-adr-0723)), `advertised_address: Option<String>` (the `host:port` a serving surface advertises for the store, reported as the `address` column of `SHOW DATABASES`; `None` — the default and the embedded engine — reports null; ADR-0729), `load_threads: Option<usize>` (the threads the open's load phase — snapshot decode, adjacency rebuild, a follower's gap reload — may use; `None` reads `RELATE_LOAD_THREADS`, then the machine's available parallelism; `Some(0)` and a zero, non-integer, or non-UTF-8 value are `Error::Semantic` failing the open before the store is leased, and a still-set pre-rename spelling of the variable fails open naming `RELATE_LOAD_THREADS` (ADR-0517) — ADR-0664), `mode: OpenMode` (`Writable` default, `ReadOnly`, `Follow`, `Ephemeral` — LABS-903, ADR-0500: the turn-into, a read-only open that loads and then releases the source, so nothing is held open or locked and the source can be deleted or opened writable underneath; `Database::open_ephemeral(uri)` is the convenience twin; on `:memory:` it is the plain memory open). `ReadOnly` and `Follow` load once and refuse writes, checkpoints, and `apply_replicated` (`Error::Semantic`, `database is read-only`). They do not create a missing store, migrate, sweep orphans, or trim a torn WAL tail (ADR-0136). `Follow` is refused when the store has no native directory (`:memory:` and `.rl`); it tails a native WAL and reloads across a checkpoint or trim gap (ADR-0137). `follow_gap: FollowGapPolicy` defaults to `Reload`. `Yield` does not load a second graph: it latches `follow-gap` and [`Database::needs_reopen`] becomes true (ADR-0441). See `open_with`, ADR-0077, ADR-0050, and ADR-0081. |
+| `TimeoutPolicy` / `StatementLimit` / `DEFAULT_STATEMENT_TIMEOUT_SECS` | The statement-deadline policy the network surfaces share (ADR-0692): `TimeoutPolicy { default: Option<Duration>, ceiling: Option<Duration> }` resolves a request's budget with `resolve(request: Option<Duration>) -> Option<StatementLimit>` — the request replaces the default (shorter or longer; `Some(Duration::ZERO)` asks for no bound), and the ceiling, when set, bounds every value including "no bound". `TimeoutPolicy::SERVED` is the surfaces' default (30 s, no ceiling) and `TimeoutPolicy::default()` has neither. |
 | `CancelToken` | Cooperative query-cancellation flag (ADR-0111). `CancelToken::new()` is uncancelled; `cancel(&self)` sets the shared flag (idempotent); `is_cancelled(&self) -> bool` reads it. `Clone` shares the same underlying `Arc<AtomicBool>`, so a transport can hold a handle while the worker checks another clone. `Default` is uncancelled. Pass it to `Connection::query_with_params_cancellable`; a cancelled query returns `Error::Cancelled` (`Display` `query cancelled`). The staged-run types `Heartbeat`, `Executed` and `ExecutionFailure` are specified in [Staged runs and heartbeats](staged.md). |
 | `relate_executor::CsvPolicy` | Immutable, validated internal-graph CSV capability. `CsvPolicy::new(root: Option<PathBuf>, max_bytes: Option<u64>) -> Result<CsvPolicy>` canonicalizes an existing directory, defaults to no root and 8 MiB, and rejects limits outside `1..=67_108_864` with `Semantic("LOAD CSV invalid configuration")`. An absent root denies local reads regardless of limit. A relative directory resolves against the process working directory. |
 | `relate_executor::Graph::configure_load_csv(policy: CsvPolicy)` | Replaces the graph's CSV capability before sharing it with execution views. Only a policy constructed by `CsvPolicy::new` (or its default-deny `Default`) can be installed; failed construction leaves the existing policy unchanged. Embedded `Database::open_with` validates the policy before creating persistent storage. Must run before `Graph::share_services_from`: the store's `StoreServices` bundle is mutated in place, and calling it once the bundle is shared panics rather than silently detaching the graph from the store's one-bundle invariant (ADR-0116 §10). |
@@ -87,14 +121,15 @@ Must be the only clause in the query part. Durable via WAL + `manifest.json` `in
 | `relate_executor::RedoOp::CatalogDerivedConstraint { constraint: relate_model::Constraint }` | WAL operation carrying the typed SHOW metadata for a standalone constraint with an `enforcedLabel`. Apply in the same commit after `CreateConstraint`; the constraint name identifies the metadata entry, and `DropConstraint` removes it. It is staged in an explicit transaction and discarded on rollback; replay restores it. Serialization uses the tagged `op` enum and the existing `Constraint` serde fields. Malformed WAL JSON fails decode/open; valid redo may fail deterministic preflight on accompanying catalog operations before append. See the [compiled pinned-read example](examples/pinned_read.md). |
 | `relate_executor::execute_read_at(&ReadAdmission) -> Result<QueryResult>` | Run a read-only logical plan at the admitted snapshot without acquiring a fresh pin or schema. Write clauses error. `ReadAdmission` bundles the admission facts: `graph`, the caller-pinned `snapshot_ts`, the `schema: &SchemaSnapshot` captured with that pin, the `request: ExecRequest` (`plan`, `params`, `query_text`, `principal`), and `cancel`. The caller must hold a `Graph::pin_now()` guard for that graph with `pin.ts() == snapshot_ts` through execution; otherwise version GC can remove needed rows. Capture `schema` together with that pin at admission; SHOW INDEXES / SHOW CONSTRAINTS use it even if a schema commit follows. `cancel: Option<&CancelToken>` attaches cooperative cancellation (ADR-0111); `None` is never cancelled. `principal: Option<&str>` is the connection's authenticated principal (ADR-0273), read by `dbms.showCurrentUser`; `None` reports the documented placeholder. There is deliberately no graph-only wrapper that acquires both itself: the publication read guard lives on the database's `Shared` state, not on a bare `Graph`, so pin and schema cannot be captured atomically there; admission must happen under that guard at the caller. See the [compiled pinned-read example](examples/pinned_read.md). |
 | `relate_executor::Graph::pin_now() -> Result<SnapshotPin>` | Claim a snapshot pin so GC cannot drop versions this statement still sees (ADR-0038). Returns `Error::Execution` containing `"snapshot pin"` when all 256 slots stay occupied through a bounded retry budget, instead of spinning forever (ADR-0111). The returned `SnapshotPin` unpins on drop; `detach()` keeps the pin held for an explicit transaction. |
-| `relate_executor::Graph::load_checkpoint_node(node) -> Result<()>` / `load_checkpoint_rel(rel) -> Result<()>` / `finish_restore()` | Restore a checkpoint entity as a committed version visible at `commit_ts`. Valid only on a graph being restored from a checkpoint, before any write: calls after any write, open or committed, are unsupported. Two such calls are refused: a call while a write is open returns `Error::Storage` without changing the graph, and a call for an ID whose version chain a committed write has extended returns `Error::Storage` and leaves that chain unchanged. Any other call after a write is not detected and its effect is unspecified. Restoring an ID again replaces the earlier restored row — the later row wins: for a node its labels and properties, for a relationship its endpoints, type and properties, and with them its adjacency — so the ID keeps one version that a later delete removes entirely (overlapping legacy parts can hold an ID twice, ADR-0183). Neither call indexes the row or adds it to adjacency: after the last row a loader must call `finish_restore()` once, which builds relationship adjacency and clears the checkpoint dirty IDs, as the recovery codecs do. Indexes complete exactly once per materialization boundary: the snapshot-only `load()` rebuilds them before returning, and a replaying open rebuilds them once at its post-replay site (LABS-1112). `finish_restore` is `#[doc(hidden)]`, like `apply_replayed_redo`: a loader-only step, documented here for loader authors rather than in rustdoc. WAL replay after it (`apply_replayed_redo`) keeps adjacency current; the open flow then runs `Graph::rebuild_indexes()` once, which rebuilds only the indexes. Unsupported IDs (including relationship endpoints) return `Error::Storage` before insertion. Recovery codecs propagate these failures. |
+| `relate_executor::Graph::load_checkpoint_node(node) -> Result<()>` / `load_checkpoint_rel(rel) -> Result<()>` / `finish_restore()` | Restore a checkpoint entity as a committed version visible at `commit_ts`. Valid only in the graph's restore phase, which a fresh graph is born in: a call while a write is open, and any call after the phase closed — a published commit or `finish_restore()` — returns `Error::Storage` without changing the graph. Restoring an ID again replaces the earlier restored row — the later row wins: for a node its labels and properties, for a relationship its endpoints, type and properties, and with them its adjacency — so the ID keeps one version that a later delete removes entirely (overlapping legacy parts can hold an ID twice, ADR-0183). Neither call indexes the row or adds it to adjacency: after the last row a loader must call `finish_restore()` once, which builds relationship adjacency and clears the checkpoint dirty IDs, as the recovery codecs do. Indexes complete exactly once per materialization boundary: the snapshot-only `load()` rebuilds them before returning, and a replaying open rebuilds them once at its post-replay site (LABS-1112). `finish_restore` is `#[doc(hidden)]`, like `apply_replayed_redo`: a loader-only step, documented here for loader authors rather than in rustdoc. WAL replay after it (`apply_replayed_redo`) keeps adjacency current; the open flow then runs `Graph::rebuild_indexes()` once, which rebuilds only the indexes. Unsupported IDs (including relationship endpoints) return `Error::Storage` before insertion. Recovery codecs propagate these failures. |
 | `SnapshotCodecKind` | `Parquet`, `Json`, `Markdown`, plus the experimental `Rkyv` (ADR-0537). All variants exist in every build; `is_compiled(self) -> bool` and `compiled() -> &'static [SnapshotCodecKind]` report which codecs this build can actually use — `Rkyv` only with its feature on a native target. `SnapshotCodecKind::default()` is the codec for new stores, `compiled()[0]`: `Parquet` with the `parquet` feature, `Json` without it and on wasm32. Requesting or resolving to a codec this build does not compile is `Error::Storage` (`rkyv snapshot codec is not compiled into this build (enable the "rkyv-codec" feature)`), never a fallback. A manifest without a `codec` field decodes as `Parquet` in every build. Empty URI only; existing directories must match `manifest.json`. |
 | `DurabilityMode` | `Full` (default), `EverySecond`, or `Snapshot`. `EverySecond` may lose the latest approximately one second of acknowledged writes; `Snapshot` may lose all writes since the latest completed checkpoint. |
-| `WalRecord` | `lsn`, `commit_ts`, `ops` (physical redo). Input to `apply_replicated`. |
+| `RedoOp` | One physical redo operation. The element type of `apply_replicated`'s redo. |
 | `DEFAULT_CHECKPOINT_INTERVAL_SECS` | `300`. Used when `RELATE_CHECKPOINT_INTERVAL_SECS` is unset. |
 | `Namespace` | One of the three fixed namespaces of a store (ADR-0116 §1): `Namespace::Neo4j`, `Namespace::System`, `Namespace::SystemOntologies`. `Namespace::parse` / `FromStr` match names case-insensitively; `as_str` / `Display` give the canonical lowercase name; `is_writable()` is true only for `neo4j` and `is_read_only()` only for `system_ontologies`; `Namespace::ALL` lists all three. `visible_under(preview)` / `require_visible(preview)` are the ADR-0593 visibility gate: a namespace gated by the registry's one namespace→feature mapping (today `system_ontologies` behind `ontology`) is invisible while the feature is off, and `require_visible` rejects with the ordinary `DatabaseNotFound` — every resolution site (listing, `USE`, connect, `ALTER DATABASE`) consults it. The `PreviewFeatures` argument (re-exported beside `Namespace`; see its row below) is the resolved `RELATE_PREVIEW` opt-in set. Session APIs take `&str` names (see `Database::connect_namespace`) or a typed `Namespace` (see `Database::connect_typed`, ADR-0150). |
-| `PreviewFeatures` | The resolved `RELATE_PREVIEW` opt-in set (ADR-0371) — the argument of `Namespace::visible_under` / `require_visible`, re-exported by this crate beside `Namespace`. `PreviewFeatures::parse` reads the comma-separated kebab-case feature list (an unknown name is a loud fail-closed error naming the registered features); `PreviewFeatures::none()` disables every gated feature. `PreviewFeature` is the registered-feature enum; `ontology` (ADR-0378/ADR-0593) gates the `db.ontology.*` procedures and the `system_ontologies` visibility. |
+| `PreviewFeatures` | The resolved `RELATE_PREVIEW` opt-in set (ADR-0371) — the argument of `Namespace::visible_under` / `require_visible`, re-exported by this crate beside `Namespace`. `PreviewFeatures::parse` reads the comma-separated kebab-case feature list (an unknown name is a loud fail-closed error naming the registered features); `PreviewFeatures::none()` disables every gated feature. `PreviewFeature` is the registered-feature enum; `ontology` (ADR-0378/ADR-0593) gates the `db.ontology.*` procedures and the `system_ontologies` visibility, and `vortex-store` (ADR-0703) attaches the experimental property store at open. |
 | `QueryType` | The statement's Neo4j Query API v2 `queryType` (ADR-0162): `QueryType::Read`, `QueryType::Write`, `QueryType::ReadWrite` or `QueryType::Schema`. `as_str()` / `Display` give the wire code — `"r"`, `"w"`, `"rw"`, `"s"` — exactly Neo4j's value set; a future fifth Neo4j value is a new ADR, not silent enum growth. Re-exported from `relate_planner`; carried by `QueryResult::header.query_type`. |
+| `StreamEvent` / `BatchFlow` | The `query_streaming` consumer's vocabulary (ADR-0682): `StreamEvent::Columns(Vec<String>)` is delivered exactly once, before the first batch; `StreamEvent::Batch(Vec<Vec<Value>>)` carries one bounded batch of result rows in row order. The consumer answers each batch with `BatchFlow::Continue` (next batch) or `BatchFlow::Stop` (end the walk; the statement fails with `Error::Cancelled`); the answer to the `Columns` event carries no flow decision and is ignored, so a consumer that wants out answers `Stop` at the first batch. `BatchFlow` is re-exported from `relate_executor`. |
 | `StatementEffect` | The engine's truthful write effect (ADR-0402 Decision 2), one of exactly three states: `None` (the statement's plan holds no mutation operator — a read), `Attempted` (the statement's plan holds a mutation operator and the engine applied nothing) and `Applied` (at least one change reached the write redo). That zero state has exactly one spelling, `StatementEffect::None`. `merge()` — the join a transaction ledger folds its statements through — is an explicit three-state table, so no variant order is load-bearing; `from_facts(attempted, applied)` builds an effect from a statement boundary's two execution facts. The accessors `attempted()`, `applied()` and `changed_nothing()` (`attempted` without `applied`, the CLI note's criterion) read the state. Re-exported from `relate_executor`; named at the statement boundary and carried by `QueryResult::effect`. |
 | `relate_core::ElementIdRef` | The parsed shape of an element id (ADR-0116 §7, ADR-0139): `ElementIdRef::parse(id)` splits `<kind>:<segment>:<n|r><id>` into its three borrowed segments (`kind`, `segment`, `id`) or returns `None` when the id does not have exactly three colon-separated segments; `namespace()` maps the middle segment back to its `Namespace` (`None` when it names none). The entity segment stays opaque — validation of it is the caller's choice. |
 
@@ -105,6 +140,8 @@ Must be the only clause in the query part. Durable via WAL + `manifest.json` `in
 | `params_from_json(&str) -> Result<BTreeMap<String, Value>, String>` | Decode a JSON object of query parameters, as the bindings receive them (C ABI, WASM, script execution). Each value decodes with `try_json_to_param_value`: every nested object, even one with a `__type` key, is an ordinary map; typed values are built in Cypher (`point($p)`). Invalid JSON, a non-object, and unrepresentable numbers are `Err` naming the parameter. A thin front-end over `params_from_value`. |
 | `params_from_value(&serde_json::Value) -> Result<BTreeMap<String, Value>, String>` | Decode query parameters from an already-parsed JSON value — the typed sibling of `params_from_json` for surfaces holding a parsed request body (the HTTP Query API, the MCP server), so they never round-trip a `Value` through a string. Same conversion and error style: the value must be an object; a non-object and unrepresentable numbers are `Err` naming the parameter. |
 | `params_from_map(&serde_json::Map<String, serde_json::Value>) -> Result<BTreeMap<String, Value>, String>` | The map-taking fold `params_from_value` wraps (ADR-0425): callers that already hold the parameters as a JSON map (the HTTP request dialects' folds, the MCP tools) skip the `Value` re-wrap and its clone. Same conversion and error style: unrepresentable numbers are `Err` naming the parameter. |
+| `plain_param_value(&serde_json::Value) -> Result<Value, String>` | The plain parameter fold's one value decoder (every nested object, even one with a `__type` key, is an ordinary map; typed values are built in Cypher). `params_from_map` and the HTTP typed dialect — which decodes its own non-JSON leaf shapes — share it, so the two folds cannot bind different values. |
+| `params_from_map_with(&serde_json::Map<String, serde_json::Value>, decode) -> Result<BTreeMap<String, Value>, String>` | The per-entry walk both parameter folds share: `decode` turns one JSON value into an engine value, then the entry gets the `parameter <name>: <error>` prefix and ADR-0462's value-depth check. `params_from_map` passes the plain fold's decoder; a dialect whose values cannot ride JSON — the HTTP typed fold, whose non-finite `Float` has no JSON number — passes its own, so the prefix, the depth check and the collect have one home. |
 | `execute_wire(&mut Connection, query: &str, params_json: Option<&str>) -> serde_json::Value` | Run one statement with `params_json` (decoded by `params_from_json`; `None` or blank means none) and return its `relate_model::wire` envelope: the result, or an error envelope for parameters that do not decode or a failing statement. The WASM `execute` is this function, and `run_script_wire` runs each statement through it. |
 | `run_script_wire(&mut Connection, script: &str, params_json: Option<&str>) -> Vec<serde_json::Value>` | Run a script (ADR-0147): statements from `relate_splitter::split_executable_statements` (comment-only pieces skipped), in order, each with the same parameters (`params_json` decoded by `params_from_json`; `None` or blank means none), each committing on its own. Returns one `relate_model::wire` envelope per statement run and stops after the first with an `error`, so earlier statements stay applied. A blank or comment-only script returns `[]`; parameters that do not decode return one error envelope and run nothing. The WASM `executeScript` is this function. |
 | `parse_memory_limit(s)` | Parse `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` / `--logical-graph-size-limit` `SIZE` to logical bytes. Integer, or integer plus `b`/`bytes`/`mb`/`mib`/`gb`/`gib` (case-insensitive; optional space). `mb`/`gb` are SI; `mib`/`gib` are IEC. Empty, unknown unit, or overflow is `Semantic`. |
@@ -120,6 +157,9 @@ Must be the only clause in the query part. Durable via WAL + `manifest.json` `in
 | `relate-storage` | `parquet` | on | The optional `arrow`, `parquet` and `bytes` dependencies, the Parquet shard codec (checkpoint, load, bounded shard reads, orphan sweep), and the public items `relate_storage::window_width` and `relate_storage::DEFAULT_SHARD_TARGET_BYTES`. |
 | `relate` | `rkyv-codec` | off | Forwards `relate-storage/rkyv-codec` (ADR-0537). |
 | `relate-storage` | `rkyv-codec` | off | EXPERIMENTAL, measurement only (ADR-0537): the optional `rkyv` and `lz4_flex` dependencies and the rkyv snapshot codec — one columnar archive with one lz4 block. No store compatibility promise; a store it wrote opens only in a build with the feature. Native targets only. |
+| `relate` | `vortex-store` | off | Forwards `relate-executor/vortex-store` and `relate-storage/vortex-store` (ADR-0703). |
+| `relate-executor` | `vortex-store` | off | EXPERIMENTAL (ADR-0665/0703): the optional `vortex` dependency and the doc-hidden store adapter behind the `PropStore` seam. Opted in at open by the typed `OpenOptions::vortex_store` field or the `RELATE_PREVIEW=vortex-store` row. |
+| `relate-storage` | `vortex-store` | off | EXPERIMENTAL (ADR-0703): the optional `vortex` dependency and the shard codec, installed through the registry at open (`relate_storage::install_vortex_shard_codec`, doc-hidden) so a Vortex checkpoint round-trips. |
 
 Parquet code compiles only with the feature on a non-wasm32 target. wasm32 is
 JSON-only with or without it (ADR-0085). Parquet-specific contracts in this
@@ -132,8 +172,8 @@ Check the build at runtime instead of repeating the cfg:
 
 | Function | Contract |
 | --- | --- |
-| `SnapshotCodecKind::is_compiled(self) -> bool` | `const fn`. `true` for `Json` in every build. `true` for `Parquet` only with the `parquet` feature on a non-wasm32 target. A codec that returns `false` fails at open when requested or found on disk. |
-| `SnapshotCodecKind::compiled() -> &'static [SnapshotCodecKind]` | Every codec compiled into the build, new-store default first: `[Parquet, Json]` with the codec, `[Json]` without it. Never empty; the last entry is always `Json`, and `compiled()[0] == SnapshotCodecKind::default()`. |
+| `SnapshotCodecKind::is_compiled(self) -> bool` | `true` for `Json` and `Markdown` in every build. `true` for `Parquet` only with the `parquet` feature on a non-wasm32 target; `true` for the experimental `Rkyv` only with its feature on a native target. `true` for the experimental `Vortex` only once its shard codec is installed — which a `vortex-store` feature build does at open when the store opt-in resolves (ADR-0703, see below). A codec that returns `false` fails at open when requested or found on disk. |
+| `SnapshotCodecKind::compiled() -> &'static [SnapshotCodecKind]` | Every codec compiled into the build, new-store default first: `[Parquet, Json, Markdown]` with the `parquet` feature, `[Json, Markdown]` without it and on wasm32; `Vortex` joins once its shard codec is installed (a `vortex-store` feature open does this when the store opt-in resolves), `Rkyv` with its feature. Never empty; `compiled()[0] == SnapshotCodecKind::default()`. |
 
 Both are re-exported from `relate` with `SnapshotCodecKind`. Their
 rustdoc doctests in `relate-storage` (`src/codec/kind.rs`) are the
@@ -191,6 +231,99 @@ not, and `relate-load` enables it only for its own tests (a
 dev-dependency). A consumer outside the workspace that depends on
 `relate` directly gets the crate defaults, so Parquet stays on.
 
+## Experimental: Vortex snapshot format and property-store seams (ADR-0665, ADR-0677)
+
+The Vortex experiment's kernels and A/B harness live outside the publish
+closure, in the never-published, workspace-excluded
+`testing/relate-vortex-lab` (its own lock; nothing in the workspace names
+it). The product crates carry the store adapter and the shard codec
+itself behind the default-off `vortex-store` cargo feature (ADR-0703) —
+`relate_executor`'s doc-hidden `vortex_store` module and
+`relate_storage::install_vortex_shard_codec` — plus the seams they plug
+into; the store items stay doc-hidden, an evaluation seam rather than a
+public API.
+
+### The `vortex` snapshot format
+
+`SnapshotCodecKind::Vortex` stores node and relationship rows in row-range
+Vortex shards:
+
+- `manifest.json` — the shared envelope (`codec: vortex`, checkpoint LSN,
+  commit ts, catalog wire, format marker, ontology flag).
+- `graph.vortex.json` — the payload manifest: value encoding, next node/rel
+  ids, the optional ontology document, and the shard lists.
+- `nodes-<n>.vortex` / `rels-<n>.vortex` — one shard per 4096-row window,
+  each a single-column UTF-8 Vortex file whose rows are the shared
+  node/relationship row encodings (the JSON codec's row model). Shards are
+  immutable; a checkpoint publishes a new set and retires the shards no
+  shard list names.
+
+The payload manifest is the format's evidence: a directory holding
+`graph.vortex.json` resolves to `Vortex` with no codec requested, and the
+payload's value-encoding marker and ontology flag are cross-checked against
+the envelope. Decoding needs the shard codec: a `vortex-store` feature
+build installs it at open when the store opt-in resolves (ADR-0703), and a
+build that does not install it cannot decode a Vortex payload — the open
+fails closed rather than falling back to another codec.
+
+### The `vortex_store` open option (ADR-0703)
+
+The one runtime opt-in, resolved once at `Database::open`: the typed
+`OpenOptions::vortex_store` field (one open), the
+`RELATE_PREVIEW=vortex-store` registry row (every open in the process),
+and the CLI's `--vortex-store` flag (which sets the field for its one
+open). The store attaches on the quiescent, freshly-loaded graph; answers,
+the Cypher dialect and the durable checkpoint format are unchanged. An
+attached open says so — the CLI's query path prints a stderr note and
+`serve` adds a banner line, the rkyv codec's loud-experimental shape.
+Both directions fail closed: a build without the `vortex-store` feature
+refuses any opt-in with the error in the `OpenOptions` row above, and
+`RELATE_PREVIEW` registers the `vortex-store` name in every build
+(unknown names keep failing the open closed; only a feature build can
+serve the row). The C-ABI clients (Python, JavaScript) reach the same row
+through `RELATE_PREVIEW` only; a typed per-open opt-in for them is a
+recorded follow-up needing a new C ABI options entry point. The CLI spec
+carries [a five-minute try-it
+walkthrough](../cli/spec.md#trying-the-experimental-vortex-store-adr-06650703)
+— build from source with the feature, opt in, read the note.
+
+The example requires the `vortex-store` cargo feature:
+
+```rust
+use relate::{Database, OpenOptions};
+
+fn main() -> relate::Result<()> {
+    let db = Database::open_with(
+        ":memory:",
+        OpenOptions { vortex_store: true, ..Default::default() },
+    )?;
+    // Point reads and the equality/aggregate lookups route to the store;
+    // answers are unchanged.
+    let _ = db;
+    Ok(())
+}
+```
+
+### The seams
+
+| Item | Contract |
+| --- | --- |
+| `relate_executor::PropStore` (doc-hidden) | The property-read seam: `point(ts, id, kid)`; the required gates `carries(kid)` / `serves_at(ts)` (no permissive default — a store that forgot one would misanswer) and the required publication feed `on_publication(ts, rows)`; the equality shape `equality(labels, kid, values, cap)` and the aggregate shapes `folds(labels, kid, wants)` / `grouped_counts(labels, kid)` (each defaulting to `None`, leaving the shape to the index route, the postings path and the scan). |
+| `Graph::attach_prop_store(Arc<dyn PropStore>)` (doc-hidden) | Install an experimental store in the graph's shared cell. First attach wins; the graph must be quiescent. Point reads and `=`/`IN` lookups then route to it (the label scan stays on the canonical route — the measured ordering); with none attached the compact records and index routes answer unchanged. |
+| `Graph::interned_id(&str) -> Option<u32>` (doc-hidden) | The interned id of a property or label name, so an out-of-crate store maps its name-keyed lookups at the seam. |
+| `relate_storage::install_shard_codec(encode, decode)` (doc-hidden) | Register a codec's shard byte serialization. First install wins; `SnapshotCodecKind::is_compiled` reports the registry, and an uninstalled codec fails closed. |
+| `relate_storage::install_vortex_shard_codec()` (doc-hidden, `vortex-store` feature) | Install the Vortex shard codec into the registry. A `vortex-store` feature open calls it before the attach, so the store's checkpoints write in its format from the first one. |
+| `relate_executor::attach_vortex_store(&Graph) -> Result<()>` (doc-hidden, `vortex-store` feature) | Build the experimental store from the freshly-loaded graph and attach it at the seam — the open's one call. The graph must be quiescent. |
+
+The experiment crate's `relate-vortex-ab` binary runs the query-latency
+suite or the pokec groups with the store attached through
+`relate_query_latency::suite::GraphOptions::attach` — an
+`Option<fn(&Database) -> Result<(), String>>` hook the suite runs once after
+the graph loads. The published query-latency binaries leave it `None`.
+
+The pre-push gate's publish-closure check is `scripts/check-package.sh`
+(`cargo package --no-verify` for `relate-executor` and `relate-storage`).
+
 ## Package contents (crates.io)
 
 The published crate ships its `src/`, `examples/` and `tests/` sources
@@ -212,7 +345,7 @@ not compile, while the `examples/` build and run standalone.
 - `parse_ms() -> f64` / `plan_ms() -> f64` / `execute_ms() -> f64` — the statement's always-on PARSE / PLAN / EXECUTE split of `header.elapsed` (the ADR-0221 total, split per ADR-0491), in wall-clock milliseconds through the same single Duration→ms conversion as `elapsed_ms()`. PARSE is the front-end parse and lowering; PLAN is binding, logical planning and the admission classification; EXECUTE is the dispatch plus the result build (its `result_generation_ms()` tail) — or, for `EXPLAIN`, the plan render, that path's execute-equivalent stage (the wrapped statement never executes). The three phases are disjoint sub-windows of the measured window, so `parse_ms() + plan_ms() + execute_ms() <= elapsed_ms()`: the inter-stage gaps (the post-EXPLAIN gates, token reservation) stay in the total alone, which keeps its meaning unchanged. Always on — no PROFILE opt-in, no feature flag, no environment variable — and per statement exactly like `elapsed`: a session or transaction running several statements reports each statement's own split, never an accumulated one. See the [runnable phase-timing example](examples/phase_timing.md).
 - `lex_parse_ms() -> f64` / `rewrite_ms() -> f64` / `lower_ms() -> f64` — the PARSE stage's fine sub-split (LABS-1120): `lex_parse` covers lexing plus the AST build (fused at the parser's one tokenizing constructor — splitting them would run the tokenizer twice), `rewrite` the CIP-231 `DEFINE`-block resolver pass, `lower` validation-and-lowering (fused: the validation battery runs inside the lowering walk). Sub-windows of `parse_ms()`, so their sum never exceeds it; `0.0` on a plan-cache hit — nothing was parsed, which `plan_cache()` says. Measured always-on like the coarse split: the four extra clock stamps cost ~130 ns, below the p50 resolution of a 16 µs point read (the LABS-1120 measurement).
 - `result_generation_ms() -> f64` — the EXECUTE stage's result-generation sub-window (LABS-1120): the buffered executor result's conversion into the `QueryResult` — the column-type stamp, the header, a staged failure's derived columns. A sub-window of `execute_ms()`; `0.0` on `EXPLAIN`, whose execute-equivalent stage (the render) is itself its result generation.
-- `plan_cache() -> PlanCacheOutcome` — which plan-cache stage (ADR-0503) served the statement (LABS-1120): `PlanCacheOutcome::Miss` (no cached plan served — the first run of a template, or a hit rejected for literal-shape safety), `HitRawFastPath` (stage 1, the raw text), `HitTemplate` (stage 2, the auto-parameterized template), `ReplanGenerationMismatch` (a hit re-planned under a fresh stats generation), `Bypassed` (not consulted — a caller parameter map carrying the reserved `__AUTO_*__` prefix, or a non-cacheable statement). `as_str()` is the one wire spelling every surface renders; the outcome is what explains a hit's near-zero `parse_ms()` and zero fine parse sub-windows.
+- `plan_cache() -> PlanCacheOutcome` — which plan-cache stage (ADR-0503, ADR-0687, ADR-0700) served the statement (LABS-1120): `PlanCacheOutcome::Miss` (no cached plan served — the first run of a template, or a hit rejected for literal-shape safety), `HitRawFastPath` (stage 1, the raw text), `HitTemplate` (stage 2, the auto-parameterized template), `Replan` (a hit whose cached lowered AST was rebuilt into a fresh plan before serving — the store-wide epoch moved on schema DDL or graph replacement, the per-key value statistics the plan read changed (ADR-0700; a plan that read none is never compared), an entry that recorded an absent name saw a commit, or the plan's own grade degraded past its re-plan threshold), `Bypassed` (not consulted — a caller parameter map carrying the reserved `__AUTO_*__` prefix, or a non-cacheable statement). Invalidation is per token footprint, not per commit (ADR-0687): a cached plan survives commits outside the labels, relationship types and property keys it reads; drift within 2x re-stamps the entry and serves a clean hit; at or past 2x the entry is marked dirty and still serves, re-planning only once the plan's own grade degrades. `as_str()` is the one wire spelling every surface renders; the outcome is what explains a hit's near-zero `parse_ms()` and zero fine parse sub-windows.
 - `rows: Vec<Vec<Value>>` — row-major, Cypher nulls as `Value::Null`; a statement without `RETURN` — including index, constraint, database and graph-type DDL — returns zero rows and zero columns. In a `NEXT` chain (CIP-213) such a schema/admin DDL stage still seeds the next stage with one unit row, exactly like a data write, so `CREATE CONSTRAINT c FOR (x:N) REQUIRE x.p IS UNIQUE NEXT MATCH (n) RETURN n` returns the graph's nodes (ADR-0287); row-producing catalog commands (the SHOW family, `TERMINATE TRANSACTIONS`) seed the next stage from their projected rows instead.
 - `stats: QueryStats` — two counter families (ADR-0309). The openCypher graph-diff counters the TCK side effects check: `labels_added`/`labels_removed` count label names that appear in or vanish from the graph (`CREATE (:A), (:A)` adds 1), `properties_set`/`properties_removed` count property additions and removals (an overwrite is one of each; a deleted entity's properties are removed). Neo4j's update counters, which every wire `stats` object renders (`relate::query_stats_to_wire`): `node_labels_added` and `node_labels_removed` count labels per node (by `CREATE`/`SET`/`REMOVE`; a delete counts none), and `properties_written` counts one per property a `CREATE`, `SET` or `REMOVE` writes. Shared by both: `nodes_created`, `nodes_deleted`, `relationships_created`, `relationships_deleted`, and the schema DDL counters `indexes_added`, `indexes_removed`, `constraints_added`, `constraints_removed` (an `IF [NOT] EXISTS` no-op counts 0; the range index backing a `UNIQUE`/`KEY` constraint is not counted as an index)
 - `effect: StatementEffect` — the engine's truthful write effect for the statement (ADR-0402 Decision 2), the fact the CLI's batch zero-effect write note reads, named once at the statement boundary. One of three engine-recorded states: `None` — the statement's plan holds no mutation operator, so nothing was applied (a read); `Attempted` — the statement's plan holds a mutation operator (a data-write clause, schema DDL, a catalog write — `ALTER DATABASE`, a graph-type change — or a writes-flagged procedure call), including a write inside a `CALL { … }` or `WHEN/THEN/ELSE` body that never dispatched, and the engine applied nothing, even when the row pipeline fed it no rows; `Applied` — at least one change reached the write redo (entity, schema and catalog changes alike, counted through the one redo funnel). `attempted()`, `applied()` and `changed_nothing()` (the note's criterion: `attempted` without `applied`) read the state. Neither the plan-derived `query_type` (deliberately conservative, ADR-0332) nor `stats` can answer it — a read-only `CALL { … }` is classified `w`/`rw` and moves no counter, and a catalog change moves no counter either. A read, and every `EXPLAIN` result (which does not execute), carries `StatementEffect::None`; `PROFILE` executes, so its effect is real — the CLI excludes a plan-producing run from its per-statement note only, and a `PROFILE` write still counts in the transaction summary. `merge()` is the join of the three-state lattice, which is how a transaction's ledger is accumulated. This is execution metadata of the same class as `receipt` — not announced result metadata (`header`) and not carried by any wire envelope (ADR-0402 Decision 5). The `QueryResult` doc comment carries a runnable example.
@@ -263,22 +396,54 @@ policy are store-level and shared by every namespace; the memory limit
 (`OpenOptions.logical_graph_size_limit`, `Database::memory_usage`) covers every
 namespace.
 
-### Ontology procedures (ADR-0121, ADR-0226, ADR-0227, ADR-0364, ADR-0378)
+### `SHOW TRANSACTIONS` columns
 
-`db.ontology.set(ontology :: STRING)`, `db.ontology.get(format = "yaml" ::
-STRING) :: (ontology :: STRING)`, `db.ontology.drop()` and
-`db.ontology.apply()` manage the store's single ontology document, following
-Neo4j's CIP-287 surface: no database argument — each acts on the session or
-`USE`-target namespace, which must be `neo4j`; executed against
-`system_ontologies` (visible only under `RELATE_PREVIEW=ontology`,
-ADR-0593 — without the opt-in every route to the namespace fails as an
-unknown database before the procedure surface is reached) every procedure
-fails that namespace's not-queryable
-gate first, with `Error::Semantic` ending `SemanticError: This database is
-not queryable. Use the db.ontology.* procedures on the user database 'neo4j'
-instead.` (ADR-0229 §1/§2), and executed against `system` they fail with
-`Error::Semantic` ending `SemanticError: Ontologies can only be stored for
-the user database 'neo4j'.` The four procedures require
+A bare `SHOW TRANSACTIONS` renders the seven default columns
+(`transactionId`, `currentQuery`, `database`, `username`, `status`,
+`connectionId`, `clientAddress`) for the one self row an embedded engine
+holds. `YIELD *` renders all forty columns live CE 2026.10.1 carries,
+alphabetical (live's order), and every name is valid in a named `YIELD`,
+`RETURN` or `WHERE`; an unknown name is a SyntaxError. The zero-row result of
+`SHOW TRANSACTIONS '<id>' YIELD *` carries the same forty columns.
+
+Filled from engine state: the seven defaults (`clientAddress` is Null under
+Cypher 25), `parameters` (the statement's own parameter map), `metaData`
+(empty map: there is no transaction-metadata API) and `currentQueryStatus`
+(`running`). Typed Null, because the engine keeps no state behind them and no
+value is fabricated: `activeLockCount`, `allocatedDirectBytes`, `cpuTime`,
+`currentQueryActiveLockCount`, `currentQueryAllocatedBytes`,
+`currentQueryCpuTime`, `currentQueryElapsedTime`, `currentQueryId`,
+`currentQueryIdleTime`, `currentQueryPageFaults`, `currentQueryPageHits`,
+`currentQueryProgress`, `currentQueryStartTime`, `currentQueryWaitTime`,
+`elapsedTime`, `estimatedUsedHeapMemory`, `idleTime`, `indexes`,
+`initializationStackTrace`, `outerTransactionId`, `pageFaults`, `pageHits`,
+`planner`, `protocol`, `requestUri`, `resourceInformation`, `runtime`,
+`startTime`, `statusDetails`, `waitTime`.
+
+```cypher
+SHOW TRANSACTIONS YIELD currentQueryStatus, parameters, elapsedTime
+```
+
+### Ontology procedures (ADR-0121, ADR-0226, ADR-0227, ADR-0364, ADR-0378, ADR-0667)
+
+`db.ontology.set`, `db.ontology.get`, `db.ontology.drop` and
+`db.ontology.apply` manage the store's single ontology document. Their
+contracts — signatures, arguments, result columns, error behavior, the
+stored document's form and the transaction rules — are revised
+(ADR-0667): `SHOW PROCEDURES` renders the
+live signatures and modes, and the
+[ontology procedures reference](../../reference/ontology-procedures.md)
+documents the framing the signatures do not cover. No database argument
+— each acts on the session or `USE`-target namespace, which must be
+`neo4j`; executed against `system_ontologies` (visible only under
+`RELATE_PREVIEW=ontology`, ADR-0593 — without the opt-in every route to
+the namespace fails as an unknown database before the procedure surface
+is reached) every procedure fails that namespace's not-queryable gate
+first, with `Error::Semantic` ending `SemanticError: This database is
+not queryable. Use the db.ontology.* procedures on the user database
+'neo4j' instead.` (ADR-0229 §1/§2), and executed against `system` they
+fail with `Error::Semantic` ending `SemanticError: Ontologies can only
+be stored for the user database 'neo4j'.` The four procedures require
 `RELATE_PREVIEW=ontology` (ADR-0378): `Database::open` resolves the
 comma-separated `RELATE_PREVIEW` list once (ADR-0371). With the feature
 off, every call fails with `Error::Semantic`:
@@ -287,53 +452,27 @@ off, every call fails with `Error::Semantic`:
 semantic error: SemanticError: preview feature 'ontology' is not enabled: set RELATE_PREVIEW=ontology
 ```
 
-`SHOW PROCEDURES` omits the four rows while the feature is off; with it on,
-the catalog lists them and every call runs unchanged. The gate governs
-callability only: a stored document opens, replays and checkpoints with the
-gate off and is served again after reopening with the opt-in. `set` accepts a JSON or
-YAML document, validates it against the published Ontology Graph Spec
-1.1.0 schema (ADR-0487, succeeding ADR-0364) before anything is committed
-(any `schema` URI other than
-`https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json` fails ending
-`Unsupported ontology spec version: '<uri>'. This version of Relate
-supports up to Ontology Graph Spec 1.1.0
-('https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json').`; a
-document over 16 MiB is refused), and stores the submitted bytes verbatim.
-The accepted shape is the published closed one: `version` is a string,
-property existence is `must_exist`, constraints are id-keyed maps of one
-closed shape with an uppercase `type`, `one_of` items are strings, and
-extensions are closed objects (see
-the [ontology procedures reference](../../reference/ontology-procedures.md)).
-A pre-bump document fails at the gate or on its first old-shape member;
-`get` never re-validates a stored document and returns it unchanged when the
-requested format (`"yaml"` default, `"json"`) matches the stored one and
-canonically converted otherwise, `null` when none is set; any other format
-value fails ending `InvalidArgumentValue:
-unknown db.ontology.get format '<value>'; expected 'yaml' or 'json'`. `drop`
-succeeds when none is set. `apply` converts the document to a CIP-176 graph
-type and applies it to `neo4j` with `ALTER CURRENT GRAPH TYPE SET` semantics.
-It is the one operation that interprets the stored document, so a pre-bump
-stored document fails there with the gate's semantic error ending
-`Unsupported ontology spec version: '<uri>'. …` (never an internal error)
-until it is replaced; `get` keeps returning its bytes unchanged. `apply`
-fails when no ontology is set (ending `OntologyNotFound: no ontology is set
-for database 'neo4j'.`), when a main-valid document cannot be expressed as a
-graph type (a named `OntologyError::Mapping`, ADR-0364 §3/§5), or when
-existing data violates the resulting graph
-type (a validate-first scan; the error names the constraint and the offending
-element's element id). `set`/`drop` run only in implicit transactions — in an
-explicit transaction they fail ending `'db.ontology.set' can only be executed
-in an implicit transaction, but tried to execute in an explicit transaction.`
-(resp. `drop`) — and a statement calling them may not write anything else
-(`SemanticError: Writing to more than one database per transaction is not
-allowed.`). `get` reads the calling transaction's captured document (the
-begin-time capture in an explicit transaction); `apply` may run in explicit
-transactions. There is no privilege check (ADR-0121 §4). See the
-[runnable ontology example](examples/ontology.md).
+`SHOW PROCEDURES` omits the four rows while the feature is off; with it
+on, the catalog lists them and every call runs. The gate governs
+callability only: a stored document opens, replays and checkpoints with
+the gate off and is served again after reopening with the opt-in. `set`
+accepts a JSON or YAML document in the published Ontology Graph Spec
+1.1.0 shape (ADR-0487, succeeding ADR-0364) — a `null` or empty argument
+clears the stored ontology — and validates it before anything is
+committed (the accepted document shape is in the
+[ontology procedures reference](../../reference/ontology-procedures.md));
+`get` returns the stored document in the requested format or `null`
+when none is set; `drop` succeeds when none is set; `apply` converts the
+document to a CIP-176 graph type and applies it to `neo4j` with `ALTER
+CURRENT GRAPH TYPE SET` semantics, failing when existing data violates
+it (a validate-first scan; the error names the constraint and the
+offending element's element id). There is no privilege check
+(ADR-0121 §4). See the [runnable ontology example](examples/ontology.md).
+
 
 ## `Value`
 
-`Null`, `Bool`, `Int(i64)`, `Float(f64)`, `String(Arc<str>)`, `List(Arc<Vec<Value>>)`, `Map(Arc<BTreeMap<String, Value>>)`, `Node`, `Relationship`, `Path`, `Temporal` (openCypher date/time/localtime/datetime/localdatetime/duration; ADR-0021), `Point`, `Uuid(u128)` (CIP-246), `Vector { coord: VectorCoordKind, values: Arc<Vec<Value>> }`, `Bytes(Arc<[u8]>)`. Core `Value` has no `Geometry` variant.
+`Null`, `Bool`, `Int(i64)`, `Float(f64)`, `String(Arc<str>)`, `List(Arc<Vec<Value>>)`, `Map(Arc<BTreeMap<String, Value>>)`, `Node`, `Relationship`, `Path`, `Temporal` (openCypher date/time/localtime/datetime/localdatetime/duration; ADR-0021), `Point`, `Uuid(u128)` (CIP-246), `Vector { coord: VectorCoordKind, coords: VectorCoords }` (packed per coordinate family — `Arc<[f32]>` for FLOAT16/BFLOAT16/FLOAT32, `Arc<[f64]>` for FLOAT, `Arc<[i64]>` for the integer kinds; ADR-0706), `Bytes(Arc<[u8]>)`. Core `Value` has no `Geometry` variant.
 
 `Bytes` is a statement-scoped byte array ([ADR-0327](../../adr/0327-engine-statement-scoped-bytes-value.md)).
 No Cypher expression creates one: it enters as a parameter (`Value::Bytes`
@@ -626,7 +765,7 @@ Arrow **field** metadata is exact (no prefix or shape inference):
 | --- | --- | --- |
 | Node `Struct` | `relate.value_type=node-v1` | Node with non-null Int64 `id`, `List<Utf8>` labels and typed-JSON properties |
 | Relationship `Struct` | `relate.value_type=relationship-v1` | Relationship with non-null Int64 `id`, `start_node`, `end_node`, Utf8 `type` and typed-JSON properties |
-| Vector `FixedSizeList<primitive>` | `relate.value_type=vector-v1` | Vector with Int8/16/32/64 or Float32/64 child values |
+| Vector `FixedSizeList<primitive>` | `relate.value_type=vector-v1:<KIND>` (`INTEGER8`, `INTEGER16`, `INTEGER32`, `INTEGER`, `FLOAT16`, `BFLOAT16`, `FLOAT32`, `FLOAT`) | Vector of the declared kind; the child dtype must be that kind's physical dtype (FLOAT16/BFLOAT16/FLOAT32 all `Float32`, so a FLOAT16 or BFLOAT16 vector round-trips as itself) and a FLOAT16/BFLOAT16 coordinate must be exact in it. The legacy unkinded `vector-v1` is still read, inferring the kind from the child dtype (Float32 child reads as FLOAT32); it is never written |
 | Composite/mixed `Utf8` | `relate.encoding=typed-json-v1` | Recursively typed values, including maps, lists, graph values and paths |
 | Spatial `Binary` | `ARROW:extension:name=geoarrow.wkb` and `relate.srid=<signed i32>` | 2D WKB Point/Geometry at the field's SRID |
 
@@ -833,20 +972,21 @@ checks both a Map and an incompatible `Int`/`Str` column in CI.
 
 - `Syntax` — parser
 - `Syntax("UndefinedVariable: variable '<name>' not defined")` — a variable with no binding in the evaluated row, raised for the expressions the plan-time binding walks cannot see (a `SHOW … WHERE` predicate lowered at run time, ADR-0335); an unbound variable never evaluates to `null`.
-- `ArgumentValue { kind: NumberOutOfRange, detail: "round precision must be at most 15" }` — `round()`'s precision is bounded to `0..=15`, symmetric with its `must be non-negative` bound (ADR-0336); the rejection carries the run-time `ArgumentError` class (ADR-0565).
+- `ArgumentValue { kind: NumberOutOfRange, detail: "Precision argument to 'round()' cannot be negative", fault: None }` — `round()`'s precision is bounded to the int32 range `0..=2147483647` (ADR-0336): above `i32::MAX` the detail is `Invalid input for precision value in function 'round()': Expected an integer between -2147483648 and 2147483647, but got: <n>`, and a precision at or above the value's own decimal scale returns the value unchanged. Both rejections carry the run-time `ArgumentError` class (ADR-0565).
 - `Semantic` — unknown variable, type mismatch
 - `Semantic("LOAD CSV invalid configuration")` — at database open for an invalid/missing CSV root or byte limit outside `1..=67_108_864`; does not include the path or OS error.
 - `Execution("LOAD CSV file unavailable")` — local file disabled, unavailable, outside the root, non-regular, malformed source, or I/O failure; `Execution("LOAD CSV file exceeds byte limit")` — source exceeds the configured per-file byte cap. Neither error reveals the source path or OS error.
+- `Execution("LOAD CSV remote sources are not enabled")` — an `http`/`https` source while `load_csv_remote` is `None`. `Execution("LOAD CSV remote URL must not carry credentials")` — user info in the URL — and `Execution("LOAD CSV remote URL is not valid")` — an ASCII control character or a space in it; both are refused before any request, so a fetcher never receives either. From the host's fetcher, one generic message per `RemoteFailure`: `"LOAD CSV remote source returned HTTP <status>"`, `"LOAD CSV remote source timed out"`, `"LOAD CSV remote redirect refused"`, `"LOAD CSV remote source unreachable"`; an over-limit body is the existing `"LOAD CSV file exceeds byte limit"`; a body that is not UTF-8 is `"LOAD CSV remote source is not valid UTF-8 text"`. None names the URL, host, or any transport text.
 - `Execution("node ID exhausted")` / `Execution("relationship ID exhausted")` — creation cannot reserve another supported ID; direct `Graph` and query writes leave no failed-create redo.
 - `Execution("write timestamp exhausted")` — a direct graph write cannot start at the timestamp sentinel; graph write state, statistics and redo are unchanged.
-- `Execution("NestedEvaluationBudgetExceeded: nested evaluation exceeds 100000 passes per statement; nested subqueries compound per level (security budget).")` — a top-level statement's nested evaluation (nested `CALL` bodies, `EXISTS`/`COUNT`/`COLLECT` subqueries, taken conditional branches, `FOREACH` clause lists, NEXT-stage chains) would exceed the 100 000-pass budget ([Nested evaluation budget](#nested-evaluation-budget-adr-0395), ADR-0395).
+- `Execution("NestedEvaluationBudgetExceeded: nested evaluation exceeds 1000000 passes per statement; nested subqueries compound per level (security budget).")` — a top-level statement's nested evaluation (nested `CALL` bodies, `EXISTS`/`COUNT`/`COLLECT` subqueries, taken conditional branches, `FOREACH` clause lists, NEXT-stage chains) would exceed the 1 000 000-pass budget ([Nested evaluation budget](#nested-evaluation-budget-adr-0395), ADR-0395).
 - `Storage` — WAL redo with `commit_ts == u64::MAX` is unsupported and fails before graph mutation.
 - `Storage("parquet snapshot codec is not compiled into this build (enable the \"parquet\" feature)")` — at `Database::open` / `open_with` in a build without the `parquet` feature, when the store resolves to Parquet or Parquet is requested ([Cargo features](#cargo-features), ADR-0105).
 - `Storage` — a replicated or directly appended WAL record with a negative or `i64::MAX` node/relationship ID in any redo operation, relationship endpoint, or pull-identity `local_id` is rejected before writing any part of the record. WAL recovery, selected or legacy Parquet snapshot pull-map reads, and JSON `graph.json` `pull_identity` reads apply the same local ID bounds; source names, remote IDs, labels, property keys and values are not local IDs.
 - `Type` — value type mismatch. The typed variants `ParameterMissing`, `DatabaseNotFound`, `Arithmetic(ArithmeticFailure)` and `Cancelled` are specified in [Typed error variants](errors.md) (ADR-0307, ADR-0308).
 - `Conflict` — optimistic write-write conflict at WAL append, or a commit-time uniqueness admission conflict when a slot would introduce a `unique`/`key` constrained tuple already held by another live entity (`Display` is `write-write conflict`). Retry in the client (ADR-0017); a retried uniqueness-admission statement sees the winner and reports the precise `ConstraintValidationFailed` violation (ADR-0439).
-- `Capacity { used, limit, kind }` — a growing write would exceed the live graph + index cap (ADR-0042; `kind: CapacityKind::Graph`, `Display` is the historical `capacity exceeded: used={used} limit={limit}`), or one expression-built value would exceed the per-allocation cap (ADR-0463; `kind: CapacityKind::Expression`, `Display` is the plain-language line naming the attempt, the safety intent, and `--expression-memory-limit`). Shrinks and reads still succeed. The engine does not retry.
-- `Locked(String)` — nonblocking OS lock contention on a Native database root's `.cypherlite.lock` or `.cypherlite.writer`, its WAL directory's matching files (including an external `wal_dir`), or the `.rl` host file, whether the other independent opener is in this process or another. Writable opens share the identity marker and exclusively lock `.cypherlite.writer` (ADR-0136). Read-only opens take only the shared identity lock, or a shared lock on a `.rl` host whose writer still holds the exclusive lock. Reset still takes an exclusive lock on `.cypherlite.lock`. `Display` is `storage locked: {0}` (the contained path). `Database::open`/`open_with` fails before bundle initialization or WAL replay. Root is acquired before WAL; if they are the same directory, the lease is reused. Failed opens release acquired leases; stable Native `.cypherlite.lock` files remain on disk after close. A `Connection` keeps the shared database alive after its `Database` handle is dropped; `StoreTarget`/VFS handles, checkpoints, timer work, and final-drop persistence retain ownership too. The locks release after the last live owner and its final persistence complete, or on process exit/crash. `:memory:` does not lock. Permission failures, invalid paths, unsupported lock operations, corruption and unrelated I/O errors are `Io`/`Storage`, not `Locked` (ADR-0097). See the [runnable exclusive-open example](examples/storage_lock.md).
+- `Capacity { used, limit, kind }` — a growing write would exceed the live graph + index cap (ADR-0042; `kind: CapacityKind::Graph`, `Display` is the historical `capacity exceeded: used={used} limit={limit}`), or one expression-built value, or one result cell's expanded size (shared payloads counted per reference, ADR-0691), would exceed the per-allocation cap (ADR-0463; `kind: CapacityKind::Expression`, `Display` is the plain-language line naming the attempt, the safety intent, and `--expression-memory-limit`), or a write would cross the sealed adjacency tier's structural bounds (ADR-0599; `kind: CapacityKind::AdjacencyTypes` when one node would hold more than 65,535 distinct relationship types in a single direction — the span length's `u16` — and `kind: CapacityKind::SealedArena` when one direction's folded hop streams would cross the arena's 4 GiB offset bound, `used` being that arena's bytes plus the batch's growth, never the store's whole charge, so a delete is never refused for a bound it shrinks toward). The adjacency refusals are counted per group commit and fire with no size limit configured, before the redo is logged; `Display` names the bound and the one action. Shrinks and reads still succeed. The engine does not retry.
+- `Locked(String)` — nonblocking OS lock contention on a Native database root's `.relate.lock` or `.relate.writer`, its WAL directory's matching files (including an external `wal_dir`), or the `.rl` host file, whether the other independent opener is in this process or another. Writable opens share the identity marker and exclusively lock `.relate.writer` (ADR-0136). Read-only opens take only the shared identity lock, or a shared lock on a `.rl` host whose writer still holds the exclusive lock. Reset still takes an exclusive lock on `.relate.lock`. `Display` is `storage locked: {0}` (the contained path). `Database::open`/`open_with` fails before bundle initialization or WAL replay. Root is acquired before WAL; if they are the same directory, the lease is reused. Failed opens release acquired leases; stable Native `.relate.lock` files remain on disk after close. A `Connection` keeps the shared database alive after its `Database` handle is dropped; `StoreTarget`/VFS handles, checkpoints, timer work, and final-drop persistence retain ownership too. The locks release after the last live owner and its final persistence complete, or on process exit/crash. `:memory:` does not lock. The markers are `.relate.lock`/`.relate.writer` with `RELATE-LOCK-v1 root|wal` role bytes (ADR-0738); a writable open adopts a legacy store's `.cypherlite.*` markers in place first — one rename per file under the writer lease, a legacy-typed role retyped, both spellings present refused with the hand repair, a crash inside the window resumed at the next writable open, and a live pre-rename writer's lease failing the adoption with `Error::Locked` before anything is renamed. Read-only opens never adopt: legacy marker presence refuses closed naming the one writable open that adopts it. Permission failures, invalid paths, unsupported lock operations, corruption and unrelated I/O errors are `Io`/`Storage`, not `Locked` (ADR-0097). See the [runnable exclusive-open example](examples/storage_lock.md).
 - `Storage` — WAL / snapshot VFS (ADR-0072), including malformed tagged values,
   valid but unsupported stored Geometry (with entity ID and property path), or
   unsupported JSON snapshot `value_encoding` during `Database::open`; also
@@ -869,9 +1009,9 @@ checks both a Map and an incompatible `Int`/`Str` column in CI.
   next open re-migrates (ADR-0127); also
   unrepresentable core temporals on JSON `Database::checkpoint`, with entity ID
   and full property path before serialization (ADR-0087). A Native database or
-  `.rl` bundle under an existing Native root's `.cypherlite.lock` is refused even after
+  `.rl` bundle under an existing Native root's `.relate.lock` is refused even after
   that root closes. An existing external WAL directory containing a nested
-  Native `.cypherlite.lock` or `.rl` bundle cannot be attached; reset refuses such
+  Native `.relate.lock` or `.rl` bundle cannot be attached; reset refuses such
   identities in either the root or disjoint WAL tree before staging or deleting
   anything (ADR-0097).
 - `Io` — local filesystem
@@ -885,13 +1025,13 @@ Thread safety: `Database` is `Send + Sync`. Do not share a `Connection` across t
 
 New Native database directories (including WAL and shard directories) are
 created with Unix mode `0700` (also new parent components); new Native files
-(including `.cypherlite.lock`, WAL, snapshot, and temporary files) and `.rl` host files
+(including `.relate.lock`, WAL, snapshot, and temporary files) and `.rl` host files
 use `0600` even with a permissive umask. A more restrictive umask can remove
 permissions and make open fail. Existing paths retain their modes; opening does
 not chmod or migrate them. The bundle contains its virtual WAL, snapshots and
 catalog in **one host file**, without a `.rl.lock` or other sidecar. Relative,
 absolute, `file://`, symlink and bundle hard-link aliases resolve to the same
-ownership identity; a symlink in a Native `.cypherlite.lock` final component is refused.
+ownership identity; a symlink in a Native `.relate.lock` final component is refused.
 Windows inherits host ACLs rather than promising Unix modes (ADR-0097).
 Locks coordinate cooperating processes on supported local filesystems; they
 are not filesystem permissions or a guarantee on a network filesystem without
@@ -925,10 +1065,14 @@ root opened with root == WAL. The root must have a typed root marker or a
 direct regular `manifest.json`/`graph.json`; the direct non-symlink WAL must
 contain a correctly named segment with a readable WAL magic (`MDBWAL01` or
 `MDBWAL02`) and no root-specific
-evidence. Existing `.cypherlite.lock` must be missing, empty or already correctly typed;
+evidence. Existing `.relate.lock` must be missing, empty or already correctly typed;
 other nested identities, a reset-incomplete marker, or wrong role return
 `Storage` without adopting. A live lease returns `Locked`. The helper
-preflights both trees before creating missing `.cypherlite.lock` files; with root then WAL
+first adopts a store still carrying the legacy `.cypherlite.*` marker
+spelling (ADR-0738) — per file, one rename under the writer lease with
+the typed roles retyped — so its own marker creation can never plant the
+adopted spelling beside a legacy one. It then
+preflights both trees before creating missing `.relate.lock` files; with root then WAL
 leases held it rechecks physical identities, roles and nested owners, writes
 the WAL then root roles in place, and syncs each role and its containing
 directory on Unix. No WAL, manifest or snapshot data is moved, deleted or
@@ -945,14 +1089,19 @@ external file, and reset unlinks only the alias. Native reset scans the physical
 root subtree and any disjoint external WAL subtree without following directory
 symlinks or Windows reparse points; attaching an existing external WAL also
 scans it before creating its lock and again under its lease. These scans
-refuse pre-existing nested `.cypherlite.lock` markers or regular `.rl` bundles,
+refuse pre-existing nested `.relate.lock` markers or regular `.rl` bundles,
 including independently owned live databases (`Storage`, no tombstones or
 content changes). Files with bundle magic are also protected when reached via
 an external `.rl` alias to a differently named host file under the root; a
 `.rl` symlink within the root to an internal target is rejected. The root and
-its directly contained owned `wal/.cypherlite.lock` are excluded (a markerless parent
-does not presume it owns a `wal/.cypherlite.lock`). Only the disjoint WAL's own verified
-`.cypherlite.lock` is exempt in that tree, never a child's marker. Ancestor checks take
+its directly contained owned `wal/.relate.lock` are excluded (a markerless parent
+does not presume it owns a `wal/.relate.lock`). Only the disjoint WAL's own verified
+`.relate.lock` is exempt in that tree, never a child's marker. The scans match
+both marker spellings case-insensitively, and the ancestor checks probe both —
+a child or ancestor store not opened since the rename still carries its
+markers at the legacy spelling and must stay visible (ADR-0738). Native reset
+adopts a store still carrying the legacy marker spelling before it reads or
+creates any marker, for the same reason. Ancestor checks take
 O(path depth); first open of a markerless existing Native directory, external
 WAL attachment, and Native reset additionally scan O(entries) in the inspected
 trees. The WAL directory is also scanned on persistent Native open, before and
@@ -975,7 +1124,11 @@ the encoded payload and records the prospective LSN and timestamp;
 proof still names the next record and writes its owned bytes as the frame
 without re-encoding or re-checking them. `Wal::append_record` is the direct
 one-call form (preflight, then append). A caller that already holds the ops'
-one encoding uses `EncodedOps::encode(ops, &mut WorkspaceCharge) -> Result<EncodedOps>`
+one encoding uses
+`EncodedOps::encode(ops, &mut WorkspaceCharge, cap) -> Result<EncodedOps>` —
+`cap` is the store's resolved per-record payload cap (ADR-0650; an ad-hoc
+encoding passes `Error::WAL_PAYLOAD_CAP_BYTES`, and `Wal::payload_cap()`
+reads the handle's own resolved value)
 (bounded by the per-record cap measured on the record with maximum-width
 header fields, refusing with the same `Error::Capacity` as a direct append;
 `reservation_bytes()` is the buffer's resident size, its capacity). The
@@ -997,11 +1150,12 @@ durability barrier. A physical append, sync or rotation error poisons that
 `uncertain WAL outcome` until reopened. Deterministic preflight errors leave
 it usable. See the runnable `Wal::preflight_record` doctest.
 
-On open, only a highest segment with 1–7 bytes exactly matching a prefix of
-`MDBWAL01` can have its header atomically completed, and only after all
+On open, only a highest segment that is empty (a segment created but stopped
+before its header was written) or holds 1–7 bytes exactly matching a prefix
+of `MDBWAL01` can have its header atomically completed, and only after all
 predecessors have been fully verified. The repaired header always becomes
 `MDBWAL01`: such a segment holds no frames, and ontology ops are never
-appended to it (ADR-0120 §4). Empty, sole, closed, mismatching and
+appended to it (ADR-0120 §4). Sole (empty or short), closed, mismatching and
 CRC-invalid predecessor cases fail without this repair.
 
 | Format / operation | Enforced boundary |
@@ -1140,7 +1294,20 @@ level 1; `[[]]` is level 2); 501 is rejected. The cap is checked in the
 `Value::checked_list`/`Value::checked_map` constructors, iteratively, and
 also applies to JSON parameters at `params_from_map`. It is a fixed
 constant: no option or environment override, matching the input limits'
-house rule.
+house rule. The cap governs runtime **data values** only: the plan tree an
+`EXPLAIN`/`PROFILE` result carries is engine-produced metadata whose depth
+scales with the statement's clause count, and the plan-wire crossing
+`relate::plan_value_to_cypher` (the one conversion behind every
+plan-rendering surface's crossing, **iterative** — an explicit heap work
+stack, constant caller-stack depth however deep the value nests) converts
+it under its own walk-sized budget — `relate::MAX_PLAN_WIRE_DEPTH`,
+**1 000 container levels** — erroring loudly past it with the typed
+capacity refusal whose text states the scope (the statement itself
+executed; only its plan document is refused); the budget sizes the
+consumer walks of the crossed value (its recursive drop, the document
+builds), which still recurse per level on the calling surface's thread —
+see
+[ADR-0628](../../adr/0628-plan-wire-conversion-uncapped.md).
 
 ## Nested evaluation budget (ADR-0395)
 
@@ -1150,31 +1317,40 @@ A nested `CALL { … }` body runs once per imported row, an `EXISTS { … }` /
 multiplies the passes of the level below — a few hundred bytes of query
 text can compound to an exponential number of nested engine passes that no
 static limit sees. Every top-level statement therefore carries a **nested
-evaluation budget of 100 000 nested clause-engine part passes** — the runtime
-twin of the compile-side `MAX_CLONED_NODES` rewrite budget (ADR-0382), at
-the same number.
+evaluation budget of 1 000 000 nested clause-engine part passes**
+(ADR-0670 raised it from 100 000). ADR-0395 originally coupled it to the
+compile-side `MAX_CLONED_NODES` rewrite budget (ADR-0382) at the same
+number; ADR-0670 split the two axes — a pass is bounded clause-engine
+work a bulk load legitimately spends a million of, a cloned plan node is
+memory — so the compile budget keeps its 100 000.
 
 **Counting rule:** per top-level statement, the engine counts one nested
 clause-engine part pass for every nested body run — each `CALL { … }` body
-once per imported row **per UNION part of the body** (every
-`CALL … IN TRANSACTIONS` row included), each taken conditional
+once per imported row **per UNION part of the body** — except that a
+`CALL … IN TRANSACTIONS` body that is a single flat non-projecting part
+free of `WITH` and schema/admin DDL ticks **once per batch**, not once
+per row (ADR-0669), each taken conditional
 branch body once, each `EXISTS { … }` / `COUNT { … }` /
 `COLLECT { … }` subquery once per outer row, each `FOREACH` clause list once
 per list item per row, and each chained NEXT-stage statement once — and a
-statement whose next pass would take the count past 100 000 fails instead
+statement whose next pass would take the count past 1 000 000 fails instead
 of running that pass. A wide body costs its part count, so the
 rows × parts product lands on the budget, not just the row axis.
 
 A flat query never ticks: the top-level statement's own clause run is not
 counted. The budget is a fixed constant — no option, no environment
 override. A statement whose legitimate nested fan would exceed it must
-split into separate top-level statements; each gets its own budget.
+split into separate top-level statements; each gets its own budget. The budget is also the one
+per-statement bound on nested clause-engine work on every surface alike
+(embedded, Bolt, HTTP); deployment guidance for untrusted clients should
+treat its 1 000 000-pass magnitude as the accepted per-statement work
+ceiling (ADR-0670).
 
 Exceeding the budget fails the statement with `Error::Execution`, whose
 message is:
 
 ```text
-NestedEvaluationBudgetExceeded: nested evaluation exceeds 100000 passes per statement; nested subqueries compound per level (security budget).
+NestedEvaluationBudgetExceeded: nested evaluation exceeds 1000000 passes per statement; nested subqueries compound per level (security budget).
 ```
 
 ## Local `LOAD CSV` capability (ADR-0081)
@@ -1210,6 +1386,35 @@ without a root and does not fetch from the network. Canonicalization and
 opening are not atomic against concurrent filesystem mutation (see ADR-0081).
 
 See the [runnable Rust example](examples/load_csv.md).
+
+## Remote `LOAD CSV` sources (ADR-0723)
+
+`OpenOptions.load_csv_remote: Option<Arc<dyn CsvRemote>>` lets a host serve
+`http://` and `https://` sources. The engine takes no networking dependency:
+the host implements `CsvRemote::fetch(&self, url: &str, max_bytes: u64) ->
+Result<Vec<u8>, RemoteFailure>` (both types are re-exported from `relate`).
+`None` — the default, with no environment fallback — denies every http(s)
+source with `LOAD CSV remote sources are not enabled`. A fetcher enables no
+local files, and `load_csv_dir` enables no URL.
+
+The engine passes the source with any fragment dropped and `load_csv_max_bytes`
+as `max_bytes`. The implementation must stop reading at `max_bytes + 1` bytes
+and report `RemoteFailure::ExceededLimit` rather than truncate, must bound its
+own time, and decides its own redirect policy. The engine re-checks the length
+itself, so a fetcher cannot lift the cap, and requires UTF-8. A fetch fails
+with one of `Status(u16)`, `ExceededLimit`, `Timeout`, `Redirect`
+(too many hops, or a downgrade the host refused) or `Unreachable`
+(`RemoteFailure` is `#[non_exhaustive]`: a host only constructs these, and a
+later decision may add a reason); the engine
+words each as the generic error listed above, so no URL or transport text
+reaches a client. A URL with credentials, an ASCII control character (CR, LF, tab, NUL …)
+or a space is refused before the fetcher runs, whatever the fetcher's own URI parser tolerates.
+One fetch per distinct URL per statement, memoized like a local file: spellings
+that differ only in the fragment or in the case of the scheme or host are one
+source (the host receives the canonical URL — scheme and host lowercased, the
+path keeping its case). The offline fixture URL is never fetched, in any such
+spelling. `relate serve` and the standalone Bolt server never install a
+fetcher. See the [runnable Rust example](examples/load_csv_remote.md).
 
 ## Query execution stack (ADR-0259)
 
@@ -1282,7 +1487,7 @@ The plan representation is the `PlanNode` tree:
   the parts' pipelines as children, `Next` above chained `NEXT` stages.
   A planned write leaves the graph untouched, like `EXPLAIN`; a statement
   that cannot be planned fails with the planner's typed error.
-- `PlanNode { operator, details, identifiers, children, estimated_rows, id, metrics }` —
+- `PlanNode { operator, details, identifiers, children, estimate, id, metrics }` —
   operator names follow the Neo4j vocabulary where the mechanism has an
   analog (`ProduceResults`, `Expand`, `EagerAggregation`, `Union`), this
   engine's own names otherwise (`VectorSearchMatch`, `Catalog`). Each
@@ -1303,12 +1508,16 @@ The plan representation is the `PlanNode` tree:
   clause: the bound is per row) with no count of its own — an
   aggregation names its grouping keys, a
   `Create`/`Merge` carries its
-  pattern text. `estimated_rows` is filled at tree construction from the
-  store's cardinality hints (ADR-0218) — what they offer honestly (a
-  single-label scan's label row count, a single typed relationship's
-  type count), `None` where no signal covers the operator; `metrics`
+  pattern text. `estimate` (`Option<PlanEstimate { rows, provenance }>`, `estimated_rows()` reads the rows) is filled at tree construction from the
+  planner's own pricing ladder (ADR-0708) — the rows of a single pattern's
+  start element (an index seek's count, a label's rows, a sampled or
+  default-selectivity estimate), `None` where the ladder only ranks the
+  element and for a multi-pattern clause; `provenance`
+  (`EstimateProvenance`: `measured`, `sampled`, `statistic`, `defaulted`) names the
+  ladder level, held with the rows as one fact; `metrics`
   (`Option<ClauseMetrics { rows, db_hits, memory_bytes, expression_built_bytes,
-  time_ns, reads, start, phases, batched, zone_skips, frontier, frontier_decline }>` — `reads` is the
+  time_ns, reads, start, phases, batched, zone_skips, frontier, frontier_decline,
+  memo, memo_kinds, intx }>` — `reads` is the
   `StoreReads` kind mix behind `db_hits` (hops / neighbor walks / node
   reads), `start` the `Option<WalkStart>` naming the walk's element,
   direction and reason class, both re-exported by this crate (LABS-369,
@@ -1353,9 +1562,12 @@ The plan representation is the `PlanNode` tree:
   rung did not serve the clause (`FrontierDeclineReason`, re-exported by this crate
   beside `FrontierCounters` and `PhaseTimes`; `as_str` names the reason):
   either `Run(FrontierRunDecline)` (ADR-0516) — the rung ran and fell
-  through: `RearrivalBudget`, the re-arrival budget's exhaustion, or
-  `TableBudget`, the sparse tables' allocation ceiling, ADR-0521; the
-  counters above stay recorded beside it — or `Plan(FrontierDecline)`
+  through: `RearrivalBudget`, the re-arrival budget's exhaustion,
+  `TableBudget`, the sparse tables' allocation ceiling (ADR-0521), or
+  `ShortCap`, a capped run that ended before its cap filled (its
+  pair-level witnesses cannot answer the full-enumeration question the
+  cap admitted); the counters above stay recorded beside it — or
+  `Plan(FrontierDecline)`
   (also re-exported) — a plan-time gate kept the clause off the rung, the
   counters zero: `Conjunct` (a `WHERE` conjunct outside the boundary
   vocabulary), `NfaShape` (the pattern does not compile to the NFA, e.g.
@@ -1368,7 +1580,42 @@ The plan representation is the `PlanNode` tree:
   down; `None` on every clause the rung served and on every clause it
   never considered. The `Details` cell marks it
   `[frontier-declined conjunct]` (the kebab-case name) and the wire emits
-  `FrontierDeclineReason` with the metric set when present) is
+  `FrontierDeclineReason` with the metric set when present — and `memo`
+  (ADR-0654) the `MemoCounters` of the expression memos the operator's
+  stage ran (ADR-0640's per-memo facts summed): `probes` (table lookups,
+  warm-up inputs not counted), `hits`, `inserts`, `refused` (answers a
+  byte ceiling or the retained meter turned away), `bytes` (the tables'
+  allocation when read — its own figure, never part of `memory_bytes`,
+  and `0` for a memo that gave up and dropped its table) and
+  `disabled_count` (how many of the memos gave up at their hit-rate
+  review). The datetime-constructor memo serves any expression, so its
+  sums attach to the plan root instead, added to the root's own, and
+  `memo_kinds` (`MemoKindsWire`, empty on every other operator) names the
+  memo types behind the root's sums (`node-label`, `datetime`). All zero
+  on every operator that probed no memo; the `Memo` table column reads
+  `hits/probes` (`*`-suffixed when `disabled_count > 0`) and the wire
+  emits `MemoProbes`, `MemoHits`, `MemoInserts`, `MemoRefused`,
+  `MemoBytes`, `MemoDisabledCount` together with the metric set only when
+  `probes > 0`, plus the root's `MemoKinds` list of names) — and `intx`
+  the `CALL { … } IN TRANSACTIONS` batch facts the `CallSubquery`
+  operator reports (ADR-0681): `batches` (transactions the arm ran),
+  `committed`, `rolled_back` (the per-batch failure the `ON ERROR` policy
+  handled), and the per-batch maxima — `peak_input_rows_bytes` (the
+  largest input batch's retained row bytes), `peak_output_rows_bytes`
+  (the largest installed output's), `peak_scratch_bytes` (the most
+  scratch one batch created — entities, adjacency and property state,
+  the redo log excluded) and `peak_wal_bytes` (the most redo-log bytes
+  one batch carried at its commit — the WAL payload it wrote). All-zero
+  on every other operator and on an arm that ran no batch; the `Details`
+  cell marks the operator `[in-tx batches=N committed=M rolled-back=K]`
+  and `[in-tx-peak …]` and the wire emits `InTxBatches`, `InTxCommitted`,
+  `InTxRolledBack`, `InTxPeakInputRowsBytes`, `InTxPeakOutputRowsBytes`,
+  `InTxPeakScratchBytes`, `InTxPeakWalBytes` together with the metric set
+  only when `batches > 0`. The same operator's plan children are the
+  body's operators (EXPLAIN and PROFILE both): each body clause renders
+  as a child behind the pipeline's data-flow child, carrying no metrics
+  of its own — the body runs inside the operator's batch, so its work is
+  the operator's record. A plain `CALL { … }` keeps the opaque node) is
   `None` on every EXPLAIN node and stamped on every clause-granularity
   node the dispatch loop executed on a PROFILE run (ADR-0344). `kernel`
   (`Option<KernelRung>`, LABS-1117) names the traversal rung that served
@@ -1378,7 +1625,13 @@ The plan representation is the `PlanNode` tree:
   `MATCH` the batch chain answered (`batched`); a `SEARCH` `MATCH` reports
   `Walker`; the `Details` cell marks
   it `[kernel …]` and the wire emits `KernelRung` (plus `KernelHops` for
-  the chain) with the metric set when present. `PlanNode::pattern_engine`
+  the chain) with the metric set when present. `vector_scan`
+  (`relate::VectorScanCounters`, ADR-0705; example: [PROFILE vector-scan path](examples/profile_vector_scan.md)) counts the vector
+  similarity scans the clause ran by serving path — `matrix` (the packed
+  matrix) and `value_scan` (the `Value` sweep it declines to); both zero
+  on every clause that ran no scan, and the wire emits `VectorScanMatrix`
+  and `VectorScanValue` together with the metric set when either is
+  nonzero. `PlanNode::pattern_engine`
   (`Option<relate_executor::PatternEngine>`, LABS-1117) carries the
   store's static `RELATE_PATTERN_ENGINE` mode on every `MATCH` operator,
   EXPLAIN included (the wire `PatternEngine` arg) — the runtime rungs
@@ -1411,13 +1664,16 @@ The plan representation is the `PlanNode` tree:
   (ADR-0359): the engine emits the tree only, and the removed
   `PlanNode::render_lines`/`render_with`/`render_lines_for_statement`/
   `render_header_for_statement` (and `PlanRenderOptions`) have no
-  successors here. The one plan renderer is `relate-formatter`'s
+  successors here. The one plan layout is `relate-formatter`'s
   `plan_text_lines(tree, echo)` — the `Query:` echo header (the
   statement's one `EXPLAIN`/`PROFILE` preamble keyword stripped by the
   engine, stamped on the tree as `statement_echo`, then
   whitespace-collapsed) plus the `Plan:` marker and the boxed operator
   table (`| +` tree glyphs, per-column borders) — with the header pieces
-  `plan_header_lines(echo)`. The table-mode composition — the same text
+  `plan_header_lines(echo)` and the boundary's text entry
+  `plan_text_of(tree)` (the engine's own wire form crossed once, then
+  this layout) serving a text-only consumer. The table-mode composition —
+  the same text
   followed by the one `Notifications:` block (ADR-0363 decision 8) — is
   the formatter's internal plan arm, not a public function: the data table
   goes to the main writer and that composition goes to the diagnostic
@@ -1428,15 +1684,48 @@ The plan representation is the `PlanNode` tree:
   every non-table mode ignores `diagnostics` and carries its plan payload
   on `data` — while `Formatter::format(w, columns, rows, meta)` is the
   one-writer form whose diagnostics are `w` itself (the CLI's machine
-  modes and every embedded caller). The CLI, Bolt and HTTP call
-  `plan_presentation(tree)` — the one composition (render the text, then
-  decorate through `to_neo4j_value`) every plan-carrying surface shares,
-  so the rendering and the decoration cannot drift; it takes the engine's
-  `PlanNode` because it must call the engine's decorator, while the
-  renderer itself keeps the wire-value contract. An embedded consumer
-  that wants plan text depends on the formatter crate
-  (`relate-formatter` is a surface crate — not available to, and not
-  used by, the engine).
+  modes and every embedded caller). The CLI, Bolt and HTTP read the
+  boundary's one composition (`relate-formatter`'s `plan_wire` module:
+  render the text, then decorate through `to_neo4j_value`) every
+  plan-carrying surface shares, so the rendering and the decoration cannot
+  drift — Bolt through `plan_presentation(tree)`, the engine `Value` form
+  its packer reads, the CLI and HTTP through `plan_wire_forms(tree)`, the
+  same composition with both forms crossed to the model value once inside
+  (ADR-0628), and a text-only consumer through `plan_text_of(tree)`. The
+  composition takes the engine's `PlanNode` because it must call the
+  engine's decorator, while the renderer itself keeps the wire-value
+  contract. An embedded consumer that wants plan text depends on the
+  formatter crate (`relate-formatter` is a surface crate — not available
+  to, and not used by, the engine).
+- `PlanNode.role: Option<ChildRole>` — the one owner of "this node is not
+  its parent's data-flow child", `None` on every real operator. The two
+  roles are mutually exclusive by construction, so the field is one
+  `Option`:
+  - `ChildRole::Fused(FusedChild)` (ADR-0622) — a display-only fused
+    virtual child: the seek step or one `Expand` hop step nested under a
+    seek-started `MATCH` that has at least one relationship.
+    `FusedChild { parent: usize, metrics: Option<FusedChildMetrics> }`
+    keeps the fused parent's operator id and the step's measured pair
+    together, so a flag without a parent is unrepresentable.
+    `FusedChildMetrics { seek_ns, node_reads }` is the seek step's only
+    measured data on a PROFILE tree; a hop step and every EXPLAIN child has
+    `metrics: None`, and a fused child never carries the parent's
+    `PlanMetrics` (rows, time, db hits, memory). On the wire (`to_value`)
+    the fact is `args.FusedInto` (the parent id) and, on the seek step,
+    `args.SeekTimeNs` + `args.NodeReads`; `relate_model::wire::plan_node_wire`
+    parses them and rejects any half-state. Build one with
+    `PlanNode::with_fused(parent, metrics)`; `PlanNode::fused()` reads it
+    back.
+  - `ChildRole::Body { parent }` (REL8-2047) — the root of a batched
+    `CALL { … } IN TRANSACTIONS` body subtree the `CallSubquery` operator
+    renders as its children, `parent` the operator's id. On the wire
+    (`to_value`) the fact is `args.BodyOf` (the parent id), and the agent
+    plan document carries it as `body_of` (`null` where absent);
+    `PlanNode::body_of()` reads it back.
+  `PlanNode::executed_children()` yields the children whose `role` is
+  `None` — the one skip policy for a walk reading executed operators or
+  metrics, so a fused step or a body operator is never counted or laid out
+  as a child of the statement's own pipeline.
 - `PlanNode::to_neo4j_value(plan_text)` — the Neo4j-facing plan value
   (ADR-0357), called on a result's plan root: the machine-native form
   decorated with the root args Neo4j's plan carries —
@@ -1449,14 +1738,31 @@ The plan representation is the `PlanNode` tree:
   row-materialization bytes) — with `EstimatedRows` mirrored as Neo4j's
   float. `plan_text: Option<&str>` is the surface's rendering of the plan
   (ADR-0359: the boundary renders it through `relate-formatter`'s
-  `plan_text_lines`); the engine only heads it with the identity block.
+  `plan_text_of`); the engine only heads it with the identity block.
   `None` leaves `string-representation` off — what a consumer with no
   text rendering (a machine-mode consumer) asks for. It is the one
   decoration every surface calls at its boundary before converting the
   value to its own wire type, so the plan metadata cannot drift between
   Bolt, the HTTP Query API and the CLI's machine modes. `to_value` stays
   the undecorated engine form — the typed table/speedscope renderers walk
-  it, so the float mirror never reaches their engine-form accessors.
+  it, so the float mirror never reaches their engine-form accessors. Either
+  form crosses to the model value inside the boundary's one plan-wire
+  composition (`plan_wire_forms`), through
+  `relate::plan_value_to_cypher` — the plan-wire bridge conversion that
+  does not ride the ADR-0462 data-value depth cap (the plan tree's depth
+  scales with the statement's clause count) but carries its own
+  walk-sized budget, `relate::MAX_PLAN_WIRE_DEPTH` (1 000 container
+  levels). Every plan-crossing boundary gates on the budget FIRST, from
+  the typed tree — `PlanNode::ensure_plan_wire_budget`, an iterative
+  depth probe, no build — so the recursive producer builds
+  (`to_value`/`to_neo4j_value`) never run on a past-budget plan; the
+  typed tree's own `Drop` is an iterative drain, so a deep plan drops
+  stack-flat wherever the caller's result drops; past it the crossing —
+  and every composition and projection over it, including
+  `query_result_to_wire`'s `plan` member — fails with the typed capacity
+  refusal whose text states the scope (the statement itself executed;
+  only its plan document is refused);
+  [ADR-0628](../../adr/0628-plan-wire-conversion-uncapped.md).
 
 - `QueryResult.plan: Option<Box<PlanArtifacts>>` — the plan artifact stamped on
   the result when the statement was `EXPLAIN` **or `PROFILE`**; its `root` is
@@ -1493,9 +1799,10 @@ The plan representation is the `PlanNode` tree:
   (`plan` vs `profile` on Bolt, `queryPlan` vs `profiledQueryPlan` on the
   HTTP Query API), pinned by the engine test
   `is_profiled_classifies_explain_from_profile`
-  (`relate/relate/tests/explain_profile.rs`).
+  (`relate/relate/tests/integration/explain_profile.rs`).
 
-See the [plan-tree example](examples/plan_tree.md).
+See the [plan-tree example](examples/plan_tree.md) and the
+[PROFILE memo-counters example](examples/profile_memo.md).
 
 ## Query notifications (ADR-0363)
 
@@ -1540,9 +1847,11 @@ The vocabulary is the one table in `relate_model::wire`
 `03C94`, LABS-1083), plus
 the statement-scoped `UnknownLabelWarning` (`01N50`),
 `UnknownRelationshipTypeWarning` (`01N51`), `UnknownPropertyKeyWarning`
-(`01N52`), `DeprecatedFunction`/`DeprecatedProcedure`
-(`FeatureDeprecationWarning`, `01N01`) and `CallSubqueryWithoutScope`
-(`01N00`). The three existing `PlanWarning` variants project to their rows by
+(`01N52`),
+`DeprecatedFunction`/`DeprecatedProcedure`/`DeprecatedRelationshipTypeSeparator`
+(`FeatureDeprecationWarning`, `01N01`), `CallSubqueryWithoutScope`
+(`01N00`) and `ParameterMissing` (`01N60`). The three existing `PlanWarning`
+variants project to their rows by
 an exhaustive match; their message text is the notification description, so
 the plan table's warnings column/footer and the list cannot drift. `EstimationMiss` is
 `PROFILE`-only: it needs actual rows.
@@ -1559,7 +1868,9 @@ The statement-scoped kinds have no operator to attach to, so they carry no
 | `UnknownPropertyKeyWarning` | `Neo.ClientNotification.Statement.UnknownPropertyKeyWarning` | `01N52` | A **read** property access or a **read** pattern property map names a key the store has never stored. | Check the spelling; the key exists after the first write that sets it. |
 | `DeprecatedFunction` | `Neo.ClientNotification.Statement.FeatureDeprecationWarning` | `01N01` | A function call resolves to a function catalog entry whose `deprecated_by` is `Some` (`id()` today). | The remedy renders the replacement identifier (`id(n)` → `elementId`); the catalog's display prose is never backticked. |
 | `DeprecatedProcedure` | `Neo.ClientNotification.Statement.FeatureDeprecationWarning` | `01N01` | A `CALL` resolves to a procedure registry signature whose `deprecated_by` is `Some` (e.g. `db.index.vector.queryNodes`). A registered procedure of the same name shadows the built-in, as it does for execution. | The remedy names the replacement for what it is: an identifier or a clause (`SEARCH`). |
+| `DeprecatedRelationshipTypeSeparator` | `Neo.ClientNotification.Statement.FeatureDeprecationWarning` | `01N01` | A `MATCH` relationship type list is written with the deprecated `\|:` separator (`[:R\|:T]`); one notification per occurrence, rendering the written and the replacement spelling. | Separate the relationship types with a single bar: `[:R|T]` instead of `[:R\|:T]`. |
 | `CallSubqueryWithoutScope` | `Neo.ClientNotification.Statement.FeatureDeprecationWarning` | `01N00` | A `CALL { … }` subquery lowers to `CallScope::None`. The scoped forms `CALL (n) { … }` and `CALL () { … }` do not fire. | Add the scope clause the body imports: `CALL (n) { … }`, or `CALL () { … }` when it imports nothing. |
+| `ParameterMissing` | `Neo.ClientNotification.Statement.ParameterMissing` | `01N60` | An `EXPLAIN`ed statement references a parameter the caller did not supply (`relate_planner::plan_missing_parameters` — the ADR-0308 predicate). The plain path refuses the statement instead (ADR-0308), and `PROFILE` refuses it too, so the notice is `EXPLAIN`-only. The predicate reads the IR expression walks, which treat the catalog/admin clause family as a leaf (`Clause::Catalog` — the over-approximation documented on `expr_vars`), so a parameter appearing only inside a `SHOW` or index-DDL clause is not seen here; the executor refuses that statement at run time instead. | Supply the parameter(s): without them the statement can only be planned, never run. |
 
 The detectors read the facts the existing surfaces already expose, never a
 second vocabulary (ADR-0363 decision 5):
@@ -1707,9 +2018,14 @@ Auto-commit write statements whose plan is a *global bulk* shape — bare
 pure-rename `WITH`s, and exactly one terminal write clause
 (`DELETE`/`DETACH DELETE` of the matched variables, per-entity
 `SET`/`REMOVE`, or `CREATE` without graph-sensitive expressions) — do not
-run as one giant transaction. When the estimated touched-entity count
-reaches the batching threshold, the engine snapshots the matched entity
-id set and applies the write in bounded batches, each batch its own WAL
+run as one giant transaction. Relationship patterns must be directed
+(`()-[r:T]->()`), and two of them in one `MATCH` clause must have
+disjoint types: the batched cross product cannot reproduce an
+undirected pattern's two orientations or the clause's relationship
+uniqueness, so those shapes stay on the unbatched path. When the
+estimated touched-entity count reaches the batching threshold, the
+engine snapshots the matched entity id set and applies the write in
+bounded batches, each batch its own WAL
 commit (the same trade-off `CALL { } IN TRANSACTIONS` makes explicit).
 
 Consequences:
@@ -1741,6 +2057,24 @@ touched-entity count at which batching engages) and
 `RELATE_BULK_BATCH_BUDGET` (default `25000`, the estimated
 touched-entity budget per batch). Set-but-invalid values fail open with a semantic error, like `RELATE_LOGICAL_GRAPH_SIZE_LIMIT`.
 
+### Statement timeout (ADR-0692)
+
+```rust
+use std::time::Duration;
+use relate::{Database, Error};
+
+let db = Database::open(":memory:")?;
+let mut conn = db.connect()?;
+conn.set_statement_timeout(Some(Duration::from_millis(200)));
+match conn.query("UNWIND range(1, 2000000000) AS x RETURN count(x) AS n") {
+    Err(Error::TimedOut { limit_ms: 200, requested: true }) => {}
+    other => panic!("expected a timeout, got {other:?}"),
+}
+conn.set_statement_timeout(None); // the connection stays usable
+conn.query("RETURN 1 AS n")?;
+# Ok::<(), Error>(())
+```
+
 ## Examples
 
 Runnable examples live in [`relate/relate/examples/`](../../../relate/relate/examples/)
@@ -1759,6 +2093,7 @@ so cargo compiles and runs them in CI (`cargo run -p relate --example <name>`):
 | `storage_lock.rs` | exclusive persistent open, typed contention error and reopen after drop; run `cargo run -p relate --example storage_lock` |
 | `adopt_legacy_wal.rs` | offline operator-verified default-WAL adoption, reopen and reset; run `cargo run -p relate --example adopt_legacy_wal` |
 | `decoder_snapshot.rs` | checkpoint and reopen Point/Vector and valid temporals, verify a failed temporal checkpoint preserves the previous JSON checkpoint, decode a v2 escaped map, reject direct/nested Geometry on v1/v2 snapshot open with contextual `Error::Storage`, and reject a malformed point |
+| `graph_type_show_variants.rs` | `SHOW CURRENT GRAPH TYPE AS CONSOLIDATED` / `AS FLATTENED` under the `graph-type-show-variants` opt-in (ADR-0638); run `cargo run -p relate --example graph_type_show_variants` |
 | `value_sharing.rs` | clones of String/List/Map/Vector results share their `Arc` payload; `.into()` / `Arc::new` parameters, `Arc::unwrap_or_clone` (ADR-0170); run `cargo run -p relate --example value_sharing` ([walkthrough](examples/value_sharing.md)) |
 
 The [persistence writer and decoder examples](examples/decoder_formats.md) are

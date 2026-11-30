@@ -29,7 +29,65 @@ _env = importlib.util.module_from_spec(_spec)
 assert _spec.loader is not None
 _spec.loader.exec_module(_env)
 environment_from = _env.environment_from
+normalize_cpu_model = _env.normalize_cpu_model
 runner_label = _env.runner_label
+
+
+def detect_cpu_model() -> str | None:
+    """Detect the host CPU model name, trimmed and whitespace-collapsed.
+
+    Reads `/proc/cpuinfo` on Linux, `sysctl -n machdep.cpu.brand_string` on
+    macOS, falling back to `platform.processor()`. Returns None if unresolvable.
+    """
+    # Linux /proc/cpuinfo
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("model name") and ":" in line:
+                    norm = normalize_cpu_model(line.split(":", 1)[1])
+                    if norm:
+                        return norm
+    except (OSError, UnicodeError):
+        pass
+
+    # macOS sysctl
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                norm = normalize_cpu_model(res.stdout)
+                if norm:
+                    return norm
+        except OSError:
+            pass
+
+    # Fallback to platform.processor()
+    try:
+        import platform
+
+        norm = normalize_cpu_model(platform.processor())
+        if norm:
+            return norm
+    except Exception:
+        pass
+
+    return None
+
+
+def pinned_reference(image: str, inspected: str) -> str:
+    """`name@digest` for `image`, from a docker inspect's RepoDigest/Id.
+
+    The caller's own digest, if it carries one (the env pins do), is
+    replaced by the inspected one rather than appended — re-pinning an
+    already-pinned reference is a no-op, and `name@a@b` is not a reference.
+    """
+    digest = inspected.split("@", 1)[1] if "@" in inspected else inspected
+    return f"{image.split('@', 1)[0]}@{digest}"
 
 
 def docker_image_pin(image: str) -> str:
@@ -51,8 +109,7 @@ def docker_image_pin(image: str) -> str:
     pin = result.stdout.strip()
     if not pin:
         raise SystemExit(f"baseline-fingerprint: empty inspect for {image!r}")
-    digest = pin.split("@", 1)[1] if "@" in pin else pin
-    return f"{image}@{digest}"
+    return pinned_reference(image, pin)
 
 
 def container_uname_m(run_image: str) -> str:
@@ -86,24 +143,43 @@ def config_int(report: dict[str, Any], key: str) -> int | None:
     return int(raw)
 
 
+def _required_image(given: str | None, key: str, flag: str) -> str:
+    """The run's image reference: the flag, then the environment.
+
+    No fabricated default (REL8-2081): a floating tag here re-resolves on
+    every pull and drifts the ADR-0071 class on a Hub repush, the failure
+    the pins in scripts/baseline-env.sh exist to stop — that home exports
+    both names, so every baseline lane arrives with them set. A caller with
+    neither is a loud stop, never a guess.
+    """
+    value = given or os.environ.get(key)
+    if not value:
+        raise SystemExit(
+            f"baseline-fingerprint: {key} is not set — the pins live in "
+            f"scripts/baseline-env.sh (run through a baseline lane), or "
+            f"pass {flag}"
+        )
+    return value
+
+
+def _arg_or_env(arg: Any, env: str, default: Any, cast: Any) -> Any:
+    """The flag when given, else the environment variable, else the default."""
+    if arg is not None:
+        return arg
+    return cast(os.environ.get(env, str(default)))
+
+
 def discover_environment(report: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
-    build_image = args.build_image or os.environ.get("BASELINE_BUILD_IMAGE", "rust:1.88-bookworm")
-    run_image = args.run_image or os.environ.get("BASELINE_RUN_IMAGE", "debian:bookworm-slim")
-    cpus = args.cpus if args.cpus is not None else int(os.environ.get("BASELINE_CPUS", "2"))
-    period = (
-        args.cpu_period_us
-        if args.cpu_period_us is not None
-        else int(os.environ.get("BASELINE_CPU_PERIOD_US", "10000"))
-    )
-    quota = (
-        args.cpu_quota_us
-        if args.cpu_quota_us is not None
-        else int(os.environ.get("BASELINE_CPU_QUOTA_US", str(period * cpus)))
-    )
-    memory = args.memory or os.environ.get("BASELINE_MEMORY", "2g")
+    build_image = args.build_image
+    run_image = args.run_image
+    cpus = _arg_or_env(args.cpus, "BASELINE_CPUS", 2, int)
+    period = _arg_or_env(args.cpu_period_us, "BASELINE_CPU_PERIOD_US", 10000, int)
+    quota = _arg_or_env(args.cpu_quota_us, "BASELINE_CPU_QUOTA_US", period * cpus, int)
+    memory = _arg_or_env(args.memory or None, "BASELINE_MEMORY", "2g", str)
     arch = args.arch or container_uname_m(run_image)
     build_pin = args.build_image_pin or docker_image_pin(build_image)
     run_pin = args.run_image_pin or docker_image_pin(run_image)
+    cpu_model = args.cpu_model or detect_cpu_model()
     return environment_from(
         arch=arch,
         os_name=args.os,
@@ -117,6 +193,7 @@ def discover_environment(report: dict[str, Any], args: argparse.Namespace) -> di
         warmup=config_int(report, "warmup"),
         workers=config_int(report, "workers"),
         runner=args.runner or runner_label(),
+        cpu_model=cpu_model,
     )
 
 
@@ -143,9 +220,20 @@ def main() -> int:
     sp.add_argument("--cpu-quota-us", type=int)
     sp.add_argument("--memory")
     sp.add_argument("--runner")
+    sp.add_argument("--cpu-model", default=None, help="explicit host cpu_model stamp override")
 
     args = p.parse_args()
     if args.cmd == "stamp":
+        # An image is demanded only when the stamp actually needs it: the
+        # build reference when its pin is absent, the run reference when its
+        # pin is absent OR no --arch was given (the arch is read out of the
+        # run image). Both pins plus --arch need neither reference.
+        if not args.build_image_pin:
+            args.build_image = _required_image(
+                args.build_image, "BASELINE_BUILD_IMAGE", "--build-image"
+            )
+        if not args.run_image_pin or not args.arch:
+            args.run_image = _required_image(args.run_image, "BASELINE_RUN_IMAGE", "--run-image")
         report = json.loads(args.report.read_text())
         env = discover_environment(report, args)
         stamp(args.report, env)

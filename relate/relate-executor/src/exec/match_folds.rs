@@ -14,9 +14,9 @@ use relate_ir::{Clause, Expr, MatchMode, PathPattern};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
-use super::agg_fold::{try_fold_one_hop_aggs, try_fold_path_aggs, FoldedReturn};
+use super::agg_fold::FoldedReturn;
 use super::exists_probe::try_fold_boolean_count;
-use super::kernels::frontier_count::try_fold_walk_count;
+use super::frontier::frontier_count::try_fold_walk_count;
 
 /// One fold rung over the shared context — the signature every rung
 /// carries, so the ladder's tables name the rungs themselves, never an
@@ -28,15 +28,15 @@ type Rung = fn(&FoldCtx<'_>) -> Result<Option<FoldedReturn>>;
 /// quantified pattern under a plain `count`).
 const ANY_MODE_RUNGS: [Rung; 2] = [try_fold_boolean_count, try_fold_walk_count];
 
-/// The default-mode rungs, in order — the path fold first (it compiles
-/// the full hop plan once and serves the widest coverage), the chain
-/// count and one-hop folds after, each serving exactly the queries the
-/// path fold declined. No coverage gate between the rungs, so no query
-/// compiles the plan twice.
+/// The default-mode rungs, in order — the two-hop tally fold first (a
+/// structural gate on exactly two same-direction hops declines every other
+/// shape before any compile, ADR-0693), then the composable morsel aggregate
+/// fold (evaluating grouped and ungrouped aggregates via morsel execution),
+/// and the chain count fold after.
 const DEFAULT_SINGLE_HOP_RUNGS: [Rung; 3] = [
-    try_fold_path_aggs,
-    super::kernels::try_fold_chain_count,
-    try_fold_one_hop_aggs,
+    super::kernels::try_fold_two_hop_tally,
+    super::morsel_agg::try_fold_morsel_agg,
+    super::morsel_pipeline::try_fold_morsel_count,
 ];
 
 /// Everything every rung reads, split once: the clause at the head with

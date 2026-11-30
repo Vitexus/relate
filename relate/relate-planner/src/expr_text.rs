@@ -13,20 +13,21 @@
 //! when it exists, so these summaries are the synthetic-projection fallback.
 
 use relate_ir::{ChronoOp, Expr, LabelExpr, MapProjectionItem, QuantifierKind, TypeExpr};
+use relate_model::identifier::parameter_reference;
 use relate_names::SmallName;
 
 /// Render `expr` the way the query spelled it, as far as the IR retains the
 /// spelling. Idempotent and allocation-light; recursion follows the arms
 /// below, which cover every variant either by rendering its operands or by
 /// naming its structural form.
-pub(crate) fn expr_text(expr: &Expr) -> String {
+pub fn expr_text(expr: &Expr) -> String {
     match expr {
         Expr::Null => "null".to_string(),
         Expr::Bool(value) => value.to_string(),
         Expr::Int(value) => value.to_string(),
         Expr::Float(value) => value.to_string(),
         Expr::String(value) => format!("'{value}'"),
-        Expr::Parameter(name) => format!("${name}"),
+        Expr::Parameter(name) => parameter_reference(name.as_str()),
         Expr::Variable(name) => name.to_string(),
         Expr::Star => "*".to_string(),
         Expr::CountStar => "count(*)".to_string(),
@@ -58,6 +59,14 @@ pub(crate) fn expr_text(expr: &Expr) -> String {
         Expr::List(items) => format!(
             "[{}]",
             items.iter().map(expr_text).collect::<Vec<_>>().join(", ")
+        ),
+        Expr::PathConstruct { elements } => format!(
+            "PATH [{}]",
+            elements
+                .iter()
+                .map(expr_text)
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
         Expr::Map(pairs) => format!(
             "{{{}}}",
@@ -203,7 +212,6 @@ pub(crate) fn expr_text(expr: &Expr) -> String {
         Expr::CountSubquery { .. } => "COUNT { … }".to_string(),
         Expr::CollectSubquery { .. } => "COLLECT { … }".to_string(),
         Expr::PatternPred { .. } => "(pattern)".to_string(),
-        Expr::PatternComp { .. } => "[(pattern) | …]".to_string(),
         Expr::ShortestPath { all, .. } => {
             if *all {
                 "allShortestPaths(…)".to_string()

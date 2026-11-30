@@ -4,45 +4,17 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use relate_core::Value;
+use relate_core::{Error, Result, Value};
 use relate_ir::{
-    CallScope, Clause, Expr, OrderItem, PathPattern, PatternElement, Projection, SingleQuery,
+    walk_pattern_elements, CallScope, Clause, Expr, OrderItem, PathPattern, PatternElement,
+    Projection, SingleQuery,
 };
 use relate_names::SmallName;
 
-use crate::eval::expr_vars;
+use crate::eval::is_agg_expr;
+use crate::overlay::is_internal_column;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
-
-/// Internal/synthetic row column names start with `__` (e.g. the `__agg_*`
-/// bindings aggregation seeds, or `anon_name` temporaries); they are never
-/// projected to users.
-pub(crate) fn is_internal_column(name: &str) -> bool {
-    name.starts_with("__")
-}
-
-/// `base` lengthened with `_` until no name in `names` starts with it: the
-/// one freshening policy for a synthetic `__` column prefix (parked sort
-/// keys, aggregate child bindings), so a user spelling of an internal name
-/// can never be shadowed or read back as a synthetic one. One pass over the
-/// names, linear in their total length (a name can be as long as the query
-/// cap): the prefix needs one more `_` than the longest run of them any
-/// name carries right after `base`.
-pub(crate) fn uncolliding_prefix<'n>(
-    base: &str,
-    names: impl IntoIterator<Item = &'n str>,
-) -> String {
-    let longest_run = names
-        .into_iter()
-        .filter_map(|name| name.strip_prefix(base))
-        .map(|rest| rest.bytes().take_while(|&byte| byte == b'_').count())
-        .max();
-    let mut prefix = String::from(base);
-    if let Some(run) = longest_run {
-        prefix.extend(std::iter::repeat_n('_', run + 1));
-    }
-    prefix
-}
 
 /// The output names of a projection's non-`*` items, in item order —
 /// the one walk the parked-prefix check, the sink's output names and the
@@ -144,27 +116,44 @@ impl<'a> ProjectionFields<'a> {
         }
     }
 
+    /// Whether an `ORDER BY` key or the `WITH` filter aggregates: the
+    /// aggregating subclauses, which make a `DISTINCT` projection
+    /// aggregating and route the filter to `HAVING`.
+    pub(crate) fn subclause_aggregates(&self) -> bool {
+        self.order.iter().any(|o| is_agg_expr(&o.expr))
+            || self.where_clause.is_some_and(is_agg_expr)
+    }
+
+    /// Whether any projected item aggregates.
+    pub(crate) fn items_aggregate(&self) -> bool {
+        self.items.iter().any(|p| is_agg_expr(&p.expr))
+    }
+
     /// [`Self::from_clause`] for the arm that has already matched a
-    /// `WITH`/`RETURN`: the one place that states the invariant, so an arm
-    /// never re-asserts it by hand.
-    pub(crate) fn of_projection(clause: &'a Clause) -> Self {
-        Self::from_clause(clause).expect("the caller matched a WITH/RETURN clause")
+    /// `WITH`/`RETURN`: the one place that states the invariant, as a
+    /// typed engine error — never a panic beside the handled `None` of
+    /// the same failure.
+    pub(crate) fn of_projection(clause: &'a Clause) -> Result<Self> {
+        Self::from_clause(clause).ok_or_else(|| {
+            Error::internal("a projection arm was dispatched on a non-projection clause")
+        })
     }
 }
 
 pub(crate) fn push_scope_name(names: &mut Vec<String>, name: impl Into<String>) {
     let name = name.into();
-    if !is_internal_column(&name) && !names.iter().any(|n| n == &name) {
+    if !names.iter().any(|n| n == &name) {
         names.push(name);
     }
 }
 
-/// The one walk of the names a path pattern binds: its path names (the outer
+/// The one walk of the names a path pattern BINDS: its path names (the outer
 /// path variable and a named parenthesized subpath), every declared node and
-/// relationship variable, then the element names sunk in document order
-/// through the canonical [`for_each_gpm_element_name`] walk (which includes
-/// inline-predicate variables, sorted, and recurses into quantified
-/// sub-paths).
+/// relationship variable, then the element variables sunk in document order
+/// through the canonical [`for_each_gpm_element_name`] walk (recursing into
+/// quantified sub-paths). The names an element *reads* (its predicate,
+/// property map, label expression) are not bindings — they reach the trim
+/// through the IR's `clause_read_vars`, not this sink.
 /// Every sink — null-binding, scope-set insertion, ordered column push —
 /// differs only in what it does with the name.
 pub(crate) fn for_each_pattern_bound_name(pattern: &PathPattern, sink: &mut impl FnMut(&str)) {
@@ -195,90 +184,85 @@ pub(crate) fn for_each_pattern_bound_name(pattern: &PathPattern, sink: &mut impl
     });
 }
 
-/// The one walk of the element-bound names: each element's own variable,
-/// then its inline-predicate variables (sorted — their source is a set with
-/// no document order), recursing into quantified sub-paths. Every consumer
-/// (the ordered bound-name sink above, the scope-set inserter below) differs
-/// only in what it does with the name.
-pub(crate) fn for_each_gpm_element_name(elements: &[PatternElement], sink: &mut impl FnMut(&str)) {
-    fn predicate_vars(predicate: &Expr, sink: &mut impl FnMut(&str)) {
-        let mut vars = HashSet::new();
-        expr_vars(predicate, &mut vars);
-        let mut ordered: Vec<&String> = vars.iter().collect();
-        ordered.sort();
-        for name in ordered {
-            sink(name);
+/// The one walk of the names a pattern element BINDS: each element's own
+/// variable, recursing into quantified sub-paths, through the canonical
+/// element walk.
+fn for_each_gpm_element_name(elements: &[PatternElement], sink: &mut impl FnMut(&str)) {
+    walk_pattern_elements(elements, &mut |payload| {
+        if let Some(name) = payload.variable() {
+            name.with_str(|text| sink(text));
         }
-    }
-    for element in elements {
-        match element {
-            PatternElement::Node(node) => {
-                if let Some(name) = &node.variable {
-                    name.with_str(|text| sink(text));
-                }
-                if let Some(predicate) = &node.where_clause {
-                    predicate_vars(predicate, sink);
-                }
-            }
-            PatternElement::Relationship(rel) => {
-                if let Some(name) = &rel.variable {
-                    name.with_str(|text| sink(text));
-                }
-                if let Some(predicate) = &rel.where_clause {
-                    predicate_vars(predicate, sink);
-                }
-            }
-            PatternElement::Quantified(qpp) => {
-                if let Some(name) = &qpp.subpath_variable {
-                    name.with_str(|text| sink(text));
-                }
-                if let Some(predicate) = &qpp.where_clause {
-                    predicate_vars(predicate, sink);
-                }
-                for_each_gpm_element_name(&qpp.elements, sink);
-            }
-        }
-    }
-}
-
-pub(crate) fn add_gpm_element_names(elements: &[PatternElement], out: &mut HashSet<String>) {
-    for_each_gpm_element_name(elements, &mut |name| {
-        out.insert(name.to_string());
     });
 }
 
-pub(crate) fn add_path_scope(names: &mut Vec<String>, p: &PathPattern) {
-    for_each_pattern_bound_name(p, &mut |name| {
-        push_scope_name(names, name.to_string());
-    });
+/// The names one clause declares, in declaration order — the one walk of
+/// the clause → bound-names vocabulary: pattern variables (a `MATCH`'s
+/// attached `SEARCH` includes its `SCORE AS` column), `UNWIND` aliases,
+/// the `LOAD CSV` variable, `CALL … YIELD` columns, and a projection's
+/// non-`*` output names. Both consumers of the vocabulary fold over this
+/// one walk — [`star_scope_names`] (the evolving scope: a `WITH` replaces
+/// it) and [`declare_plan_names`] (the cumulative statement-wide declared
+/// set) — so the two can never disagree about which names a clause binds.
+/// This is the executor's walk over the *planned* clause; the front's
+/// `clause_introduced_names` walks the parser AST before planning and also
+/// folds the catalog commands' output columns, which no plan carries.
+pub(crate) fn clause_declared_names(clause: &Clause) -> Vec<String> {
+    let mut names = Vec::new();
+    let pattern_names = |patterns: &[PathPattern], names: &mut Vec<String>| {
+        for pattern in patterns {
+            for_each_pattern_bound_name(pattern, &mut |name| {
+                push_scope_name(names, name.to_string())
+            });
+        }
+    };
+    match clause {
+        Clause::Match {
+            patterns, search, ..
+        } => {
+            pattern_names(patterns, &mut names);
+            // A `MATCH`'s attached `SEARCH` binds its `SCORE AS` column
+            // exactly as a pattern variable does — `RETURN *` star-projects
+            // it and the declaration walk records it.
+            if let Some(score) = search.as_deref().and_then(|s| s.score_var.as_ref()) {
+                push_scope_name(&mut names, score.to_string());
+            }
+        }
+        Clause::Create { patterns } => pattern_names(patterns, &mut names),
+        Clause::Merge { pattern, .. } => {
+            for_each_pattern_bound_name(pattern, &mut |name| {
+                push_scope_name(&mut names, name.to_string())
+            });
+        }
+        Clause::Unwind { alias, .. } => push_scope_name(&mut names, alias.to_string()),
+        Clause::LoadCsv { variable, .. } => push_scope_name(&mut names, variable.to_string()),
+        Clause::Call { yield_items, .. } => {
+            for name in yield_items.effective_names() {
+                push_scope_name(&mut names, name.to_string());
+            }
+        }
+        Clause::With { items, .. } | Clause::Return { items, .. } => {
+            for name in projection_names(items) {
+                push_scope_name(&mut names, name);
+            }
+        }
+        _ => {}
+    }
+    names
 }
 
 /// The names a `RETURN *`/`WITH *` expands when there is no row to read them
 /// off — the declared scope, so the empty table still has the right columns.
-/// It walks the arms that bind a name before the projection: MATCH/MERGE/
-/// CREATE patterns, `UNWIND` aliases, `CALL … YIELD` columns, and the
-/// preceding `WITH`.
-///
-/// This is the executor's runtime stand-in for an empty table, not the
-/// front's admission set: the front's `clause_introduced_names` also folds
-/// the catalog commands' output columns, the `LOAD CSV` alias and a nested
-/// `CALL { … }`'s exports, which this walk does not model.
+/// Every binding clause folds through the one per-clause vocabulary
+/// ([`clause_declared_names`], which returns nothing for the non-binding
+/// variants), so the star scope and the statement's declaration walk model
+/// exactly the same names — a `LOAD CSV` alias or a later binding form
+/// cannot appear in one and not the other. The only local policy is the
+/// scope's own: a `WITH` replaces the carried names, the terminal `RETURN`
+/// stops the walk.
 pub(crate) fn star_scope_names(clauses: &[Clause]) -> Vec<String> {
     let mut names = Vec::new();
     for c in clauses {
         match c {
-            Clause::Match { patterns, .. } | Clause::Create { patterns } => {
-                for p in patterns {
-                    add_path_scope(&mut names, p);
-                }
-            }
-            Clause::Merge { pattern, .. } => add_path_scope(&mut names, pattern),
-            Clause::Unwind { alias, .. } => push_scope_name(&mut names, alias.to_string()),
-            Clause::Call { yield_items, .. } => {
-                for name in yield_items.effective_names() {
-                    push_scope_name(&mut names, name.to_string());
-                }
-            }
             Clause::With { items, .. } => {
                 // A `WITH` replaces the scope; under `WITH *` it keeps the
                 // names bound so far and adds the explicit items.
@@ -286,7 +270,11 @@ pub(crate) fn star_scope_names(clauses: &[Clause]) -> Vec<String> {
                 names = return_columns(items, move || carried);
             }
             Clause::Return { .. } => break,
-            _ => {}
+            _ => {
+                for name in clause_declared_names(c) {
+                    push_scope_name(&mut names, name);
+                }
+            }
         }
     }
     names.sort();
@@ -413,9 +401,10 @@ pub(crate) fn fill_columns<'n>(
     );
 }
 
-pub(crate) fn visible_keys(row: &Row) -> Vec<String> {
+/// The row's user-visible keys: every key the executor did not synthesize.
+pub(crate) fn visible_keys(graph: &ExecGraph<'_>, row: &Row) -> Vec<String> {
     row.keys()
-        .filter(|k| !is_internal_column(k))
+        .filter(|k| !graph.is_internal_key(k))
         .cloned()
         .collect()
 }
@@ -434,9 +423,9 @@ pub(crate) fn visible_keys(row: &Row) -> Vec<String> {
 /// caller's row unchanged — a sink projection only ever feeds the clause
 /// immediately after its MATCH, so a `Conditional`/`Foreach` body can never
 /// receive sink-parked `__ord*`/`__agg_*` rows, and no strip is needed.
-pub(crate) fn nested_seed_row(row: &Row) -> Row {
+pub(crate) fn nested_seed_row(graph: &ExecGraph<'_>, row: &Row) -> Row {
     let mut seed = row.clone();
-    seed.retain(|name, _| !is_internal_column(name));
+    seed.retain(|name, _| !graph.is_internal_key(name));
     seed
 }
 

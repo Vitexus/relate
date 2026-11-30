@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 
 use relate_ir::{BinaryOp, DisjunctionArms, Expr, NodePattern, PathPattern};
+use relate_model::identifier::parameter_reference;
 use relate_names::SmallName;
 use relate_planner::{best_seek, where_conjuncts_of, SeekPick};
 
@@ -43,7 +44,10 @@ pub(super) const NODE_BY_LABEL_SEEK: &str = "NodeByLabelSeek";
 /// never prices a narrated seek at anything but the seek's count. The
 /// count is `None` for the per-row keyed lookup (LABS-1083): a
 /// row-bound predicate has no pre-execution count, so the estimate
-/// keeps the fused path's.
+/// keeps the fused path's. `Clone`: the fused breakdown (virtual plan
+/// operators) holds the seek while the clause builder keeps its own for
+/// the estimate and warnings.
+#[derive(Clone)]
 pub(super) struct IndexSeek {
     /// [`NODE_INDEX_SEEK`] (the anchored-equality point read),
     /// [`NODE_INDEX_SEEK_BY_RANGE`] (the v1 comparison window), or
@@ -269,10 +273,11 @@ fn seek_line(
 /// so the live stats' `Some` counts always spell. ADR-0503: plan trees
 /// never render cached plans (preamble-flagged statements never hit and
 /// `explain_plan` bypasses the cache), so a tree's `$name` is always the
-/// statement's own spelling — never an `$__AUTO_*__` placeholder.
+/// parameter's canonical spelling — the shaped `$name` render, never an
+/// `$__AUTO_*__` placeholder.
 fn bound_text(bound: &Expr) -> Option<String> {
     match bound {
-        Expr::Parameter(name) => Some(format!("${name}")),
+        Expr::Parameter(name) => Some(parameter_reference(name.as_str())),
         other => other
             .seek_value(&BTreeMap::new())
             .map(|value| value.to_cypher_literal()),
@@ -281,7 +286,9 @@ fn bound_text(bound: &Expr) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixtures::{compact, comparison, node, or_node, predicated, seeking};
+    use super::super::fixtures::{
+        compact, comparison, node, or_node, predicated, row_bound, seeking,
+    };
     use super::*;
 
     /// The anchored-equality point read (ADR-0486): the folded map's
@@ -479,14 +486,6 @@ mod tests {
 
     /// A row-bound reference — `n.id` on the bound's side, the LABS-1083
     /// repro's `m.id = n.id` shape — for the WHERE-conjunct fixtures.
-    fn row_bound(var: &str, prop: &str) -> Expr {
-        Expr::Property {
-            key_id: Default::default(),
-            expr: Box::new(Expr::Variable(SmallName::from_name(var))),
-            key: SmallName::from_name(prop),
-        }
-    }
-
     /// LABS-1083: an equality predicate whose bound the stats cannot
     /// price — a per-row expression — on a range-indexed pair narrates
     /// `NodeByLabelSeek` (the funnel keys it one bound row at a time),
@@ -515,10 +514,9 @@ mod tests {
         assert_eq!(seek.line, "RANGE INDEX m:Model(id)");
         // The counted estimate keeps the fused path: the keyed lookup
         // narrates without pricing, so the label count stays the hint.
-        assert_eq!(
-            super::super::subject::match_estimate(&map_patterns, &stats, seek.rows),
-            Some(4)
-        );
+        let estimate = super::super::estimate::match_estimate(&map_patterns, None, &stats)
+            .expect("the label count prices the keyed lookup's start");
+        assert_eq!(estimate.rows, 4);
         // An unindexed pair keeps the fused narration — the plan never
         // claims a seek the funnel would decline.
         let unindexed = seeking(&[("Model", 4)], &[], &[], BTreeMap::new());

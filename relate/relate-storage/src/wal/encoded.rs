@@ -50,7 +50,10 @@ impl EncodedOps {
     /// on the whole prospective record (maximum-width header included), so
     /// the refusal — [`Error::Capacity`] in [`CapacityKind::WalPayload`]
     /// (ADR-0494) — and its figures are exactly those of encoding the
-    /// record with maximum-width LSN and timestamp.
+    /// record with maximum-width LSN and timestamp. `cap` is the store's
+    /// resolved payload cap (ADR-0650) — the commit pipeline and the write
+    /// engine pass the resolved value; an ad-hoc encoding passes
+    /// [`Error::WAL_PAYLOAD_CAP_BYTES`].
     ///
     /// The buffer is charged as it is built: `charge` is extended before
     /// each growth of the buffer (doubling from 1 KiB, clamped to the cap,
@@ -62,8 +65,8 @@ impl EncodedOps {
     /// top of whatever it held before) and the caller keeps it for as long
     /// as the encoding lives. A commit whose buffer stayed within 64 KiB
     /// is trimmed to its length and charged for that.
-    pub fn encode(ops: &[RedoOp], charge: &mut WorkspaceCharge) -> Result<Self> {
-        Self::encode_with(ops, Some(charge))
+    pub fn encode(ops: &[RedoOp], charge: &mut WorkspaceCharge, cap: u64) -> Result<Self> {
+        Self::encode_with(ops, Some(charge), cap)
     }
 
     /// [`Self::encode`] with no workspace charge at all, for a throwaway
@@ -71,11 +74,14 @@ impl EncodedOps {
     /// nothing is charged, so no charge can be released while the buffer
     /// it covered is still alive. The payload, the cap and its refusal are
     /// exactly those of [`Self::encode`].
-    pub fn encode_unmetered(ops: &[RedoOp]) -> Result<Self> {
-        Self::encode_with(ops, None)
+    pub fn encode_unmetered(ops: &[RedoOp], cap: u64) -> Result<Self> {
+        Self::encode_with(ops, None, cap)
     }
 
-    fn encode_with(ops: &[RedoOp], mut meter: Option<&mut WorkspaceCharge>) -> Result<Self> {
+    fn encode_with(ops: &[RedoOp], meter: Option<&mut WorkspaceCharge>, cap: u64) -> Result<Self> {
+        // The frame-bound admission lives in the one core every encoding
+        // funnels through, so no entry point can bypass it (ADR-0650).
+        super::check_payload_cap(cap, "WAL payload cap")?;
         let t0 = Instant::now();
         // The one validation pass per op: persisted-ID range plus the
         // ADR-0120 §3 16 MiB ontology envelope (the ADR-0086 object
@@ -83,38 +89,29 @@ impl EncodedOps {
         validate_redo_ids(ops)?;
         let ontology_op = ops.iter().any(RedoOp::is_ontology_op);
         let mut buf = vec![0u8; HEADER_MAX];
-        // The per-record WAL payload cap (ADR-0086) and the capacity kind
-        // its crossing refusal carries (ADR-0494), spelled together here —
-        // the one bounded pass over a commit record.
-        let cap = Error::WAL_PAYLOAD_CAP_BYTES;
+        // The per-record WAL payload cap (ADR-0650, the caller's resolved
+        // value) and the capacity kind its crossing refusal carries
+        // (ADR-0494), spelled together here — the one bounded pass over a
+        // commit record.
         let refusal = Refusal::Capacity(CapacityKind::WalPayload);
-        // What the charge held before this encoding, read once: the sink
-        // charges the buffer on top of it and the trim settles against it.
-        let held = meter.as_deref().map_or(0, WorkspaceCharge::bytes);
-        let mut sink =
-            BoundedSink::capture_charged(&mut buf, cap, refusal, meter.as_deref_mut(), held)?;
+        let mut sink = BoundedSink::capture_charged(&mut buf, cap, refusal, meter)?;
         let result: io::Result<()> = serde_json::to_writer(&mut sink, ops)
             .map_err(io::Error::from)
             .and_then(|()| sink.write_all(b"}"));
-        sink.finish(
+        // A record within 64 KiB is small enough that trimming its slack
+        // is a cheap copy: the sink hands the slack back and settles its
+        // charge. A larger buffer keeps its capacity (and its charge) — it
+        // is never copied again.
+        sink.finish_trimmed(
             result,
-            |e| Error::storage(format!("WAL serialization failed: {e}")),
+            wal_serialization_error,
             |bytes| {
                 Error::storage(format!(
                     "WAL encode buffer allocation of {bytes} bytes failed"
                 ))
             },
+            SMALL_RECORD_BYTES,
         )?;
-        // A record within 64 KiB is small enough that
-        // trimming its slack is a cheap copy: hand the slack back. A
-        // larger buffer keeps its capacity (and its charge) — it is never
-        // copied again.
-        if buf.capacity() <= SMALL_RECORD_BYTES {
-            buf.shrink_to_fit();
-            if let Some(charge) = meter {
-                charge.resize(held.saturating_add(buf.capacity() as u64))?;
-            }
-        }
         Ok(Self {
             buf,
             start: HEADER_MAX,
@@ -179,25 +176,31 @@ impl Write for ByteCounter {
     }
 }
 
+/// The one spelling of a redo-op serialization failure — the encoder's
+/// `serde_error` and [`op_element_len`] both word it here. Generic over the
+/// error's `Display`: the encoder's sink folds the serde error into an
+/// `io::Error`, while the per-op length pass keeps the `serde_json::Error`.
+fn wal_serialization_error(e: impl std::fmt::Display) -> Error {
+    Error::storage(format!("WAL serialization failed: {e}"))
+}
+
 /// The encoded length of one op as an element of a record's `ops` array —
 /// the unit [`PayloadTally`] accumulates.
 fn op_element_len(op: &RedoOp) -> Result<u64> {
     let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, op)
-        .map_err(|e| Error::storage(format!("WAL serialization failed: {e}")))?;
+    serde_json::to_writer(&mut counter, op).map_err(wal_serialization_error)?;
     Ok(counter.0)
 }
 
 /// A running tally of a commit record's prospective frame payload
-/// (ADR-0086) over the ops a transaction has accumulated, one op encoded
+/// (ADR-0650) over the ops a transaction has accumulated, one op encoded
 /// once as it is added instead of the whole array once at commit: the
 /// maximum-width header slack, the array's brackets, one separator between
 /// elements, the closing brace, and each op's encoded length — the exact
-/// figure [`EncodedOps::encode`] bounds against
-/// [`Error::WAL_PAYLOAD_CAP_BYTES`], so a caller can refuse a transaction
-/// the moment its redo crosses the cap rather than at the commit that would
-/// have failed anyway.
-#[derive(Debug, Default)]
+/// figure [`EncodedOps::encode`] bounds against the store's resolved cap
+/// (ADR-0650), so a caller can refuse a transaction the moment its redo
+/// crosses the cap rather than at the commit that would have failed anyway.
+#[derive(Debug, Default, Clone)]
 pub struct PayloadTally {
     /// The summed encoded length of the elements added so far.
     elements: u64,
@@ -234,62 +237,5 @@ impl PayloadTally {
     /// elements with a `,` between them, `]`, and the record's `}`.
     pub fn bytes(&self) -> u64 {
         HEADER_MAX as u64 + 2 + self.elements + self.ops.saturating_sub(1) + 1
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use relate_core::{PropertyMap, Value};
-
-    use super::*;
-
-    /// The early-refusal tally must measure exactly what the encoder
-    /// bounds: a tally that undercounts lets a transaction run on to the
-    /// commit refusal it was meant to pre-empt, one that overcounts refuses
-    /// a transaction that would have committed.
-    #[test]
-    fn payload_tally_matches_the_encoder() {
-        let node = |id: i64| RedoOp::CreateNode {
-            id,
-            labels: Arc::new(vec!["User".to_string()]),
-            properties: Arc::new(PropertyMap::new()),
-        };
-        let sets: Vec<Vec<RedoOp>> = vec![
-            vec![],
-            vec![node(1)],
-            vec![
-                node(1),
-                RedoOp::SetNodeProp {
-                    id: 1,
-                    key: "name".to_string(),
-                    value: Value::String("u1".into()),
-                },
-                RedoOp::DeleteRel { id: 9 },
-                RedoOp::AddLabels {
-                    id: 1,
-                    labels: vec!["Admin".to_string()],
-                },
-                RedoOp::CreateIndex {
-                    name: "ix".to_string(),
-                    label: "User".to_string(),
-                    property: "name".to_string(),
-                },
-            ],
-            (0..64i64).map(node).collect(),
-        ];
-        for ops in sets {
-            let encoded = EncodedOps::encode_unmetered(&ops).unwrap();
-            // `payload()` is the body; the cap bounds the frame, header
-            // slack included.
-            let frame = HEADER_MAX as u64 + encoded.payload().len() as u64;
-            let mut tally = PayloadTally::default();
-            // Fed in batches, the way a transaction feeds its statements.
-            let mid = ops.len() / 2;
-            tally.add(&ops[..mid]).unwrap();
-            tally.add(&ops[mid..]).unwrap();
-            assert_eq!(tally.bytes(), frame, "{} ops", ops.len());
-        }
     }
 }

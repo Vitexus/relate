@@ -45,6 +45,10 @@ jobs:
   in-memory:
     name: proptest in-memory (PROPTEST_CASES=10000)
     runs-on: ubuntu-latest
+    # Checkout is the only token use; the regression-file artifacts
+    # upload on the runtime token.
+    permissions:
+      contents: read
     env:
       PROPTEST_CASES: "10000"
     steps:
@@ -64,15 +68,15 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Keep @rev in sync with rust-toolchain.toml (channel = "1.88.0"):
+      # Keep @rev in sync with rust-toolchain.toml (channel = "1.99.1"):
       # the action installs the toolchain named by @rev, including any
       # components/targets; @stable would put them on a toolchain nothing
       # uses because cargo resolves rust-toolchain.toml instead.
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: wal_proptest (PROPTEST_CASES=10000)
         run: cargo test -p relate-storage --test wal_proptest -- --nocapture
@@ -83,7 +87,7 @@ jobs:
       # ADR-0268 §3: fresh counterexamples must be visible for triage.
       - name: Upload proptest regression files
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: proptest-regressions-in-memory
           path: relate/relate-storage/tests/**/*.proptest-regressions
@@ -92,6 +96,10 @@ jobs:
   recovery:
     name: proptest recovery, fsync-bound (PROPTEST_CASES=1024)
     runs-on: ubuntu-latest
+    # Checkout is the only token use; the regression-file artifacts
+    # upload on the runtime token.
+    permissions:
+      contents: read
     env:
       PROPTEST_CASES: "1024"
     steps:
@@ -111,12 +119,12 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Keep @rev in sync with rust-toolchain.toml (channel = "1.88.0").
-      - uses: dtolnay/rust-toolchain@1.88.0
+      # Keep @rev in sync with rust-toolchain.toml (channel = "1.99.1").
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # Live: all three properties in `recovery_proptest` run for real, so
       # this step is a genuine crash-recovery gate at the fsync-bound
@@ -132,7 +140,7 @@ jobs:
 
       - name: Upload proptest regression files
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: proptest-regressions-recovery
           path: relate/relate-storage/tests/**/*.proptest-regressions

@@ -15,17 +15,14 @@ use std::process::{Command, Stdio};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use relate_feedback::authorization::{Authorization, FeedbackConsent, DEFAULT_AUTHORIZATION_DAYS};
-use relate_feedback::opt_out;
 use relate_feedback::report::Category;
 use relate_feedback::sender;
-use relate_feedback::state;
 
-use crate::agent_mode::FeedbackSurface;
 use crate::config_dir::env_var as env;
 use crate::parse_error::{flag_value, set_once, ParseError};
 
 /// The command word, also the config-dir error's command prefix.
-const WORD: &str = "feedback";
+pub(crate) const WORD: &str = "feedback";
 
 /// The two action words. They are always actions: text equal to one is sent
 /// through `--observed` (ADR-0069's lifecycle-verb grammar).
@@ -173,11 +170,11 @@ pub fn run(action: FeedbackAction) -> i32 {
             category,
             expected,
         } => submit_issue(&text, category, expected.as_deref(), &open_in_browser),
-        FeedbackAction::Enable => {
-            with_config_dir("enable", |dir| enable(dir, &env, io::stdin().is_terminal()))
-        }
-        FeedbackAction::Disable => with_config_dir("disable", disable),
-        FeedbackAction::State => with_config_dir("state", |dir| {
+        FeedbackAction::Enable => crate::config_dir::with_config_dir("feedback enable", |dir| {
+            enable(dir, &env, io::stdin().is_terminal())
+        }),
+        FeedbackAction::Disable => crate::config_dir::with_config_dir("feedback disable", disable),
+        FeedbackAction::State => crate::config_dir::with_config_dir("feedback state", |dir| {
             state_with(
                 dir,
                 &env,
@@ -188,32 +185,11 @@ pub fn run(action: FeedbackAction) -> i32 {
     }
 }
 
-/// Resolve the config directory every stateful action lives in, or the
-/// unresolved-base error as exit 1 (the `telemetry` command's contract).
-fn with_config_dir(verb: &str, run: impl FnOnce(&Path) -> i32) -> i32 {
-    match crate::config_dir::config_dir() {
-        Some(dir) => run(&dir),
-        None => crate::config_dir::no_base(&format!("feedback {verb}")),
-    }
-}
-
-/// The absent surface's one-line hint: a mode-gated command typed in the
-/// other mode is an unknown command that names the surface this run has and
-/// that the grant is a person's act at a terminal.
-pub(crate) fn refuse_absent_surface(typed: &str, surface: FeedbackSurface) -> i32 {
-    let hint = match surface {
-        FeedbackSurface::Human => {
-            "the person's feedback surface is 'relate feedback'; the agent surface is \
-             'relate agent-feedback', and the grant is managed by a person at a terminal \
-             ('relate feedback enable')"
-        }
-        FeedbackSurface::Agent => {
-            "this run's feedback surface is 'relate agent-feedback'; the grant is managed by \
-             a person at a terminal ('relate feedback enable')"
-        }
-    };
-    crate::print_error(format!("Error: unknown command: {typed}. {hint}"));
-    2
+/// The person's enable invocation — the one spelling the refusals, the
+/// agent hint and the agent-context readout all name, built from this
+/// module's own verb and action words.
+pub(crate) fn enable_invocation() -> String {
+    format!("relate {} {}", WORD, FeedbackAction::Enable.as_str())
 }
 
 /// File a GitHub issue: derive the title and body, build and print the
@@ -354,7 +330,7 @@ fn enable(dir: &Path, env: &dyn Fn(&str) -> Option<String>, stdin_is_tty: bool) 
     // Persist first, then confirm: a confirmation printed before the write
     // would tell the person a grant landed that did not. `disable` reads the
     // same way round.
-    if let Err(code) = save(&record, dir, "enable") {
+    if let Err(code) = crate::feedback_ask::save(&record, dir, "enable") {
         return code;
     }
     println!(
@@ -373,23 +349,11 @@ fn refuse_enable(detail: &str) -> i32 {
 
 /// `feedback disable`: clear the consent record, which revokes the grant.
 fn disable(dir: &Path) -> i32 {
-    if let Err(code) = save(&FeedbackConsent::default(), dir, "disable") {
+    if let Err(code) = crate::feedback_ask::save(&FeedbackConsent::default(), dir, "disable") {
         return code;
     }
     println!("feedback disabled");
     0
-}
-
-/// Persist the consent record, reporting a write failure as
-/// `Error: feedback {verb}: writing {path}` with exit 1.
-fn save(record: &FeedbackConsent, dir: &Path, verb: &str) -> Result<(), i32> {
-    record.save(dir).map_err(|e| {
-        crate::print_error(format!(
-            "Error: feedback {verb}: writing {}: {e}",
-            state::config_path(dir).display()
-        ));
-        1
-    })
 }
 
 /// `feedback` bare: ask the one-time question (a person's terminal only),
@@ -401,13 +365,12 @@ fn state_with(
     stdin: &mut dyn BufRead,
 ) -> i32 {
     let mut record = FeedbackConsent::load(dir);
-    if stdin_is_tty {
-        if let Err(code) = ask_first_run(dir, env, &mut record, stdin) {
-            return code;
-        }
+    if let Err(code) =
+        crate::feedback_ask::ask_first_run(dir, env, stdin_is_tty, &mut record, stdin)
+    {
+        return code;
     }
-    let telemetry = opt_out::resolve(env, state::load_config_telemetry(dir));
-    println!("{}", state_line(telemetry, &record, Utc::now()));
+    println!("{}", state_line(&record, Utc::now()));
     println!(
         "{}",
         crate::help::command_usage(crate::help::HelpTopic::Feedback)
@@ -415,61 +378,10 @@ fn state_with(
     0
 }
 
-/// The first-run ask (ADR-0588 §3), on the first-run-notice claim pattern:
-/// once per install, one line, default no. A yes records the same standing
-/// grant `enable` writes; a no records the decline. Piped runs never reach
-/// here, an answered record (a grant or a decline) is never asked again, and
-/// a run that resolves no destination skips the ask instead of spending it —
-/// a yes could record nothing there.
-fn ask_first_run(
-    dir: &Path,
-    env: &dyn Fn(&str) -> Option<String>,
-    record: &mut FeedbackConsent,
-    stdin: &mut dyn BufRead,
-) -> Result<(), i32> {
-    // Resolved first, so a run with nothing to grant writes no state either.
-    // A refused override is skipped like an absent destination; `enable`
-    // reports it.
-    let Ok(Some(endpoint)) = sender::resolve_feedback_endpoint(env) else {
-        return Ok(());
-    };
-    let (mut state, _) = state::load_or_create_state(dir);
-    if state.feedback_ask_shown
-        || record.declined
-        || !matches!(record.authorization(Utc::now()), Authorization::Missing)
-    {
-        return Ok(());
-    }
-    eprint!(
-        "Agent feedback reports go to the Relate feedback service (Mixpanel) and a grant \
-         lasts {DEFAULT_AUTHORIZATION_DAYS} days. Allow agent reports? [y/N] "
-    );
-    let mut answer = String::new();
-    if stdin.read_line(&mut answer).is_err() {
-        return Ok(());
-    }
-    if matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
-        record.authorize(Utc::now(), endpoint);
-    } else {
-        record.declined = true;
-    }
-    save(record, dir, "state")?;
-    // The recorded answer suppresses the question on its own; the claim only
-    // keeps it from returning once a grant expires or is revoked.
-    let _ = state.claim_feedback_ask(dir);
-    Ok(())
-}
-
-/// The standing state line: the telemetry opt-out layer first (it suppresses
-/// every agent send), then the grant's window and destination.
-fn state_line(
-    telemetry: opt_out::EffectiveState,
-    record: &FeedbackConsent,
-    now: DateTime<Utc>,
-) -> String {
-    if !telemetry.enabled() {
-        return format!("feedback {}", telemetry.status_line());
-    }
+/// The standing state line: the grant's window and destination. The
+/// telemetry ladder does not appear — it governs automatic usage metrics,
+/// never a granted feedback report.
+fn state_line(record: &FeedbackConsent, now: DateTime<Utc>) -> String {
     match record.authorization(now) {
         Authorization::Authorized { until, endpoint } => format!(
             "feedback enabled until {} ({endpoint})",
@@ -497,15 +409,6 @@ mod tests {
     fn endpoint_env() -> impl Fn(&str) -> Option<String> {
         env_of(&[("RELATE_FEEDBACK_ENDPOINT", "http://127.0.0.1:9/track")])
     }
-
-    fn authorized(until: &str) -> FeedbackConsent {
-        FeedbackConsent {
-            endpoint: Some("https://api.mixpanel.com/track".to_string()),
-            authorized_until: Some(until.to_string()),
-            ..FeedbackConsent::default()
-        }
-    }
-
     #[test]
     fn bare_feedback_prints_the_state() {
         assert_eq!(parse_action(&[]), Ok(FeedbackAction::State));
@@ -759,10 +662,13 @@ mod tests {
     }
 
     #[test]
-    fn enable_without_a_destination_is_refused() {
+    fn enable_with_no_destination_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        assert_eq!(enable(dir, &env_of(&[]), true), 1);
+        // The compiled-in project token resolves a destination by default;
+        // the no-destination shape needs the explicit empty override.
+        let no_destination = env_of(&[("RELATE_FEEDBACK_TOKEN", "")]);
+        assert_eq!(enable(dir, &no_destination, true), 1);
         assert!(FeedbackConsent::load(dir).authorization(Utc::now()) == Authorization::Missing);
     }
 
@@ -775,162 +681,35 @@ mod tests {
         assert_eq!(FeedbackConsent::load(dir), FeedbackConsent::default());
     }
 
-    /// The ask: a yes writes the standing grant and is never asked again.
+    /// The standing state line names the grant window and the destination,
+    /// and ignores the telemetry ladder (restored after the ask split).
     #[test]
-    fn the_first_run_ask_grants_on_yes_and_asks_once() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        let mut record = FeedbackConsent::load(dir);
-        assert_eq!(
-            ask_first_run(dir, &endpoint_env(), &mut record, &mut &b"y\n"[..]),
-            Ok(())
-        );
-        assert!(matches!(
-            record.authorization(Utc::now()),
-            Authorization::Authorized { .. }
-        ));
-        assert!(state::load_or_create_state(dir).0.feedback_ask_shown);
-        // A later bare run does not ask again, even with the grant revoked.
-        let mut fresh = FeedbackConsent::default();
-        assert_eq!(
-            ask_first_run(dir, &endpoint_env(), &mut fresh, &mut &b"y\n"[..]),
-            Ok(())
-        );
-        assert!(
-            fresh.authorization(Utc::now()) == Authorization::Missing,
-            "the ask is not repeated"
-        );
-    }
-
-    /// A no is remembered: the decline is recorded and the ask never repeats.
-    #[test]
-    fn the_first_run_ask_records_a_decline_and_never_asks_again() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        let mut record = FeedbackConsent::load(dir);
-        assert_eq!(
-            ask_first_run(dir, &endpoint_env(), &mut record, &mut &b"\n"[..]),
-            Ok(())
-        );
-        assert!(record.declined, "the default answer is no");
-        assert!(FeedbackConsent::load(dir).declined);
-
-        let mut fresh = FeedbackConsent::load(dir);
-        assert_eq!(
-            ask_first_run(dir, &endpoint_env(), &mut fresh, &mut &b"y\n"[..]),
-            Ok(())
-        );
-        assert!(
-            fresh.authorization(Utc::now()) == Authorization::Missing,
-            "a declined record is never asked again"
-        );
-    }
-
-    #[test]
-    fn an_authorized_record_is_not_asked() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        let mut record = FeedbackConsent::default();
-        record.authorize(Utc::now(), "https://api.mixpanel.com/track".to_string());
-        record.save(dir).unwrap();
-        assert_eq!(
-            ask_first_run(dir, &endpoint_env(), &mut record, &mut &b"n\n"[..]),
-            Ok(())
-        );
-        assert!(!FeedbackConsent::load(dir).declined);
-        assert!(!state::load_or_create_state(dir).0.feedback_ask_shown);
-    }
-
-    /// No destination means nothing a yes could grant: the one-time ask is
-    /// skipped, not spent, and nothing is read or recorded.
-    #[test]
-    fn the_first_run_ask_is_skipped_without_a_destination() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        let mut input: &[u8] = b"y\n";
-        let mut record = FeedbackConsent::load(dir);
-        assert_eq!(
-            ask_first_run(dir, &env_of(&[]), &mut record, &mut input),
-            Ok(())
-        );
-        assert_eq!(input, b"y\n", "the skipped ask reads nothing");
-        assert!(!state::state_path(dir).exists(), "no ask claim is written");
-        assert!(!record.declined);
-        assert!(!FeedbackConsent::load(dir).declined);
-    }
-
-    /// An answer that cannot be written is reported (exit 1) and the ask is
-    /// not burned: the next run asks again.
-    #[test]
-    fn a_failed_answer_write_is_reported_and_does_not_burn_the_ask() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        std::fs::write(state::config_path(dir), "{ not json").unwrap();
-        let mut record = FeedbackConsent::load(dir);
-        assert_eq!(
-            ask_first_run(dir, &endpoint_env(), &mut record, &mut &b"y\n"[..]),
-            Err(1)
-        );
-        assert_eq!(
-            FeedbackConsent::load(dir).authorization(Utc::now()),
-            Authorization::Missing,
-            "the refused config file keeps no answer"
-        );
-        assert!(
-            !state::load_or_create_state(dir).0.feedback_ask_shown,
-            "the ask returns because the answer was not recorded"
-        );
-    }
-
-    /// A piped run skips the ask silently: nothing is read, no state file is
-    /// created, and no answer is recorded.
-    #[test]
-    fn a_piped_state_never_asks() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        let mut input: &[u8] = b"y\n";
-        assert_eq!(state_with(dir, &env_of(&[]), false, &mut input), 0);
-        assert_eq!(input, b"y\n", "the piped stdin is never read");
-        assert!(!state::state_path(dir).exists(), "no ask claim is written");
-        assert!(!FeedbackConsent::load(dir).declined);
-    }
-
-    #[test]
-    fn state_line_reports_the_layer_the_window_and_the_destination() {
+    fn state_line_reports_the_window_and_the_destination() {
         let now = DateTime::parse_from_rfc3339("2026-11-12T12:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let enabled = opt_out::EffectiveState::Default;
+        let authorized = |until: &str| FeedbackConsent {
+            endpoint: Some("https://api.mixpanel.com/track".to_string()),
+            authorized_until: Some(until.to_string()),
+            ..FeedbackConsent::default()
+        };
         assert_eq!(
-            state_line(enabled, &authorized("2026-12-12T12:00:00Z"), now),
+            state_line(&authorized("2026-12-12T12:00:00Z"), now),
             "feedback enabled until 2026-12-12T12:00:00Z \
              (https://api.mixpanel.com/track)"
         );
         assert_eq!(
-            state_line(enabled, &FeedbackConsent::default(), now),
+            state_line(&FeedbackConsent::default(), now),
             "feedback disabled (not enabled)"
         );
         let declined = FeedbackConsent {
             declined: true,
             ..FeedbackConsent::default()
         };
+        assert_eq!(state_line(&declined, now), "feedback disabled (declined)");
         assert_eq!(
-            state_line(enabled, &declined, now),
-            "feedback disabled (declined)"
-        );
-        assert_eq!(
-            state_line(enabled, &authorized("2026-11-01T12:00:00Z"), now),
+            state_line(&authorized("2026-11-01T12:00:00Z"), now),
             "feedback disabled (authorization expired)"
         );
-        for disabled in [
-            opt_out::EffectiveState::DoNotTrack,
-            opt_out::EffectiveState::Env(false),
-            opt_out::EffectiveState::ConfigFile(false),
-        ] {
-            assert_eq!(
-                state_line(disabled, &authorized("2026-12-12T12:00:00Z"), now),
-                format!("feedback {}", disabled.status_line())
-            );
-        }
     }
 }

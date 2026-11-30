@@ -10,7 +10,7 @@ use relate::value_to_cypher;
 use crate::adoc::{
     classify_block, cypher_blocks, is_ordered, strip_limit_skip, Classified, ClassifiedKind,
 };
-use crate::diff::{compare_rows, rows_subset, Relation};
+use crate::diff::{compare_rows, rows_subset, Relation, StatementOrder};
 use crate::docker::DatasetTest;
 use crate::manifest::Dataset;
 use crate::record::{Outcome, QueryResult};
@@ -33,6 +33,10 @@ pub struct RunOptions {
     /// The on-demand apoc flag (ADR-0144): with it, apoc statements also
     /// run; without it they are skipped with the reason.
     pub apoc_enabled: bool,
+    /// An experimental property-store attach hook (ADR-0665), run once on
+    /// the pulled database before it is connected — the same seam
+    /// `relate-query-latency` carries. `None` runs the default store.
+    pub attach: Option<relate_test_support::AttachHook>,
 }
 
 /// Run one dataset end-to-end. Requires the reference booted with this
@@ -54,7 +58,15 @@ pub fn run_dataset(
     // volume was loaded before the server booted, so there is no quarantine).
     reference.ensure_database(dataset.name)?;
     let destination = setup::pull_fresh_copy(reference, dataset, workdir)?;
-    let mut conn = setup::open_pulled_copy(&destination)?;
+    // Phase 4 — open the pulled copy, then apply the caller's store hook
+    // (ADR-0665) while it is quiescent, before anything connects.
+    let db = setup::open_pulled_copy(&destination)?;
+    if let Some(attach) = options.attach {
+        attach(&db).map_err(|e| format!("attaching the property store to pulled copy: {e}"))?;
+    }
+    let mut conn = db
+        .connect()
+        .map_err(|e| format!("connecting to pulled {}: {e}", destination.display()))?;
     let mut results = verify_pull(reference, dataset, &mut conn);
     results.extend(run_statements(
         reference,
@@ -123,7 +135,7 @@ fn verify_count(
         };
     // One row, one integer, no ordering question: anything but Exact is a
     // count mismatch.
-    let outcome = match compare_rows(&reference_rows, &engine_rows, true) {
+    let outcome = match compare_rows(&reference_rows, &engine_rows, StatementOrder::Ordered) {
         Relation::Exact => Outcome::Pass,
         Relation::UpToListOrder(why) | Relation::Different(why) => Outcome::SetupFailed(format!(
             "pull-verification count mismatch (ADR-0176 kind 3): {why}"
@@ -366,7 +378,7 @@ fn run_both(
             Ok(rows) => rows,
             Err(timed) => return timed,
         };
-    let ordered = is_ordered(statement);
+    let order = is_ordered(statement);
     // db.schema.visualization() gets its own comparison (LABS-257): the
     // caller knows the procedure, so the extra normalization (constraint
     // repr fold, entry/cell sorting) applies exactly here and never
@@ -374,7 +386,7 @@ fn run_both(
     let relation = if crate::adoc::is_schema_visualization(statement) {
         crate::diff::compare_rows_schema_viz(&reference_rows, &engine_rows)
     } else {
-        compare_rows(&reference_rows, &engine_rows, ordered)
+        compare_rows(&reference_rows, &engine_rows, order)
     };
     let outcome = match relation {
         Relation::Exact => Outcome::Pass,

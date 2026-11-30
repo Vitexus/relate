@@ -1,119 +1,58 @@
 //! The open/replay cluster (ADR-0014): load the snapshot, open the WAL at
 //! its checkpoint LSN, stream the validated records after it, and fold the
 //! store-level ontology state the walk passes (ADR-0120). The write side —
-//! checkpoint publication — stays with the facade in `lib.rs`.
+//! checkpoint publication — lives in `checkpoint.rs`; both paths reach a
+//! codec's behavior through the one ops table in `codec`.
 
 use relate_core::{Error, Result};
 use relate_engine_api::{OntologyOp, SnapshotGraph};
 
+use crate::codec::codec_ops;
 use crate::snapshot::{self, LoadedSnapshot};
+use crate::store_config::StoreConfig;
 use crate::wal::Wal;
 use crate::{codec, version, SnapshotCodecKind, StoreTarget};
 
-/// One codec's checkpoint writer. The graph is the export surface, so the
-/// pointer does not name a concrete engine.
-type CheckpointDump =
-    fn(&StoreTarget, &dyn relate_engine_api::GraphImport, u64, u64, Option<&str>) -> Result<()>;
-
-/// The codec vocabulary's one behavioral surface: what the codec does at
-/// the open tail — the dirty-WAL guard plus the load's deferred open-time
-/// action — whether it sweeps orphaned store objects after open, how it
-/// writes a checkpoint, and how it sizes its snapshot objects. One fn
-/// table per codec ([`codec_ops`]), so a codec's behavior is spelled once
-/// instead of one arm bolted onto every dispatch the open walk, the write
-/// path and the sizing path pass. The loader stays a generic match in
-/// [`load_with_checkpoint_lsn`]: the graph type is a type parameter, and a
-/// fn pointer in this table cannot carry it. A new codec lands in this
-/// table and in that match.
-pub(crate) struct CodecOps {
-    pub(crate) finish_open:
-        fn(&StoreTarget, u64, u64, Option<snapshot::DeferredOpenAction>) -> Result<()>,
-    pub(crate) sweep_after_open: fn(&StoreTarget) -> Result<()>,
-    pub(crate) dump: CheckpointDump,
-    pub(crate) snapshot_data_bytes: fn(&StoreTarget) -> Result<u64>,
-}
-
-/// The classic codecs' open-tail default: no dirty-WAL window (their
-/// durable form cannot change underneath them) and no deferred action —
-/// every replay is admitted, nothing is deferred.
-fn admit_every_replay(
-    _target: &StoreTarget,
-    _wal_lsn: u64,
-    _checkpoint_lsn: u64,
-    _deferred: Option<snapshot::DeferredOpenAction>,
-) -> Result<()> {
-    Ok(())
-}
-
-/// The file-per-checkpoint codecs' sweep default: the checkpoint image is
-/// rewritten wholesale, so no object is orphaned and there is nothing to
-/// retire.
-fn nothing_to_sweep(_target: &StoreTarget) -> Result<()> {
-    Ok(())
-}
-
-/// The one codec → ops mapping: Parquet overrides the sweep (it retires
-/// objects its newest manifest orphaned, ADR-0089), markdown overrides the
-/// open tail (the dirty-WAL guard and the deferred re-baseline, ADR-0406
-/// §5), and every codec names its own writer and sizer. The loader is the
-/// generic match in [`load_with_checkpoint_lsn`]. An uncompiled codec's
-/// stub module fails closed, so neither dispatch needs a cfg arm.
-pub(crate) fn codec_ops(codec: SnapshotCodecKind) -> CodecOps {
-    match codec {
-        SnapshotCodecKind::Parquet => CodecOps {
-            finish_open: admit_every_replay,
-            sweep_after_open: snapshot::sweep_orphans,
-            dump: snapshot::checkpoint_at,
-            snapshot_data_bytes: snapshot::snapshot_data_bytes,
-        },
-        SnapshotCodecKind::Json => CodecOps {
-            finish_open: admit_every_replay,
-            sweep_after_open: nothing_to_sweep,
-            dump: codec::json::dump,
-            snapshot_data_bytes: codec::json::snapshot_data_bytes,
-        },
-        SnapshotCodecKind::Markdown => CodecOps {
-            finish_open: codec::markdown::finish_open,
-            sweep_after_open: nothing_to_sweep,
-            dump: codec::markdown::checkpoint_at,
-            snapshot_data_bytes: codec::markdown::snapshot_data_bytes,
-        },
-        SnapshotCodecKind::Rkyv => CodecOps {
-            finish_open: admit_every_replay,
-            sweep_after_open: nothing_to_sweep,
-            dump: codec::rkyv::dump,
-            snapshot_data_bytes: codec::rkyv::snapshot_data_bytes,
-        },
-    }
-}
-
 /// A fresh snapshot load of a store — the guarded preamble
 /// ([`load_snapshot_with_schema_guard`]) included, like every other
-/// fresh load: a drifted `.cypherlite/schema/` mirror refuses here too.
+/// fresh load: a drifted `.relate/schema/` mirror refuses here too.
 ///
 /// The snapshot-only materialization boundary: no WAL is replayed here, so
 /// this path completes its own indexes (the no-replay half of the split
-/// [`replay_after_ontology`] owns for opens that do replay). One
-/// completion per path — `finish_restore` in the codec tail builds
-/// adjacency only.
+/// [`replay_after_ontology`] owns for opens that do replay). One completion
+/// per path — `finish_restore` in the codec tail builds adjacency in one
+/// pass and emits its durable folded shape (ADR-0608).
 pub fn load<G: SnapshotGraph>(target: &StoreTarget) -> Result<G> {
-    let graph: G = load_snapshot_with_schema_guard(target)?.graph;
+    let graph: G = load_snapshot_with_schema_guard(target)?.0.graph;
     graph.rebuild_indexes();
     Ok(graph)
 }
 
 /// Load the snapshot and its checkpoint LSN from one manifest read
 /// (0 when no manifest exists yet), plus the version marker the codec
-/// loader decoded (ADR-0127 Decision 2: detection costs no extra I/O) and
-/// the ontology document the snapshot carries (ADR-0120; `None` when the
-/// store holds none).
-fn load_with_checkpoint_lsn<G: SnapshotGraph>(target: &StoreTarget) -> Result<LoadedSnapshot<G>> {
-    match target.codec {
+/// loader decoded (ADR-0127 Decision 2: detection costs no extra I/O)
+/// and the ontology document the snapshot carries (ADR-0120; `None`
+/// when the store holds none). The store-committed config reads once
+/// at the top, codec-agnostically (ADR-0719): the whole file validates
+/// in its one reader, the locator threads into the markdown arm's
+/// committed-ontology discovery, and the parsed config returns BESIDE
+/// the codec's snapshot — a fact about the store root, never a field a
+/// codec loader fills.
+fn load_with_checkpoint_lsn<G: SnapshotGraph>(
+    target: &StoreTarget,
+) -> Result<(LoadedSnapshot<G>, StoreConfig)> {
+    let config = crate::store_config::read(target)?;
+    let locator = config.markdown_ontology();
+    let loaded = match target.codec {
         SnapshotCodecKind::Parquet => snapshot::load_with_checkpoint_lsn::<G>(target),
         SnapshotCodecKind::Json => codec::json::load_with_checkpoint_lsn::<G>(target),
-        SnapshotCodecKind::Markdown => codec::markdown::load_with_checkpoint_lsn::<G>(target),
+        SnapshotCodecKind::Markdown => {
+            codec::markdown::load_with_checkpoint_lsn::<G>(target, locator)
+        }
         SnapshotCodecKind::Rkyv => codec::rkyv::load_with_checkpoint_lsn::<G>(target),
-    }
+        SnapshotCodecKind::Vortex => codec::vortex::load_with_checkpoint_lsn::<G>(target),
+    }?;
+    Ok((loaded, config))
 }
 
 /// The guarded open preamble every fresh snapshot load shares — the two
@@ -127,14 +66,14 @@ fn load_with_checkpoint_lsn<G: SnapshotGraph>(target: &StoreTarget) -> Result<Lo
 /// a fresh open.
 fn load_snapshot_with_schema_guard<G: SnapshotGraph>(
     target: &StoreTarget,
-) -> Result<LoadedSnapshot<G>> {
-    let loaded = load_with_checkpoint_lsn::<G>(target)?;
+) -> Result<(LoadedSnapshot<G>, StoreConfig)> {
+    let (loaded, config) = load_with_checkpoint_lsn::<G>(target)?;
     crate::schema_files::verify_open_schema_files(
         target,
         &loaded.graph,
         loaded.ontology.as_deref(),
     )?;
-    Ok(loaded)
+    Ok((loaded, config))
 }
 
 /// The codec-owned open tail, through the codec's one ops table
@@ -153,7 +92,14 @@ fn finish_open(
     checkpoint_lsn: u64,
     deferred: Option<snapshot::DeferredOpenAction>,
 ) -> Result<()> {
-    (codec_ops(target.codec).finish_open)(target, wal.lsn, checkpoint_lsn, deferred)
+    (codec_ops(target.codec).finish_open)(
+        target,
+        codec::ReplayWindow {
+            wal_lsn: wal.lsn,
+            checkpoint_lsn,
+        },
+        deferred,
+    )
 }
 
 /// The codec-owned post-open sweep, through the codec's one ops table
@@ -174,9 +120,11 @@ fn sweep_after_open(target: &StoreTarget) -> Result<()> {
 /// A supported-older store is migrated to the current format before the
 /// first query is served (ADR-0127: migrate-on-open, hands-off,
 /// forward-only); see [`open_store_with_report`].
-pub fn open_store<G: SnapshotGraph>(target: &StoreTarget) -> Result<(G, Wal)> {
-    let (graph, wal, _, _) = open_store_with_report(target)?;
-    Ok((graph, wal))
+pub fn open_store<G: SnapshotGraph + relate_engine_api::CheckpointDirtyMarks>(
+    target: &StoreTarget,
+) -> Result<(G, Wal)> {
+    let opened = open_store_with_report(target, Error::WAL_PAYLOAD_CAP_BYTES)?;
+    Ok((opened.store.graph, opened.store.wal))
 }
 
 /// [`open_store`] for a read-only handle (ADR-0136).
@@ -184,26 +132,32 @@ pub fn open_store<G: SnapshotGraph>(target: &StoreTarget) -> Result<(G, Wal)> {
 /// Skips migrate-on-open, orphan sweep, and torn-tail trim. Retries when the
 /// manifest changes during the load.
 pub fn open_store_readonly<G: SnapshotGraph>(target: &StoreTarget) -> Result<(G, Wal)> {
-    let (graph, wal, _) = open_store_readonly_with_ontology::<G>(target)?;
-    Ok((graph, wal))
+    let opened = open_store_readonly_with_ontology::<G>(target, Error::WAL_PAYLOAD_CAP_BYTES)?;
+    Ok((opened.graph, opened.wal))
 }
 
 /// [`open_store_readonly`] plus the store's current ontology document
-/// (ADR-0120), folded exactly as in [`open_store_with_report`].
+/// (ADR-0120), folded exactly as in [`open_store_with_report`], at the
+/// store's resolved per-record payload cap (ADR-0650).
 #[doc(hidden)]
 pub fn open_store_readonly_with_ontology<G: SnapshotGraph>(
     target: &StoreTarget,
-) -> Result<(G, Wal, Option<String>)> {
+    payload_cap: u64,
+) -> Result<ReadonlyStore<G>> {
     const ATTEMPTS: u32 = 8;
     let mut last_err = None;
     for attempt in 0..ATTEMPTS {
         let before = manifest_stamp(target)?;
-        match open_store_readonly_once(target) {
-            Ok((graph, wal, ontology)) => {
+        match open_store_readonly_once(target, payload_cap) {
+            Ok(opened) => {
                 let after = manifest_stamp(target)?;
                 if before == after {
-                    return Ok((graph, wal, ontology));
+                    return Ok(opened);
                 }
+                // A successful but unstable attempt supersedes any earlier
+                // failure: exhaustion must report the instability, not a
+                // stale error from a different attempt.
+                last_err = None;
             }
             Err(e) => last_err = Some(e),
         }
@@ -222,10 +176,10 @@ pub fn open_store_readonly_with_ontology<G: SnapshotGraph>(
 /// [`Wal::poll_follow`] refuses an append handle. A writer that has just
 /// checkpointed already holds the graph that snapshot describes, so it can
 /// swap in this WAL and keep the graph.
-pub fn open_follower_wal(target: &StoreTarget) -> Result<Wal> {
+pub fn open_follower_wal(target: &StoreTarget, payload_cap: u64) -> Result<Wal> {
     let checkpoint_lsn = crate::published_checkpoint_lsn(target)?;
     let (vfs, prefix) = target.wal_vfs();
-    Wal::open_readonly(vfs, prefix, checkpoint_lsn)
+    Wal::open_readonly(vfs, prefix, checkpoint_lsn, payload_cap)
 }
 
 /// Open the WAL for append at the published checkpoint, without loading
@@ -234,8 +188,8 @@ pub fn open_follower_wal(target: &StoreTarget) -> Result<Wal> {
 /// [`Wal::open`] rescans `bytes` and `commits` and trims a torn tail. A
 /// follower that has applied through the tip swaps this handle in and
 /// keeps the loaded graph (ADR-0440).
-pub fn open_writer_wal(target: &StoreTarget) -> Result<Wal> {
-    open_writer_wal_notifying(target, &mut |_| {})
+pub fn open_writer_wal(target: &StoreTarget, payload_cap: u64) -> Result<Wal> {
+    open_writer_wal_notifying(target, payload_cap, &mut |_| {})
 }
 
 /// [`open_writer_wal`] that hands each torn tail it trims (ADR-0114) to
@@ -245,11 +199,12 @@ pub fn open_writer_wal(target: &StoreTarget) -> Result<Wal> {
 #[doc(hidden)]
 pub fn open_writer_wal_notifying(
     target: &StoreTarget,
+    payload_cap: u64,
     on_trim: &mut dyn FnMut(&crate::TrimmedTail),
 ) -> Result<Wal> {
     let checkpoint_lsn = crate::published_checkpoint_lsn(target)?;
     let (vfs, prefix) = target.wal_vfs();
-    Ok(Wal::open_notifying(vfs, prefix, checkpoint_lsn, on_trim)?.0)
+    Ok(Wal::open_notifying(vfs, prefix, checkpoint_lsn, payload_cap, on_trim)?.0)
 }
 
 fn manifest_stamp(target: &StoreTarget) -> Result<Option<Vec<u8>>> {
@@ -263,22 +218,33 @@ fn manifest_stamp(target: &StoreTarget) -> Result<Option<Vec<u8>>> {
 
 fn open_store_readonly_once<G: SnapshotGraph>(
     target: &StoreTarget,
-) -> Result<(G, Wal, Option<String>)> {
-    let LoadedSnapshot::<G> {
-        graph,
-        checkpoint_lsn,
-        ontology,
-        ..
-    } = load_snapshot_with_schema_guard::<G>(target)?;
+    payload_cap: u64,
+) -> Result<ReadonlyStore<G>> {
+    let (
+        LoadedSnapshot {
+            graph,
+            checkpoint_lsn,
+            ontology,
+            committed,
+            ..
+        },
+        config,
+    ) = load_snapshot_with_schema_guard::<G>(target)?;
     let (wal_vfs, wal_prefix) = target.wal_vfs();
-    let wal = Wal::open_readonly(wal_vfs, wal_prefix, checkpoint_lsn)?;
+    let wal = Wal::open_readonly(wal_vfs, wal_prefix, checkpoint_lsn, payload_cap)?;
     // The read-only open tail: the one call with no deferred action —
     // for the markdown codec that is exactly the dirty-WAL guard
     // (`markdown::finish_open` runs its guard before any deferred
     // action); the classic codecs admit every replay.
     finish_open(target, &wal, checkpoint_lsn, None)?;
     let ontology = replay_after_ontology(&graph, &wal, checkpoint_lsn, ontology)?;
-    Ok((graph, wal, ontology))
+    Ok(ReadonlyStore {
+        graph,
+        wal,
+        ontology,
+        committed,
+        config,
+    })
 }
 
 /// The open path's report: what a writable open did beyond loading — the
@@ -296,6 +262,37 @@ pub struct OpenReport {
     /// The torn tails this open trimmed (ADR-0114), for the opener to
     /// report — empty when recovery found none.
     pub trimmed_tails: Vec<crate::TrimmedTail>,
+}
+
+/// What every open of a durable store hands its caller, named
+/// field-by-field so the two adjacent `Option`s cannot be confused
+/// positionally and a new field stops being positional churn at
+/// every caller: the graph, the WAL, the checkpointed ontology
+/// document, the store's committed schema (ADR-0649 — `None` for
+/// every store whose format defines no committed schema files), and
+/// the open report.
+pub struct OpenedStore<G: SnapshotGraph> {
+    /// The opened store itself — the read-only family's carrier,
+    /// declared once: the writable open wraps it with the report,
+    /// never a second spelling of the same fields.
+    pub store: ReadonlyStore<G>,
+    pub report: OpenReport,
+}
+
+/// The read-only family's answer: the same handoff minus the report —
+/// a read-only open never migrates or trims, so it reports nothing.
+pub struct ReadonlyStore<G: SnapshotGraph> {
+    pub graph: G,
+    pub wal: Wal,
+    pub ontology: Option<String>,
+    pub committed: Option<crate::snapshot::CommittedSchema>,
+    /// The store's committed config (ADR-0719), read once at the top
+    /// of the load — the default (empty) contract for every store whose
+    /// root carries no `relate.yaml`. The facade's open unions its preview
+    /// declaration into the resolved set; a Follow reload carries it
+    /// but does not re-consult it (the dialect set is the open's
+    /// own, frozen on the services bundle).
+    pub config: StoreConfig,
 }
 
 /// [`open_store`] plus the store's current ontology document (ADR-0120)
@@ -317,10 +314,11 @@ pub struct OpenReport {
 /// marker (newer binary, unknown magic) fails at the ADR-0114 gate inside
 /// the load, before any byte mutates.
 #[doc(hidden)]
-pub fn open_store_with_report<G: SnapshotGraph>(
+pub fn open_store_with_report<G: SnapshotGraph + relate_engine_api::CheckpointDirtyMarks>(
     target: &StoreTarget,
-) -> Result<(G, Wal, Option<String>, OpenReport)> {
-    open_store_notifying(target, &mut |_| {})
+    payload_cap: u64,
+) -> Result<OpenedStore<G>> {
+    open_store_notifying(target, payload_cap, &mut |_| {})
 }
 
 /// [`open_store_with_report`] that also hands each torn tail to `on_trim`
@@ -331,20 +329,25 @@ pub fn open_store_with_report<G: SnapshotGraph>(
 /// `report.trimmed_tails` lists the same tails for a caller that only
 /// needs them after a successful open.
 #[doc(hidden)]
-pub fn open_store_notifying<G: SnapshotGraph>(
+pub fn open_store_notifying<G: SnapshotGraph + relate_engine_api::CheckpointDirtyMarks>(
     target: &StoreTarget,
+    payload_cap: u64,
     on_trim: &mut dyn FnMut(&crate::TrimmedTail),
-) -> Result<(G, Wal, Option<String>, OpenReport)> {
-    let LoadedSnapshot::<G> {
-        graph,
-        checkpoint_lsn,
-        ontology,
-        marker,
-        deferred,
-    } = load_snapshot_with_schema_guard::<G>(target)?;
+) -> Result<OpenedStore<G>> {
+    let (
+        LoadedSnapshot::<G> {
+            graph,
+            checkpoint_lsn,
+            ontology,
+            marker,
+            deferred,
+            committed,
+        },
+        config,
+    ) = load_snapshot_with_schema_guard::<G>(target)?;
     let (wal_vfs, wal_prefix) = target.wal_vfs();
     let (mut wal, trimmed_tails) =
-        Wal::open_notifying(wal_vfs, wal_prefix, checkpoint_lsn, on_trim)?;
+        Wal::open_notifying(wal_vfs, wal_prefix, checkpoint_lsn, payload_cap, on_trim)?;
     // The writable-open tail (ADR-0406 §5), codec-owned through the ops
     // table: the dirty-WAL guard first, then — no WAL deltas pending
     // over the loaded base — the load's deferred action runs.
@@ -360,7 +363,6 @@ pub fn open_store_notifying<G: SnapshotGraph>(
             // the checkpoint below hands its codec — each subsystem's
             // canonical derivation, never a per-subsystem constant.
             let to = match subsystem {
-                #[cfg(manifest_codec)]
                 version::Subsystem::Manifest => u64::from(version::manifest::published_with(
                     target.codec,
                     ontology.is_some(),
@@ -391,16 +393,28 @@ pub fn open_store_notifying<G: SnapshotGraph>(
         }
     }
     sweep_after_open(target)?;
-    Ok((graph, wal, ontology, report))
+    Ok(OpenedStore {
+        store: ReadonlyStore {
+            graph,
+            wal,
+            ontology,
+            committed,
+            config,
+        },
+        report,
+    })
 }
 
 /// Materialize the live graph: snapshot + streamed WAL records after `checkpoint_lsn`.
 pub fn load_with_wal<G: SnapshotGraph>(target: &StoreTarget, wal: &Wal) -> Result<G> {
-    let LoadedSnapshot::<G> {
-        graph,
-        checkpoint_lsn,
-        ..
-    } = load_with_checkpoint_lsn::<G>(target)?;
+    let (
+        LoadedSnapshot::<G> {
+            graph,
+            checkpoint_lsn,
+            ..
+        },
+        _config,
+    ) = load_with_checkpoint_lsn::<G>(target)?;
     replay_after(&graph, wal, checkpoint_lsn)?;
     Ok(graph)
 }
@@ -439,12 +453,13 @@ fn replay_after_ontology(
         graph.apply_replayed_redo(rec.ops, rec.commit_ts)
     })?;
     // The one wholesale index rebuild of a replaying open, after the graph
-    // is final: `finish_restore` builds only adjacency, so this site owns
-    // the indexes (LABS-1112 — the old flow paid it twice on a snapshot+tail
-    // reopen, and once even on a clean one). Unconditional, deliberately:
-    // any skip condition has to be right about every shape (a checkpoint can
-    // carry rows at lsn 0, and a store can carry constraints with no live
-    // nodes — constraint keys must build), and the cheapest honest probe
+    // is final: `finish_restore` builds adjacency — emitting its durable
+    // folded shape in that pass (ADR-0608) — so this site owns the indexes
+    // (LABS-1112 — the old flow paid it twice on a snapshot+tail reopen, and
+    // once even on a clean one). Unconditional, deliberately: any skip
+    // condition has to be right about every shape (a checkpoint can carry
+    // rows at lsn 0, and a store can carry constraints with no live nodes —
+    // constraint keys must build), and the cheapest honest probe
     // (`live_node_count`) materializes and sorts the node-id list this call
     // walks anyway. The rebuild over an empty graph is a clear plus an empty
     // refill.

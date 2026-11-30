@@ -1,6 +1,7 @@
 //! Planner cardinality hints read from the connection's graph.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use relate_executor::Graph;
 use relate_ir::{BinaryOp, Expr};
@@ -25,9 +26,9 @@ pub(crate) struct RangeIndexedProperty {
 /// [`GraphPatternStats`] (the one construction every plan read site
 /// builds, ADR-0218) and by the test fakes.
 pub(crate) trait PlanStats: PatternStats {
-    /// The property indexes the store carries, as `:Label(property)` texts
-    /// — the gate the plan tree's `AllNodesScan` warning reads.
-    fn property_index_texts(&self) -> Vec<String>;
+    /// Whether the store carries any property index — the gate the plan
+    /// tree's `AllNodesScan` warning reads (it names no index).
+    fn has_property_index(&self) -> bool;
 
     /// Every node `(label, property)` pair a RANGE index serves an equality
     /// seek on — the fact the `MissingIndex` notification tests against,
@@ -66,6 +67,11 @@ pub(crate) trait PlanStats: PatternStats {
 pub(crate) struct GraphPatternStats<'a> {
     graph: &'a Graph,
     params: &'a BTreeMap<String, Value>,
+    /// Whether planning consulted the per-key value statistics
+    /// (`key_stats` or `equality_estimate`), whatever the answer: a plan
+    /// that did is priced from a store state the plan cache must watch
+    /// (ADR-0503's stats generation, plus the key-statistics epoch).
+    key_stats_consulted: AtomicBool,
 }
 
 impl<'a> GraphPatternStats<'a> {
@@ -76,20 +82,27 @@ impl<'a> GraphPatternStats<'a> {
         graph: &'a relate_executor::Graph,
         params: &'a std::collections::BTreeMap<String, Value>,
     ) -> GraphPatternStats<'a> {
-        GraphPatternStats { graph, params }
+        GraphPatternStats {
+            graph,
+            params,
+            key_stats_consulted: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether any consult of the per-key value statistics went through
+    /// this adapter: the one fact the plan cache stamps a plan with (the
+    /// statistics epoch it was planned at) so that only plans that read the
+    /// statistics replan when the statistics change.
+    pub(crate) fn consulted_key_stats(&self) -> bool {
+        self.key_stats_consulted.load(Ordering::Relaxed)
     }
 }
 
 impl PlanStats for GraphPatternStats<'_> {
-    /// The property indexes the store carries, as `:Label(property)` texts —
-    /// the gate the plan tree's `AllNodesScan` warning reads. The
-    /// catalog's own listing order, never a re-sorted copy.
-    fn property_index_texts(&self) -> Vec<String> {
-        self.graph
-            .named_indexes()
-            .into_iter()
-            .map(|index| index.index_text())
-            .collect()
+    /// Whether the store carries any property index — the gate the plan
+    /// tree's `AllNodesScan` warning reads.
+    fn has_property_index(&self) -> bool {
+        !self.graph.named_indexes().is_empty()
     }
 
     /// The store's range-indexed node pairs, read through the executor's
@@ -116,7 +129,7 @@ impl PatternStats for GraphPatternStats<'_> {
     // One canonical live-graph implementation (LABS-351): every
     // PatternStats method delegates to the executor's GraphStats, so
     // plan-time ordering and exec-time start selection read the same
-    // numbers. Only property_index_texts and range_indexed_properties
+    // numbers. Only has_property_index and range_indexed_properties
     // (this crate's own plan-warning/notification facts) stay local.
     fn label_rows(&self, label: &NamedToken) -> Option<u64> {
         relate_executor::GraphStats::new(self.graph, self.params).label_rows(label)
@@ -182,6 +195,30 @@ impl PatternStats for GraphPatternStats<'_> {
         relate_executor::GraphStats::new(self.graph, self.params).degree_moments(labels, rel_types)
     }
 
+    /// The per-key value statistics ride the same delegation: without this
+    /// forward the plan path answered the trait's default `None` and no
+    /// live plan could read a measured key (the `range_rows` precedent).
+    fn key_stats(
+        &self,
+        label: &NamedToken,
+        property: &NamedToken,
+    ) -> Option<std::sync::Arc<relate_planner::KeyStats>> {
+        self.key_stats_consulted.store(true, Ordering::Relaxed);
+        relate_executor::GraphStats::new(self.graph, self.params).key_stats(label, property)
+    }
+
+    /// The unindexed-equality estimate rides the same delegation.
+    fn equality_estimate(
+        &self,
+        label: &NamedToken,
+        property: &NamedToken,
+        value: &Expr,
+    ) -> Option<relate_planner::RowEstimate> {
+        self.key_stats_consulted.store(true, Ordering::Relaxed);
+        relate_executor::GraphStats::new(self.graph, self.params)
+            .equality_estimate(label, property, value)
+    }
+
     /// The in-degree sum rides the same delegation.
     fn in_degree_sum(&self, labels: &[NamedToken], rel_types: &[NamedToken]) -> Option<u128> {
         relate_executor::GraphStats::new(self.graph, self.params).in_degree_sum(labels, rel_types)
@@ -210,6 +247,57 @@ mod tests {
             Some(Value::String(Arc::from("Toronto")))
         );
         assert_eq!(Expr::Parameter("missing".into()).seek_value(&params), None);
+    }
+
+    /// The plan-time adapter forwards the per-key statistics: the first
+    /// consult of an unbuilt label is `None` and requests the build, the
+    /// engine's maintenance entry serves it, and the next consult measures
+    /// the key (the forward being what makes a live plan see it at all; the
+    /// statement-completion seam that calls the entry is tested in
+    /// `connection/stats_pump.rs`).
+    #[test]
+    fn key_statistics_reach_the_plan_time_adapter_after_the_build_is_served() {
+        use relate_names::SmallName;
+        use relate_planner::PatternStats;
+
+        let graph = relate_executor::Graph::default();
+        graph.begin_write().unwrap();
+        for i in 0..60 {
+            let country = Value::String(Arc::from(format!("C{}", i % 6)));
+            graph
+                .create_node(
+                    vec!["City".into()],
+                    BTreeMap::from([("country".to_string(), country)]),
+                )
+                .unwrap();
+        }
+        graph.commit_write();
+        let params = BTreeMap::new();
+        let stats = super::GraphPatternStats::new(&graph, &params);
+        let named = |name: &str| relate_names::unresolved(SmallName::from_name(name));
+        let (city, country) = (named("City"), named("country"));
+        let value = Expr::String("C1".into());
+        assert!(stats.key_stats(&city, &country).is_none(), "unbuilt");
+        assert!(stats.equality_estimate(&city, &country, &value).is_none());
+
+        assert_eq!(graph.build_pending_key_stats(usize::MAX, || true), 1);
+
+        let built = stats.key_stats(&city, &country).expect("built");
+        assert_eq!(built.count, 60);
+        assert!(
+            (5..=7).contains(&built.distinct),
+            "6 values: {}",
+            built.distinct
+        );
+        let estimate = stats
+            .equality_estimate(&city, &country, &value)
+            .expect("measured");
+        assert_eq!(estimate.provenance, relate_planner::Provenance::Sketched);
+        assert!(
+            (8..=12).contains(&estimate.rows),
+            "10 rows each: {}",
+            estimate.rows
+        );
     }
 
     /// The plan-time adapter forwards the in-degree sum to the executor's

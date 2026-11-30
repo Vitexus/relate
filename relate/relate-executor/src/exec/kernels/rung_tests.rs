@@ -12,7 +12,7 @@ use relate_core::Value;
 use crate::metrics::KernelRung;
 
 use super::super::test_support::{line_graph, profiled, served, Builder};
-use super::frontier_rider_tests::ring_graph;
+use crate::exec::frontier::frontier_rider_tests::ring_graph;
 
 /// A 3-hop fixed chain in the chain kernel's closed vocabulary (typed
 /// hops, static label conjunctions, one terminal predicate) — the
@@ -64,6 +64,26 @@ fn profile_names_the_frontier_rung_for_a_varlen_pattern() {
         served(&records).kernel,
         Some(KernelRung::FrontierNfa),
         "the unbounded distinct-endpoint shape runs the frontier rung"
+    );
+}
+
+/// The rung serves a clause whose driving table carries more than one
+/// row too — one frontier run per entering row — so the record names the
+/// frontier, never the walker a wider table used to fall to. Paired with
+/// the single-row pin above, this is the checkable form of "the row
+/// count is not the gate".
+#[test]
+fn profile_names_the_frontier_rung_for_a_multi_row_clause() {
+    let graph = ring_graph();
+    let records = profiled(
+        &graph,
+        "MATCH (x:Geo) WITH x LIMIT 2 \
+         MATCH (x)-[:LINK*]-(y:Geo) RETURN count(DISTINCT y.id) AS c",
+    );
+    assert_eq!(
+        served(&records).kernel,
+        Some(KernelRung::FrontierNfa),
+        "a two-row driving table is served per row by the frontier rung"
     );
 }
 

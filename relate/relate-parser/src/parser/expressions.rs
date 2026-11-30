@@ -1,3 +1,4 @@
+use super::operators::{AND, NOT, OR, PLUS, XOR};
 use super::*;
 
 impl<'a> Parser<'a> {
@@ -80,12 +81,9 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_comparison(&mut self) -> ParseResult<Expr> {
         let left = self.parse_string_null_check()?;
 
-        let op = comparison_op(self.peek_type());
-        if op.is_none() {
+        let Some(op) = self.take_comparison_spelling() else {
             return Ok(left);
-        }
-        let op = op.unwrap();
-        self.next_token();
+        };
         let mut right = self.parse_string_null_check()?;
         let mut result = Expr::Comparison(Box::new(ComparisonExpr {
             left,
@@ -94,13 +92,7 @@ impl<'a> Parser<'a> {
         }));
 
         // Chained comparisons
-        loop {
-            let next_op = comparison_op(self.peek_type());
-            if next_op.is_none() {
-                break;
-            }
-            let next_op = next_op.unwrap();
-            self.next_token();
+        while let Some(next_op) = self.take_comparison_spelling() {
             let next_right = self.parse_string_null_check()?;
             result = Expr::Binary(Box::new(BinaryExpr {
                 left: result,
@@ -389,7 +381,7 @@ impl<'a> Parser<'a> {
                 // `{item IN list [WHERE p] | k' : v'}` are map comprehensions;
                 // anything else (including `{k: v IN m}`, whose value is a
                 // genuine IN expression) stays a map literal.
-                if let Some(mc) = self.try_parse_map_comprehension()? {
+                if let Some(mc) = self.try_parse_map_comprehension() {
                     return Ok(mc);
                 }
                 let pairs = self.parse_map_literal()?;
@@ -611,11 +603,7 @@ impl<'a> Parser<'a> {
                 if self.peek_type() == TokenType::LeftParen {
                     self.next_token(); // consume (
                     let args = self.parse_arg_list()?;
-                    return Ok(Expr::FunctionCall(FunctionCallExpr {
-                        name: SmallName::from_name(&tok.literal),
-                        args,
-                        distinct: false,
-                    }));
+                    return Ok(Expr::call(&tok.literal, args));
                 }
                 Ok(Expr::Variable(SmallName::from_name(&tok.literal)))
             }
@@ -628,11 +616,7 @@ impl<'a> Parser<'a> {
                 if self.peek_type() == TokenType::LeftParen {
                     self.next_token();
                     let args = self.parse_arg_list()?;
-                    return Ok(Expr::FunctionCall(FunctionCallExpr {
-                        name: SmallName::from_name("exists"),
-                        args,
-                        distinct: false,
-                    }));
+                    return Ok(Expr::call("exists", args));
                 }
                 Ok(Expr::Variable(SmallName::from_name(&tok.literal)))
             }
@@ -776,5 +760,3 @@ mod collections;
 mod postfix;
 mod special_calls;
 mod subquery;
-
-pub(super) use special_calls::BracketSet;

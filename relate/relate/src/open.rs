@@ -5,22 +5,27 @@
 //! paths are unchanged.
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use relate_core::{Error, PreviewFeatures, Result};
+use relate_core::{
+    with_load_scope, Error, LoadThreads, OpenTransientTracker, PreviewFeatures, PreviewSources,
+    Result,
+};
 use relate_executor::{CsvPolicy, Graph, PatternEngine};
 use relate_storage::{
     open_store_notifying, open_store_readonly_with_ontology, parse_uri_opening_with_config,
     CodecOpenConfig, SnapshotCodecKind, StoreTarget, Vfs, Wal,
 };
 
-use super::commit::commit_timing_env;
+use super::commit_timing::commit_timing_env;
 use super::ontology;
 use super::open_config::{
     reject_cypherlite_env, resolve_bulk_batch_limits, resolve_checkpoint_interval,
-    resolve_codec_config, resolve_durability_mode, resolve_expression_memory_limit,
-    resolve_max_traversal_depth, resolve_memory_limit, resolve_pattern_engine,
-    resolve_preview_features, resolve_snapshot_codec, resolve_token_limits,
+    resolve_codec_config, resolve_durability_mode, resolve_expression_memo_budget,
+    resolve_expression_memory_limit, resolve_load_threads, resolve_max_traversal_depth,
+    resolve_memory_limit, resolve_pattern_engine, resolve_preflight_preview,
+    resolve_snapshot_codec, resolve_token_limits, resolve_wal_payload_limit, PreflightPreview,
 };
 use super::shared::{OpenResolved, SharedOpenState};
 use super::token_budget;
@@ -29,48 +34,171 @@ use super::{
     Shared,
 };
 
-/// [`open_store_readonly_with_ontology`] plus the screen every consumer of a
-/// loaded ontology document owes it: a stored document must parse before it
-/// is trusted (a corrupt or hand-crafted record surfaces here rather than at
-/// the first procedure that touches it). The open path and the Follow-mode
-/// reload both load through this, so the invariant has one home.
-pub(crate) fn open_store_readonly_screened(
-    target: &StoreTarget,
-) -> Result<(Graph, Wal, Option<String>)> {
-    let (graph, wal, ontology) = open_store_readonly_with_ontology(target)?;
-    ontology::validate_stored_document(ontology.as_deref())?;
-    Ok((graph, wal, ontology))
-}
+/// What the loader selection hands the open: the storage family's
+/// read-only carrier — graph, WAL, checkpointed ontology document,
+/// and committed schema (ADR-0649 — `None` for every store whose
+/// format defines no committed schema files) — under its facade name,
+/// marking that it passed the screen below. One shape across the
+/// boundary, never a second re-declaration of the same fields.
+pub(crate) type ScreenedOpen = relate_storage::ReadonlyStore<Graph>;
 
-/// The one loader selection for a store open: every read-only-mode open
-/// (`ReadOnly`, `Follow`, or `Ephemeral`) of a **durable** store loads
-/// through the non-trimming read-only loader (ADR-0136 — it opens no WAL
-/// for append and repairs nothing); a writable open, and any open of a
-/// `:memory:`-shaped store (which has no existing WAL for the read-only
-/// loader to open), loads through the writable loader, which reports the
-/// tails it trimmed. The predicate is named here so the two loaders'
-/// doc'd policies and the choice between them cannot drift apart.
-fn open_store_screened(
+/// The one loader selection and screen for a store open — the open
+/// path and the Follow-mode reload both load through this, so both
+/// policies have one home. Every read-only-mode open (`ReadOnly`,
+/// `Follow`, or `Ephemeral`) of a **durable** store loads through the
+/// non-trimming read-only loader (ADR-0136 — it opens no WAL for
+/// append and repairs nothing); a writable open, and any open of a
+/// `:memory:`-shaped store (which has no existing WAL for the
+/// read-only loader to open), loads through the notifying writable
+/// loader, which reports each trimmed torn tail the moment it is
+/// trimmed (a trim is durable, so a failure anywhere later in the open
+/// must not swallow the durability event — the same reporting the
+/// promote path uses). The typed [`OpenMode`] — the same one the
+/// `StoreTarget` was constructed from — decides, so the loader choice
+/// cannot disagree with the construction. The screen every consumer of
+/// a loaded ontology document owes it runs once on the returned
+/// carrier, whichever loader ran: a stored document must parse before
+/// it is trusted (a corrupt or hand-crafted record surfaces here
+/// rather than at the first procedure that touches it).
+pub(crate) fn open_store_screened(
     target: &StoreTarget,
-    read_only: bool,
-) -> Result<(Graph, Wal, Option<String>)> {
-    if read_only && target.vfs().durable() {
-        open_store_readonly_screened(target)
+    mode: OpenMode,
+    wal_payload_limit: u64,
+) -> Result<ScreenedOpen> {
+    let opened = if mode.is_read_only() && target.vfs().durable() {
+        open_store_readonly_with_ontology(target, wal_payload_limit)?
     } else {
-        open_store_writable_screened(target)
-    }
+        // The notify sink already reported the open's trims, so the
+        // report is not carried past the screen.
+        open_store_notifying(target, wal_payload_limit, &mut report_trimmed_tail)?.store
+    };
+    ontology::validate_stored_document(opened.ontology.as_deref())?;
+    Ok(opened)
 }
 
-/// The writable twin of [`open_store_readonly_screened`]: the whole
-/// writable post-load policy in one place — load through the notifying
-/// open, which reports each trimmed torn tail the moment it is trimmed
-/// (a trim is durable, so a failure anywhere later in the open must not
-/// swallow the durability event — the same reporting the promote path
-/// uses), then screen the ontology document where it is produced.
-fn open_store_writable_screened(target: &StoreTarget) -> Result<(Graph, Wal, Option<String>)> {
-    let (graph, wal, ontology, _) = open_store_notifying(target, &mut report_trimmed_tail)?;
-    ontology::validate_stored_document(ontology.as_deref())?;
-    Ok((graph, wal, ontology))
+/// [`open_store_screened`] inside a load scope of `threads`: the load's
+/// transient allocations are charged to one fresh tracker, and its peak is
+/// returned beside the screened store. The open and the Follow gap reload
+/// both load through this.
+pub(crate) fn open_store_scoped(
+    target: &StoreTarget,
+    mode: OpenMode,
+    wal_payload_limit: u64,
+    threads: LoadThreads,
+) -> Result<(ScreenedOpen, u64)> {
+    let tracker = Arc::new(OpenTransientTracker::new());
+    let opened = with_load_scope(threads, Arc::clone(&tracker), || {
+        open_store_screened(target, mode, wal_payload_limit)
+    })?;
+    Ok((opened, tracker.peak_bytes()))
+}
+
+/// ADR-0703's opt-in, decided and proven buildable in one step: the
+/// typed field or the preview row, over the preview set the caller
+/// resolved. A requested store on a feature-less build fails closed. The
+/// open runs it before the codec resolves
+/// ([`install_vortex_codec_if_requested`], over the pre-open sources and
+/// the peeked declaration) and again in [`resolve_loaded_preview`] over
+/// the full union, whose answer is the attach decision.
+fn resolve_vortex(opts: &OpenOptions, preview: PreviewFeatures) -> Result<bool> {
+    let requested = opts.vortex_store || preview.enabled(relate_core::PreviewFeature::VortexStore);
+    #[cfg(not(feature = "vortex-store"))]
+    if requested {
+        return Err(Error::storage(
+            "vortex property store is not compiled into this build \
+             (enable the \"vortex-store\" cargo feature)",
+        ));
+    }
+    Ok(requested)
+}
+
+/// ADR-0703's shard codec installs when a source asks for the store —
+/// the pre-open sources, or the directory store's own committed
+/// declaration (ADR-0719), peeked before the open resolves the store's
+/// codec. A build without the feature refuses here, before any lease. A
+/// Vortex snapshot format named with no opt-in still fails closed, at the
+/// codec's availability check (the registry is process-wide, so an
+/// earlier opted-in open in the same process keeps it installed).
+fn install_vortex_codec_if_requested(
+    opts: &OpenOptions,
+    preflight: PreflightPreview,
+    declared: &relate_storage::StoreConfig,
+) -> Result<()> {
+    if resolve_vortex(opts, preflight.complete(declared.preview()).union())? {
+        #[cfg(feature = "vortex-store")]
+        relate_storage::install_vortex_shard_codec();
+    }
+    Ok(())
+}
+
+/// The open's preview-dependent decisions, made once over the full
+/// union (ADR-0719 decision 3) by [`resolve_loaded_preview`].
+struct LoadedPreview {
+    /// The complete sources — the store's declaration joined.
+    sources: PreviewSources,
+    /// ADR-0703's storage-representation decision, proven buildable.
+    vortex_store: bool,
+    /// The committed schema with its document half decided.
+    committed: Option<crate::committed::ResolvedCommitted>,
+}
+
+/// The post-load preview step: the store-committed declaration completes
+/// the sources the preflight saw — built once, here, where the store's
+/// config is known — and every decision that reads the full union is
+/// made here: the vortex row (a feature-less build asked for it only by
+/// the store's config still refuses — after the read-only load, before
+/// any write) and the committed document half.
+fn resolve_loaded_preview(
+    preflight: PreflightPreview,
+    config: &relate_storage::StoreConfig,
+    opts: &OpenOptions,
+    committed: Option<relate_storage::CommittedSchema>,
+) -> Result<LoadedPreview> {
+    let sources = preflight.complete(config.preview());
+    let union = sources.union();
+    Ok(LoadedPreview {
+        sources,
+        vortex_store: resolve_vortex(opts, union)?,
+        committed: committed.map(|committed| crate::committed::resolve(committed, union)),
+    })
+}
+
+/// ADR-0703's re-attach, the reload's degrade form: the same attach, but
+/// a refusal returns the note the reload prints instead of the error the
+/// open propagates — the open's fail-closed refusal was the opt-in
+/// moment; continuity is the reload's own job, and the next reload
+/// retries the attach.
+pub(crate) fn reattach_resolved_store(graph: &Graph, on: bool) -> Option<String> {
+    attach_resolved_store(graph, on).err().map(|error| {
+        format!(
+            "the experimental Vortex property store could not re-attach \
+                 after a reload ({error}); queries continue on the compact records"
+        )
+    })
+}
+
+/// ADR-0703's resolved opt-in attaches the experimental store to a
+/// freshly loaded graph — the open's own and every follower reload — so
+/// the generic reload never spells the feature. The feature fork lives
+/// here alone; the preflight's fail-closed refusal means a non-feature
+/// build never reaches a call with the opt-in on. The two callers hold
+/// the one stated policy for a refusal: the open propagates it (the
+/// opt-in moment fails closed), the follower's reload prints
+/// [`reattach_resolved_store`]'s note and continues.
+pub(crate) fn attach_resolved_store(graph: &Graph, on: bool) -> Result<()> {
+    #[cfg(feature = "vortex-store")]
+    if on {
+        relate_executor::attach_vortex_store(graph)?;
+    }
+    #[cfg(not(feature = "vortex-store"))]
+    {
+        // The loud refusal is `resolve_vortex_store`'s (the preflight);
+        // this arm is unreachable with the opt-in on — stated, not
+        // assumed, so the pair can never disagree silently.
+        debug_assert!(!on);
+        let _ = (graph, on);
+    }
+    Ok(())
 }
 
 /// The preflight-resolved open knobs, in one named carrier: the validated
@@ -79,7 +207,9 @@ fn open_store_writable_screened(target: &StoreTarget) -> Result<(Graph, Wal, Opt
 /// resolved preview set (ADR-0371), the diagnostic pattern-engine switch
 /// (ADR-0519), the requested snapshot codec, the
 /// markdown vault's body-property configuration (ADR-0460), the
-/// checkpoint interval, the bulk-batch limits and the token limits.
+/// checkpoint interval, the bulk-batch limits, the token limits and the
+/// per-record WAL payload cap (ADR-0650), and the load thread count
+/// (ADR-0664).
 /// [`Database::open_preflight`] resolves every knob before a store
 /// directory is leased, so every environment-driven failure precedes the
 /// store load. [`Database::open_store`] installs the rest; the snapshot
@@ -91,8 +221,10 @@ struct OpenKnobs {
     max_traversal_depth: u32,
 
     expression_memory_limit: Option<u64>,
+    /// Whole MiB (ADR-0657).
+    expression_memo_budget: u64,
     durability_mode: DurabilityMode,
-    preview: PreviewFeatures,
+    preview: PreflightPreview,
     pattern_engine: PatternEngine,
     snapshot_codec: Option<SnapshotCodecKind>,
     /// The resolved codec-specific open-time configuration (ADR-0460) —
@@ -102,7 +234,9 @@ struct OpenKnobs {
     checkpoint_interval: std::time::Duration,
     /// `(threshold, budget)` of the bulk-batch commit path.
     bulk_batch_limits: (u64, u64),
+    wal_payload_limit: u64,
     token_limits: token_budget::TokenLimits,
+    load_threads: LoadThreads,
 }
 
 impl Database {
@@ -132,6 +266,23 @@ impl Database {
         Self::open_with(uri, OpenOptions::with_mode(OpenMode::Ephemeral))
     }
 
+    /// The peak transient memory, in bytes, of the load that built this
+    /// handle's graph: the most the snapshot decode and the adjacency
+    /// rebuild held at once beyond the graph they produced. `0` for an
+    /// empty `:memory:` store, which loads nothing. A `Follow` handle
+    /// replaces it with the peak of each gap reload.
+    ///
+    /// ```
+    /// use relate::Database;
+    ///
+    /// let db = Database::open(":memory:")?;
+    /// assert_eq!(db.open_peak_transient_bytes(), 0);
+    /// # Ok::<(), relate::Error>(())
+    /// ```
+    pub fn open_peak_transient_bytes(&self) -> u64 {
+        self.inner.open_peak_transient_bytes.load(Ordering::Relaxed)
+    }
+
     /// Test hook: the shared engine state, for `commit.rs` group-commit tests
     /// that build a `flush_group` batch by hand. Not part of the public API.
     #[cfg(test)]
@@ -159,6 +310,11 @@ impl Database {
         // parse_uri_opening leases a directory. A failed open must not
         // leave that directory behind.
         let knobs = Self::open_preflight(&opts)?;
+        install_vortex_codec_if_requested(
+            &opts,
+            knobs.preview,
+            &relate_storage::peek_directory_config(uri)?,
+        )?;
         let read_only = opts.mode.is_read_only();
         // The codec-specific configuration rides the parse: the storage
         // layer installs — or refuses — it before the native lease, so
@@ -178,21 +334,48 @@ impl Database {
     /// Snapshot and WAL share `vfs` (prefix `wal`). `opts.wal_dir` is ignored.
     /// Follow is rejected because the store has no native directory.
     /// `snapshot_codec: None` uses [`SnapshotCodecKind::default`].
+    ///
+    /// ADR-0623 runs mode-aware in the construction
+    /// ([`StoreTarget::from_vfs_with_codec_opening`]): a writable open
+    /// adopts a legacy `.cypherlite/` engine directory on the VFS
+    /// through one [`Vfs::rename`](relate_storage::Vfs::rename) before
+    /// the store is built; a read-only open never adopts — it refuses a
+    /// legacy markdown sidecar closed, naming the one writable pass that
+    /// adopts it, and a legacy `.cypherlite/` without the manifest (a
+    /// classic store's schema mirror alone) is inert, opened unchanged.
     pub fn open_vfs(vfs: Arc<dyn Vfs>, opts: OpenOptions) -> Result<Self> {
         let knobs = Self::open_preflight(&opts)?;
+        install_vortex_codec_if_requested(
+            &opts,
+            knobs.preview,
+            &relate_storage::peek_vfs_config(&*vfs)?,
+        )?;
         // No lease to protect here (the VFS is caller-supplied): the
-        // target's own installer refuses a mismatched codec config.
-        let codec = knobs.snapshot_codec.unwrap_or_default();
-        let store = StoreTarget::from_vfs_with_codec(vfs, codec)?;
-        let store = match knobs.codec_config.clone() {
-            Some(config) => store.with_codec_config(config)?,
-            None => store,
+        // construction itself gates the codec configuration before its
+        // pre-read step, so a config-refused open never reaches the
+        // writable leg's adoption rename — the native leg's
+        // fail-before-mutation order, shared by both legs.
+        // The open's mode threads once into the storage construction
+        // (the typed twin of the `read_only` bool `open_with` derives
+        // for its parse): every read-only shape — frozen, follow,
+        // ephemeral — is a read-only construction; follow itself is
+        // refused below for a store with no native directory.
+        let mode = match opts.mode {
+            OpenMode::Writable => relate_storage::OpenMode::OpenOrCreate,
+            OpenMode::ReadOnly | OpenMode::Follow | OpenMode::Ephemeral => {
+                relate_storage::OpenMode::ReadOnly
+            }
         };
+        let codec = knobs.snapshot_codec.unwrap_or_default();
+        let store =
+            StoreTarget::from_vfs_with_codec_opening(vfs, codec, mode, knobs.codec_config.clone())?;
         Self::open_store(store, opts, knobs)
     }
 
     /// LOAD CSV root and byte limit from `opts`, with `RELATE_LOAD_CSV_DIR`
-    /// as the root fallback. Resolved before any filesystem open so a bad
+    /// as the root fallback, plus the host's remote fetcher when `opts`
+    /// carries one (no environment fallback: remote sources are an explicit
+    /// host act, ADR-0723). Resolved before any filesystem open so a bad
     /// policy does not create the database directory — the fail-before-lease
     /// contract the preflight below upholds.
     fn load_csv_policy(opts: &OpenOptions) -> Result<CsvPolicy> {
@@ -200,7 +383,11 @@ impl Database {
             .load_csv_dir
             .clone()
             .or_else(|| std::env::var_os("RELATE_LOAD_CSV_DIR").map(PathBuf::from));
-        CsvPolicy::new(root, opts.load_csv_max_bytes)
+        let policy = CsvPolicy::new(root, opts.load_csv_max_bytes)?;
+        Ok(match &opts.load_csv_remote {
+            Some(remote) => policy.with_remote(Arc::clone(remote)),
+            None => policy,
+        })
     }
 
     /// The one fail-before-lease preflight both public entry points run:
@@ -211,20 +398,24 @@ impl Database {
         // The product-rename guard (ADR-0517): a still-set CYPHERLITE_* name
         // fails closed before any knob resolves it as unset.
         reject_cypherlite_env()?;
+        let preview = resolve_preflight_preview(opts)?;
         Ok(OpenKnobs {
             csv_policy: Self::load_csv_policy(opts)?,
             logical_graph_size_limit: resolve_memory_limit(opts)?,
             max_traversal_depth: resolve_max_traversal_depth(opts)?,
 
             expression_memory_limit: resolve_expression_memory_limit(opts)?,
+            expression_memo_budget: resolve_expression_memo_budget(opts)?,
             durability_mode: resolve_durability_mode(opts)?,
-            preview: resolve_preview_features()?,
+            preview,
             pattern_engine: resolve_pattern_engine()?,
             snapshot_codec: resolve_snapshot_codec(opts)?,
             codec_config: resolve_codec_config(opts)?,
             checkpoint_interval: resolve_checkpoint_interval(opts),
             bulk_batch_limits: resolve_bulk_batch_limits()?,
+            wal_payload_limit: resolve_wal_payload_limit(opts)?,
             token_limits: resolve_token_limits(opts)?,
+            load_threads: resolve_load_threads(opts)?,
         })
     }
 
@@ -260,6 +451,7 @@ impl Database {
             max_traversal_depth,
 
             expression_memory_limit,
+            expression_memo_budget,
             durability_mode,
             preview,
             pattern_engine,
@@ -267,30 +459,61 @@ impl Database {
             codec_config: _,
             checkpoint_interval,
             bulk_batch_limits: (bulk_batch_threshold, bulk_batch_budget),
+            wal_payload_limit,
             token_limits,
+            load_threads,
         } = knobs;
-        let (mut graph, mut wal, ontology) = open_store_screened(&store, read_only)?;
+        let (
+            ScreenedOpen {
+                mut graph,
+                mut wal,
+                ontology,
+                committed,
+                config,
+            },
+            open_peak_transient_bytes,
+        ) = open_store_scoped(&store, opts.mode, wal_payload_limit, load_threads)?;
         check_loaded_graph(&graph)?;
         graph.configure_load_csv(csv_policy);
         // ADR-0463: the per-allocation expression cap rides the same
         // pre-share store-level bundle as the CSV policy and preview set.
         graph.configure_expression_memory_limit(expression_memory_limit);
+        // ADR-0657: the shared memo budget rides the same bundle.
+        graph.configure_expression_memo_budget(expression_memo_budget);
+        let LoadedPreview {
+            sources,
+            vortex_store,
+            committed,
+        } = resolve_loaded_preview(preview, &config, &opts, committed)?;
         // ADR-0378: the store's resolved preview set lives on the same
         // store-level `StoreServices` bundle as the CSV policy, so every
         // namespace and session of the store gates (and lists) alike.
-        graph.configure_preview(preview);
+        graph.configure_preview(sources);
+        // ADR-0729: the serving surface's bound address rides the same
+        // pre-share bundle, so every namespace's `SHOW DATABASES` reports it.
+        graph.configure_advertised_address(opts.advertised_address.clone());
         // ADR-0519: the diagnostic pattern-engine switch rides the same
         // pre-share store-level bundle, so every namespace and session of
         // the store routes alike and a follower keeps it across a reload.
         graph.configure_pattern_engine(pattern_engine);
-        // ADR-0120 §2/§4: the loaded document is the store's ontology
-        // state. It drives the WAL segment magic explicitly (over the
-        // scanned active segment's default); no document keeps today's
-        // behavior exactly: MDBWAL01. The document stays the sole stored
-        // source of truth — no `system_ontologies` graph is derived from
-        // it (ADR-0229 §3) — but it still must parse: open surfaces a
-        // corrupt or hand-crafted record here instead of deferring the
-        // failure to the first procedure that touches it.
+        // ADR-0703: the resolved opt-in attaches the store on the
+        // quiescent, freshly loaded graph (the store's snapshot
+        // semantics); the knob reaches a follower's reload the same way
+        // (a reload builds a fresh graph and re-attaches there).
+        attach_resolved_store(&graph, vortex_store)?;
+        // ADR-0120 §2/§4, narrowed by ADR-0719's re-cut: the magic tracks
+        // installed document state, not the file's presence. With a
+        // committed schema the file is the document's one source, so the
+        // re-cut's decided document — never a copy an earlier opted-in
+        // open checkpointed — is that state; without one, the loaded
+        // document is. It drives the WAL segment magic explicitly (over
+        // the scanned active segment's default); no document keeps
+        // today's behavior exactly: MDBWAL01. The document stays the
+        // sole stored source of truth — no `system_ontologies` graph is
+        // derived from it (ADR-0229 §3) — but it still must parse: open
+        // surfaces a corrupt or hand-crafted record here instead of
+        // deferring the failure to the first procedure that touches it.
+        let ontology = crate::committed::installed_document(committed.as_ref(), ontology);
         wal.set_ontology_held(ontology.is_some());
         let budget = token_budget::TokenBudget::new(token_limits);
         // The knob cluster, stated once: the open path resolves every knob
@@ -302,11 +525,14 @@ impl Database {
             logical_graph_size_limit,
             max_traversal_depth,
             safe_mode: opts.safe_mode,
+            vortex_store,
             budget,
             bulk_batch_threshold,
             bulk_batch_budget,
+            wal_payload_limit,
             checkpoint_interval,
             follow_gap: opts.follow_gap,
+            load_threads,
         };
         // LABS-903's turn-into, at the seam the memory-first load created:
         // everything above materialized the graph and the replayed WAL into
@@ -320,31 +546,74 @@ impl Database {
             (store, wal)
         };
         let commit_timing = commit_timing_env();
-        let db = Self {
-            inner: Arc::new(Shared::new(
-                graph,
-                store,
-                wal,
-                SharedOpenState {
-                    resolved,
-                    ontology,
-                    commit_timing,
-                },
-            )?),
-        };
-        // Each start_* helper is the same gate `Database::promote` /
-        // `demote` later reuse (ADR-0440): a writable open starts the
-        // timers, a follow open starts the follow thread, and a `ReadOnly`
-        // open — writable nor following — starts nothing.
+        let shared = Arc::new(Shared::new(
+            graph,
+            store,
+            wal,
+            SharedOpenState {
+                resolved,
+                ontology,
+                commit_timing,
+                open_peak_transient_bytes,
+            },
+        )?);
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(lease) = writer_lease {
-            *db.inner.writer_lease.lock()? = Some(lease);
-        }
-        crate::resize::start_checkpoint_timer(&db.inner)?;
-        crate::resize::start_durability_timer(&db.inner)?;
-        crate::resize::start_follow_thread(&db.inner)?;
-        Ok(db)
+        let lease: InstalledLease = writer_lease;
+        #[cfg(target_arch = "wasm32")]
+        let lease: InstalledLease = ();
+        finish_open(&shared, committed, lease)?;
+        Ok(Self { inner: shared })
     }
+}
+
+/// The writer lease a writable open installs on `Shared`: the platform's
+/// lease where the filesystem layer keeps one, the unit carrier where it has
+/// none (wasm). Kept a named type so [`finish_open`] has one signature on
+/// both targets.
+#[cfg(not(target_arch = "wasm32"))]
+type InstalledLease = Option<relate_storage::WriterLease>;
+#[cfg(target_arch = "wasm32")]
+type InstalledLease = ();
+
+/// The open tail, everything after [`Shared::new`]: the committed schema's
+/// apply, the token table's baseline drain, the writer-lease install and the
+/// three background-thread starts. One named step, so `open_store` reads
+/// resolve → open → build → finish and the constructor stops growing per
+/// feature. The lease carrier is [`InstalledLease`] — empty on wasm, where
+/// there is no filesystem lease to install.
+fn finish_open(
+    shared: &Arc<Shared>,
+    committed: Option<crate::committed::ResolvedCommitted>,
+    _writer_lease: InstalledLease,
+) -> Result<()> {
+    // The committed schema's open tail (ADR-0649): applied after the schema
+    // mirror verification (inside the load above) and after the WAL replay,
+    // through the replay path's own redo machinery — never inside the load,
+    // where the mirror's checkpointed-state comparison would read a file
+    // edit as drift. Idempotent: every open re-applies the committed facts,
+    // so a machine whose sidecar predates a file edit converges without a
+    // checkpoint. The document half arrives already decided.
+    if let Some(committed) = committed {
+        crate::committed::apply(shared, &committed)?;
+    }
+    // ADR-0687: the state this open installed — the WAL replay and the
+    // committed schema above — is the token table's baseline, not a change:
+    // no plan can predate the open, so the mutation sites' reports are
+    // drained and discarded rather than read as fresh DDL by the first
+    // commit's publish.
+    drop(shared.graph.take_applied_token_changes());
+    // Each start_* helper is the same gate `Database::promote` / `demote`
+    // later reuse (ADR-0440): a writable open starts the timers, a follow
+    // open starts the follow thread, and a `ReadOnly` open — writable nor
+    // following — starts nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(lease) = _writer_lease {
+        *shared.writer_lease.lock()? = Some(lease);
+    }
+    crate::resize::start_checkpoint_timer(shared)?;
+    crate::resize::start_durability_timer(shared)?;
+    crate::resize::start_follow_thread(shared)?;
+    Ok(())
 }
 
 /// LABS-903's turn-into, one named operation: release a loaded durable

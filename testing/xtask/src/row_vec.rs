@@ -3,6 +3,11 @@
 //! materializes memory proportional to output cardinality, so every such
 //! fn must be named in the committed allowlist with a reason; a stale
 //! allowlist entry fails too, so the list only shrinks.
+//!
+//! A fn returning the inter-clause stream (`RowStream`, ADR-0660) is
+//! caught by the same rule's other half: wrapping a container in
+//! `RowStream::held` means the fn built its output before handing the
+//! stream on, exactly the materialization the stream exists to avoid.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -146,59 +151,96 @@ fn before_where_clause(ty: &str) -> &str {
 /// Types that carry an unbounded `Vec<Row>` in a field or variant, so a fn
 /// returning one materializes rows exactly as one returning `Vec<Row>` does.
 /// A drift test checks each still names `Vec<Row>` in its definition.
-pub const ROW_VEC_CARRIERS: [(&str, &str); 2] = [
-    ("FrontierRows", "exec/kernels/frontier_run.rs"),
+pub const ROW_VEC_CARRIERS: [(&str, &str); 3] = [
+    ("FrontierRows", "exec/frontier/frontier_run.rs"),
     ("LadderRun", "exec/match_clause.rs"),
+    ("CallClauseOut", "exec/procedures/mod.rs"),
 ];
+
+/// Whether `c` can be part of an identifier — the one spelling every
+/// whole-word and name-extraction read below shares.
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The identifier that starts `text` (empty when `text` starts with a
+/// non-identifier character).
+fn ident_at(text: &str) -> &str {
+    let end = text
+        .char_indices()
+        .find(|&(_, c)| !is_ident_char(c))
+        .map_or(text.len(), |(i, _)| i);
+    &text[..end]
+}
+
+/// Whether the identifier match at `at` in `text` starts a word: no
+/// identifier character right before it.
+fn starts_word(text: &str, at: usize) -> bool {
+    !text[..at].chars().next_back().is_some_and(is_ident_char)
+}
+
+/// Whether the match of `len` bytes at `at` in `text` is a whole
+/// identifier: no identifier character on either side.
+fn is_whole_word(text: &str, at: usize, len: usize) -> bool {
+    starts_word(text, at) && !text[at + len..].chars().next().is_some_and(is_ident_char)
+}
 
 /// Whether `word` occurs in `ty` as a whole identifier.
 fn mentions_word(ty: &str, word: &str) -> bool {
-    ty.match_indices(word).any(|(p, w)| {
-        let ident = |c: char| c.is_alphanumeric() || c == '_';
-        !ty[..p].chars().next_back().is_some_and(ident)
-            && !ty[p + w.len()..].chars().next().is_some_and(ident)
-    })
+    ty.match_indices(word)
+        .any(|(p, w)| is_whole_word(ty, p, w.len()))
+}
+
+/// The text of the `struct`/`enum` definition named `name` in masked
+/// source `code` (from the name to the closing `}` at line start), or
+/// `None` when it is not defined there.
+#[cfg(test)]
+fn defined_body<'a>(code: &'a str, name: &str) -> Option<&'a str> {
+    let at = ["struct ", "enum "]
+        .iter()
+        .flat_map(|kw| code.match_indices(kw).map(|(p, _)| p + kw.len()))
+        .find(|&p| ident_at(&code[p..]) == name)?;
+    let body = &code[at..];
+    Some(&body[..body.find("\n}\n")?])
 }
 
 /// Whether a whitespace-stripped type names `Vec<Row>` anywhere (whole-word
 /// `Vec`, so `SmallVec<Row>` is not one) or a [`ROW_VEC_CARRIERS`] type.
 fn mentions_row_vec(ty: &str) -> bool {
-    ty.match_indices("Vec<Row>").any(|(p, _)| {
-        !ty[..p]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_')
-    }) || ROW_VEC_CARRIERS
-        .iter()
-        .any(|(name, _)| mentions_word(ty, name))
+    mentions_word(ty, "Vec<Row>")
+        || ROW_VEC_CARRIERS
+            .iter()
+            .any(|(name, _)| mentions_word(ty, name))
 }
 
 /// Names of fns in `src` (outside `#[cfg(test)]`) whose return type
 /// contains `Vec<Row>` anywhere (`Option<Vec<Row>>`, `Result<(Vec<Row>, X)>`, ...) or names a
-/// [`ROW_VEC_CARRIERS`] type.
+/// [`ROW_VEC_CARRIERS`] type — or whose return type names `RowStream` and
+/// whose body wraps a container in `RowStream::held`.
+///
+/// shortcut: only the `RowStream::held` wrap is detected; a fn that
+/// collects and then calls `RowStream::emitting` evades the rule, upgrade
+/// it when a clause writes such a site.
 pub fn row_vec_fns(src: &str) -> BTreeSet<String> {
     let code = strip_cfg_test(&mask(src));
     let mut found = BTreeSet::new();
     for (p, _) in code.match_indices("fn ") {
-        if code[..p]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_')
-        {
+        // `fn` as a whole word at its front: `cfn`-style tails are not fns.
+        if !starts_word(&code, p) {
             continue;
         }
         let sig = &code[p + 3..];
-        let name: String = sig
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
+        let name = ident_at(sig).to_string();
         let Some(end) = sig.find(['{', ';']) else {
             continue;
         };
         let Some(ret) = return_type(&sig[name.len()..end]) else {
             continue;
         };
-        if mentions_row_vec(&ret) {
+        let held_container = mentions_word(&ret, "RowStream")
+            && sig[end..].starts_with('{')
+            && sig[end..skip_block(sig, end)].contains("RowStream::held(");
+        if mentions_row_vec(&ret) || held_container {
             found.insert(name);
         }
     }
@@ -254,9 +296,12 @@ pub fn parse_allowlist(text: &str) -> Result<BTreeSet<String>, String> {
 
 /// Violations: found-but-unlisted and listed-but-missing sites.
 pub fn diff(found: &BTreeSet<String>, allowed: &BTreeSet<String>) -> Vec<String> {
-    let new = found
-        .difference(allowed)
-        .map(|s| format!("{s}: returns Vec<Row> and is not in {ALLOWLIST} (ADR-0555)"));
+    let new = found.difference(allowed).map(|s| {
+        format!(
+            "{s}: materializes rows proportional to its output (a Vec<Row> return or a \
+             RowStream::held container) and is not in {ALLOWLIST} (ADR-0555, ADR-0660)"
+        )
+    });
     let stale = allowed
         .difference(found)
         .map(|s| format!("{s}: allowlisted in {ALLOWLIST} but no longer exists; remove it"));
@@ -322,6 +367,33 @@ fn fine4() -> Result<Vec<Rows>> { todo!() }
         );
     }
 
+    /// ADR-0660: a fn that returns the inter-clause stream but wraps a
+    /// container in it built its output first — the hub join's former
+    /// `RowStream::held(out)` is the case that motivated the rule. A
+    /// stream producer over a sequence (`emitting`/`profiled`) and a fn
+    /// holding a container it was handed are not flagged.
+    #[test]
+    fn a_stream_returning_fn_wrapping_a_held_container_is_flagged() {
+        let src = "
+fn join(rows: &[(Row, Used)]) -> Result<Option<RowStream<'a>>> {
+    let mut out = Vec::new();
+    out.push(Row::new());
+    Ok(Some(RowStream::held(out)))
+}
+fn streams(rows: Vec<Row>) -> RowStream<'a> {
+    RowStream::emitting(rows.into_iter().map(Ok))
+}
+fn hands_back(rows: Vec<Row>) -> RowStream<'a> {
+    // RowStream::held(rows) in prose is not a call
+    RowStream::profiled(feed, None)
+}
+";
+        let found = row_vec_fns(src);
+        assert_eq!(found, set(["join"].as_slice()));
+        assert!(diff(&found, &set(["join"].as_slice())).is_empty());
+        assert_eq!(diff(&found, &set(&[])).len(), 1);
+    }
+
     #[test]
     fn carrier_types_are_flagged_whole_word() {
         let src = "
@@ -336,15 +408,17 @@ fn fine() -> Result<LadderRunner> { todo!() }
     fn carriers_still_hold_a_row_vec() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         for (name, file) in ROW_VEC_CARRIERS {
-            let src = fs::read_to_string(root.join(SCAN_DIR).join(file)).expect("carrier file");
-            let at = src
-                .find(&format!("struct {name}"))
-                .or_else(|| src.find(&format!("enum {name}")))
-                .unwrap_or_else(|| panic!("{name} defined in {file}"));
-            let body = &src[at..];
-            let body = &body[..body.find("\n}\n").expect("closing brace")];
+            // Comments and strings masked: a doc line naming the type or
+            // `Vec<Row>` is not the definition.
+            let path = root.join(SCAN_DIR).join(file);
+            let code = mask(
+                &fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("carrier {name} readable at {path:?}: {e}")),
+            );
+            let body = defined_body(&code, name)
+                .unwrap_or_else(|| panic!("{name} defined in {file} with a closing brace"));
             assert!(
-                body.contains("Vec<Row>"),
+                mentions_word(body, "Vec<Row>"),
                 "{name} no longer carries Vec<Row>"
             );
         }

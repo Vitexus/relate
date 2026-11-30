@@ -33,8 +33,9 @@ use relate_core::Value;
 
 use crate::row::{Row, RowNames};
 
-/// Rows per chunk (ADR-0468): the one batch-size knob, mid way in the
-/// ADR's 256–1024 band. The conversion entry points accept any length, because the batch a
+/// Rows per chunk (ADR-0468): the one batch-size knob, bounded by
+/// [`crate::eval::bytecode::BATCH_ROWS`] (1024) within ADR-0468's 256–1024 band.
+/// The conversion entry points accept any length, because the batch a
 /// pipeline breaker hands over is whatever the clause produced.
 pub(crate) const CHUNK_ROWS: usize = 512;
 
@@ -625,16 +626,14 @@ impl Chunk {
     /// the buffer-length invariant is the chunk's contract, not something
     /// a caller may fabricate around.
     pub(crate) fn from_columns(names: &[String], columns: Vec<Column>) -> Self {
+        let rows = columns.first().map_or(0, Column::len);
         assert!(
-            names.len() == columns.len()
-                && columns
-                    .iter()
-                    .all(|c| c.len() == columns.first().map_or(0, Column::len)),
+            names.len() == columns.len() && columns.iter().all(|c| c.len() == rows),
             "a chunk's names and columns agree in count and every column in length"
         );
         Self {
             names: RowNames::new(names),
-            rows: columns.first().map_or(0, Column::len),
+            rows,
             columns,
         }
     }

@@ -31,6 +31,9 @@
 //! - [`inline`] — the bounded-work plan predicate (which planned
 //!   statements are quick at this engine's scale and may run on the
 //!   calling thread of a worker-stack-asserting connection, ADR-0504)
+//!   and the cache-hit inline route's containment rule (whether a
+//!   raw-string plan-cache hit may run on a thread that never asserted
+//!   the worker's stack, ADR-0663)
 
 mod access;
 mod agg;
@@ -39,6 +42,7 @@ mod clause_kind;
 mod expr_check;
 mod expr_text;
 mod inline;
+mod literal;
 mod names;
 mod namespaces;
 mod order;
@@ -47,42 +51,88 @@ mod plan;
 mod query_type;
 mod resolve;
 mod rewrite;
+mod scan_order;
 mod stats;
 mod use_target;
 mod validate;
 
-pub use crate::clause_kind::{clause_keyword, clause_mutates_store, clause_projects_rows};
-pub use crate::inline::plan_is_bounded_work;
+pub use crate::clause_kind::{
+    clause_is_ddl_command, clause_keyword, clause_mutates_store, clause_projects_rows,
+    clause_writes_store,
+};
+pub use crate::expr_text::expr_text;
+pub use crate::inline::{hit_is_inline_safe, plan_is_bounded_work, plan_references_auto_parameter};
 pub use crate::names::{conditional_declared_columns, query_with_persistent_imports};
 pub use crate::namespaces::{
-    admin_command_heads_statement, composed_show_databases, composed_show_disallowed_clause,
-    is_database_admin_command, is_show_databases_with_next, is_write, plan_calls_write_procedure,
-    unsupported_system_clause_names,
+    admin_command_heads_statement, composed_show_current_user, composed_show_databases,
+    composed_system_offence, is_database_admin_command, is_show_databases_with_next, is_write,
+    plan_calls_write_procedure, unsupported_system_clause_names, SystemComposition,
 };
 pub use crate::order::{
-    apply_degree, apply_hop_bound, apply_path_degree, best_seek, endpoint_estimate,
-    seed_on_rel_start, seed_rows, walk_cost, where_conjuncts_of, Bound, Estimate, Hop, SeekPick,
+    apply_degree, apply_hop_bound, apply_path_degree, best_seek, can_reverse_path,
+    can_reverse_varlen_leg, detect_junction_split, endpoint_estimate, evaluate_cross_clause_cost,
+    junction_legs_have_cross_inline_refs, reverse_path, reverse_varlen_leg, seed_on_rel_start,
+    seed_rows, split_junction_legs, walk_cost, where_conjuncts_of, Basis, Bound, CrossClauseCost,
+    CrossClauseSearchEnd, Estimate, Hop, JunctionSplitPoint, MatchStrategy, SeekPick,
+    HASH_JOIN_MIN_SIDE_ROWS,
 };
 /// ADR-0493's range-seek crossover policy — `pub` for the executor
 /// funnel, the policy's second consumer (the ladder is the first).
 pub use crate::order::{crossover_scan_rows, range_seek_gated};
 pub use crate::plan::{
     plan, plan_any_clause, plan_contains_dynamic_operands, plan_contains_in_transactions,
-    plan_has_bound_float_integer_site, plan_output_names, plan_output_names_expect,
-    plan_parameter_names, plan_with_stats, plan_with_tokens, query_any_clause, walk_plan_clauses,
-    walk_plan_parts, walk_query_parts, LogicalPlan,
+    plan_has_bound_float_integer_site, plan_is_create_only, plan_missing_parameters,
+    plan_output_names, plan_output_names_expect, plan_parameter_names, plan_with_stats,
+    plan_with_tokens, query_any_clause, walk_plan_clauses, walk_plan_parts, walk_query_parts,
+    LogicalPlan,
 };
 pub use crate::query_type::{query_type, QueryType};
-pub use crate::stats::{ContainsCount, DegreeMoments, NoPatternStats, PatternStats};
+pub use crate::stats::{
+    ContainsCount, DegreeMoments, HeavyValue, KeyStats, NoPatternStats, PatternStats, Provenance,
+    RowEstimate,
+};
 pub use crate::validate::check_union_joiners;
 
 /// Test helper: parse `cypher` and plan it with no write procedures
 /// registered. Shared by the `namespaces`, `query_type` and `inline` test
-/// modules.
+/// modules, and the composition pins' acceptance loop; both unwraps carry
+/// the statement so a failure names it.
 #[cfg(test)]
 pub(crate) fn plan_of(cypher: &str) -> LogicalPlan {
-    let ast = relate_front::parse_cypher(cypher).unwrap();
-    plan(ast, &mut |_| false).unwrap()
+    let ast =
+        relate_front::parse_cypher(cypher).unwrap_or_else(|error| panic!("{cypher}: {error}"));
+    plan(ast, &mut |_| false).unwrap_or_else(|error| panic!("{cypher}: {error}"))
+}
+
+/// Test helper: the part-scoped sibling of [`rejection`] — run the
+/// semantic clause validation on an already-lowered single-part
+/// statement's one part, returning the rejection's text. The pins whose
+/// planner arm is a backstop (a rule the front end answers first for
+/// every admitted statement) ride this — the parse-and-delegate spelling
+/// or the already-lowered form a mutation pin holds; whole-statement
+/// pins ride [`rejection`]/[`plan_of`].
+#[cfg(test)]
+pub(crate) fn part_error(query: &relate_ir::Query) -> String {
+    let [part] = query.parts.as_slice() else {
+        panic!("expected one part");
+    };
+    validate::validate_clauses_with_env(
+        &part.clauses,
+        validate::Scope::stage(binding::Env::new()),
+        validate::write::WriteHistory::empty(),
+        &mut |_| false,
+    )
+    .expect_err("the composition rule rejects this statement")
+    .to_string()
+}
+
+/// Test helper: parse and lower `cypher` to the [`relate_ir::Query`] the
+/// cache carries beside its plan — the inline suite's composer pins read
+/// it as the entry's carried AST; the unwrap carries the statement so a
+/// failure names it.
+#[cfg(test)]
+pub(crate) fn query_of(cypher: &str) -> relate_ir::Query {
+    relate_front::parse_and_lower(cypher).unwrap_or_else(|error| panic!("{cypher}: {error}"))
 }
 
 /// Test helper: the error text of a statement the product parser or the

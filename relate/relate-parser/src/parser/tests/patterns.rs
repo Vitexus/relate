@@ -119,6 +119,122 @@ fn test_parse_undirected() {
 }
 
 #[test]
+fn test_spaced_arrowhead_is_the_right_arrow() {
+    // A `>` spaced from the tail dash is the right arrowhead, exactly like
+    // the glued `->` (live Neo4j plans the spaced spelling): with the
+    // bracket body, without it, and with an inline element WHERE inside
+    // the brackets whose own comparison `>` is read before the tail runs.
+    // The clause-level comparison after the pattern is untouched too.
+    for q in [
+        "MATCH (a)-[:R*2]- >(b) RETURN b",
+        "MATCH (a) - [:R*2] - > (b) RETURN b",
+        "MATCH (a)-- >(b) RETURN b",
+        "MATCH (a)-[r WHERE r.p > 1]- >(b) RETURN b",
+        "MATCH (a)-[:R]- >(b) WHERE a.x > 1 RETURN b",
+    ] {
+        let stmt = parse_ok(q);
+        match &match_clause(&stmt).pattern[0].elements[1] {
+            PatternElement::Relationship(r) => {
+                assert_eq!(r.direction, Direction::Right, "{q}");
+            }
+            _ => panic!("{q}: expected relationship"),
+        }
+    }
+}
+
+#[test]
+fn test_spaced_arrowhead_keeps_the_direction_matrix() {
+    // The spaced head/tail spellings land on the same matrix cells as
+    // their glued twins: a left head with a right head (spaced or glued,
+    // mixed freely) is BOTH, a left head without one is LEFT, and a bare
+    // pair of dashes stays BOTH. The glued spellings are the controls.
+    for (q, want) in [
+        ("MATCH (a)-[:R]- >(b) RETURN b", Direction::Right),
+        ("MATCH (a)-- >(b) RETURN b", Direction::Right),
+        ("MATCH (a)<-[:R]- >(b) RETURN b", Direction::Both),
+        ("MATCH (a)<- - >(b) RETURN b", Direction::Both),
+        ("MATCH (a)< -[:R]-> (b) RETURN b", Direction::Both),
+        ("MATCH (a)< -[:R]- > (b) RETURN b", Direction::Both),
+        ("MATCH (a)< -- (b) RETURN b", Direction::Left),
+        ("MATCH (a)< -[:R]- (b) RETURN b", Direction::Left),
+        ("MATCH (a)-[:R]-(b) RETURN b", Direction::Both),
+        ("MATCH (a)--(b) RETURN b", Direction::Both),
+        ("MATCH (a)<-[:R]-(b) RETURN b", Direction::Left),
+        ("MATCH (a)<--(b) RETURN b", Direction::Left),
+        ("MATCH (a)-[:R]->(b) RETURN b", Direction::Right),
+        ("MATCH (a)<-[:R]->(b) RETURN b", Direction::Both),
+    ] {
+        let stmt = parse_ok(q);
+        match &match_clause(&stmt).pattern[0].elements[1] {
+            PatternElement::Relationship(r) => {
+                assert_eq!(r.direction, want, "{q}");
+            }
+            _ => panic!("{q}: expected relationship"),
+        }
+    }
+}
+
+#[test]
+fn test_single_dash_arrowhead_spaced_or_glued_stays_rejected() {
+    // A lone head dash (no bracket body, no closing dash) cannot carry an
+    // arrowhead: the glued `->` and the spaced `- >` both stay rejections,
+    // each reported from the relationship pattern itself -- the head names
+    // what a head may be, the tail what a tail may be. A `<` that is not
+    // followed by the head dash rejects the same way.
+    let tail =
+        parse("MATCH (a) - > (b) RETURN b").expect_err("the spaced single-dash form must reject");
+    assert!(
+        tail.message.contains("expected -> or -, got"),
+        "wrong error: {}",
+        tail.message
+    );
+    let head =
+        parse("MATCH (a)->(b) RETURN b").expect_err("the glued single-dash form must reject");
+    assert!(
+        head.message.contains("expected - or <-, got"),
+        "wrong error: {}",
+        head.message
+    );
+    let left =
+        parse("MATCH (a) < (b) RETURN b").expect_err("a `<` without its head dash must reject");
+    assert!(
+        left.message.contains("expected - after <, got"),
+        "wrong error: {}",
+        left.message
+    );
+}
+
+#[test]
+fn test_expression_comparisons_survive_the_spaced_head_acceptance() {
+    // The spaced left head is a pattern-body form: in an expression a `<`
+    // after a `)` keeps its comparison meaning, so `(a) < (b)` and the
+    // unary-minus shape `(a) < -1` stay comparisons (never pattern
+    // predicates), each lowering to the same comparison tree as its
+    // unparenthesized twin.
+    for (q, twin) in [
+        ("RETURN (a) < (b)", "RETURN a < b"),
+        ("RETURN (a) < -1", "RETURN a < -1"),
+        ("RETURN (1) < (2)", "RETURN 1 < 2"),
+    ] {
+        let (stmt, twin_stmt) = (parse_ok(q), parse_ok(twin));
+        let (Clause::Return(r), Clause::Return(tr)) = (&stmt.clauses[0], &twin_stmt.clauses[0])
+        else {
+            panic!("{q}: expected a RETURN");
+        };
+        assert!(
+            matches!(r.items[0].expr, Expr::Comparison(_)),
+            "{q}: expected a comparison, got {:?}",
+            r.items[0].expr
+        );
+        assert!(
+            matches!(tr.items[0].expr, Expr::Comparison(_)),
+            "{twin}: expected a comparison, got {:?}",
+            tr.items[0].expr
+        );
+    }
+}
+
+#[test]
 fn test_parse_where() {
     let stmt = parse("MATCH (n) WHERE n.age > 30 RETURN n").unwrap();
     match &stmt.clauses[0] {
@@ -369,6 +485,27 @@ fn test_pattern_comprehension_quantifiers_isolated_from_clause_forms() {
 }
 
 #[test]
+fn test_tree_cache_replay_keeps_a_comprehensions_quantifier_scope() {
+    // The tree cache's take must not replay the parking context's
+    // quantifier state into a comprehension body: `quantifiers` is
+    // `mem::take`n at the body's entry (the isolation the test above
+    // pins), so the body's own form-mixing rejection — a legacy bracket
+    // quantifier beside a GPM postfix form inside the comprehension —
+    // fires whatever quantifier the enclosing clause carries. Both
+    // paths reject with the quantifier-mixing rejection itself, never
+    // another error the ambiguity could route to.
+    let inner = "(m WHERE [(x WHERE (x)-[:B*1..2]->(z))-[:C]->+(w) | x] <> [])";
+    for outer in ["[:A]", "[:A*1..2]"] {
+        let err = parse(&format!("MATCH (n)-{outer}->{inner} RETURN n"))
+            .expect_err("the comprehension-local mixed forms reject");
+        assert!(
+            err.to_string().contains("MixedQuantifiers"),
+            "the typed rejection, not another error: {err}"
+        );
+    }
+}
+
+#[test]
 fn test_call_subquery_body_is_one_label_scope() {
     // A CALL subquery's body is one label-mixing scope *per side*: mixing
     // colon-conjunction in one read clause with the IS introducer or a GQL
@@ -475,202 +612,6 @@ fn test_path_names_of_unnamed_path_is_empty() {
     assert!(mc.pattern[0].path_names().next().is_none());
 }
 
-#[test]
-fn test_different_relationship_singular_match_mode() {
-    let stmt = parse("MATCH DIFFERENT RELATIONSHIP (a) RETURN a").unwrap();
-    let Clause::Match(mc) = &stmt.clauses[0] else {
-        panic!("expected match");
-    };
-    assert_eq!(mc.match_mode, MatchMode::DifferentRelationships);
-}
-
-#[test]
-fn test_repeatable_element_singular_match_mode() {
-    // The gap-report repro shape: live Neo4j accepts the singular
-    // spelling exactly like the plural (`MATCH REPEATABLE ELEMENT p =
-    // (m:M)-[:B]->{3}(m)` returning length(p) = 3).
-    let stmt =
-        parse("MATCH REPEATABLE ELEMENT p = (m:M)-[:B]->{3}(m) RETURN length(p) AS len").unwrap();
-    let Clause::Match(mc) = &stmt.clauses[0] else {
-        panic!("expected match");
-    };
-    assert_eq!(mc.match_mode, MatchMode::RepeatableElements);
-}
-
-#[test]
-fn test_unbounded_qpp_allowed_inside_exists_but_not_at_top_level() {
-    // REPEATABLE ELEMENTS rejects an unbounded quantified path pattern in a
-    // top-level match, but an EXISTS body is an existence probe and accepts
-    // it (PathModeHourglassGraph).
-    parse(
-        "MATCH REPEATABLE ELEMENTS q = (x)-->{3,6}(x) \
-           WHERE EXISTS { MATCH REPEATABLE ELEMENTS p = (x)-->+({i:2})-->+({i:1}) } \
-           RETURN q",
-    )
-    .expect("unbounded QPP inside EXISTS must parse");
-    assert!(parse("MATCH REPEATABLE ELEMENTS ()--+() RETURN 1").is_err());
-}
-
-// ---- CIP-51/CIP-60 match modes + path modes (Cypher 25 regression pins) ----
-
-#[test]
-fn test_match_mode_spellings_resolve_to_their_mode() {
-    // Every position a match mode can be written: directly after `MATCH`
-    // (the order the CIP-51 corpus's Neo4j-verified scenarios use), after
-    // a path variable declaration in that same clause-initial position
-    // (`MATCH REPEATABLE ELEMENTS p = ...`), and the path-variable-first
-    // spelling (`MATCH p = REPEATABLE ELEMENTS (...)`). A bare pattern
-    // keeps the implicit DIFFERENT RELATIONSHIPS default.
-    for (q, want_mode) in [
-        (
-            "MATCH REPEATABLE ELEMENTS (a)-[r]->(b) RETURN a",
-            MatchMode::RepeatableElements,
-        ),
-        (
-            "MATCH REPEATABLE ELEMENTS p = (a)-[r]->(b) RETURN p",
-            MatchMode::RepeatableElements,
-        ),
-        (
-            "MATCH p = REPEATABLE ELEMENTS (a)-[r]->(b) RETURN p",
-            MatchMode::RepeatableElements,
-        ),
-        // The singular spelling of the same mode, in every position the
-        // plural is admitted (live Neo4j accepts it like the plural).
-        (
-            "MATCH REPEATABLE ELEMENT (a)-[r]->(b) RETURN a",
-            MatchMode::RepeatableElements,
-        ),
-        (
-            "MATCH REPEATABLE ELEMENT p = (a)-[r]->(b) RETURN p",
-            MatchMode::RepeatableElements,
-        ),
-        (
-            "MATCH p = REPEATABLE ELEMENT (a)-[r]->(b) RETURN p",
-            MatchMode::RepeatableElements,
-        ),
-        (
-            "MATCH DIFFERENT RELATIONSHIPS (a)-[r]->(b) RETURN a",
-            MatchMode::DifferentRelationships,
-        ),
-        (
-            "MATCH DIFFERENT RELATIONSHIPS p = (a)-[r]->(b) RETURN p",
-            MatchMode::DifferentRelationships,
-        ),
-        (
-            "MATCH p = DIFFERENT RELATIONSHIPS (a)-[r]->(b) RETURN p",
-            MatchMode::DifferentRelationships,
-        ),
-        (
-            "MATCH (a)-[r]->(b) RETURN a",
-            MatchMode::DifferentRelationships,
-        ),
-    ] {
-        let stmt = parse_ok(q);
-        assert_eq!(match_clause(&stmt).match_mode, want_mode, "{q}");
-    }
-}
-
-#[test]
-fn test_match_mode_path_variable_first_binds_the_path_variable() {
-    // `MATCH p = REPEATABLE ELEMENTS (pattern)`: the declared variable
-    // lands on the first parsed path pattern, exactly as it does for
-    // `p = TRAIL (...)`.
-    for q in [
-        "MATCH p = REPEATABLE ELEMENTS (a)-[r]->(b) RETURN p",
-        "MATCH p = DIFFERENT RELATIONSHIPS (a)-[r]->(b) RETURN p",
-        "MATCH REPEATABLE ELEMENTS p = (a)-[r]->(b) RETURN p",
-        "MATCH DIFFERENT RELATIONSHIPS p = (a)-[r]->(b) RETURN p",
-    ] {
-        let stmt = parse_ok(q);
-        assert_eq!(
-            match_clause(&stmt).pattern[0].variable.as_ref(),
-            Some(&SmallName::from_name("p")),
-            "{q}: path variable"
-        );
-    }
-}
-
-#[test]
-fn test_explicit_match_mode_still_rejects_a_shortest_path_function() {
-    // The explicitness of a written match-mode keyword is observable
-    // through CIP-40's mixing check -- in both the clause-initial and the
-    // path-variable-first spelling.
-    for q in [
-        "MATCH REPEATABLE ELEMENTS shortestPath((a)-[r]->(b)) RETURN p",
-        "MATCH p = REPEATABLE ELEMENTS shortestPath((a)-[r]->(b)) RETURN p",
-    ] {
-        let err = parse(q).expect_err("expected a mixing error");
-        assert!(
-            err.message.starts_with("MixingShortestPathAndMatchMode"),
-            "{q}: wrong error: {}",
-            err.message
-        );
-    }
-    // The implicit default never trips the check.
-    assert!(parse("MATCH p = shortestPath((a)-[r]->(b)) RETURN p").is_ok());
-}
-
-#[test]
-fn test_match_mode_phrase_before_path_variable_is_not_a_path_mode() {
-    // A match-mode phrase never satisfies the *path*-mode prefix, so the
-    // The path-variable-order check keeps firing for real path modes:
-    // `MATCH TRAIL p = ...` stays an authored InvalidPathModePosition
-    // error (the spec harness's `cip-eval` suite,
-    // Neo4j-verified).
-    let err = parse("MATCH TRAIL p = (x)--{2}(x) RETURN count(*) AS count")
-        .expect_err("expected InvalidPathModePosition");
-    assert!(
-        err.message.starts_with("InvalidPathModePosition"),
-        "wrong error: {}",
-        err.message
-    );
-}
-
-#[test]
-fn test_match_mode_path_variable_first_honors_the_combination_rules() {
-    // The var-first spelling runs through the same combination checks as
-    // the mode-after-MATCH spelling: REPEATABLE ELEMENTS only combines
-    // with WALK and rejects unbounded quantified path
-    // patterns.
-    let err = parse("MATCH p = REPEATABLE ELEMENTS TRAIL (a)-[r]->(b) RETURN p")
-        .expect_err("expected UnsupportedCombinationOfMatchModeAndPathMode");
-    assert!(
-        err.message
-            .starts_with("UnsupportedCombinationOfMatchModeAndPathMode"),
-        "wrong error: {}",
-        err.message
-    );
-    let err = parse("MATCH p = REPEATABLE ELEMENTS ((a)-[r]->(b))+ RETURN p")
-        .expect_err("expected UnsafeRepeatableElements");
-    assert!(
-        err.message.starts_with("UnsafeRepeatableElements"),
-        "wrong error: {}",
-        err.message
-    );
-}
-
-#[test]
-fn test_path_mode_keywords_set_the_path_mode() {
-    // CIP-51: the four path modes, in the variable-first order the CIP's
-    // own grammar specifies (`<path variable declaration>` before the
-    // `<path pattern prefix>`).
-    for (q, want) in [
-        ("MATCH p = WALK (a)-[r]->(b) RETURN p", PathMode::Walk),
-        ("MATCH p = TRAIL (a)-[r]->(b) RETURN p", PathMode::Trail),
-        ("MATCH p = ACYCLIC (a)-[r]->(b) RETURN p", PathMode::Acyclic),
-        ("MATCH p = SIMPLE (a)-[r]->(b) RETURN p", PathMode::Simple),
-        // And without a path variable, mode-only prefix.
-        ("MATCH TRAIL (a)-[r]->(b) RETURN a", PathMode::Trail),
-    ] {
-        let stmt = parse_ok(q);
-        assert_eq!(match_clause(&stmt).pattern[0].mode, Some(want), "{q}");
-    }
-    // No keyword: the implicit WALK default is left unset here and
-    // resolved at validation.
-    let stmt = parse_ok("MATCH (a)-[r]->(b) RETURN a");
-    assert_eq!(match_clause(&stmt).pattern[0].mode, None);
-}
-
 /// A doubly-parenthesized named group files its name on the inner path's
 /// `subpath_variable` (the inner group is itself a `q = …` group), so the
 /// outer propagation must read both fields — taking only `inner.variable`
@@ -682,4 +623,26 @@ fn nested_named_groups_keep_their_sub_path_variable() {
         match_clause(&stmt).pattern[0].subpath_variable.as_ref(),
         Some(&SmallName::from_name("q"))
     );
+}
+
+/// A named unquantified group is 42N42 outside a named path or a
+/// selective search — including a name adopted from a nested group,
+/// which the gate reads through the same `carried_name()` accessor the
+/// adoption uses (live Neo4j 2026.10 rejects both spellings with 42N42).
+#[test]
+fn named_unquantified_groups_reject_outside_a_named_or_selective_path() {
+    for q in [
+        "MATCH ((q = (:A)-->(:B))) RETURN q",
+        "MATCH (( (x = (:A)) )) RETURN 1",
+    ] {
+        let err = parse(q).expect_err("expected the sub-path-binding rejection");
+        assert!(
+            err.message.starts_with("UnsupportedSubPathBinding"),
+            "{q}: wrong error: {}",
+            err.message
+        );
+    }
+    // The enclosing name keeps the CIP-28 sub-path form (the extension
+    // the gate's comment records).
+    assert!(parse("MATCH p = ((q = (:A)-->(:B))) RETURN p").is_ok());
 }

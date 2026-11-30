@@ -1,7 +1,6 @@
 //! List quantifiers (`all`/`any`/`none`/`single`) and reduce expressions.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use relate_core::{Error, Result, Value};
 use relate_ir::{Expr, QuantifierKind};
@@ -11,21 +10,8 @@ use crate::ctx::EvalCtx;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
+use super::items::list_argument;
 use super::{bool_or_null, eval, fold_quantifier, into_items};
-
-/// The one list-argument triage, shared by every form that iterates a
-/// evaluated list argument — the four quantifier spellings, `reduce()`,
-/// `allReduce()` and the list comprehension: the evaluated source's
-/// elements, `None` for a null source (the whole form is null), or the
-/// typed shape error naming `what`. One spelling, so null handling and
-/// the shape rejection cannot drift between the forms.
-pub(super) fn list_argument(value: Value, what: &str) -> Result<Option<Arc<Vec<Value>>>> {
-    match value {
-        Value::List(items) => Ok(Some(items)),
-        Value::Null => Ok(None),
-        _ => Err(Error::ty(what)),
-    }
-}
 
 /// Whether `expression` is exactly `[<accumulator>]` — the canonical wrap
 /// whose container depth grows by exactly one per iteration. The reduce
@@ -60,9 +46,10 @@ fn wrap_acc_once(acc: Value, acc_depth: &mut u32) -> Result<Value> {
 fn accumulator_allocation_bytes(value: &Value) -> u64 {
     use crate::workspace::buffer_bytes;
     match value {
-        Value::List(xs) | Value::Vector { values: xs, .. } => {
-            buffer_bytes(xs.len(), std::mem::size_of::<Value>() as u64)
-        }
+        Value::List(xs) => buffer_bytes(xs.len(), std::mem::size_of::<Value>() as u64),
+        // The packed coordinates charge at the family's element width
+        // (ADR-0706) — the one width table, no per-family arms.
+        Value::Vector { coords, .. } => buffer_bytes(coords.len(), coords.element_bytes()),
         Value::Map(entries) => crate::workspace::map_entries_bytes(entries.len()),
         Value::String(text) => relate_core::str_logical_bytes(text),
         Value::Bytes(bytes) => relate_core::bytes_logical_bytes(bytes),
@@ -438,9 +425,15 @@ mod tests {
     /// distinct payloads; the query returns promptly with the exact depth.
     #[test]
     fn shared_fan_out_reduce_does_not_expand_exponentially() {
-        let value = single_value(
+        // The value is deliberately over the ADR-0691 result cap (this test
+        // measures the depth walk, not the boundary), so the cap is opted out.
+        let mut g = Graph::default();
+        g.configure_expression_memory_limit(None);
+        let rows = exec_cypher(
+            &g,
             "RETURN reduce(acc = range(1, 10000), x IN range(1, 40) | [acc, acc]) AS v",
-        );
-        assert_eq!(value.depth(), 41);
+        )
+        .rows;
+        assert_eq!(rows[0][0].depth(), 41);
     }
 }

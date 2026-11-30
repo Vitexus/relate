@@ -83,6 +83,7 @@ pub enum VfsEntryKind {
 /// assert_eq!(fifo.kind, VfsEntryKind::Other);
 /// assert!(fifo.is_other());
 /// ```
+#[derive(Clone, Copy)]
 pub struct VfsMeta {
     pub kind: VfsEntryKind,
     pub len: u64,
@@ -161,22 +162,24 @@ pub(crate) fn is_virtual_prefix<'a>(mut keys: impl Iterator<Item = &'a str>, pat
 
 /// Classify a virtual (non-durable) namespace entry: a file hit by exact
 /// name, a directory when any entry sits beneath it, otherwise missing —
-/// the one policy every virtual backend's `metadata` reports.
-pub(crate) fn virtual_entry_meta(
+/// the one policy every virtual backend's `metadata` reports. The
+/// namespace keys are passed as an iterator, scanned only on a miss: a
+/// file hit returns before the prefix test runs.
+pub(crate) fn virtual_entry_meta<'a>(
     file_len: Option<u64>,
-    is_prefix: bool,
+    keys: impl Iterator<Item = &'a str>,
     path: &str,
 ) -> Result<VfsMeta> {
     if let Some(len) = file_len {
         return Ok(VfsMeta::file(len, None));
     }
-    if is_prefix {
+    if is_virtual_prefix(keys, path) {
         return Ok(VfsMeta::dir());
     }
     Err(Error::io(format!("missing {path}")))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VfsOpen {
     pub create: bool,
     /// Atomically create a new file, even if a dangling symlink occupies the name.
@@ -188,6 +191,14 @@ pub struct VfsOpen {
 }
 
 impl VfsOpen {
+    /// Whether this open reads the object without writing it — the one
+    /// read-open classification a recording [`Vfs`] logs its opens by. Stated
+    /// against [`Self::read_only`], the flag set's one home, so a seventh flag
+    /// participates by construction instead of being re-split here.
+    pub fn reads_only(&self) -> bool {
+        *self == Self::read_only()
+    }
+
     pub fn create_truncate() -> Self {
         Self {
             create: true,
@@ -258,6 +269,10 @@ pub trait Vfs: Send + Sync {
         self.create_dir_all(path)
     }
     fn list_dir(&self, path: &str) -> Result<Vec<String>>;
+    /// Presence probe that fails closed: `Ok(false)` means the path is
+    /// genuinely absent (NotFound-class); any other stat failure (EACCES,
+    /// EIO, ...) is an `Err`, never folded into "absent". A caller that can
+    /// tolerate an unreadable path must say so by handling the `Err`.
     fn exists(&self, path: &str) -> Result<bool>;
     fn metadata(&self, path: &str) -> Result<VfsMeta>;
     fn open(&self, path: &str, opts: VfsOpen) -> Result<Box<dyn VfsFile>>;
@@ -267,8 +282,11 @@ pub trait Vfs: Send + Sync {
     fn open_exclusive(&self, path: &str) -> Result<Option<Box<dyn VfsFile>>> {
         match self.open(path, VfsOpen::create_new()) {
             Ok(file) => Ok(Some(file)),
-            Err(_) if self.exists(path)? => Ok(None),
-            Err(e) => Err(e),
+            Err(e) => match self.exists(path) {
+                Ok(true) => Ok(None),
+                // the open failure is the cause; a failing probe adds nothing
+                Ok(false) | Err(_) => Err(e),
+            },
         }
     }
     fn remove_file(&self, path: &str) -> Result<()>;
@@ -294,7 +312,7 @@ pub trait Vfs: Send + Sync {
         }
     }
 
-    /// Move this opener's `.cypherlite.writer` lease out, once.
+    /// Move this opener's `.relate.writer` lease out, once.
     /// `None` for a read-only open, a non-native VFS, or a lease already taken.
     #[cfg(not(target_arch = "wasm32"))]
     fn take_writer_lease(&self) -> Option<crate::WriterLease> {
@@ -332,6 +350,38 @@ pub(crate) fn virt_parent(path: &str) -> Option<&str> {
     }
 }
 
+/// The one virtual-path segment policy: empty and `.` segments are
+/// skipped, a `..` segment or a backslash anywhere refuses. The native
+/// VFS resolves host paths through it, and the store config's
+/// `markdown.ontology` locator canonicalizes through it (ADR-0719), so a
+/// spelling the VFS would open as one file never compares as a second.
+pub(crate) fn virtual_segments(virt: &str) -> Result<Vec<&str>> {
+    let mut segments = Vec::new();
+    for part in virt.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || part.contains('\\') {
+            return Err(Error::storage(format!("invalid virtual path {virt}")));
+        }
+        segments.push(part);
+    }
+    Ok(segments)
+}
+
+/// [`virtual_segments`] for a path that must name a file under a root —
+/// the complete root-relative rule in one name: an absolute path, or a
+/// segment carrying `:` (a drive prefix such as `C:`, or an alternate
+/// data stream), which a host join would resolve outside the root,
+/// refuses too.
+pub(crate) fn root_relative_segments(path: &str) -> Result<Vec<&str>> {
+    let segments = virtual_segments(path)?;
+    if path.starts_with('/') || segments.iter().any(|segment| segment.contains(':')) {
+        return Err(Error::storage(format!("invalid root-relative path {path}")));
+    }
+    Ok(segments)
+}
+
 pub(crate) fn virt_join(prefix: &str, name: &str) -> String {
     if prefix.is_empty() {
         name.to_string()
@@ -360,19 +410,42 @@ pub(crate) fn hex_16(bytes: [u8; 16]) -> String {
     out
 }
 
+/// The inverse of [`hex_16`]: 32 lowercase hex characters back to the 16
+/// bytes they spell, `None` on any other shape (wrong length, non-hex,
+/// uppercase). Validation and decoding are one pass, so a caller consumes
+/// the validity fact instead of re-deriving it at the decode site. Two
+/// consumers in every codec build: the Parquet shard-name parser decodes
+/// the bytes, and the object-name grammar reads the same rule through
+/// [`is_lower_hex_32`] for its shape check.
+pub(crate) fn decode_hex_16(text: &str) -> Option<[u8; 16]> {
+    fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        }
+    }
+    if text.len() != 32 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
+        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(bytes)
+}
+
 /// 128-bit OS-random token as lowercase hex.
 pub(crate) fn random_hex_16() -> Result<String> {
     Ok(hex_16(random_bytes_16()?))
 }
 
 /// Exactly 32 lowercase hexadecimal characters, the token shape that
-/// [`hex_16`] and [`random_hex_16`] produce.
-#[cfg_attr(not(parquet_codec), allow(dead_code))]
+/// [`hex_16`] and [`random_hex_16`] produce. The acceptance rule lives in
+/// [`decode_hex_16`]; this is its shape-only reading, so the two cannot
+/// drift.
 pub(crate) fn is_lower_hex_32(text: &str) -> bool {
-    text.len() == 32
-        && text
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    decode_hex_16(text).is_some()
 }
 
 const TEMP_ATTEMPTS: usize = 8;

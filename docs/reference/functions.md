@@ -264,21 +264,23 @@ rejected before execution (`range(1.5, 5)` → error
 `InvalidArgumentType: range() start`).
 
 List index and slice bounds follow Neo4j
-([ADR-0175](../adr/0175-list-and-string-form-conversions.md)): a FLOAT
-index — `1.0` and NaN included — raises
+([ADR-0175](../adr/0175-list-and-string-form-conversions.md),
+[ADR-0631](../adr/0631-dynamic-slice-bounds-saturate-into-int32.md)): a
+FLOAT index — `1.0` and NaN included — raises
 `InvalidArgumentType: list index must be an integer`
 (`[1,2,3][head([1.0, 'x'])]` → error), while slice bounds truncate toward
-zero, convert NaN to `0`, and saturate, and must then fit the 32-bit
-range (`[1,2,3][head([1.5, 'x'])..head([2.9, 'x'])]` → `[2]`,
-`[1,2,3][head([1.0/0.0, 'x'])..2]` → error
-`NumberOutOfRange: slice start`); negative bounds keep the usual
-negative-index semantics. A float *literal* in an index or slice bound is
-rejected before execution (`[1,2,3][1.0]` → error
+zero, convert NaN to `0`, and saturate into the 32-bit range — an
+oversized dynamic bound reads as past-the-end or before-the-start, never
+a range fault (`[1,2,3][head([1.5, 'x'])..head([2.9, 'x'])]` → `[2]`,
+`[1,2,3][head([1.0/0.0, 'x'])..2]` → `[]`,
+`[1,2,3][head([2147483648.0, 'x'])..]` → `[]`); negative bounds keep the
+usual negative-index semantics. A float *literal* in an index or slice
+bound is rejected before execution (`[1,2,3][1.0]` → error
 `InvalidArgumentType: list index must be an integer`).
 
 ### UUID functions
 
-The UUID value type (CIP-246): constructors and 64-bit-half accessors.
+The UUID value type: constructors and 64-bit-half accessors.
 
 | Function | Description | Example |
 |----------|-------------|---------|
@@ -289,21 +291,22 @@ The UUID value type (CIP-246): constructors and 64-bit-half accessors.
 | `uuid.leastSignificantBits(u)` | Low 64 bits | `RETURN uuid.leastSignificantBits(uuid('...'))` |
 | `randomUUID()` | Random UUID **as a STRING** | `RETURN valueType(randomUUID())` |
 
-`toString` also renders maps, heterogeneous lists, and graph values in
-display form (CIP-271): `toString({a: 1})` → `'{a: 1}'`. The display form is
+`toString` also renders maps, lists, and graph values in
+display form: `toString({a: 1})` → `'{a: 1}'`. The display form is
 the cypher-shell one — map keys sorted with a backtick-quoted key outside the
 plain identifier shape, node labels sorted and quoted the same way, relationship
-types backticked, and temporals in their canonical `HH:MM:SS` form
-(`toString(localtime('10:00'))` → `'10:00:00'`).
+types backticked, strings unquoted, and temporals in their canonical `HH:MM:SS`
+form (`toString(localtime('10:00'))` → `'10:00:00'`).
 
-A list *literal* whose elements all share one statically known type
-(`[1, 2]`, `['a', 'b']`, `[1, 2.0]`, `[[1]]`) is a `LIST<T>`, not the
-`LIST<ANY>` these functions accept, so `toString()`/`toStringOrNull()`
-reject it during semantic analysis (a compile-time `TypeError`). A
-dynamically typed list — a property, parameter or variable read — has no
-statically known element type and renders normally.
+Every list renders — a literal, a variable, a property, a parameter, or a
+function result alike, homogeneous elements or not
+([ADR-0688](../adr/0688-tostring-renders-every-list.md)):
+`toString([1, 2])` → `'[1, 2]'`, `toString(['a', 'b'])` → `'[a, b]'`,
+`toString([[1, 2], [3]])` → `'[[1, 2], [3]]'`. `toStringOrNull()` renders
+the same values. The one value with no string form is a byte array:
+`toString()` raises a type error, `toStringOrNull()` is null.
 
-CIP-271 applies to every statement: with `CYPHER 25` the only Cypher
+The display-form rendering applies to every statement: with `CYPHER 25` the only Cypher
 version — its preamble an accepted no-op
 ([ADR-0584](../adr/0584-one-cypher-version-cypher25-noop.md)) — there is no
 dialect in which containers and graph values are a type error for `toString`
@@ -433,8 +436,8 @@ Implemented beyond the openCypher function set (Neo4j Cypher 25 / GQL alignment)
 
 ### List
 
-- `coll.zip(list1, list2, ...)` (CIP-274) — zip two or more lists into a list of per-index lists, to the length of the longest input, padding missing positions with `null`; a `null` argument returns `null`, fewer than two arguments or a non-list argument is an error. Gated by `RELATE_PREVIEW=coll-zip` (ADR-0497): without the opt-in the name is the ordinary unknown-function error (42N48) and `SHOW FUNCTIONS` lists no row
-- `coll.hasAnyOf(list, values)` / `coll.hasAllOf(list, subset)` / `coll.hasNoneOf(list, values)` (CIP-286) — quantifiers over the `IN` membership predicate: `any(x IN values WHERE x IN list)`, `all(x IN subset WHERE x IN list)` (set logic — duplicates in the subset are not new elements; the direction is asymmetric), and `none(x IN values WHERE x IN list)`. Equality is Cypher's (`1 = 1.0`, structural lists/maps, `NaN <> NaN`); a `null` element is an unknown value, so an undecided outcome is `null`, never a fabricated boolean; a `null` argument returns `null`. All three are gated by `RELATE_PREVIEW=coll-has` (ADR-0497) with the same unknown-function disabled form
+- `coll.zip(list1, list2, ...)` — zip two or more lists into a list of per-index lists, to the length of the longest input, padding missing positions with `null`; a `null` argument returns `null`, fewer than two arguments or a non-list argument is an error. Gated by `RELATE_PREVIEW=coll-zip` (ADR-0497): without the opt-in the name is the ordinary unknown-function error (42N48) and `SHOW FUNCTIONS` lists no row
+- `coll.hasAnyOf(list, values)` / `coll.hasAllOf(list, subset)` / `coll.hasNoneOf(list, values)` — quantifiers over the `IN` membership predicate: `any(x IN values WHERE x IN list)`, `all(x IN subset WHERE x IN list)` (set logic — duplicates in the subset are not new elements; the direction is asymmetric), and `none(x IN values WHERE x IN list)`. Equality is Cypher's (`1 = 1.0`, structural lists/maps, `NaN <> NaN`); a `null` element is an unknown value, so an undecided outcome is `null`, never a fabricated boolean; a `null` argument returns `null`. All three are gated by `RELATE_PREVIEW=coll-has` (ADR-0497) with the same unknown-function disabled form
 
 ### Type
 

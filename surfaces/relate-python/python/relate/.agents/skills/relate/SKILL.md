@@ -40,6 +40,13 @@ write's bookmark is `cursor.consume().bookmark`. Read-only access (multiple read
 per database, no writes or checkpoints):
 `relate.connect(path, read_only=True)` — the store must exist.
 
+Preview opt-in (keyword-only, ADR-0719): `relate.connect(path,
+preview="ontology")` / `relate.Database(path, preview="ontology")` —
+a comma-separated feature-name list, the same grammar as
+`RELATE_PREVIEW`, unioned once at the open with the variable and the
+store's `relate.yaml` `preview:` list; a bad name fails the
+construction; the opt-in survives `reset()`.
+
 ## Result handling
 
 Every row is a `Record` — a `dict` with read-only attribute access,
@@ -59,13 +66,17 @@ spends its time), and
 `notifications` — the engine-native query-notification list (ADR-0363;
 empty on a plain run, populated by `EXPLAIN`/`PROFILE`) — and `plan`, the
 structured `relate.plan/v1` document (LABS-370, ADR-0381; `None` on a
-plain run): the operator tree with per-node estimates, PROFILE metrics
+plain run): the operator tree with per-node estimates (`estimated_rows`, and
+`estimate_provenance` — `measured`, `sampled`, `statistic` or `defaulted`, the planner
+ladder level behind it, `None` exactly when there is no estimate), PROFILE metrics
 (including the read-kind mix, the seek/walk phase times, the cumulative
 `total_time_ms`, the arm's `loops`, the walk's start, `batched` —
 whether the operator ran the batch scan/filter/project chain, and
 `zone_skips` — how many conjunct-batch evaluations that chain's filter
 provably replaced with the correct empty survivor set via the chunk's
-derived per-column min/max zone) and the
+derived per-column min/max zone, and — only when a memo was probed —
+`memo`: `{probes, hits, inserts, refused, bytes, disabled_count}`, the
+expression-memo counters, `kinds` on the root) and the
 operator's remedy-bearing warnings. Reach for `summary.plan` when a query is slow:
 the `actual` numbers and the warnings name the operator to fix.
 `cursor.description` type codes come from the engine-reported column
@@ -137,3 +148,4 @@ Everything ergonomic lives on the DB-API side; see
   is Bolt-only and cannot be stored as a property.
 
 Full spec: https://github.com/relatedb/relate — `docs/api/python/`.
+- **Statement timeout (ADR-0692):** `conn.statement_timeout = seconds` bounds each statement on the connection (`None`/`0` clears; the default is none). A statement past it raises `OperationalError` (`query timed out after …`); the connection stays usable.

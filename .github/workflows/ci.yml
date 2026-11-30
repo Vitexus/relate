@@ -59,6 +59,10 @@ jobs:
   sonic-init:
     name: Sonic init
     runs-on: ubuntu-latest
+    # The job reads nothing from this repository: the gosonic checkout is
+    # a pinned public third-party repo and the artifact upload rides the
+    # runtime token, not GITHUB_TOKEN. No scopes.
+    permissions: {}
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'
@@ -79,19 +83,19 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: triha74/gosonic
           ref: 36b8e47f575c2436515e3ba5f4819771131e83ff
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
 
       - name: Build gosonic
         run: CGO_ENABLED=0 go build -o gosonic .
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: gosonic
           path: gosonic
@@ -104,6 +108,9 @@ jobs:
   changes:
     name: Detect changes
     runs-on: ubuntu-latest
+    # The full-history checkout behind the diff is the only token use.
+    permissions:
+      contents: read
     outputs:
       code: ${{ steps.detect.outputs.code }}
       full_ci: ${{ steps.full.outputs.full }}
@@ -135,7 +142,7 @@ jobs:
           else
             echo "full=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
@@ -201,17 +208,21 @@ jobs:
       - name: Disk headroom (telemetry)
         if: always() && runner.os == 'Linux'
         run: scripts/report-disk.sh
-  # ADR-0251 §4 fail-fast ordering: read the previous completed CI run on
-  # this branch through the GH API, annotate the jobs that failed there, and
-  # re-run the cheap half of a previously-failed Lint (rustfmt) right away,
-  # so a repeat formatting failure surfaces in about a minute instead of
-  # after the full lane. No history (fresh branch, renamed check) degrades
-  # to the annotation being empty; the API read never fails the run.
-  failfast:
-    name: Fail-fast (previous failures first)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
+
+  # ADR-0627: a pull request never changes CHANGELOG.md — entries arrive
+  # as .changes/ fragment files, one per pull request, and the release
+  # cut assembles them. This job runs on every pull request,
+  # unconditioned on the code gate (a changelog-only edit is precisely
+  # the case it exists for); push events skip it because the release
+  # machinery's own commits (the bump, the stamp, the advance) edit
+  # released sections on main by design. The `changelog-repair` label is
+  # the sanctioned escape for correcting the published record.
+  changelog-placement:
+    name: Changelog placement
     runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'changelog-repair')
+    permissions:
+      contents: read
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'
@@ -232,7 +243,91 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check CHANGELOG.md entry placement
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          # The PR's base branch holds the "before" text; an absent file
+          # there (never in practice) degrades to an empty before side,
+          # which the guard itself refuses when the after side carries
+          # released sections.
+          git show "origin/${BASE_REF}:CHANGELOG.md" > "${RUNNER_TEMP}/changelog-before.md" 2>/dev/null \
+            || : > "${RUNNER_TEMP}/changelog-before.md"
+          python3 scripts/check_changelog_placement.py \
+            --before "${RUNNER_TEMP}/changelog-before.md" \
+            --after CHANGELOG.md
+      - name: Validate changelog fragments
+        # ADR-0627: every .changes/ fragment the pool carries must parse
+        # — the number-prefixed name, a known section heading, bullets
+        # — before it rides toward a release cut that would refuse it.
+        # The whole pool is validated, not just this PR's additions:
+        # the pool is the unit the cut consumes.
+        run: python3 scripts/changes_collect.py --check --changes-dir .changes
+      - name: Warn on a missing changelog entry
+        # ADR-0618 §4, ADR-0627: a pull request that describes
+        # user-facing impact but adds no changelog fragment is the
+        # coverage gap — the release notes are built from changelog
+        # entries. A warning annotation only, never a failure: what
+        # counts as user-facing is reviewer judgment, and the
+        # body-section heuristic stays advisory. The script exits 0 in
+        # every outcome.
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${PR_BODY}" > "${RUNNER_TEMP}/pr-body.md"
+          git diff --name-only "origin/${BASE_REF}" HEAD \
+            > "${RUNNER_TEMP}/changed-files.txt"
+          python3 scripts/check_changelog_presence.py \
+            --pr-body "${RUNNER_TEMP}/pr-body.md" \
+            --changed-files "${RUNNER_TEMP}/changed-files.txt"
+      - name: Disk headroom (telemetry)
+        if: always() && runner.os == 'Linux'
+        run: scripts/report-disk.sh
+
+  # ADR-0251 §4 fail-fast ordering: read the previous completed CI run on
+  # this branch through the GH API, annotate the jobs that failed there, and
+  # re-run the cheap half of a previously-failed Lint (rustfmt) right away,
+  # so a repeat formatting failure surfaces in about a minute instead of
+  # after the full lane. No history (fresh branch, renamed check) degrades
+  # to the annotation being empty; the API read never fails the run.
+  failfast:
+    name: Fail-fast (previous failures first)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    # Checkout plus the previous run's job list that
+    # scripts/prev-failed-jobs.sh reads through the Actions API.
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        if: runner.os == 'Linux'
+        run: |
+          if [ -f /etc/apt/apt-mirrors.txt ] && ! grep -q mirror.init7.net /etc/apt/apt-mirrors.txt; then
+            printf 'http://mirror.init7.net/ubuntu/\tpriority:0\n' | sudo tee -a /etc/apt/apt-mirrors.txt >/dev/null
+          fi
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          # Post-condition (remediation assurance): the compromised root
+          # must be absent from the rebuilt store -- an on-path attacker
+          # replaying validly-signed metadata could otherwise make the
+          # upgrade a silent no-op behind a green check. A fixed runner
+          # image satisfies this too, so it never false-fails the lane.
+          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Previous run's failed checks
         id: prev
@@ -260,8 +355,8 @@ jobs:
           done <<< "$failed"
           echo "lint=$lint" >> "$GITHUB_OUTPUT"
 
-      # Keep @rev in sync with rust-toolchain.toml (channel = "1.88.0").
-      - uses: dtolnay/rust-toolchain@1.88.0
+      # Keep @rev in sync with rust-toolchain.toml (channel = "1.99.1").
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
         if: steps.prev.outputs.lint == 'true'
         with:
           components: rustfmt
@@ -280,8 +375,13 @@ jobs:
     # draft-smoke runs fmt and light-crate clippy.
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:
@@ -306,6 +406,11 @@ jobs:
     needs: [changes, sonic-init]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       # Runner pilot (LABS-310): the 19-minute critical path moved to the
@@ -325,9 +430,9 @@ jobs:
         shard: &test_shards
           - name: engine
           - name: storage
-          - name: planner
+          - name: light
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:
@@ -354,8 +459,12 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full_ci == 'false'
     runs-on: linux-4-core-x86
+    # Checkout plus the sccache and nextest release downloads through the
+    # API with the job token.
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/setup-rust-ci
         with:
@@ -406,10 +515,14 @@ jobs:
     # A gate that inherits that filter would skip the very case it is for.
     if: github.event_name == 'pull_request' && needs.changes.outputs.full_ci == 'true'
     runs-on: linux-4-core-x86
+    # Checkout with full history plus the sccache release download; the
+    # premerge fetch uses the checkout's own persisted credentials.
+    permissions:
+      contents: read
     steps:
       # Full history: the merge needs its merge base, and a depth-1
       # checkout does not have one.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
@@ -442,8 +555,11 @@ jobs:
     needs: [changes]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: linux-4-core-x86
+    # Checkout plus the sccache release download through the API.
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/setup-rust-ci
         with:
@@ -466,17 +582,21 @@ jobs:
     needs: changes
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
+    # Checkout is the only token use — the language toolchains and the
+    # client package registries are public downloads.
+    permissions:
+      contents: read
     defaults:
       run:
         shell: bash
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest]
+        os: [macos-5-core-arm64]
     steps:
       # pull_request otherwise checks out the merge with main. Pin the head
       # so this job builds the branch.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
@@ -488,20 +608,20 @@ jobs:
           free-disk: "false"
           mold: "false"
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: "22"
 
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "17"
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.22"
 
@@ -533,7 +653,7 @@ jobs:
           cargo test --no-run -p relate-mcp --test stdio_tools
           cargo test --no-run -p relate-bolt --lib
           cargo test --no-run -p relate-http --lib
-          cargo test --no-run -p relate-cli --test e2e_bundles
+          cargo test --no-run -p relate-cli --test integration
 
       - name: Install the Python package
         shell: bash
@@ -555,7 +675,7 @@ jobs:
           cargo test -p relate-mcp --test stdio_tools stdio_namespace_prefixes_tool_names -- --exact
           cargo test -p relate-bolt --lib server::tests::bolt_return_one -- --exact
           cargo test -p relate-http --lib query_api::tests::success_envelope_has_fields_values_and_empty_bookmarks -- --exact
-          cargo test -p relate-cli --test e2e_bundles test_one_shot_query_runs_in_every_bundle -- --exact
+          cargo test -p relate-cli --test integration e2e_bundles::test_one_shot_query_runs_in_every_bundle -- --exact
           python -m pytest surfaces/relate-python/python/tests/test_native.py::test_execute_returns_query_result
           (cd clients/javascript && npm install && node test.js)
           export RELATE_LIB="$PWD/target/debug/$(bash scripts/ffi-lib.sh --name)"
@@ -593,11 +713,15 @@ jobs:
     name: Swift (iOS / macOS)
     needs: changes
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
-    runs-on: macos-latest
+    runs-on: macos-5-core-arm64
+    # Checkout plus the sccache release download; the cache-service step
+    # reads runner environment variables, not the API.
+    permissions:
+      contents: read
     steps:
       # Pin the head like os-smoke: pull_request otherwise checks out the
       # merge with main.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
@@ -608,7 +732,7 @@ jobs:
       # preamble step below receives them (OPLANE_REQ-00362889).
       - name: Read the Actions cache service for sccache
         id: cache-service
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
             const token = process.env.ACTIONS_RUNTIME_TOKEN || ''
@@ -698,13 +822,16 @@ jobs:
     needs: changes
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: windows-16-core
+    # Checkout is the only token use.
+    permissions:
+      contents: read
     defaults:
       run:
         shell: bash
     steps:
       # pull_request otherwise checks out the merge with main. Pin the head
       # so this job builds the branch.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
@@ -753,13 +880,16 @@ jobs:
     needs: changes
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: windows-16-core
+    # Checkout is the only token use.
+    permissions:
+      contents: read
     defaults:
       run:
         shell: bash
     steps:
       # pull_request otherwise checks out the merge with main. Pin the head
       # so this job builds the branch.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
@@ -776,14 +906,14 @@ jobs:
           mold: "false"
           cache-shared-key: os-surface
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.22"
 
       # cl is the compiler on windows-16-core that can link an MSVC cdylib.
       # Load it before the dev build so rustc and cl share one linker.
       - name: MSVC developer environment
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
 
       - name: Build dev surface artifacts (compile/link checks)
         shell: bash
@@ -793,7 +923,7 @@ jobs:
           cargo test --no-run -p relate-mcp --test stdio_tools
           cargo test --no-run -p relate-bolt --lib
           cargo test --no-run -p relate-http --lib
-          cargo test --no-run -p relate-cli --test e2e_bundles --test e2e_skill --test e2e_upgrade
+          cargo test --no-run -p relate-cli --test integration
 
       # Windows subset of the macOS surface smokes (`os_surface_smokes`):
       # the four one-query surface smokes, the C compile example, and the
@@ -806,7 +936,7 @@ jobs:
           cargo test -p relate-mcp --test stdio_tools stdio_namespace_prefixes_tool_names -- --exact
           cargo test -p relate-bolt --lib server::tests::bolt_return_one -- --exact
           cargo test -p relate-http --lib query_api::tests::success_envelope_has_fields_values_and_empty_bookmarks -- --exact
-          cargo test -p relate-cli --test e2e_bundles test_one_shot_query_runs_in_every_bundle -- --exact
+          cargo test -p relate-cli --test integration e2e_bundles::test_one_shot_query_runs_in_every_bundle -- --exact
           target_dir="$PWD/target"
           if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
             target_dir="$(cygpath -u "$CARGO_TARGET_DIR")"
@@ -857,9 +987,9 @@ jobs:
           Remove-Item Env:HOME -ErrorAction SilentlyContinue
           cargo test -p relate-cli --bin relate -- home_dir::
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p relate-cli --test e2e_skill -- --exact test_skill_install_resolves_userprofile_without_home
+          cargo test -p relate-cli --test integration -- --exact e2e_skill::test_skill_install_resolves_userprofile_without_home
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p relate-cli --test e2e_upgrade -- --exact test_upgrade_check_on_windows_advises_the_powershell_installer test_upgrade_on_windows_refuses_with_the_powershell_installer
+          cargo test -p relate-cli --test integration -- --exact e2e_upgrade::test_upgrade_check_on_windows_advises_the_powershell_installer e2e_upgrade::test_upgrade_on_windows_refuses_with_the_powershell_installer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Disk headroom (telemetry)
@@ -878,6 +1008,11 @@ jobs:
     needs: [changes, sonic-init]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -892,7 +1027,7 @@ jobs:
     steps:
       # pull_request otherwise checks out the merge with main. Pin the head
       # so this job builds the branch.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
@@ -925,8 +1060,13 @@ jobs:
     # disk headroom, and the 150 GB-SSD group skips the free-disk clean via
     # the MIN_FREE_MB early-exit.
     runs-on: linux-4-core-x86
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:
@@ -952,12 +1092,17 @@ jobs:
     # The debug-info trim the `dev` shared-key (ADR-0251 §5) jobs must
     # agree on is workflow-level env now (top of file, ADR-0255).
     runs-on: ${{ matrix.os }}
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         os: [linux-4-core-x86]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:
@@ -976,8 +1121,13 @@ jobs:
     name: Link check (README + docs)
     needs: sonic-init
     runs-on: ubuntu-latest
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:
@@ -1020,7 +1170,7 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -1028,8 +1178,9 @@ jobs:
       - name: Unit-test the ADR scripts
         run: make test-adr-scripts
 
-      # The claim proof reads the ledger: every added ADR's Claim header
-      # must name a claim commit on this branch (scripts/check_adr_numbers.py).
+      # The claim proof reads the ledger: every added ADR's frontmatter
+      # claim: key must name a claim commit on this branch
+      # (scripts/check_adr_numbers.py).
       # The explicit refspec writes the remote-tracking ref the checker
       # reads (origin/ADR-NUMBER-MINT-DO-NOT-DELETE) itself, so it does not
       # depend on checkout's refspec mapping.
@@ -1052,8 +1203,13 @@ jobs:
     # LABS-310 runner pilot: release-profile lane on the 4-core group
     # (see stack-release).
     runs-on: linux-4-core-x86
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:
@@ -1075,8 +1231,13 @@ jobs:
     # LABS-310 runner pilot: release-profile lane on the 4-core group
     # (see stack-release).
     runs-on: linux-4-core-x86
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:
@@ -1101,8 +1262,13 @@ jobs:
     # corpus job is the one lane piloted on the 4-core runner; every other
     # free-tier lane is unchanged. Success bar is a 2x wall drop.
     runs-on: linux-4-core-x86
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:
@@ -1133,6 +1299,11 @@ jobs:
     # script's MIN_FREE_MB early-exit would only pay its ~1 min tree scan
     # to then skip.
     runs-on: ${{ matrix.leg == 'e2e' && 'linux-4-core-x86' || 'ubuntu-latest' }}
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -1154,7 +1325,7 @@ jobs:
           - { leg: e2e }
           - { leg: smoke }
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:
@@ -1179,8 +1350,13 @@ jobs:
     needs: [changes, sonic-init]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:
@@ -1224,12 +1400,12 @@ jobs:
       # class, or the envelope compare goes INCOMPATIBLE on every PR.
       BASELINE_RUNNER: github-actions:${{ vars.LOADTEST_RUNNER }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Same rate-limit relief as the loadtest-baselines gate (LABS-248).
       - name: Log in to Docker Hub
         if: env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         with:
@@ -1242,7 +1418,7 @@ jobs:
 
       - name: Upload query-latency report
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: query-latency-report
           path: target/query-latency/report-graph-benchmark-ldbc-sf0.1.json
@@ -1259,8 +1435,13 @@ jobs:
     needs: [changes, sonic-init]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:
@@ -1281,8 +1462,13 @@ jobs:
     needs: [changes, sonic-init]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:
@@ -1305,8 +1491,13 @@ jobs:
     needs: [changes, sonic-init]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:
@@ -1348,12 +1539,12 @@ jobs:
     env:
       BASELINE_RUNNER: github-actions:${{ vars.LOADTEST_RUNNER }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Same rate-limit relief as the bolt image build (LABS-248).
       - name: Log in to Docker Hub
         if: env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         with:
@@ -1372,7 +1563,7 @@ jobs:
 
       - name: Upload fresh loadtest reports
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: loadtest-reports
           path: |
@@ -1422,11 +1613,11 @@ jobs:
       BASELINE_RUNNER: github-actions:${{ vars.LOADTEST_RUNNER }}
       CI_COMPARE: "1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Log in to Docker Hub
         if: env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         with:
@@ -1443,7 +1634,7 @@ jobs:
 
       - name: Upload memory-controls report
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: memory-controls-report
           path: |
@@ -1490,11 +1681,11 @@ jobs:
       BASELINE_RUNNER: github-actions:${{ vars.LOADTEST_RUNNER }}
       CI_COMPARE: "1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Log in to Docker Hub
         if: env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         with:
@@ -1511,7 +1702,7 @@ jobs:
 
       - name: Upload memory-shape report
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: memory-shape-report
           path: |
@@ -1553,6 +1744,10 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full_ci == 'false'
     runs-on: ubuntu-latest
+    # The checkout that `docker compose config` validates is the only
+    # token use.
+    permissions:
+      contents: read
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'
@@ -1573,7 +1768,7 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Validate the harness topology
         working-directory: testing/jepsen
@@ -1591,12 +1786,17 @@ jobs:
     needs: [changes, sonic-init]
     if: github.event_name == 'workflow_dispatch' && needs.changes.outputs.code == 'true'
     runs-on: linux-8-core-x86
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         shard: *test_shards
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:
@@ -1618,8 +1818,13 @@ jobs:
     needs: [changes, sonic-init]
     if: github.event_name == 'workflow_dispatch' && needs.changes.outputs.code == 'true'
     runs-on: linux-8-core-x86
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
         with:

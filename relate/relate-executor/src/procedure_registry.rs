@@ -16,12 +16,18 @@
 //! - `procedure_gate::procedure_preview_feature` — the preview-feature
 //!   mapping of the `db.ontology.*` family (ADR-0378).
 
+use relate_core::Value;
+
 use crate::catalog_meta::{DeprecatedBy, ProcArgMeta};
 
 /// Which row producer a row-declaring executable signature carries: the
 /// registry owns the fact, so a signature that declares return columns but
 /// names no producer cannot be written without the table saying so, and the
 /// producer table cannot drift into a second name-keyed list.
+///
+/// The variants are listed in the same order as their arms in the `produce`
+/// dispatch (`exec::procedure_rows`); keeping the two in step is a
+/// readability convention, not an enforced invariant.
 ///
 /// Crate-internal: no reader outside this crate names a producer, matching
 /// `args`/`returns`.
@@ -37,9 +43,9 @@ pub(crate) enum RowProducer {
     DbmsInfo,
     DbmsShowCurrentUser,
     DbmsConfig,
-    FulltextAnalyzers,
     DbmsLicenseAgreementDetails,
     DbmsListCapabilities,
+    FulltextAnalyzers,
     DbStatsRetrieve,
     SchemaNodeTypeProperties,
     SchemaRelTypeProperties,
@@ -72,10 +78,15 @@ pub struct ProcSignature {
     /// True when `SHOW PROCEDURES` lists it.
     pub listed: bool,
     /// The row producer a row-declaring executable signature carries; `None`
-    /// for a void signature, a catalog-only entry and a diverted procedure
-    /// (whose `CALL` path is a dedicated executor — see `divert_call`). One
-    /// fact with the return columns, so a row-declaring signature cannot
-    /// answer without a producer.
+    /// for a void signature, a catalog-only entry, a diverted procedure
+    /// (whose `CALL` path is a dedicated executor — see `divert_call`) and
+    /// a compat callable (ADR-0699: the query front-end rewrites its `CALL`
+    /// into a Cypher body before lowering — `relate_front`'s
+    /// `compat_callables` table owns the membership, and the dispatch
+    /// declines it by name). One fact with the return columns: a
+    /// row-declaring signature answers through exactly one of the three —
+    /// a producer arm here, a diverted call path, or the front-end
+    /// rewrite that lowers it away before the executor ever sees it.
     pub(crate) rows: Option<RowProducer>,
     /// True when a `CALL` mutates the graph or catalog (ADR-0116 §4) — the
     /// write classification `relate`'s namespace rules read, so there is
@@ -130,6 +141,17 @@ impl ProcSignature {
     pub(crate) const fn write(name: &'static str) -> Self {
         let mut sig = Self::read(name);
         sig.mode = "WRITE";
+        sig
+    }
+
+    /// A listed procedure whose mode is `"SCHEMA"`. The [`Self::writes`]
+    /// flag is a separate fact, as on [`Self::write`]: a schema-mode
+    /// procedure that mutates the store still routes its statements to the
+    /// write path through `writes`, while the mode itself is only the
+    /// catalog rendering.
+    pub(crate) const fn schema(name: &'static str) -> Self {
+        let mut sig = Self::read(name);
+        sig.mode = "SCHEMA";
         sig
     }
 
@@ -261,10 +283,73 @@ pub fn is_void_procedure(registered: Option<&crate::graph::Procedure>, name: &st
     builtin_procedure_signature(name).is_some_and(ProcSignature::is_void)
 }
 
+/// Whether a value satisfies a procedure argument type string (`STRING`,
+/// `INTEGER`, `LIST<FLOAT>`, …). `ANY`, an empty type, a nullable `?`
+/// suffix, and a null value match everything; the accepted type vocabulary
+/// is explicit and fails closed, so an unknown (typo'd or unmodelled) type
+/// name matches nothing. The precise element-type check of a list happens
+/// in the procedure body itself. The canonical home is here, beside the
+/// type strings this registry declares — the facade's compile-time
+/// `validate_calls` and the executor's per-row binder read the one
+/// spelling, so the two cannot drift.
+pub fn value_matches_proc_type(v: &Value, ty: &str) -> bool {
+    matches_normalized_type(v, &normalize_proc_type(ty))
+}
+
+/// One signature's declared type string in the vocabulary's own form —
+/// trimmed, `?`-stripped, uppercased. The binder normalizes its binding's
+/// declared types once at construction, so the per-row check never pays
+/// this again.
+pub(crate) fn normalize_proc_type(ty: &str) -> String {
+    ty.trim().trim_end_matches('?').trim().to_ascii_uppercase()
+}
+
+/// The vocabulary match over an already-normalized type string (a
+/// signature may declare several admissible types — `BOOLEAN|MAP`, the
+/// Cypher 25 and legacy forms of one argument — each alternative already
+/// normalized with the whole).
+pub(crate) fn matches_normalized_type(v: &Value, ty: &str) -> bool {
+    if v.is_null() || ty.is_empty() || ty == "ANY" {
+        return true;
+    }
+    if ty.contains('|') {
+        // Each alternative trims on its own: a union spelled with spaces
+        // (`STRING | INTEGER`) normalizes as a whole, so the split arms
+        // can carry leading or trailing blanks.
+        return ty
+            .split('|')
+            .any(|alternative| matches_normalized_type(v, alternative.trim()));
+    }
+    // The accepted type vocabulary is explicit and fails closed: an unknown
+    // (typo'd or unmodelled) name does not silently disable checking.
+    // Generic lists (`LIST<FLOAT>`, `LIST<NODE>`, …) share the list check.
+    if ty == "LIST" || ty.starts_with("LIST<") {
+        return matches!(v, Value::List(_));
+    }
+    match ty {
+        "STRING" => matches!(v, Value::String(_)),
+        "INTEGER" | "INT" => matches!(v, Value::Int(_)),
+        "FLOAT" => matches!(v, Value::Float(_) | Value::Int(_)),
+        "NUMBER" => matches!(v, Value::Int(_) | Value::Float(_)),
+        "BOOLEAN" | "BOOL" => matches!(v, Value::Bool(_)),
+        "MAP" => matches!(v, Value::Map(_)),
+        "NODE" => matches!(v, Value::Node(_)),
+        "RELATIONSHIP" | "REL" => matches!(v, Value::Relationship(_)),
+        "PATH" => matches!(v, Value::Path(_)),
+        "BYTES" => matches!(v, Value::Bytes(_)),
+        "DATE" | "DATETIME" | "LOCAL DATETIME" | "LOCALDATETIME" | "TIME" | "LOCAL TIME"
+        | "LOCALTIME" | "DURATION" => matches!(v, Value::Temporal(_)),
+        "POINT" => matches!(v, Value::Point(_)),
+        "UUID" => matches!(v, Value::Uuid(_)),
+        "VECTOR" => matches!(v, Value::Vector { .. }),
+        _ => false,
+    }
+}
+
 /// Whether `name` names one of the `db.ontology.*` procedures (ADR-0121 as
 /// amended by ADR-0227). Derived from the one table so the facade's
-/// compile-time gates (implicit-only, no-mixed-writes, target namespace)
-/// and the executor's `CALL` dispatch cannot drift apart.
+/// compile-time gates (no-mixed-writes, transaction-mixing, target
+/// namespace) and the executor's `CALL` dispatch cannot drift apart.
 pub fn is_ontology_procedure(name: &str) -> bool {
     builtin_procedure_signature(name)
         .is_some_and(|signature| signature.name.starts_with("db.ontology."))
@@ -337,6 +422,20 @@ mod tests {
         assert_eq!(builtin_procedure_deprecation("no.such.procedure"), None);
     }
 
+    /// ADR-0463 round 6: the list spelling is exactly `LIST` or `LIST<…>`;
+    /// a bare prefix match would silently accept `LISTS`/`LISTING` as any
+    /// list, re-opening the fail-closed vocabulary.
+    #[test]
+    fn list_type_accepts_only_list_or_list_generic() {
+        let list = Value::List(Vec::new().into());
+        assert!(value_matches_proc_type(&list, "LIST"));
+        assert!(value_matches_proc_type(&list, "LIST<FLOAT>"));
+        assert!(value_matches_proc_type(&list, "list<string>"));
+        assert!(!value_matches_proc_type(&list, "LISTS"));
+        assert!(!value_matches_proc_type(&list, "LISTING"));
+        assert!(!value_matches_proc_type(&Value::Int(1), "LISTS"));
+    }
+
     #[test]
     fn every_listed_procedure_has_a_signature() {
         // The catalog placeholder path is gone: every `SHOW PROCEDURES`
@@ -358,6 +457,78 @@ mod tests {
             assert!(sig.executable);
             assert_eq!(sig.args[2].name, "query");
             assert_eq!(sig.args[2].type_str, "LIST<FLOAT>");
+        }
+    }
+
+    /// The description marker every compat-callables signature row and
+    /// front-table entry carries — the shared text the drift guard pins
+    /// both ways: table entries must have matching rows (the forward
+    /// walk), and a row carrying the marker without a table entry is an
+    /// engine-side compat row the front no longer rewrites.
+    const COMPAT_MARKER: &str = "Compatibility (ADR-0699)";
+
+    /// ADR-0699 drift guard, both directions: every compat-callables
+    /// table entry (`relate_front::compat_callables`) carries a matching
+    /// signature row here — executable, listed, no shadowing producer,
+    /// same parameters (names, types, default values), same yield
+    /// columns, same description — and every row carrying the
+    /// compatibility marker belongs to a table entry. Engine
+    /// classification (`writes`, `executable`, `listed`) lives in this
+    /// table alone; membership and bodies in the front table — this test
+    /// is the pin between them.
+    #[test]
+    fn compat_rows_match_the_front_callables_table() {
+        for entry in relate_front::compat_callables::COMPAT_CALLABLES {
+            // Procedure-kind entries pin against this table's rows;
+            // Function-kind entries (independent namespaces, ADR-0382)
+            // pin the inverse — no procedure row may carry their name
+            // until a function-signature home exists for them.
+            if entry.kind == relate_parser::LocalCallableKind::Function {
+                assert!(
+                    builtin_procedure_signature(entry.name).is_none(),
+                    "compat callable {} is Function-kind but has a procedure signature row; \
+                     it needs a function-signature home, not this table's",
+                    entry.name
+                );
+                continue;
+            }
+            let signature = builtin_procedure_signature(entry.name)
+                .unwrap_or_else(|| panic!("compat callable {} has no signature row", entry.name));
+            assert!(signature.executable, "{}", entry.name);
+            assert!(signature.listed, "{}", entry.name);
+            assert!(signature.rows.is_none(), "{}", entry.name);
+            // The full per-position parameter shape — name, type, and the
+            // default's VALUE — compared on both sides, so neither table
+            // can drift a parameter (or a default's text) without the
+            // other failing here.
+            let expected: Vec<(&str, &str, Option<&str>)> = entry
+                .params
+                .iter()
+                .map(|param| (param.name, param.ty, param.default))
+                .collect();
+            let declared: Vec<(&str, &str, Option<&str>)> = signature
+                .args
+                .iter()
+                .map(|arg| (arg.name, arg.type_str, arg.default))
+                .collect();
+            assert_eq!(declared, expected, "{}", entry.name);
+            let returns: Vec<&str> = signature.return_columns().collect();
+            assert_eq!(returns, entry.returns, "{}", entry.name);
+            assert_eq!(signature.description, entry.description, "{}", entry.name);
+        }
+        // The converse: an engine row carrying the compatibility marker
+        // whose name the front table no longer rewrites is an orphaned
+        // compat row — executable, listed, advertising a Cypher body
+        // nothing performs.
+        for signature in BUILTIN_PROCEDURE_SIGNATURES {
+            if signature.description.contains(COMPAT_MARKER) {
+                assert!(
+                    relate_front::compat_callables::is_compat_callable(signature.name),
+                    "{} carries the compatibility marker but is not a compat-callables \
+                     table entry",
+                    signature.name
+                );
+            }
         }
     }
 
@@ -383,8 +554,8 @@ mod tests {
         assert_eq!(create_label.required_args(), 1);
     }
 
-    /// ADR-0121/ADR-0227 (CIP-287): the four ontology procedures — no
-    /// database argument, `get` with the `"yaml"` default on `format`.
+    /// ADR-0121/ADR-0227: the four ontology procedures — no database
+    /// argument, `get` with the `"yaml"` default on `format`.
     #[test]
     fn is_ontology_procedure_matches_exactly_the_four() {
         for name in [
@@ -423,10 +594,10 @@ mod tests {
     }
 
     #[test]
-    fn ontology_procedures_follow_cip287() {
+    fn ontology_procedures_follow_the_revised_contract() {
         let set = builtin_procedure_signature("db.ontology.set").unwrap();
-        assert!(set.executable && set.listed && set.writes);
-        assert_eq!(set.mode, "WRITE");
+        assert!(set.executable && set.listed && set.writes && set.store_level);
+        assert_eq!(set.mode, "SCHEMA");
         assert_eq!(
             set.args
                 .iter()
@@ -437,7 +608,7 @@ mod tests {
         assert!(set.returns.is_empty());
 
         let get = builtin_procedure_signature("db.ontology.get").unwrap();
-        assert!(get.executable && get.listed && !get.writes);
+        assert!(get.executable && get.listed && !get.writes && !get.store_level);
         assert_eq!(get.mode, "READ");
         assert_eq!(get.args.len(), 1);
         assert_eq!(get.args[0].name, "format");
@@ -451,15 +622,31 @@ mod tests {
             [("ontology", "STRING")]
         );
 
-        for (name, mode) in [
-            ("db.ontology.drop", "WRITE"),
-            ("db.ontology.apply", "WRITE"),
-        ] {
-            let sig = builtin_procedure_signature(name).unwrap();
-            assert!(sig.executable && sig.listed && sig.writes, "{name}");
-            assert_eq!(sig.mode, mode, "{name}");
-            assert!(sig.args.is_empty() && sig.returns.is_empty(), "{name}");
-        }
+        let drop = builtin_procedure_signature("db.ontology.drop").unwrap();
+        assert!(drop.executable && drop.listed && drop.writes && drop.store_level);
+        assert_eq!(drop.mode, "SCHEMA");
+        assert!(drop.args.is_empty() && drop.returns.is_empty());
+
+        // The one row-producing write of the family (ADR-0667): `apply`
+        // writes and answers its delta row, so it is neither void nor a
+        // store op.
+        let apply = builtin_procedure_signature("db.ontology.apply").unwrap();
+        assert!(apply.executable && apply.listed && apply.writes && !apply.store_level);
+        assert_eq!(apply.mode, "SCHEMA");
+        assert!(apply.args.is_empty());
+        assert_eq!(
+            apply
+                .returns
+                .iter()
+                .map(|r| (r.name, r.type_str))
+                .collect::<Vec<_>>(),
+            [
+                ("ontology", "STRING"),
+                ("constraintsCreated", "INTEGER"),
+                ("constraintsDropped", "INTEGER"),
+                ("skipped", "LIST<STRING>"),
+            ]
+        );
     }
 
     #[test]
@@ -476,6 +663,10 @@ mod tests {
         assert_eq!(
             writes,
             [
+                "apoc.create.addLabels",
+                "apoc.merge.relationship",
+                "db.create.setNodeVectorProperty",
+                "db.create.setRelationshipVectorProperty",
                 "db.createLabel",
                 "db.ontology.apply",
                 "db.ontology.drop",

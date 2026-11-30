@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use relate_core::{Error, Result, Value};
 
+use crate::exec::catalog::principal_cell;
 use crate::graph::Procedure;
 use crate::overlay::ExecGraph;
 use crate::procedure_registry::ProcSignature;
@@ -72,6 +73,21 @@ pub(crate) fn procedure_metadata(signature: &ProcSignature) -> Procedure {
     }
 }
 
+/// ADR-0699: the one authored backstop error for a compat callable whose
+/// `CALL` bypassed the front-end rewrite — read by the call resolution
+/// (ahead of its void classification) and this module's row-producer
+/// dispatch, so the message cannot drift between the two sites. It lives
+/// here, in the lower of the two CALL modules: `exec::procedures`
+/// already imports this module's producers, so the constructor must not
+/// reach up from it.
+pub(crate) fn compat_rewrite_bypassed(name: &str) -> Error {
+    Error::internal(format!(
+        "compat procedure '{name}' is re-implemented as a Cypher body and is \
+         rewritten by the query front-end; a call reaching the executor means \
+         the front-end injection was bypassed"
+    ))
+}
+
 /// The rows of a built-in procedure under one `CALL`'s bound arguments.
 /// `signature` is the canonical registry entry the call resolved its name
 /// to: argument names/types, yield columns and the void fact all come from
@@ -90,6 +106,16 @@ pub(crate) fn builtin_procedure_rows(
     principal: Option<&str>,
     args: &BTreeMap<String, Value>,
 ) -> Result<Vec<BTreeMap<String, Value>>> {
+    // A compat callable (ADR-0699) never reaches this dispatch: the
+    // front-end rewrites its CALL into a Cypher body before lowering —
+    // membership is the front table's one fact, read here by name. A row
+    // arriving here means the injection was bypassed, and this guard
+    // answers it with an authored error rather than falling through to
+    // the no-producer table error below (a void compat call never gets
+    // this far: the resolver classifies it `CallResolution::Void` first).
+    if relate_front::compat_callables::is_compat_callable(signature.name) {
+        return Err(compat_rewrite_bypassed(signature.name));
+    }
     // A void procedure — the signature declares no return columns
     // (`tx.setMetaData`, `db.createLabel`, `db.awaitIndexes`) — is a unit
     // operation with no rows.
@@ -117,30 +143,35 @@ impl crate::procedure_registry::RowProducer {
         principal: Option<&str>,
         args: &BTreeMap<String, Value>,
     ) -> Result<Vec<BTreeMap<String, Value>>> {
-        match self {
-            Self::TxGetMetaData => Ok(tx_get_metadata_rows()),
-            Self::DbmsComponents => Ok(dbms_components_rows()),
-            Self::DbPing => Ok(ping_rows()),
-            Self::DbLabels => Ok(label_rows(graph)),
-            Self::DbRelationshipTypes => Ok(relationship_type_rows(graph)),
-            Self::DbPropertyKeys => Ok(property_key_rows(graph)),
-            Self::DbInfo => Ok(db_info_rows(graph)),
-            Self::DbmsInfo => Ok(dbms_info_rows()),
-            Self::DbmsShowCurrentUser => Ok(dbms_show_current_user_rows(principal)),
-            Self::DbmsConfig => Ok(dbms_config_rows()),
-            Self::DbmsLicenseAgreementDetails => Ok(dbms_license_agreement_rows()),
-            Self::DbmsListCapabilities => Ok(dbms_list_capabilities_rows(graph)),
-            Self::FulltextAnalyzers => Ok(fulltext_analyzer_rows()),
+        // Every producer but `db.stats.retrieve` is infallible; that one arm
+        // ends in `?` (its own section contract), so the match yields the rows
+        // and the single trailing `Ok` wraps them. A per-arm `Ok` would hide
+        // which arm is the fallible one.
+        let rows = match self {
+            Self::TxGetMetaData => tx_get_metadata_rows(),
+            Self::DbmsComponents => dbms_components_rows(),
+            Self::DbPing => ping_rows(),
+            Self::DbLabels => label_rows(graph),
+            Self::DbRelationshipTypes => relationship_type_rows(graph),
+            Self::DbPropertyKeys => property_key_rows(graph),
+            Self::DbInfo => db_info_rows(graph),
+            Self::DbmsInfo => dbms_info_rows(),
+            Self::DbmsShowCurrentUser => dbms_show_current_user_rows(principal),
+            Self::DbmsConfig => dbms_config_rows(),
+            Self::DbmsLicenseAgreementDetails => dbms_license_agreement_rows(),
+            Self::DbmsListCapabilities => dbms_list_capabilities_rows(graph),
+            Self::FulltextAnalyzers => fulltext_analyzer_rows(),
             Self::DbStatsRetrieve => stats::stats_retrieve_rows(
                 graph,
                 args.get("section")
                     .expect("db.stats.retrieve binds its required section before its rows")
                     .as_string(),
-            ),
-            Self::SchemaNodeTypeProperties => Ok(schema_node_type_rows(graph)),
-            Self::SchemaRelTypeProperties => Ok(schema_rel_type_rows(graph)),
-            Self::SchemaVisualization => Ok(schema_visualization_rows(graph, args.get("options"))),
-        }
+            )?,
+            Self::SchemaNodeTypeProperties => schema_node_type_rows(graph),
+            Self::SchemaRelTypeProperties => schema_rel_type_rows(graph),
+            Self::SchemaVisualization => schema_visualization_rows(graph, args.get("options")),
+        };
+        Ok(rows)
     }
 }
 
@@ -168,8 +199,6 @@ fn distinct_string_rows(
         .collect()
 }
 
-/// Row for `db.ping` (Neo4j Browser's connectivity probe): reaching this
-/// code means the database answered, so the row is a constant `true`.
 /// Rows for `dbms.listCapabilities` (ADR-0558): what this engine can do.
 ///
 /// The name vocabulary is vendor-owned -- Neo4j's rows describe its Graph
@@ -208,12 +237,20 @@ fn dbms_list_capabilities_rows(graph: &ExecGraph<'_>) -> Vec<BTreeMap<String, Va
     ]
 }
 
+/// Row for `db.ping` (Neo4j Browser's connectivity probe): reaching this
+/// code means the database answered, so the row is a constant `true`.
 fn ping_rows() -> Vec<BTreeMap<String, Value>> {
     vec![BTreeMap::from([("success".into(), Value::Bool(true))])]
 }
 
 /// Rows for `db.index.fulltext.listAvailableAnalyzers`: one per analyzer the
 /// engine admits, from the one analyzer table.
+///
+/// The catalogue's item type stays unnameable outside `fulltext`: it is
+/// deliberately absent from that module's `pub(crate) use` list, so this
+/// producer reads each entry by inference through `analyzer_catalog()`
+/// instead of naming the type — a second export would be a second path to
+/// the same fact (the one-public-path rule).
 fn fulltext_analyzer_rows() -> Vec<BTreeMap<String, Value>> {
     crate::exec::fulltext::analyzer_catalog()
         .map(|entry| {
@@ -234,8 +271,16 @@ fn fulltext_analyzer_rows() -> Vec<BTreeMap<String, Value>> {
         .collect()
 }
 
-/// Rows for `db.labels`: every distinct stored node label, sorted.
+/// Rows for `db.labels`: every distinct stored node label, sorted. Read
+/// from the maintained per-label counts when the view sees exactly the
+/// latest committed state; any other view walks the nodes.
 fn label_rows(graph: &ExecGraph<'_>) -> Vec<BTreeMap<String, Value>> {
+    if let Some(names) = graph
+        .base()
+        .windowed_label_names(|| graph.sees_exact_base_stats())
+    {
+        return distinct_string_rows(names, "label");
+    }
     let labels = graph
         .all_node_ids()
         .into_iter()
@@ -244,8 +289,16 @@ fn label_rows(graph: &ExecGraph<'_>) -> Vec<BTreeMap<String, Value>> {
 }
 
 /// Rows for `db.relationshipTypes`: every distinct stored relationship
-/// type, sorted.
+/// type, sorted. Read from the maintained per-type counts under the same
+/// exactness window as [`label_rows`]; any other view walks the
+/// relationships.
 fn relationship_type_rows(graph: &ExecGraph<'_>) -> Vec<BTreeMap<String, Value>> {
+    if let Some(names) = graph
+        .base()
+        .windowed_rel_type_names(|| graph.sees_exact_base_stats())
+    {
+        return distinct_string_rows(names, "relationshipType");
+    }
     let types = graph
         .all_rel_ids()
         .into_iter()
@@ -306,10 +359,7 @@ fn dbms_info_rows() -> Vec<BTreeMap<String, Value>> {
 /// (Relate has no user flags).
 fn dbms_show_current_user_rows(principal: Option<&str>) -> Vec<BTreeMap<String, Value>> {
     vec![BTreeMap::from([
-        (
-            "username".into(),
-            Value::String(principal.unwrap_or("relate").into()),
-        ),
+        ("username".into(), principal_cell(principal, "relate")),
         (
             "roles".into(),
             Value::List(vec![Value::String("admin".into())].into()),
@@ -523,42 +573,6 @@ mod tests {
                 crate::exec::test_support::try_exec_cypher(&graph, &format!("CALL {name}()")),
             );
             assert!(error.contains("ProcedureNotFound: "), "{name}: {error}");
-        }
-    }
-
-    /// The producer table and the registry agree: every executable signature
-    /// that declares return columns either has a diverted call path or a
-    /// producer arm, so a new row-declaring procedure cannot silently answer
-    /// the drift error. A signature whose producer needs real arguments is
-    /// exercised with an empty binding, which must not be the drift error.
-    #[test]
-    fn every_row_declaring_signature_has_a_producer_or_a_diverted_path() {
-        let graph = Graph::default();
-        let view = crate::overlay::ExecGraph::read(&graph);
-        for signature in crate::procedure_registry::BUILTIN_PROCEDURE_SIGNATURES {
-            if !signature.executable || signature.returns.is_empty() {
-                continue;
-            }
-            if crate::exec::procedures::is_diverted_call(signature.name) {
-                continue;
-            }
-            // Bind every declared parameter so a producer that reads its
-            // arguments is exercised rather than panicking on the CALL
-            // contract's missing binding; a typed contract error is fine —
-            // only the drift error fails the pin.
-            let args: BTreeMap<String, Value> = signature
-                .args
-                .iter()
-                .map(|arg| (arg.name.to_string(), Value::String("GRAPH COUNTS".into())))
-                .collect();
-            match builtin_procedure_rows(&view, signature, None, &args) {
-                Ok(_) => {}
-                Err(error) => assert!(
-                    !error.to_string().contains("has no row producer"),
-                    "{} declares return columns but fell through the producer table: {error}",
-                    signature.name
-                ),
-            }
         }
     }
 

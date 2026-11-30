@@ -18,6 +18,12 @@ fn ty_err(msg: &str) -> String {
     Error::ty(msg).to_string()
 }
 
+/// The integer-list value every list-slice test slices over — the one
+/// builder, where a per-test closure used to restate it.
+fn int_list(xs: &[i64]) -> Value {
+    Value::List(xs.iter().map(|&x| int(x)).collect::<Vec<_>>().into())
+}
+
 /// Live Neo4j 2026.10.1 raises 22003 for `i64::MIN / -1`; modulo keeps
 /// answering 0 (the exact result, ADR-0569).
 #[test]
@@ -92,16 +98,15 @@ fn string_slice_null_and_non_integer_bounds() {
 
 #[test]
 fn list_slice_follows_the_same_bounds_rules() {
-    let list = |xs: &[i64]| Value::List(xs.iter().map(|&x| int(x)).collect::<Vec<_>>().into());
-    let xs = list(&[0, 1, 2, 3]);
+    let xs = int_list(&[0, 1, 2, 3]);
     let sl = |start, end| slice(&xs, start, end);
-    assert_eq!(sl(Some(int(1)), Some(int(3))).unwrap(), list(&[1, 2]));
-    assert_eq!(sl(Some(int(-3)), Some(int(-1))).unwrap(), list(&[1, 2]));
+    assert_eq!(sl(Some(int(1)), Some(int(3))).unwrap(), int_list(&[1, 2]));
+    assert_eq!(sl(Some(int(-3)), Some(int(-1))).unwrap(), int_list(&[1, 2]));
     assert_eq!(
         sl(Some(int(-9)), Some(int(9))).unwrap(),
-        list(&[0, 1, 2, 3])
+        int_list(&[0, 1, 2, 3])
     );
-    assert_eq!(sl(Some(int(3)), Some(int(1))).unwrap(), list(&[]));
+    assert_eq!(sl(Some(int(3)), Some(int(1))).unwrap(), int_list(&[]));
     assert_eq!(sl(None, Some(Value::Null)).unwrap(), Value::Null);
     assert_eq!(
         sl(Some(Value::Bool(true)), None).unwrap_err().to_string(),
@@ -118,25 +123,64 @@ fn list_slice_follows_the_same_bounds_rules() {
 /// (only a literal that does not fit an i64 is a parse-time error).
 #[test]
 fn list_slice_bounds_clamp_at_and_beyond_the_int32_range() {
-    let list = |xs: &[i64]| Value::List(xs.iter().map(|&x| int(x)).collect::<Vec<_>>().into());
-    let xs = list(&[1, 2, 3, 4, 5]);
+    let xs = int_list(&[1, 2, 3, 4, 5]);
     let sl = |start, end| slice(&xs, start, end).unwrap();
     let i32_max_plus_1 = i64::from(i32::MAX) + 1;
     assert_eq!(sl(None, Some(int(i32_max_plus_1))), xs);
     assert_eq!(
         sl(Some(int(0)), Some(int(i32_max_plus_1))),
-        list(&[1, 2, 3, 4, 5])
+        int_list(&[1, 2, 3, 4, 5])
     );
     assert_eq!(
         sl(Some(int(i32_max_plus_1)), Some(int(i32_max_plus_1 + 1))),
-        list(&[])
+        int_list(&[])
     );
-    assert_eq!(sl(None, Some(int(i64::from(i32::MIN) - 1))), list(&[]));
+    assert_eq!(sl(None, Some(int(i64::from(i32::MIN) - 1))), int_list(&[]));
     assert_eq!(sl(Some(int(i64::from(i32::MIN) - 1)), None), xs);
     assert_eq!(sl(None, Some(int(i64::MAX))), xs);
-    assert_eq!(sl(Some(int(i64::MAX)), None), list(&[]));
-    assert_eq!(sl(None, Some(int(i64::MIN))), list(&[]));
+    assert_eq!(sl(Some(int(i64::MAX)), None), int_list(&[]));
+    assert_eq!(sl(None, Some(int(i64::MIN))), int_list(&[]));
     assert_eq!(sl(Some(int(i64::MIN)), None), xs);
+}
+
+/// ADR-0631: a dynamic FLOAT slice bound saturates into the int32 range
+/// instead of raising NumberOutOfRange — the report's three probes plus
+/// the negative direction, for the list and the string share of the one
+/// helper. The observable contract is "saturates, never errors": after
+/// the negative-index and `[0, len]` clamping a slice result cannot
+/// distinguish the int32 saturation from a plain i64 clamp (both land on
+/// the same sequence window), so the pins assert the answers, with the
+/// int32 conversion carried by the ADR and the code's one arm.
+#[test]
+fn float_slice_bounds_saturate_into_the_int32_range() {
+    let xs = int_list(&[1, 2, 3]);
+    let sl = |start, end| slice(&xs, start, end).unwrap();
+    // The report's probes: an oversized start selects nothing, an
+    // oversized end keeps the whole sequence.
+    assert_eq!(
+        sl(Some(Value::Float(f64::INFINITY)), Some(int(2))),
+        int_list(&[])
+    );
+    assert_eq!(sl(Some(Value::Float(2147483648.0)), None), int_list(&[]));
+    assert_eq!(sl(Some(Value::Float(9.3e18)), None), int_list(&[]));
+    assert_eq!(sl(None, Some(Value::Float(f64::INFINITY))), xs);
+    assert_eq!(sl(None, Some(Value::Float(9.3e18))), xs);
+    // The negative spellings saturate to before-the-start: the whole
+    // sequence from a -Infinity start, nothing before a -Infinity end.
+    assert_eq!(sl(Some(Value::Float(f64::NEG_INFINITY)), None), xs);
+    assert_eq!(
+        sl(None, Some(Value::Float(f64::NEG_INFINITY))),
+        int_list(&[])
+    );
+    assert_eq!(
+        sl(Some(Value::Float(-9.3e18)), Some(int(2))),
+        int_list(&[1, 2])
+    );
+    // The string share of the helper saturates identically (mb_slice is
+    // the module's canonical string-slice helper).
+    assert_eq!(mb_slice(Some(Value::Float(f64::INFINITY)), None), s(""));
+    assert_eq!(mb_slice(None, Some(Value::Float(f64::NEG_INFINITY))), s(""));
+    assert_eq!(mb_slice(Some(Value::Float(f64::NEG_INFINITY)), None), s(MB));
 }
 
 #[test]
@@ -146,28 +190,30 @@ fn add_concatenates_a_string_with_temporal_and_point_scalars() {
     let point = Value::Point(relate_core::PointValue::cartesian_2d(1.0, 0.0));
     let point_text = "point({x: 1.0, y: 0.0, crs: 'cartesian'})";
     let cases: Vec<(Value, Value, String)> = vec![
-        (s("hi"), duration(0, 1), "hiP1D".into()),
-        (duration(0, 1), s("hi"), "P1Dhi".into()),
+        (s("hi"), duration(0, 1), "hiP1D".to_string()),
+        (duration(0, 1), s("hi"), "P1Dhi".to_string()),
         (s("hi"), point.clone(), format!("hi{point_text}")),
         (point, s("hi"), format!("{point_text}hi")),
         // The scalar arms keep their old rendering.
         (s("hi"), int(2), "hi2".to_string()),
         (int(2), s("hi"), "2hi".to_string()),
-        // A UUID has a display form like every other scalar (both mirror
-        // arms consult the one concat predicate).
-        (
-            s("id="),
-            Value::Uuid(1),
-            "id=00000000-0000-0000-0000-000000000001".into(),
-        ),
-        (
-            Value::Uuid(1),
-            s("!"),
-            "00000000-0000-0000-0000-000000000001!".into(),
-        ),
     ];
     for (l, r, expected) in cases {
         assert_eq!(add(&graph, l, r).unwrap(), s(&expected), "{expected}");
+    }
+}
+
+/// A UUID has a display form but is not a `+` operand: live rejects both
+/// spellings, so neither mirror arm may concatenate it.
+#[test]
+fn add_rejects_a_uuid_operand_beside_a_string() {
+    let g = crate::graph::Graph::default();
+    let graph = ExecGraph::read(&g);
+    for (l, r) in [(s("id="), Value::Uuid(1)), (Value::Uuid(1), s("!"))] {
+        assert_eq!(
+            add(&graph, l, r).unwrap_err().to_string(),
+            ty_err("+ type mismatch")
+        );
     }
 }
 
@@ -354,4 +400,63 @@ fn equal_uuids_satisfy_the_equality_tolerant_operators() {
     assert_eq!(cmp(BinaryOp::Lt, b.clone(), a.clone()), Value::Null);
     assert_eq!(cmp(BinaryOp::Gte, a.clone(), a.clone()), Value::Bool(true));
     assert_eq!(cmp(BinaryOp::Lte, a.clone(), a.clone()), Value::Bool(true));
+}
+
+/// A scalar (or null) `IN` right operand answers as the one-element
+/// list holding it (ADR-0711): a match is true, a miss is false — never
+/// null — and a null operand still answers null. The row counts the
+/// compiled-gate differential proves cannot distinguish false from
+/// null, so the boolean itself is pinned here, at the operator's unit
+/// home.
+#[test]
+fn a_scalar_in_right_operand_answers_through_equality() {
+    use crate::exec::test_support::try_exec_cypher_params;
+    let g = crate::graph::Graph::default();
+    let run = |params: std::collections::BTreeMap<&str, Value>, query: &str| {
+        try_exec_cypher_params(
+            &g,
+            query,
+            &params
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        )
+        .unwrap()
+        .rows[0][0]
+            .clone()
+    };
+    let query = "RETURN 'a' IN $tag AS r";
+    let tag = |v: Value| std::collections::BTreeMap::from([("tag", v)]);
+    assert_eq!(
+        run(tag(Value::String("a".into())), query),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        run(tag(Value::String("b".into())), query),
+        Value::Bool(false),
+        "a miss answers false, never null"
+    );
+    assert_eq!(run(tag(Value::Null), query), Value::Null);
+}
+
+/// A container right operand of `IN` — a map, a vector — stays the
+/// typed rejection the list rule always was; the corpus pins the vector
+/// form (IN membership against a vector) and the map form (a map right
+/// operand in a map comprehension). A map *literal* is the compile-time
+/// rejection instead (ADR-0566's literal boundary); these are the
+/// runtime forms.
+#[test]
+fn a_container_in_right_operand_stays_the_typed_rejection() {
+    use crate::exec::test_support::{error_of, try_exec_cypher};
+    let g = crate::graph::Graph::default();
+    for query in [
+        "WITH {a: 1} AS m RETURN 2 IN m",
+        "RETURN 5 IN vector([1, 2, 3], 3, INTEGER)",
+    ] {
+        let err = error_of(try_exec_cypher(&g, query));
+        assert!(
+            err.contains("IN requires a list on the right-hand side"),
+            "{query}: {err}"
+        );
+    }
 }

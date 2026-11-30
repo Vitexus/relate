@@ -25,17 +25,97 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value_type_at_current_depth(&mut self) -> ParseResult<TypeExpr> {
-        let first = self.parse_type_term()?;
-        if self.peek_type() != TokenType::Pipe {
-            return Ok(first);
-        }
-        let mut components = vec![first];
+        let mut components = vec![self.parse_type_term()?];
         while self.peek_type() == TokenType::Pipe {
-            self.next_token();
-            components.push(self.parse_type_term()?);
+            // The comprehension-WHERE `|` ambiguity runs through the one
+            // shared commit-on-success mechanism, the would-be continuation
+            // the type term and the tail classification the type grammar's
+            // continuation whitelist below — see
+            // [`Parser::ambiguous_pipe_continuation`] for the contract.
+            let Some(term) = self.ambiguous_pipe_continuation(
+                Self::parse_type_term,
+                Self::type_pipe_tail_ends_where,
+                // No grammar-owned pipe prefix: the type grammar has no
+                // legacy `|:` spelling.
+                None,
+            )?
+            else {
+                break; // the `|` is the comprehension's map separator
+            };
+            components.push(term);
         }
         self.validate_union_nullability(&components)?;
-        Ok(TypeExpr::Union(components))
+        // A single term — whether no pipe followed it or the
+        // disambiguation broke out leaving only it — is returned as-is,
+        // the promise on `parse_value_type`, never wrapped in a
+        // one-element `Union`. This one exit owns both cases.
+        Ok(if components.len() == 1 {
+            components
+                .pop()
+                .expect("one term: the loop always seeds one component")
+        } else {
+            TypeExpr::Union(components)
+        })
+    }
+
+    /// The value-type side's tail classification for the shared pipe
+    /// mechanism: whether the would-be union component ends — yielding
+    /// the `|` to the comprehension's map separator. The one shared
+    /// context fact both grammars read decides
+    /// ([`Parser::comprehension_where_yields_the_pipe`]: live's
+    /// separator preference, probed on both grammars against live
+    /// 2026.10.1 — `x IS :: STRING|INTEGER]` and
+    /// `x IS :: STRING|INTEGER AND y]` yield the pipe there, the map
+    /// expression naming `INTEGER` and failing on the undefined name);
+    /// the value-type grammar adds its own continuation whitelist for
+    /// the cases the shared fact gates off — a nested pipe (inside call
+    /// arguments, a list literal) or one inside a pattern element: `|`
+    /// (another union arm), `NOT`/`NULL` (the NOT NULL suffix), the
+    /// `LIST`/`ARRAY` postfix keywords, the bracket tokens continuing an
+    /// inner group (`,`, `)`, `}`, `]` — at top level the shared fact
+    /// has already yielded, so the whitelist's `]` arm only ever serves
+    /// the nested case), and the boolean connectives and comparison
+    /// operators that legally continue the expression whose operand is
+    /// the finished union.
+    fn type_pipe_tail_ends_where(&self) -> bool {
+        if self.comprehension_where_yields_the_pipe() {
+            return true;
+        }
+        let ty = self.peek_type();
+        !(matches!(
+            ty,
+            TokenType::Pipe
+                | TokenType::NOT
+                | TokenType::NULL
+                | TokenType::Comma
+                | TokenType::RightParen
+                | TokenType::RightBracket
+                | TokenType::RightBrace
+                | TokenType::AND
+                | TokenType::OR
+                | TokenType::XOR
+                | TokenType::Equals
+                | TokenType::NotEquals
+                | TokenType::LessThan
+                | TokenType::GreaterThan
+                | TokenType::LessEqual
+                | TokenType::GreaterEqual
+                | TokenType::RegexMatch
+        ) || (ty == TokenType::Identifier && self.peek_is_list_or_array_keyword()))
+    }
+
+    /// A `<value type>` inside the `LIST<...>`/`ANY<...>` brackets: the
+    /// comprehension-WHERE context is suspended for the whole bracketed
+    /// parse (the suspended `None` spelling of
+    /// [`Parser::with_comprehension_where`]), because the comprehension's
+    /// map separator can never appear before the brackets close — a `|`
+    /// there is always a union separator and keeps demanding another type
+    /// term (the strict "expected a type name" error, e.g.
+    /// `LIST<STRING | k>`). The two bracket arms (`parse_type_leaf`'s
+    /// `LIST<`/`ARRAY<` and `parse_any_type`'s `ANY<`) recurse through
+    /// this one helper instead of `parse_value_type` directly.
+    fn parse_bracketed_value_type(&mut self) -> ParseResult<TypeExpr> {
+        self.with_comprehension_where(None, Self::parse_value_type)
     }
 
     /// Per CIP-86's "Not Null Uses" section: within a closed dynamic
@@ -153,7 +233,7 @@ impl<'a> Parser<'a> {
                     "LIST" | "ARRAY" => {
                         self.next_token();
                         self.expect(TokenType::LessThan)?;
-                        let element = self.parse_value_type()?;
+                        let element = self.parse_bracketed_value_type()?;
                         self.expect(TokenType::GreaterThan)?;
                         let not_null = self.maybe_consume_not_null();
                         Ok(TypeExpr::List {
@@ -448,15 +528,15 @@ impl<'a> Parser<'a> {
 
         if self.peek_type() == TokenType::LessThan {
             self.next_token();
-            let inner = self.parse_value_type()?;
+            let inner = self.parse_bracketed_value_type()?;
             self.expect(TokenType::GreaterThan)?;
             // No [NOT NULL] production exists for a closed union: a
             // trailing NOT NULL is left unconsumed here and becomes a
             // syntax error further up (CIP-86 "Not Null Uses" > invalid).
-            return Ok(match inner {
-                TypeExpr::Union(components) => TypeExpr::Union(components),
-                single => TypeExpr::Union(vec![single]),
-            });
+            return Ok(TypeExpr::Union(match inner {
+                TypeExpr::Union(components) => components,
+                single => vec![single],
+            }));
         }
 
         let not_null = self.maybe_consume_not_null();

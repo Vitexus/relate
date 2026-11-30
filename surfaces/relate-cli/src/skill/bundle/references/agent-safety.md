@@ -24,21 +24,29 @@ transaction. `--read-only` is the fence for that.
 ## Resource limits
 
 - `LIMIT` every exploratory return; use `SKIP`/`LIMIT` windows to page.
-- Preview Cypher features are opt-in only with
-  `RELATE_PREVIEW=<feature>[,...]` (ADR-0371): unset means the pinned
-  dialect floor, no preview syntax; an unknown feature name fails closed
-  naming the known features instead of being silently ignored. Live gates:
+- Preview Cypher features are opt-in only through the preview sources
+  (ADR-0371, ADR-0719): `RELATE_PREVIEW=<feature>[,...]`, the CLI's
+  `--preview NAME[,NAME]` flag / the embedder's `OpenOptions.preview`
+  (the same grammar), or the store-committed `relate.yaml` `preview:`
+  list — additive, resolved once at open. Unset and absent means the
+  pinned dialect floor, no preview syntax; an unknown feature name
+  fails closed naming the known features instead of being silently
+  ignored; `SHOW SETTINGS` reports the resolved rows
+  (`relate.preview.<name>`, enabled features only, each row's
+  description naming the sources that enabled it). Live gates:
   `hybrid-search` (CIP-278 `COMBINE`), `local-callables` (CIP-231
   `DEFINE PROCEDURE`/`DEFINE FUNCTION`), the CIP graph-type trio
   (`graph-type-opt-props`, `graph-type-default-values`,
-  `graph-type-implied-labels`), `obfuscated-literals` (the `******` dummy literal, lexer-gated —
+  `graph-type-implied-labels`), `graph-type-show-variants` (`SHOW CURRENT
+  GRAPH TYPE AS CONSOLIDATED` / `AS FLATTENED` — ADR-0638), `obfuscated-literals` (the `******` dummy literal, lexer-gated —
   ADR-0454), `mixed-label-syntax` (colon-conjunction, GQL label symbols and
   `IS` may mix within a clause's label expressions — ADR-0456),
   `float16-coordinate-types` (FLOAT16/BFLOAT16 vector coordinates —
   ADR-0464), `chronological-comparisons` (the four chronological operators —
   `IS [NOT] BEFORE`, `AFTER`, `SAME INSTANT`, `SAME REPRESENTATION` —
   ADR-0467),
-  `complex-search-patterns` (wider SEARCH MATCH patterns — ADR-0467), and
+  `cypher-annotations` (CIP-281 clause-level `@name(params)` annotations, parsed
+  and discarded; lexer-gated, so the disabled form is a syntax error), and
   `ontology` — the four `db.ontology.*` procedures (ADR-0378); while it is
   disabled they fail with
   `preview feature 'ontology' is not enabled` and `SHOW PROCEDURES` omits
@@ -58,8 +66,8 @@ transaction. `--read-only` is the fence for that.
   as complete. The `--json` / `--mode envelope` riders and `--toon`'s
   terminal entries carry every statement's `"timings"` object (the phase
   split and the fine sub-split, in milliseconds) and the `"planCache"`
-  outcome (`miss` / `hit-raw-fastpath` / `hit-template` /
-  `replan-generation-mismatch` / `bypassed`) on every run; in `--jsonl`
+  outcome (`miss` / `hit-raw-fastpath` / `hit-template` / `replan` /
+  `bypassed`) on every run; in `--jsonl`
   that terminal line is the `--timings` opt-in (default off — the stream
   is pure rows), so pass the flag to read where a slow statement spends
   its time and whether the plan cache served it). Raise it
@@ -67,6 +75,13 @@ transaction. `--read-only` is the fence for that.
   `RELATE_MAX_ROWS`. The cap follows agent mode (ADR-0407's ladder):
   force it on with `--agent-mode`, off with `--no-agent-mode` or
   `RELATE_AGENT_MODE=0`. The cap bounds what is printed, not the engine's work.
+- Statement time: bound a statement with `--timeout DURATION` (exit 7,
+  `code: "timeout"`) or, in the shell, `.timeout 30s` (ADR-0692). The
+  served surfaces apply a 30 s default per statement (`relate serve
+  --query-timeout-secs N`, ceiling `--query-timeout-max-secs`); a request
+  overrides it (Bolt `tx_timeout`, HTTP `maxExecutionTime`, MCP
+  `timeout_seconds`), and a timed-out statement is cancelled with its
+  snapshot released.
 - Statement scope: prefer several small queries over one giant `UNWIND`
   batch when a task is exploratory.
 

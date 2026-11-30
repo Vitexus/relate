@@ -2,9 +2,13 @@
 // tombstones, and the delta merge beside the live store.
 mod adjacency;
 mod catalog_meta;
+// The terminal batch consumer (ADR-0682): private module, root re-exports
+// only (one public path).
+mod consumer;
 mod csv;
 mod ctx;
 mod metrics;
+mod recency;
 // The one tiered distinct set under every DISTINCT site (LABS-852).
 mod distinct_set;
 #[cfg(test)]
@@ -90,29 +94,49 @@ mod vector_config;
 mod vector_similarity;
 
 pub use catalog_meta::{DeprecatedBy, DeprecationForm};
-pub use csv::CsvPolicy;
+pub use consumer::{BatchFlow, RowConsumer, StreamSink, BATCH_ROWS};
+pub use csv::{CsvPolicy, CsvRemote, RemoteFailure};
 pub use ctx::BatchCommit;
 pub use effect::StatementEffect;
 pub use exec::bulk::{
     analyze_bulk_write, BulkCursor, BulkTargets, BulkWrite, DEFAULT_BATCH_BUDGET,
     DEFAULT_BATCH_THRESHOLD,
 };
+pub use exec::ddl_options::{
+    committed_catalog_ops, resolve_committed_index_options, CommittedIndexFact,
+};
 pub use exec::graph_stats::GraphStats;
 pub use exec::procedures::{check_explicit_arity, check_implicit_passing_mode};
 pub use exec::{
     catalog_create_statements, ddl_notifications::ddl_notifications, execute, execute_read_at,
-    value_matches_proc_type, ExecRequest, QueryResult, ReadAdmission,
+    execute_read_streaming_at, ExecRequest, GradeProbe, QueryResult, ReadAdmission,
 };
 pub use frontier_decline::{FrontierDecline, FrontierDeclineReason, FrontierRunDecline};
 pub use function_registry::builtin_function_deprecation;
 pub use graph::constraint_keys::admission::{ConstraintAdmission, SlotPosition};
 pub use graph::{
-    CheckpointTheater, ContainsCount, DatabaseEntry, Graph, Procedure, QueryStats, SchemaSnapshot,
-    SnapshotPin,
+    AppliedTokenChanges, CheckpointTheater, ContainsCount, DatabaseEntry, Graph, Procedure,
+    QueryStats, SchemaSnapshot, SnapshotPin,
 };
+// The experimental property-store seam (ADR-0665): a columnar store installed
+// with `Graph::attach_prop_store` implements this trait. Doc-hidden — an
+// evaluation seam, not a stable public API.
+#[doc(hidden)]
+pub use graph::{PropFold, PropStore, PublishedRow};
+// The experimental columnar store (ADR-0665) behind the default-off
+// `vortex-store` gate (ADR-0703): the store, and the one call that builds it
+// from a graph and attaches it. Doc-hidden — an evaluation seam, not a stable
+// public API.
+#[cfg(feature = "vortex-store")]
+#[doc(hidden)]
+pub use graph::attach_vortex_store;
+#[cfg(feature = "vortex-store")]
+#[doc(hidden)]
+pub use graph::VortexStore;
 pub use metrics::{
-    ClauseMetricsRecord, FrontierCounters, KernelRung, PhaseTimes, PlanMetricsSink, StartReason,
-    StoreReads, WalkStart,
+    BatchFacts, ClauseMetricsRecord, ExpandIntoCounters, FrontierCounters, HashJoinCounters,
+    InTxBatches, KernelRung, MemoCounters, PhaseTimes, PlanMetricsSink, StartReason,
+    StatementMemoRecord, StoreReads, VectorScanCounters, WalkStart,
 };
 // One public path (the graph module stays private): the whole-graph
 // index-rebuild count the facade's reopen tests read to pin the
@@ -120,7 +144,17 @@ pub use metrics::{
 // never in a shipped build.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use graph::{take_index_rebuilds, take_sealed_builds};
+pub use graph::take_index_rebuilds;
+// The vector matrix's served-search count (ADR-0705), read by the facade's
+// differential test to prove the matrix side of the comparison ran.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use graph::take_vector_matrix_serves;
+// The adjacency side the `test-hooks` sealed-chunk count takes — the storage
+// open tests' wiring surface across the crate boundary.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use graph::Side;
 pub use query_engine::InMemoryQueryEngine;
 // Research-only (speed-of-light kernels), quarantined behind the
 // non-default `research` cargo feature (ADR-0476): the re-export (and the
@@ -128,6 +162,7 @@ pub use query_engine::InMemoryQueryEngine;
 #[cfg(feature = "research")]
 #[doc(hidden)]
 pub use graph::sol;
+
 // Research-only heap-census harness (same quarantine, ADR-0476): the
 // census example in relate-query-latency names `HeapCensus`; the nested
 // types are re-exported so every public census field has a public type.
@@ -138,15 +173,25 @@ pub use graph_type::GraphTypeSpec;
 #[cfg(feature = "research")]
 #[doc(hidden)]
 pub use memory::ChainCensus;
-pub use overlay::{ExecGraph, WriteScratch};
+// The dense-span seed the group admission walk carries (ADR-0617 family):
+// workspace-internal — the write-local commit path threads it, deliberately
+// not advertised API beyond the workspace.
+#[doc(hidden)]
+pub use memory::DenseSpans;
+// The return of the admission entry points (`Graph::estimate_redo_delta` and
+// its `_with` variant): the same workspace-internal path as `DenseSpans`, so
+// the entry points' documented return type is nameable beside it.
+#[doc(hidden)]
+pub use memory::RedoDelta;
+pub use overlay::{ExecGraph, ScratchCheckpoint, StatementMark, WriteScratch};
 // The diagnostic switch's typed value (ADR-0519): re-exported for the
 // `relate` crate's open path (the resolver and the installer below),
 // the one public path — deliberately not advertised API beyond it.
 pub use pattern_engine::PatternEngine;
-// The ADR-0395 budget constant: workspace-internal (test-support's
-// single-sourced assertion reads it), deliberately not advertised API —
-// the budget is a fixed contract, not a knob (ADR-0395: "never ambient
-// configuration").
+// The ADR-0395 budget constant: workspace-internal (the `relate`
+// integration twin crosses the real budget with it), deliberately not
+// advertised API — the budget is a fixed contract, not a knob (ADR-0395:
+// "never ambient configuration").
 #[doc(hidden)]
 pub use overlay::NESTED_EVAL_BUDGET;
 // The re-arrival rule's work budget (the ADR-0395 fixed-constant family,
@@ -160,15 +205,25 @@ pub use metrics::REARRIVAL_WORK_BUDGET;
 // advertised API. The operator knob lives on the open options, not here.
 #[doc(hidden)]
 pub use memory::EXPRESSION_BUDGET_BYTES;
+// The ADR-0657 default shared memo budget (whole MiB): read by the engine's
+// open-time resolver, deliberately not advertised API.
+#[doc(hidden)]
+pub use memory::DEFAULT_MEMO_BUDGET_MIB;
 pub use procedure_gate::procedure_preview_feature;
 pub use procedure_registry::{
     builtin_procedure_deprecation, builtin_procedure_signature, call_is_write,
     is_ontology_procedure, is_ontology_store_op, is_ontology_write_procedure, is_void_procedure,
-    ProcSignature,
+    value_matches_proc_type, ProcSignature, BUILTIN_PROCEDURE_SIGNATURES,
 };
 pub use redo::{
     legacy_property_encoding, props_from_json, split_legacy_property_encoding, IndexDetailSpec,
     IndexFacts, IndexKindSpec, OntologyOp, PullKind, RedoOp, MAX_ONTOLOGY_SPEC_BYTES,
 };
 #[doc(hidden)]
-pub use workspace::result_rows_bytes;
+pub use workspace::{result_rows_bytes, ResultRowsMeter};
+
+/// Whether an `IN TRANSACTIONS` body takes the batch pass (ADR-0669):
+/// one clause-engine pass per batch instead of one nested invocation
+/// per row. Plan-time over the body's IR, so the plan node renders the
+/// execution strategy in its details.
+pub use exec::call::in_tx_strategy::batch_pass_admission;

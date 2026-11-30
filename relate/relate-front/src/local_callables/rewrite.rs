@@ -24,7 +24,7 @@
 //!   => CALL (*) {
 //!        WITH a1 AS p1, ..., an AS pn
 //!        CALL (p1, ..., pn) { <body> }
-//!        WITH <body items> [WHERE w]    -- restates the emitting RETURN
+//!        [WITH * WHERE w]               -- the YIELD's WHERE
 //!        RETURN y, ...                  -- the yield mapping
 //!      }
 //! ```
@@ -35,13 +35,10 @@
 //! it). A function's query body returning zero rows yields
 //! `head(<empty list>) = null`, the CIP's scalar-subquery semantics.
 //!
-//! The `YIELD` `WHERE` referencing outer-row variables is supported for
-//! the common shapes: the mapping `WITH` restates the body's RETURN items
-//! and folds the `WHERE` in, and the engine's CALL-subquery column-add
-//! semantics keep every outer variable flowing around the rewritten
-//! clause. A `WHERE` whose outer-variable reference sits *inside* a
-//! correlated subquery of its own is deferred: the mapping
-//! `WITH`'s projection cannot forward a name it cannot see.
+//! `YIELD ... WHERE w` folds in as `WITH * WHERE w` after the body call:
+//! the shell's scope is the outer row plus the yielded columns, so `w` sees
+//! the same names the written `WHERE` could, and the final `RETURN` narrows
+//! to the mapped columns.
 
 use relate_core::{Error, Result};
 use relate_parser::{
@@ -52,7 +49,10 @@ use relate_parser::{
 
 use relate_names::SmallName;
 
-use super::{walker_error, Resolver};
+use super::validate::terminal_names;
+use super::Resolver;
+use crate::ast::tree::walker_error;
+use crate::validate::CallSite;
 
 /// The weight of a cloned local-callable body: one per visited
 /// statement, clause, and expression node (the whole-tree walker in
@@ -118,7 +118,9 @@ impl Resolver {
         expr.try_for_each_edge_mut(|edge| match edge {
             ExprEdgeMut::Expr(child) => self.visit_expr(child),
             ExprEdgeMut::Pattern(pattern) => self.visit_pattern(pattern),
-            ExprEdgeMut::Subquery(statement) => self.resolve_statement(statement),
+            ExprEdgeMut::Subquery(statement) => {
+                self.resolve_statement(statement, CallSite::Expression)
+            }
             ExprEdgeMut::Label(label) => self.visit_label_expr(label),
         })?;
         if let Expr::FunctionCall(call) = expr {
@@ -315,19 +317,12 @@ impl Resolver {
         // column must be nameable), for a UNION body on every arm.
         let mut inner = match body {
             LocalDefinitionBody::Expression(expr) => {
-                shell_statement(vec![Clause::Return(ReturnClause {
-                    group_by: None,
-                    distinct: false,
-                    items: vec![ReturnItem {
-                        expr: expr.clone(),
-                        alias: Some(value.clone()),
-                        all: false,
-                        source_text: None,
-                    }],
-                    order_by: Vec::new(),
-                    skip: None,
-                    limit: None,
-                })])
+                shell_statement(vec![Clause::Return(bare_return(vec![ReturnItem {
+                    expr: expr.clone(),
+                    alias: Some(value.clone()),
+                    all: false,
+                    source_text: None,
+                }]))])
             }
             LocalDefinitionBody::Query(query) => {
                 // The final RETURN item is aliased to the fresh value name
@@ -352,19 +347,12 @@ impl Resolver {
                 optional: false,
                 in_transactions: None,
             }),
-            Clause::Return(ReturnClause {
-                group_by: None,
-                distinct: false,
-                items: vec![ReturnItem {
-                    expr: Expr::Variable(value),
-                    alias: None,
-                    all: false,
-                    source_text: None,
-                }],
-                order_by: Vec::new(),
-                skip: None,
-                limit: None,
-            }),
+            Clause::Return(bare_return(vec![ReturnItem {
+                expr: Expr::Variable(value),
+                alias: None,
+                all: false,
+                source_text: None,
+            }])),
         ]);
         Ok(relate_parser::FunctionCallExpr {
             name: "head".into(),
@@ -386,25 +374,18 @@ impl Resolver {
     /// the body's own emitting RETURN (renaming its items in place, so the
     /// mapped items keep referencing the body's own variables), and the
     /// mapped columns re-exported by a terminal RETURN (a nested terminal
-    /// CALL clause does not export inside a subquery).
+    /// CALL clause does not export inside a subquery). Returns the clauses
+    /// that replace the call: the subquery, and -- for the standalone call,
+    /// which has no `RETURN` of its own -- a `RETURN` surfacing its columns.
     pub(super) fn rewrite_procedure_call(
         &mut self,
         name: &SmallName,
         params: &[LocalParam],
         body: &LocalDefinitionBody,
         call: &mut CallProcedureClause,
-    ) -> Result<Option<CallSubqueryClause>> {
-        let args = if call.explicit_args {
-            std::mem::take(&mut call.args)
-        } else if params.is_empty() {
-            Vec::new()
-        } else {
-            // A named procedure call requires an explicit argument list
-            // (CIP-231 call-site grammar): an implicit-argument call site
-            // is not a local callable surface and falls through to the
-            // engine's own named-procedure handling.
-            return Ok(None);
-        };
+        site: CallSite,
+    ) -> Result<Vec<Clause>> {
+        let args = call_arguments(name, params, call)?;
         let temps: Vec<SmallName> = params.iter().map(|_| self.next_internal_name()).collect();
         let bind = bind_params_clause(name, params, args, &temps)?;
         // The parser guarantees a procedure definition has a braced query
@@ -425,18 +406,7 @@ impl Resolver {
         let body_stmt = query.clone();
         let exports = super::validate::body_export_names(&body_stmt);
 
-        let mapping = yield_mapping(call, &body_stmt, exports.as_deref())?;
-
-        if call.where_expr.is_some() {
-            // CIP-159's YIELD WHERE on a *local* procedure call is
-            // deferred: the faithful rewrite would have to fold
-            // a WHERE referencing both the mapped columns and the outer
-            // row into a scope the engine's subquery rebind rules cannot
-            // express.
-            return Err(Error::syntax(
-                "YIELD ... WHERE on a local procedure call is not supported yet",
-            ));
-        }
+        let mapping = yield_mapping(call, &body_stmt, exports.as_deref(), site)?;
 
         // The isolating wrapper: the parameters rebound from the temp
         // names (on every UNION arm -- an arm without the rebind could not
@@ -464,7 +434,7 @@ impl Resolver {
                     .collect::<Vec<_>>(),
             )
         });
-        if let Some((ref item_map, _)) = map {
+        if let Some((item_map, _)) = &map {
             map_final_return_items(&mut inner, item_map)?;
         }
 
@@ -477,18 +447,27 @@ impl Resolver {
                 in_transactions: None,
             }),
         ];
-        if let Some((_, ref items)) = map {
-            clauses.push(Clause::Return(ReturnClause {
-                group_by: None,
-                distinct: false,
-                items: items.clone(),
-                order_by: Vec::new(),
-                skip: None,
-                limit: None,
-            }));
+        // A standalone call has no `RETURN` of its own to surface the
+        // columns, so its replacement carries one after the subquery.
+        let mut surfacing_return = None;
+        if let Some((_, items)) = map {
+            // `YIELD ... WHERE w`: the shell's scope is the outer row plus
+            // the yielded columns (the `CALL (*)` import and the column-add
+            // rule of the inner subquery), so `WITH * WHERE w` filters on
+            // exactly the names the written `WHERE` could see, before the
+            // re-exporting RETURN narrows to the mapped columns.
+            // The parser attaches a `WHERE` only to a written `YIELD`, so a
+            // call with no mapping (a body with no terminal RETURN) has none.
+            if let Some(where_expr) = call.where_expr.take() {
+                clauses.push(with_star_where(where_expr));
+            }
+            if site.is_standalone() {
+                surfacing_return = Some(Clause::Return(bare_return(items.clone())));
+            }
+            clauses.push(Clause::Return(bare_return(items)));
         }
 
-        Ok(Some(CallSubqueryClause {
+        let subquery = CallSubqueryClause {
             statement: shell_statement(clauses),
             // `CALL (*)` imports every outer variable the arguments
             // reference, so call-by-value needs no static free-variable
@@ -499,7 +478,73 @@ impl Resolver {
             // IN-TRANSACTION-NO); the combination is rejected on the
             // whole compilation unit before any rewrite runs.
             in_transactions: None,
-        }))
+        };
+        Ok(std::iter::once(Clause::CallSubquery(subquery))
+            .chain(surfacing_return)
+            .collect())
+    }
+}
+
+/// The argument list of a local procedure call, by call form: the written
+/// list when the call has parentheses; otherwise a procedure with
+/// parameters must be the standalone form (the parentheses are mandatory
+/// in a query, CIP-231 call-site grammar), and it takes each argument from the query parameter
+/// of the same name (the named-procedure implicit-argument rule). A
+/// defaulted parameter would need parameter-else-default, which the bind
+/// prelude cannot express (an absent `$name` is a missing-parameter error,
+/// not the default): the implicit form fails closed for it.
+fn call_arguments(
+    name: &SmallName,
+    params: &[LocalParam],
+    call: &mut CallProcedureClause,
+) -> Result<Vec<Expr>> {
+    if call.explicit_args {
+        return Ok(std::mem::take(&mut call.args));
+    }
+    // A bare call reaches the rewrite only as the standalone form: the
+    // call-site rules (`validate_call_sites`) reject it anywhere else.
+    if params.iter().any(|param| param.default.is_some()) {
+        return Err(Error::syntax(format!(
+            "Local procedure {name} has default parameters and cannot be called with \
+             implicit arguments: pass them in parentheses."
+        )));
+    }
+    Ok(params
+        .iter()
+        .map(|param| Expr::Parameter(param.name.to_string()))
+        .collect())
+}
+
+/// `WITH * WHERE <where_expr>`: the filter of a `YIELD ... WHERE`, applied
+/// to the shell's scope (the outer row plus the yielded columns).
+fn with_star_where(where_expr: Expr) -> Clause {
+    Clause::With(WithClause {
+        group_by: None,
+        distinct: false,
+        items: vec![ReturnItem {
+            expr: Expr::Star,
+            alias: None,
+            all: true,
+            source_text: None,
+        }],
+        order_by: Vec::new(),
+        skip: None,
+        limit: None,
+        where_expr: Some(where_expr),
+        origin: WithOrigin::Explicit,
+    })
+}
+
+/// `RETURN <items>` with no modifiers: the plain projection the rewrite
+/// appends (the shell's re-exporting `RETURN`, a standalone call's result).
+pub(super) fn bare_return(items: Vec<ReturnItem>) -> ReturnClause {
+    ReturnClause {
+        group_by: None,
+        distinct: false,
+        items,
+        order_by: Vec::new(),
+        skip: None,
+        limit: None,
     }
 }
 
@@ -527,6 +572,17 @@ fn bind_params_clause(
             params.len(),
             args.len()
         )));
+    }
+    // A literal argument that contradicts the written parameter type is a
+    // compile-time error, as a contradicting literal default is at the
+    // definition (22NB1); a non-literal argument is not judged (ADR-0382:
+    // no static expression type checker).
+    for (param, arg) in params.iter().zip(&args) {
+        if let (Some(type_expr), Expr::Literal(lit)) = (&param.type_expr, arg) {
+            if let Some(message) = relate_parser::literal_argument_mismatch(lit, type_expr) {
+                return Err(Error::syntax(message));
+            }
+        }
     }
     while args.len() < params.len() {
         // The fill-in default: evaluated once per invocation, per the CIP
@@ -649,7 +705,7 @@ fn map_final_return_items(body: &mut Statement, map: &FinalItemMap<'_>) -> Resul
                         .items
                         .iter()
                         .find(|item| {
-                            crate::ast::collect::effective_name(item)
+                            crate::ast::naming::effective_name(item)
                                 .is_some_and(|export| *name == export)
                         })
                         .ok_or_else(|| {
@@ -719,15 +775,28 @@ fn yield_mapping(
     call: &CallProcedureClause,
     body_stmt: &Statement,
     exports: Option<&[SmallName]>,
+    site: CallSite,
 ) -> Result<Option<YieldMapping>> {
-    match (call.yields.mode(), exports) {
+    // A standalone call without YIELD returns every column of the
+    // procedure, exactly as `YIELD *` does; in a query the columns must be
+    // named.
+    let mode = match call.yields.mode() {
+        YieldMode::Default if site.is_standalone() && exports.is_some() => YieldMode::Star,
+        mode => mode,
+    };
+    match (mode, exports) {
         (YieldMode::Star, _) => {
             // The terminal export names through the one derivation
-            // (terminal_names): a body whose terminal projection has an
-            // unnameable item is the same failure the UNION-arm check
-            // reports, never a panic beside a handled form.
-            let names = super::validate::terminal_names(body_stmt).ok_or_else(|| {
-                Error::syntax("a procedure body's terminal RETURN must name every item".to_string())
+            // (terminal_names), whose two facts split: `Err` propagates
+            // the authored unnameable-item rejection, and `Ok(None)` --
+            // a body with no terminal RETURN to yield -- is its own
+            // missing-projection rejection, never one message for both
+            // facts.
+            let names = terminal_names(body_stmt)?.ok_or_else(|| {
+                Error::syntax(
+                    "a procedure body with no terminal RETURN cannot be yielded with `*`"
+                        .to_string(),
+                )
             })?;
             // YIELD *: every body export, in projection order, unrenamed
             // (the same selection-pair shape the named form builds).

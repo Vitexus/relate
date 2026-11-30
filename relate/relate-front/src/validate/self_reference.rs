@@ -25,9 +25,10 @@ use relate_names::SmallName;
 use relate_parser::{Clause, Expr, LabelExpr, NodePattern, PatternElement, PatternPath, Statement};
 
 use crate::ast::collect::{
-    clause_introduced_names, clause_patterns, pattern_vars, walk_expr_scoped, ScopedExprVisitor,
+    clause_introduced_names, clause_patterns, pattern_vars, walk_expr_scoped, BinderStack,
+    ScopedExprVisitor,
 };
-use crate::ident_hash::{IdentHashMap, IdentHashSet};
+use crate::ident_hash::IdentHashSet;
 
 /// Neo4j's verbatim 42I58 sentence. The one spelling both halves of the rule
 /// report.
@@ -87,14 +88,13 @@ enum SelfReferenceTier<'a> {
 }
 
 impl SelfReferenceTier<'_> {
-    /// The declaration predicate and the MERGE inclusion — the tier's one
-    /// correlated pair, derived together in a single match. Never two
-    /// independently-settable parameters: a tier fixes both facts or
-    /// neither.
-    fn rules(self) -> (fn(&NodePattern) -> bool, bool) {
+    /// The tier's declaration predicate: every element of a created pattern
+    /// declares under the exact tier; only a labelled or property-carrying
+    /// node does under the conservative one.
+    fn declares_node(self, node: &NodePattern) -> bool {
         match self {
-            SelfReferenceTier::Exact { .. } => (|_| true, true),
-            SelfReferenceTier::Conservative => (declares_shape, false),
+            SelfReferenceTier::Exact { .. } => true,
+            SelfReferenceTier::Conservative => declares_shape(node),
         }
     }
 
@@ -106,6 +106,13 @@ impl SelfReferenceTier<'_> {
             SelfReferenceTier::Exact { enclosing } => enclosing.contains(name),
             SelfReferenceTier::Conservative => false,
         }
+    }
+
+    /// Whether `name` is not bound before this clause: neither bound before
+    /// the clause list nor among the names earlier clauses of the list
+    /// `introduced`.
+    fn is_fresh(self, name: &SmallName, introduced: &IdentHashSet<SmallName>) -> bool {
+        !self.bound_before(name) && !introduced.contains(name)
     }
 }
 
@@ -135,54 +142,32 @@ pub(crate) fn validate_create_self_reference(
 /// correlating outer bindings, so only an unambiguous declaration counts as
 /// created. The under-approximation is deliberate and recorded in
 /// ADR-0513 §Consequences.
+///
+/// A name is "bound before the clause" when it sits in `introduced`, the
+/// names earlier clauses of this list bound — a pattern variable that is
+/// already bound is a *reference* to the existing entity, not a new one
+/// (`MATCH (a) … CREATE (a)-[:R]->(b)`), and reading it in a property
+/// value is legal. Only `CREATE` is scanned: in a body whose correlated
+/// outer bindings this tier cannot see, a merged element with a
+/// label/property map may be a reference to an imported entity rather than
+/// a declaration, so only the exact tier (one clause, entered through
+/// [`validate_create_self_reference`]) can decide `MERGE`.
 pub(crate) fn validate_create_self_reference_conservative(
     clauses: &[Clause],
 ) -> Result<(), EngineError> {
-    // MERGE is excluded: in a body whose correlated outer bindings this
-    // tier cannot see, a merged element with a label/property map may be a
-    // reference to an imported entity rather than a declaration, so only the
-    // exact tier can decide it.
-    validate_create_self_reference_with(clauses, SelfReferenceTier::Conservative)
-}
-
-/// The conservative battery's whole-list span. A name is "bound before the
-/// clause" when the tier says so or it sits in `introduced`, the names
-/// earlier clauses of this list bound — a pattern variable that is already
-/// bound is a *reference* to the existing entity, not a new one
-/// (`MATCH (a) … CREATE (a)-[:R]->(b)`), and reading it in a property
-/// value is legal. The exact tier never reaches this body: its callers
-/// hold one clause and enter through [`validate_create_self_reference`]'s
-/// pattern entry directly, so neither tier ever clones the enclosing set.
-fn validate_create_self_reference_with(
-    clauses: &[Clause],
-    tier: SelfReferenceTier<'_>,
-) -> Result<(), EngineError> {
-    let (_, include_merge) = tier.rules();
     let mut introduced: IdentHashSet<SmallName> = IdentHashSet::default();
     for clause in clauses {
+        let Clause::Create(create) = clause else {
+            introduced.extend(clause_introduced_names(clause));
+            continue;
+        };
         let mut created: IdentHashSet<SmallName> = IdentHashSet::default();
-        match clause {
-            Clause::Create(create) => {
-                scan_patterns(&create.pattern, tier, &introduced, &mut created)?;
-            }
-            // MERGE's pattern property maps are the same-clause reads the
-            // rule rejects when the merged entity is a fresh declaration
-            // (`MATCH (a) WITH a AS b MERGE (a {prop: a.prop})`, live
-            // 2026.10 42I58). Its ON CREATE/ON MATCH SET values read the
-            // merged entity after the merge, which live allows.
-            Clause::Merge(merge) if include_merge => {
-                scan_patterns(
-                    std::slice::from_ref(&merge.pattern),
-                    tier,
-                    &introduced,
-                    &mut created,
-                )?;
-            }
-            _ => {
-                introduced.extend(clause_introduced_names(clause));
-                continue;
-            }
-        }
+        scan_patterns(
+            &create.pattern,
+            SelfReferenceTier::Conservative,
+            &introduced,
+            &mut created,
+        )?;
         introduced.extend(created);
     }
     Ok(())
@@ -199,13 +184,12 @@ fn scan_patterns(
     introduced: &IdentHashSet<SmallName>,
     created: &mut IdentHashSet<SmallName>,
 ) -> Result<(), EngineError> {
-    let (declares_node, _) = tier.rules();
     let mut collector = ReadCollector::default();
     for path in patterns {
         // A CREATE/MERGE path name is always a fresh binding.
         created.extend(path.path_names().cloned());
         for element in &path.elements {
-            collect_new_element_vars(element, tier, introduced, declares_node, created);
+            collect_new_element_vars(element, tier, introduced, created);
             collector.element(element)?;
         }
     }
@@ -222,13 +206,12 @@ fn collect_new_element_vars(
     element: &PatternElement,
     tier: SelfReferenceTier<'_>,
     introduced: &IdentHashSet<SmallName>,
-    declares_node: fn(&NodePattern) -> bool,
     out: &mut IdentHashSet<SmallName>,
 ) {
     match element {
         PatternElement::Node(node) => {
             if let Some(name) = &node.variable {
-                if declares_node(node) && !tier.bound_before(name) && !introduced.contains(name) {
+                if tier.declares_node(node) && tier.is_fresh(name, introduced) {
                     out.insert(name.clone());
                 }
             }
@@ -237,14 +220,14 @@ fn collect_new_element_vars(
             // A relationship variable in CREATE is always a declaration: a
             // bound one is `VariableAlreadyBound`.
             if let Some(name) = &rel.variable {
-                if !tier.bound_before(name) && !introduced.contains(name) {
+                if tier.is_fresh(name, introduced) {
                     out.insert(name.clone());
                 }
             }
         }
         PatternElement::Quantified(quantified) => {
             for inner in &quantified.elements {
-                collect_new_element_vars(inner, tier, introduced, declares_node, out);
+                collect_new_element_vars(inner, tier, introduced, out);
             }
         }
     }
@@ -269,15 +252,11 @@ fn collect_new_element_vars(
 /// never panicked).
 #[derive(Default)]
 struct ReadCollector {
-    /// Binder names in scope, innermost last — the frame stack `bind` and
-    /// `unbind_to` own; the map below is its index, never edited beside
-    /// them.
-    shadowed: Vec<SmallName>,
-    /// Binder name -> number of live frames binding it (nested binders of
-    /// one name stack up). The O(1) membership `read` consults — a linear
-    /// scan of the stack per variable read was the admission-time
-    /// quadratic (rust-review + security-review, #741).
-    live: IdentHashMap<SmallName, usize>,
+    /// The binder stack the shared [`BinderStack`] owns — the O(1)
+    /// membership `read` consults; a linear scan of the stack per variable
+    /// read was the admission-time quadratic (rust-review +
+    /// security-review, #741).
+    shadowed: BinderStack,
     /// Every unshadowed variable read seen so far.
     reads: IdentHashSet<SmallName>,
 }
@@ -285,31 +264,8 @@ struct ReadCollector {
 impl ReadCollector {
     /// Record a read of `name` unless a binder in scope shadows it.
     fn read(&mut self, name: &SmallName) {
-        if !self.live.contains_key(name) {
+        if !self.shadowed.shadows(name) {
             self.reads.insert(name.clone());
-        }
-    }
-
-    /// Bind `name` in the current frame.
-    fn bind(&mut self, name: &SmallName) {
-        self.shadowed.push(name.clone());
-        *self.live.entry(name.clone()).or_insert(0) += 1;
-    }
-
-    /// Unbind back to the frame boundary `scope` (a previously captured
-    /// `shadowed.len()`), reversing exactly the binds pushed above it.
-    fn unbind_to(&mut self, scope: usize) {
-        while self.shadowed.len() > scope {
-            let name = self.shadowed.pop().expect("scope is a captured length");
-            let count = self
-                .live
-                .get_mut(&name)
-                .expect("every stacked binder is live");
-            if *count == 1 {
-                self.live.remove(&name);
-            } else {
-                *count -= 1;
-            }
         }
     }
 
@@ -388,10 +344,10 @@ impl ReadCollector {
             crate::ast::tree::walk_clause_expr_roots(clause, &mut roots)?;
             self.clause_level_bodies(clause)?;
             for name in clause_introduced_names(clause) {
-                self.bind(&name);
+                self.shadowed.bind(&name);
             }
         }
-        self.unbind_to(scope);
+        self.shadowed.unbind_to(scope);
         Ok(())
     }
 
@@ -408,20 +364,20 @@ impl ReadCollector {
         match clause {
             Clause::Foreach(foreach) => {
                 let scope = self.shadowed.len();
-                self.bind(&foreach.variable);
+                self.shadowed.bind(&foreach.variable);
                 let body = self.clause_list(&foreach.clauses);
-                self.unbind_to(scope);
+                self.shadowed.unbind_to(scope);
                 body
             }
-            Clause::CallSubquery(subquery) => self.clause_list(&subquery.statement.clauses),
+            Clause::CallSubquery(subquery) => self.statement(&subquery.statement),
             Clause::Conditional(conditional) => {
                 // The branch predicates are clause expression roots, already
                 // read by `clause_list`'s root walk; only the bodies remain.
                 for branch in &conditional.branches {
-                    self.clause_list(&branch.body.clauses)?;
+                    self.statement(&branch.body)?;
                 }
                 if let Some(else_body) = &conditional.else_body {
-                    self.clause_list(&else_body.clauses)?;
+                    self.statement(else_body)?;
                 }
                 Ok(())
             }
@@ -444,15 +400,14 @@ impl ScopedExprVisitor for ReadCollector {
     }
 
     fn bind_name(&mut self, name: &SmallName) -> Result<(), EngineError> {
-        self.bind(name);
+        self.shadowed.bind(name);
         Ok(())
     }
 
     fn unbind_name(&mut self) -> Result<(), EngineError> {
         // The walker's event stream is well-nested, so the frame being
         // popped is always the youngest open binder.
-        let scope = self.shadowed.len() - 1;
-        self.unbind_to(scope);
+        self.shadowed.unbind();
         Ok(())
     }
 

@@ -1,15 +1,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+
 use std::sync::{Arc, Mutex};
 
 use relate_catalog::{Catalog, ConstraintDef, IndexDef};
 use relate_core::{Namespace, Node, NodeId, RelId, Relationship, Result, Value};
 
-use crate::adjacency::{SealedAdj, TypedAdj};
+use crate::adjacency::{SealedArena, TypedAdj};
 use crate::group_key::GroupKey;
 use crate::memory::ChainShape;
 use crate::pull_identity::PullIdentityIndex;
-use crate::redo::{self, PullKind, RedoOp};
+use crate::redo::{self, RedoOp};
 use crate::store::{Interner, LiveNode, LiveRel, RelTypes};
 
 use constraint_keys::ConstraintKeyIndex;
@@ -19,23 +20,23 @@ use count_state::{CountDelta, CountStats};
 // for the recognizer in `exec` — the window itself lives on `Graph`.
 pub(crate) use count_state::{CountProbe, LabelSetCount};
 
-/// `Atomic*::fetch_update` was renamed to `try_update` in Rust 1.95 and
-/// deprecated in 1.99. MSRV is 1.88, where `try_update` does not exist, so
-/// the call keeps the old name. `#[expect(deprecated)]` is wrong here: on
-/// 1.88 the lint does not fire and the build would fail.
-macro_rules! atomic_fetch_update {
-    ($atom:expr, $set:expr, $fetch:expr, $f:expr) => {{
-        #[allow(
-            deprecated,
-            reason = "fetch_update renamed to try_update in 1.99; try_update needs 1.95, MSRV is 1.88"
-        )]
-        {
-            $atom.fetch_update($set, $fetch, $f)
-        }
-    }};
+/// A live entity addressed by kind: an id alone does not say whether it names
+/// a node or a relationship, so every kind-dependent decision takes this pair
+/// rather than a bare id beside a separate selector. The maintained
+/// constraint-key map stores its holders as one (`graph/constraint_keys`) and
+/// the overlay's delete accounting nets a create per kind (`overlay/writes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EntityId {
+    Node(NodeId),
+    Rel(RelId),
 }
 
+mod access;
 mod accounting;
+#[cfg(any(test, feature = "test-hooks"))]
+mod build_counter;
+#[cfg(test)]
+pub(crate) use build_counter::BuildCounter;
 mod engine_api;
 
 mod adjacency;
@@ -59,17 +60,28 @@ mod id_vec;
 mod index;
 mod index_lookup;
 mod index_postings;
+mod key_stats;
+pub(crate) use key_stats::{
+    heavy_count as key_heavy_count, is_admitted as key_value_admitted, PublishedKeyStats,
+};
 mod label_mutation;
 mod label_probe;
+mod pair_postings;
 mod pin;
 mod prop_read;
+mod prop_store;
+pub use prop_store::{PropFold, PropStore, PublishedRow};
 mod query_stats;
+#[cfg(feature = "vortex-store")]
+mod vortex_store;
 pub use pin::SnapshotPin;
 #[cfg(test)]
 use pin::PIN_ACQUIRE_RETRIES;
 #[cfg(test)]
 use pin::PIN_CLAIMING;
 use pin::{PIN_FREE, PIN_SLOTS};
+#[cfg(feature = "vortex-store")]
+pub use vortex_store::{attach_vortex_store, VortexStore};
 mod rebuild;
 mod redo_preflight;
 mod rel_postings;
@@ -90,8 +102,12 @@ mod research;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod theater;
+mod token_changes;
+pub use token_changes::AppliedTokenChanges;
+mod unposted;
+mod vector_matrix;
 
-pub(crate) use declared::{spatial_holds, trigram_count, RangeSeek, SpatialSeek};
+pub(crate) use declared::{spatial_holds, trigram_count, Extremum, RangeSeek, SpatialSeek};
 use declared::{GramIndex, PointIndex, RangeIndex};
 #[cfg(test)]
 pub(crate) use index::CONTAINS_SAMPLE_BOUND;
@@ -108,10 +124,19 @@ pub use query_stats::QueryStats;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use index::take_index_rebuilds;
-// ADR-0608's durable-shape emission seam: same quarantine shape.
-#[cfg(any(test, feature = "test-hooks"))]
+// The vector matrix's served-search count (ADR-0705), read by the facade's
+// differential test.
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use adjacency::take_sealed_builds;
+pub use vector_matrix::take_vector_matrix_serves;
+// The adjacency side the `test-hooks` sealed-chunk seam is read by, so the
+// storage open tests can name the direction across the crate boundary.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use adjacency::Side;
+#[cfg(test)]
+pub(crate) use adjacency::HOP_BATCH;
+pub(crate) use adjacency::{HopBuf, PeerHop};
 pub use relate_planner::ContainsCount;
 pub(crate) use services::StoreServices;
 
@@ -122,82 +147,6 @@ use theater::TheaterData;
 /// (LABS-337/LABS-358); ADR-0355's rule: a key that is attacker-writable
 /// must not use it.
 pub(crate) type CoreMap<K, V> = dashmap::DashMap<K, V, crate::hash_seed::FxBuildHasher>;
-
-/// The visible version at `ts` — the one walk every `*_at` read takes
-/// over a version chain (LABS-337's extraction of the previously
-/// five-times-spelled rev-find).
-fn visible_version<Live>(vers: &Chain<Live>, ts: u64) -> Option<VerRef<'_, Live>> {
-    vers.visible_at(ts)
-}
-
-/// The LIVE version — the last `xmax == 0` one, not a ts-probe: the
-/// maintained-statistics paths run inside the write window, where a rel
-/// created earlier in the same batch is invisible at `commit_ts` and one
-/// deleted in the batch keeps a live-looking pre-delete version. The
-/// `xmax == 0` convention is the one every live-version reader in the graph
-/// module uses (`live_label_ids`, the rebuild's live-rel scan, and the
-/// constraint_keys family's snapshots and backfills).
-fn live_version<Live>(vers: &Chain<Live>) -> Option<VerRef<'_, Live>> {
-    vers.live()
-}
-
-/// One live rel row of a wholesale adjacency build — the seam
-/// `rebuild_adj` materializes once and hands to `adjacency::adj_build`
-/// and both rebuild folds (`rebuild_degree_stats`,
-/// `rebuild_count_stats`) consume. It lives here beside [`LabelCache`],
-/// not in the adjacency-accessor sibling: the folds read it without
-/// touching adjacency. Named fields rather than a positional tuple:
-/// `start` and `end` share a type, so a swapped pair would compile and
-/// only the adjacency tests would catch it.
-pub(in crate::graph) struct RelRow {
-    pub(in crate::graph) id: RelId,
-    pub(in crate::graph) start: NodeId,
-    pub(in crate::graph) type_id: u32,
-    pub(in crate::graph) end: NodeId,
-    pub(in crate::graph) ts: Option<i64>,
-}
-
-/// The wholesale rebuild folds' shared label cache: one live-label
-/// read per distinct endpoint node ([`Graph::live_label_ids`]), the
-/// same seam [`Graph::rebuild_count_stats`] and
-/// [`Graph::rebuild_degree_stats`] both fold over — one spelling of
-/// the ensure-then-expect read, never a hand-rolled map per file.
-#[derive(Default)]
-pub(in crate::graph) struct LabelCache(HashMap<NodeId, Vec<u32>>);
-
-/// The one label-cache fill both label maps ride: `node`'s live labels
-/// read exactly once into `map`, then the entry borrowed — the
-/// cache-fill-and-borrow pattern, so no per-lookup clone of the live set
-/// rides a walk. The two maps' *read* contracts differ and stay their
-/// own: [`LabelCache::get`] is the apply fold's read-only view (its miss
-/// is an invariant break, loudly), while the stats estimate's simulated
-/// set (`BatchSim::node_labels`) is mutable — an `AddLabels` step extends
-/// it and the pair phase reads the extended set back.
-pub(in crate::graph) fn fill_labels<'m>(
-    map: &'m mut HashMap<NodeId, Vec<u32>>,
-    graph: &Graph,
-    node: NodeId,
-) -> &'m mut Vec<u32> {
-    map.entry(node)
-        .or_insert_with(|| graph.live_label_ids(node))
-}
-
-impl LabelCache {
-    /// Read `node`'s live labels into the cache exactly once, through the
-    /// one fill shape.
-    pub(in crate::graph) fn ensure(&mut self, graph: &Graph, node: NodeId) {
-        fill_labels(&mut self.0, graph, node);
-    }
-
-    /// The cached labels — the fold ensured the node's entry first, so
-    /// a miss is the fold's own invariant broken, loudly.
-    pub(in crate::graph) fn get(&self, node: NodeId) -> &[u32] {
-        self.0
-            .get(&node)
-            .expect("the fold cached every endpoint's labels")
-            .as_slice()
-    }
-}
 
 /// The store's token resolver (ADR-0541): the facade hands the graph to the
 /// planner beside its statistics, so plan-time resolution reads the same
@@ -232,28 +181,33 @@ pub use theater::{CheckpointTheater, DatabaseEntry, SchemaSnapshot};
 /// both must fail rather than wrap once `i64::MAX` is reached. The two atomic
 /// widths exist because the overlay seeds its counters from the graph's.
 pub(crate) trait ExhaustibleIdCounter {
-    fn try_alloc_id(&self) -> std::result::Result<i64, i64>;
+    fn try_alloc_id(&self) -> Option<i64>;
 }
 
 impl ExhaustibleIdCounter for AtomicI64 {
-    fn try_alloc_id(&self) -> std::result::Result<i64, i64> {
-        atomic_fetch_update!(self, Ordering::Relaxed, Ordering::Relaxed, |id| {
+    fn try_alloc_id(&self) -> Option<i64> {
+        // `try_update` is `fetch_update`'s name since Rust 1.95 (the old
+        // name is deprecated in 1.99). It retries a lost race itself and
+        // returns `Err` only for the closure's `None` — the counter at
+        // its ceiling — so `.ok()` is "not allocated".
+        self.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
             if (0..i64::MAX).contains(&id) {
                 Some(id + 1)
             } else {
                 None
             }
         })
+        .ok()
     }
 }
 
 impl ExhaustibleIdCounter for AtomicU64 {
-    fn try_alloc_id(&self) -> std::result::Result<i64, i64> {
-        atomic_fetch_update!(self, Ordering::Relaxed, Ordering::Relaxed, |id| {
+    fn try_alloc_id(&self) -> Option<i64> {
+        self.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
             (id < i64::MAX as u64).then_some(id + 1)
         })
+        .ok()
         .map(|id| id as i64)
-        .map_err(|id| id as i64)
     }
 }
 
@@ -283,7 +237,7 @@ pub(crate) fn missing_rel_endpoint_error() -> relate_core::Error {
 pub(crate) fn alloc_exhaustible_id(counter: &impl ExhaustibleIdCounter, what: &str) -> Result<i64> {
     counter
         .try_alloc_id()
-        .map_err(|_| relate_core::Error::execution(format!("{what} ID exhausted")))
+        .ok_or_else(|| relate_core::Error::execution(format!("{what} ID exhausted")))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -296,7 +250,8 @@ pub struct Procedure {
     pub rows: Vec<BTreeMap<String, Value>>,
 }
 
-use chain::{Chain, Ver, VerRef};
+use access::{live_version, visible_version};
+use chain::{Chain, Ver};
 use id_vec::IdVec;
 
 /// The one MVCC version-chain record: node and rel chains share the shape
@@ -316,24 +271,21 @@ pub(crate) fn rel_version_stride() -> u64 {
 /// One id slot, including the discriminant. The floor charges the vector
 /// of these, not a hash-map entry (ADR-0532).
 pub(crate) fn node_slot() -> u64 {
-    std::mem::size_of::<Option<Chain<LiveNode>>>() as u64
+    id_vec::slot::<Chain<LiveNode>>()
 }
 
 pub(crate) fn rel_slot() -> u64 {
-    std::mem::size_of::<Option<Chain<LiveRel>>>() as u64
+    id_vec::slot::<Chain<LiveRel>>()
 }
 
 pub(crate) fn adj_slot() -> u64 {
-    std::mem::size_of::<Option<TypedAdj>>() as u64
+    id_vec::slot::<TypedAdj>()
 }
 
-/// One sealed side-table id slot, the stride of the sealed stores' arrays.
+/// One sealed span-table id slot, the stride of the sealed arena's dense
+/// span array (ADR-0599) — the span table's own one spelling of it.
 fn sealed_slot() -> u64 {
-    std::mem::size_of::<Option<SealedAdj>>() as u64
-}
-
-fn sealed_value() -> u64 {
-    std::mem::size_of::<SealedAdj>() as u64
+    crate::adjacency::span_stride()
 }
 
 pub(crate) fn node_value() -> u64 {
@@ -371,23 +323,37 @@ pub struct Graph {
     /// [`Graph::configure_load_csv`], [`Graph::configure_preview`] and
     /// [`Graph::share_services_from`].
     services: Arc<StoreServices>,
+    /// The attached experimental property store's whole state (ADR-0665):
+    /// the shared cell, the publication feed's pending rows, and their
+    /// write-lifecycle hooks — the bundle lives beside its contract in
+    /// [`prop_store`](super::prop_store).
+    attached_store: prop_store::AttachedStore,
     next_node_id: AtomicI64,
     next_rel_id: AtomicI64,
     /// Last published commit (ADR-0012 / ADR-0013). Stored after apply (ADR-0018).
     published_ts: AtomicU64,
     write_ts: AtomicU64,
     in_write: AtomicBool,
+    /// The graph's restore phase: one latch, born open and closed once by
+    /// `graph/restore.rs::close_restoring` (`finish_restore`, a published
+    /// commit, a redo apply). Checkpoint rows install only while it is open
+    /// (`graph/restore.rs::check_restoring`). The phase is the refusal's
+    /// evidence, never a slot's version-chain shape: a committed
+    /// single-version write leaves an `Inline` chain, indistinguishable
+    /// from an earlier row of an overlapping legacy part (ADR-0183).
+    restoring: AtomicBool,
     record_redo: AtomicBool,
     nodes: IdVec<Chain<LiveNode>>,
     rels: IdVec<Chain<LiveRel>>,
     out_adj: IdVec<TypedAdj>,
     in_adj: IdVec<TypedAdj>,
-    /// The sealed tier, one side table per direction keyed by node (ADR-0551):
-    /// a node's compressed chunks and versioned tombstones. An entry exists
-    /// only where a fold or a delete's tombstone landed, so a node that never
-    /// folds pays nothing; the delta slot stays 24 bytes.
-    sealed_out: IdVec<SealedAdj>,
-    sealed_in: IdVec<SealedAdj>,
+    /// The sealed tier, one graph-level node-major arena per direction
+    /// (ADR-0551 / ADR-0599): a node's compressed chunks and versioned
+    /// tombstones. An entry exists only where a fold or a delete's tombstone
+    /// landed, so a node that never folds pays nothing; the delta slot stays
+    /// 24 bytes.
+    sealed_out: SealedArena,
+    sealed_in: SealedArena,
     /// LABS-851 (the structure round): the counting operator's count
     /// state — per-type rel counts, (start-label, type, end-label) pair
     /// counts, per-label live node counts, and the total live node
@@ -443,9 +409,16 @@ pub struct Graph {
     pending_redo: Mutex<Vec<RedoOp>>,
     /// Source-scoped pull identity (ADR-0080).
     pull_identity: PullIdentityIndex,
+    /// ADR-0687: the interned tokens the applied writes changed since the
+    /// last publication drained the set, plus whether a schema op landed.
+    /// The mutation seams report here while they hold the entity's version;
+    /// `Shared`'s commit tail folds the drained set into the per-token
+    /// last-changed table.
+    changed_tokens: Mutex<AppliedTokenChanges>,
     /// Ids mutated since the last successful checkpoint (ADR-0022).
     dirty_nodes: Mutex<HashSet<NodeId>>,
     dirty_rels: Mutex<HashSet<RelId>>,
+
     /// In-flight snapshot pins (ADR-0038). Each slot is free / claiming / ts+1.
     pins: Box<[AtomicU64]>,
     pin_cursor: AtomicU64,
@@ -460,18 +433,20 @@ impl Default for Graph {
         Self {
             namespace: Namespace::Neo4j,
             services: Arc::new(StoreServices::default()),
+            attached_store: Default::default(),
             next_node_id: AtomicI64::new(0),
             next_rel_id: AtomicI64::new(0),
             published_ts: AtomicU64::new(0),
             write_ts: AtomicU64::new(0),
             in_write: AtomicBool::new(false),
+            restoring: AtomicBool::new(true),
             record_redo: AtomicBool::new(true),
             nodes: IdVec::default(),
             rels: IdVec::default(),
             out_adj: IdVec::default(),
             in_adj: IdVec::default(),
-            sealed_out: IdVec::default(),
-            sealed_in: IdVec::default(),
+            sealed_out: SealedArena::default(),
+            sealed_in: SealedArena::default(),
             count_stats: Mutex::new(CountStats::default()),
             degree_histograms: Mutex::new(degree_stats::DegreeHistograms::default()),
             constraint_keys: Mutex::new(ConstraintKeyIndex::default()),
@@ -484,7 +459,9 @@ impl Default for Graph {
             stats: Mutex::new(QueryStats::default()),
             pending_redo: Mutex::new(Vec::new()),
             pull_identity: PullIdentityIndex::default(),
+            changed_tokens: Mutex::new(AppliedTokenChanges::default()),
             dirty_nodes: Mutex::new(HashSet::new()),
+
             dirty_rels: Mutex::new(HashSet::new()),
             pins: (0..PIN_SLOTS).map(|_| AtomicU64::new(PIN_FREE)).collect(),
             pin_cursor: AtomicU64::new(0),
@@ -519,6 +496,22 @@ fn matching_enforced_label(def: &ConstraintDef, c: &relate_model::Constraint) ->
         && c.enforced_label
             .as_deref()
             .is_some_and(|label| !label.is_empty())
+}
+
+/// ADR-0450's one legacy-resolution rule, one row at a time: a field-less
+/// catalog row resolves its enforced label from its current-shape twin —
+/// the derived record under its own name, whose label the caller holds.
+/// A row that already carries the label keeps it, and a field-less row
+/// resolves to the same identity its twin would have, so an upgraded
+/// store keeps its old skip behavior.
+/// [`crate::overlay::catalog::resolve_enforced_labels`] maps this rule
+/// over a whole set (the twin's label looked up by name in the derived
+/// index); the replay plan's held-row comparison applies it to the one
+/// row under a derived name.
+pub(crate) fn resolve_enforced_label(def: &mut ConstraintDef, twin_label: Option<&str>) {
+    if def.enforced_label.is_none() {
+        def.enforced_label = twin_label.map(str::to_string);
+    }
 }
 
 /// Whether a derived record names an enforced label at all: its kind
@@ -585,6 +578,11 @@ impl Graph {
 
     fn mark_node_dirty(&self, id: NodeId) {
         self.dirty_nodes.lock().unwrap().insert(id);
+        // The attached store's publication feed (ADR-0665 versioning
+        // step 1): the same choke point the checkpoint dirty set reads.
+        // One acquire load when nothing is attached — the default path
+        // never pays the second mutex for a set nobody drains.
+        self.attached_store.mark_dirty(id);
     }
 
     fn mark_rel_dirty(&self, id: RelId) {
@@ -644,19 +642,48 @@ impl Graph {
         std::mem::take(&mut *self.pending_redo.lock().unwrap())
     }
 
-    /// Publish after WAL fsync.
-    pub fn commit_write(&self) {
-        self.set_commit_ts(self.write_ts.load(Ordering::Acquire));
+    /// The write window's one close: publish `commit_ts`, feed the
+    /// attached store the rows this commit changed, then the shared
+    /// window end — a graph that took a write is live, whatever shape its
+    /// version chains hold.
+    fn end_write(&self, commit_ts: u64) {
+        // ADR-0665's feed ordering: the store's delta holds the
+        // publication's rows BEFORE a reader can resolve ts = commit_ts.
+        // Storing published_ts first opened a window where a reader
+        // resolved the new ts and the store — whose delta was still
+        // empty — answered point reads from its pre-commit columns
+        // beside the compact records' committed rows: a torn row. The
+        // feed's materialization reads the write window's own rows at
+        // the passed ts, never published_ts, so this order is the one
+        // both halves agree on; a reader at an older ts ignores the
+        // newer delta version, exactly as before.
+        self.publish_to_prop_store(commit_ts);
+        self.set_commit_ts(commit_ts);
+        self.close_window();
+        self.close_restoring();
+    }
+
+    /// Drop the in-flight flag and the buffered redo — the half of the
+    /// window's end a commit and an abort share. An abort leaves the restore
+    /// phase alone: it never opened a load, and the phase is the load's
+    /// guard, not the write's.
+    fn close_window(&self) {
         self.in_write.store(false, Ordering::Release);
         self.pending_redo.lock().unwrap().clear();
+    }
+
+    /// Publish after WAL fsync.
+    pub fn commit_write(&self) {
+        self.end_write(self.write_ts.load(Ordering::Acquire));
     }
 
     pub fn abort_write(&self) {
         let ts = self.write_ts.load(Ordering::Acquire);
         self.nodes.retain(|_, vers| vers.abort(ts));
         self.rels.retain(|_, vers| vers.abort(ts));
-        self.in_write.store(false, Ordering::Release);
-        self.pending_redo.lock().unwrap().clear();
+        // An aborted write never reaches the attached store's feed.
+        self.attached_store.clear();
+        self.close_window();
         self.rebuild_adj();
         self.rebuild_indexes();
     }
@@ -721,9 +748,9 @@ impl Graph {
     }
 
     pub fn node_prop_at(&self, id: NodeId, ts: u64, key: &str) -> Option<Value> {
-        self.nodes.get(&id).and_then(|vers| {
-            visible_version(&vers, ts).and_then(|v| v.live.prop(&self.interner, key))
-        })
+        self.interner
+            .get_id(key)
+            .and_then(|kid| self.node_prop_id_at(id, ts, kid))
     }
 
     pub fn rel_prop_at(&self, id: RelId, ts: u64, key: &str) -> Option<Value> {
@@ -736,8 +763,7 @@ impl Graph {
         self.nodes
             .get(&id)
             .and_then(|vers| {
-                vers.visible_at(ts)
-                    .map(|v| v.live.props.keys_as_strings(&self.interner))
+                visible_version(&vers, ts).map(|v| v.live.props.keys_as_strings(&self.interner))
             })
             .unwrap_or_default()
     }
@@ -746,8 +772,7 @@ impl Graph {
         self.rels
             .get(&id)
             .and_then(|vers| {
-                vers.visible_at(ts)
-                    .map(|v| v.live.payload.keys(&self.interner))
+                visible_version(&vers, ts).map(|v| v.live.payload.keys(&self.interner))
             })
             .unwrap_or_default()
     }
@@ -773,8 +798,7 @@ impl Graph {
         self.rels
             .get(&id)
             .and_then(|vers| {
-                vers.visible_at(ts)
-                    .map(|v| crate::memory::live_rel_account_live(v.live))
+                visible_version(&vers, ts).map(|v| crate::memory::live_rel_account_live(v.live))
             })
             .unwrap_or(0)
     }
@@ -782,8 +806,7 @@ impl Graph {
     fn rel_form(&self, id: RelId) -> Option<crate::store::PayloadForm> {
         let ts = self.read_ts();
         self.rels.get(&id).and_then(|vers| {
-            vers.visible_at(ts)
-                .map(|v| v.live.payload.form(&self.interner))
+            visible_version(&vers, ts).map(|v| v.live.payload.form(&self.interner))
         })
     }
 
@@ -827,35 +850,8 @@ impl Graph {
             }
         }
     }
-
-    pub fn node_value(&self, id: NodeId) -> Value {
-        self.node(id).map(Value::from_node).unwrap_or(Value::Null)
-    }
-
-    pub fn rel_value(&self, id: RelId) -> Value {
-        self.rel(id)
-            .map(Value::from_relationship)
-            .unwrap_or(Value::Null)
-    }
-
-    pub fn pull_identity_get(&self, source: &str, kind: PullKind, remote_id: &str) -> Option<i64> {
-        self.pull_identity.get(source, kind, remote_id)
-    }
-
-    pub fn pull_identity_put(
-        &self,
-        source: String,
-        kind: PullKind,
-        remote_id: String,
-        local_id: i64,
-    ) {
-        self.pull_identity.put(source, kind, remote_id, local_id);
-    }
-
-    pub fn drop_pull_identity(&self, kind: PullKind, local_id: i64) {
-        self.pull_identity.remove(kind, local_id);
-    }
 }
+
 /// Whether a graph-type spec could carry property default values
 /// (CIP-262): any element type's property declares one, or any implied
 /// label identifies another node element type (whose chain may inherit
@@ -892,36 +888,6 @@ impl Graph {
     /// `None` selects every type, `Some(wanted)` the listed ids.
     pub(crate) fn selects_type(wanted: Option<&[u32]>, type_id: u32) -> bool {
         wanted.is_none_or(|wanted| wanted.contains(&type_id))
-    }
-
-    pub fn all_rel_ids(&self) -> Vec<RelId> {
-        self.all_rel_ids_at(self.read_ts())
-    }
-
-    pub fn all_rel_ids_at(&self, ts: u64) -> Vec<RelId> {
-        let mut ids: Vec<_> = self
-            .rels
-            .keys()
-            .into_iter()
-            .filter(|id| self.rel_visible_at(*id, ts))
-            .collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn all_node_ids(&self) -> Vec<NodeId> {
-        self.all_node_ids_at(self.read_ts())
-    }
-
-    pub fn all_node_ids_at(&self, ts: u64) -> Vec<NodeId> {
-        let mut ids: Vec<_> = self
-            .nodes
-            .keys()
-            .into_iter()
-            .filter(|id| self.node_visible_at(*id, ts))
-            .collect();
-        ids.sort();
-        ids
     }
 
     pub(crate) fn node_visible_at(&self, id: NodeId, ts: u64) -> bool {

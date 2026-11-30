@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use relate_core::{Error, Result, Value};
 use relate_error::{ErrorKind, COUNT_UNION_MIX_MESSAGE, COUNT_UNION_OMITTED_MESSAGE};
 use relate_ir::{Clause, Query};
+use relate_names::SmallName;
 
 use super::call::execute_query_seeded;
 use super::dispatch::run_nested_clauses;
@@ -58,8 +59,23 @@ fn nested_row_count(rows: &[Row], last: &Option<QueryResult>) -> usize {
 /// row). A `CALL` subquery's explicit import is a different contract —
 /// `call` carries it as a live scope, not as `WITH` items — so this
 /// rewrite stays on the expression-subquery path only.
-fn nested_body(query: &Query, outer: &Row) -> (Query, QueryCtx<'static>, Row) {
-    let seed = nested_seed_row(outer);
+fn nested_body(
+    graph: &ExecGraph<'_>,
+    query: &Query,
+    outer: &Row,
+    path_shadow: Option<&SmallName>,
+) -> (Query, QueryCtx<'static>, Row) {
+    let mut seed = nested_seed_row(graph, outer);
+    // A synthesized comprehension body's path variable shadows any outer
+    // name of the same spelling for the body's whole scope (ADR-0685),
+    // so the name is neither imported nor carried on the seed — the
+    // body's own MATCH binds it, and every reference (a nested subquery's
+    // included) resolves to that binding.
+    if let Some(shadowed) = path_shadow {
+        shadowed.with_str(|text| {
+            seed.shift_remove(text);
+        });
+    }
     let imported: Vec<String> = seed.keys().cloned().collect();
     let query = relate_planner::query_with_persistent_imports(query, &imported);
     let qctx = QueryCtx::new("");
@@ -78,7 +94,7 @@ fn exists_pattern_probe(
     query: &Query,
     params: &BTreeMap<String, Value>,
 ) -> Result<Option<bool>> {
-    if query.parts.len() != 1 || !query.union_all.is_empty() || query.next.is_some() {
+    if !query.is_single_flat_part() {
         return Ok(None);
     }
     exists_probe::probe_multi_pattern_exists(graph, row, &query.parts[0].clauses, params)
@@ -90,7 +106,7 @@ pub(crate) fn eval_exists_query(
     params: &BTreeMap<String, Value>,
     query: &Query,
 ) -> Result<Value> {
-    let (query, qctx, seed) = nested_body(query, row);
+    let (query, qctx, seed) = nested_body(graph, query, row, None);
     // LABS-193: a pattern-only body between row-bound nodes answers
     // existence without running the subquery engine — and never ticks
     // the budget (ADR-0395).
@@ -99,18 +115,23 @@ pub(crate) fn eval_exists_query(
     // here even though the read dispatcher admits their clause shapes.
     // One static admission check for the whole body, before the probe and
     // the per-part loop: the rule is a composition fact of the statement,
-    // not a per-part decision the loop's short-circuits can skip.
-    if query
-        .parts
-        .iter()
-        .any(|part| part.clauses.iter().any(mutates_store))
-    {
+    // not a per-part decision the loop's short-circuits can skip. The
+    // canonical query walk covers every `NEXT` stage too.
+    if relate_planner::query_any_clause(&query, &mut mutates_store) {
         return Err(Error::syntax(
             "InvalidClauseComposition: writes are not allowed in EXISTS { }",
         ));
     }
     if let Some(hit) = exists_pattern_probe(graph, &seed, &query, params)? {
         return Ok(Value::Bool(hit));
+    }
+    // A `NEXT` chain is one pipeline: existence is decided on its final
+    // stage's rows, so hand the whole query to the seeded statement engine
+    // (the COUNT path's entry) instead of testing the first stage's parts
+    // (REL8-2028).
+    if query.next.is_some() {
+        let result = execute_query_seeded(graph, &query, params, vec![seed], qctx)?;
+        return Ok(Value::Bool(!result.rows.is_empty()));
     }
     for part in &query.parts {
         // The subquery's ctx (subquery_qctx) is the canonical nested
@@ -127,8 +148,8 @@ pub(crate) fn eval_exists_query(
 
 /// Whether a UNION part explicitly projects a result: a direct trailing
 /// `RETURN`, or a sole CIP-135 conditional part whose branch bodies do (a
-/// conditional's own clause list carries no `Return`). The front's
-/// `union_branch_shape` owns the same classification for parsed text; this
+/// conditional's own clause list carries no `Return`). The parser's
+/// `branch_shape` owns the same classification for parsed text; this
 /// is the executor's defense-in-depth spelling for callers that bypass it.
 fn part_explicitly_returns(clauses: &[Clause]) -> bool {
     if let [Clause::Conditional {
@@ -156,7 +177,7 @@ pub(crate) fn eval_count_query(
     params: &BTreeMap<String, Value>,
     query: &Query,
 ) -> Result<Value> {
-    let (query, qctx, seed) = nested_body(query, row);
+    let (query, qctx, seed) = nested_body(graph, query, row, None);
     // The parts' explicit-vs-omitted RETURN classification as one count:
     // some-but-not-all is the mix error, zero is the omitted-RETURN path,
     // and every other count takes the seeded statement engine below. Both
@@ -185,16 +206,21 @@ pub(crate) fn eval_count_query(
                 ErrorKind::DifferentColumnsInUnion.as_str()
             )));
         }
-        let mut count = 0i64;
-        for part in &query.parts {
-            // ADR-0395: the omitted-RETURN path runs the clause engine
-            // directly — one pass per part per outer row (the RETURN path
-            // below ticks inside its seeded statement entry).
-            let (rows, last) =
-                run_nested_clauses(graph, &part.clauses, params, vec![seed.clone()], qctx)?;
-            count += nested_row_count(&rows, &last) as i64;
+        // A `NEXT` chain (REL8-2028): the omitted-RETURN count is the FINAL
+        // stage's row count, so a chained body takes the seeded engine
+        // below instead of the first stage's per-part pass.
+        if query.next.is_none() {
+            let mut count = 0i64;
+            for part in &query.parts {
+                // ADR-0395: the omitted-RETURN path runs the clause engine
+                // directly — one pass per part per outer row (the RETURN path
+                // below ticks inside its seeded statement entry).
+                let (rows, last) =
+                    run_nested_clauses(graph, &part.clauses, params, vec![seed.clone()], qctx)?;
+                count += nested_row_count(&rows, &last) as i64;
+            }
+            return Ok(Value::Int(count));
         }
-        return Ok(Value::Int(count));
     }
     let result = execute_query_seeded(graph, &query, params, vec![seed], qctx)?;
     Ok(Value::Int(result.rows.len() as i64))
@@ -205,8 +231,9 @@ pub(crate) fn eval_collect_query(
     row: &Row,
     params: &BTreeMap<String, Value>,
     query: &Query,
+    path_shadow: Option<&SmallName>,
 ) -> Result<Value> {
-    let (query, qctx, seed) = nested_body(query, row);
+    let (query, qctx, seed) = nested_body(graph, query, row, path_shadow);
     let result = execute_query_seeded(graph, &query, params, vec![seed], qctx)?;
     if result.columns.len() != 1 {
         return Err(Error::syntax(

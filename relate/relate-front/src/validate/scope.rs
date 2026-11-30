@@ -1,4 +1,5 @@
-//! Cross-clause variable scope and usage-type tracking.
+//! Cross-clause variable scope: usage-type tracking and the constraints
+//! walk's scope carrier, two charters over one kind vocabulary.
 //!
 //! [`validate_variable_types`] detects variable-reuse type conflicts at
 //! compile time by tracking variable usage types (Node, Relationship, Path)
@@ -10,28 +11,46 @@
 //! node, and a scalar value cannot be used as a node or relationship in a
 //! MATCH pattern.
 //!
+//! [`ExprScope`] — the constraints walk's name-and-kind carrier, re-exported
+//! below from its own module beside the pattern→kind walk it binds through —
+//! is the second charter: the scope every expression rule in this tree
+//! reads, per clause.
+//!
 //! The subquery output-variable analysis this builds on lives in
 //! [`super::output_vars`]; `call_scope` builds its CALL-subquery
 //! scope-clause checks on it.
 
-use crate::ident_hash::{IdentBuildHasher, IdentHashMap, IdentHashSet};
+use crate::ident_hash::{IdentHashMap, IdentHashSet};
 use relate_names::SmallName;
 
 use relate_error::{EngineError, ErrorKind};
 use relate_parser::{
-    CallProcedureClause, CallSubqueryClause, Clause, CreateClause, Expr, ForeachClause,
-    LiteralValue, MatchClause, MergeClause, PatternElement, PatternPath, ReturnItem, Statement,
-    WithClause, YieldMode,
+    CallSubqueryClause, Clause, CreateClause, Expr, ForeachClause, LiteralValue, MatchClause,
+    MergeClause, ReturnItem, Statement, WithClause,
 };
 
+// `pattern_usage` is the canonical pattern→kind walk's home — its own
+// module, beside the walk it owns. Exposed to this subtree (not just
+// `scope`) so `validate::expressions` — the constraints walk whose
+// kind-tagged scope consumes the classification — binds through the same
+// fold instead of a re-spelling.
+pub(super) mod pattern_usage;
+
+// `expr_scope` is the constraints walk's carrier; the re-export keeps the
+// one public path its consumers already use (`super::scope::ExprScope`).
+mod expr_scope;
+
+pub(super) use self::expr_scope::ExprScope;
+use self::pattern_usage::validate_match_patterns;
 use super::self_reference::validate_create_self_reference;
 use super::writes::{
     declare_new_name, validate_create_bindings, validate_dynamic_label_no_any,
     validate_dynamic_label_scope, validate_merge_bindings,
 };
 use crate::ast::collect::{
-    bind_pattern_vars, clause_introduced_names, effective_name, projected_names,
+    bind_pattern_vars, clause_introduced_names, project_with, projected_names,
 };
+use crate::ast::naming::{effective_expr, effective_name, item_variable};
 use crate::call_scope::duplicate_outer_variable;
 use crate::output_vars::{compute_subquery_output_vars, compute_subquery_output_vars_seeded};
 use crate::show_columns::{catalog_output_names, is_catalog_clause};
@@ -50,9 +69,13 @@ fn reuse_error_kind(new_type: VarType) -> ErrorKind {
     }
 }
 
-/// The type of a variable as determined by its usage context.
+/// The type of a variable as determined by its usage context. The one
+/// kind vocabulary: besides this module's type-conflict pass, the
+/// constraints walk's kind-tagged scope (the paren-entity gate's carrier)
+/// reads it per clause — a name absent from that carrier is a value, a
+/// name holding one of the three entity kinds is an entity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VarType {
+pub(crate) enum VarType {
     Node,
     Relationship,
     Path,
@@ -70,7 +93,17 @@ impl VarType {
             VarType::Scalar => "scalar value",
         }
     }
+
+    /// Whether this kind is one of the three entity kinds — the one
+    /// entity test every consumer of the classification reads: a name
+    /// the kind map holds as an entity reads as a single-node pattern
+    /// when its lone parenthesized form is used as a predicate, while a
+    /// `Scalar` (or an unconstrained absence) is a value.
+    pub(crate) fn is_entity(self) -> bool {
+        matches!(self, VarType::Node | VarType::Relationship | VarType::Path)
+    }
 }
+
 /// Validate a statement for variable type conflicts and VariableAlreadyBound errors.
 ///
 /// Returns `Ok(())` if valid, or `Err(..)` with a `VariableTypeConflict` /
@@ -121,15 +154,16 @@ fn validate_variable_types_in_clauses(
             }
             Clause::Create(cc) => apply_create(cc, bound_vars, shadowable)?,
             Clause::Merge(mc) => apply_merge(mc, bound_vars, shadowable)?,
+            // A `CALL proc() YIELD …`'s yielded names (alias-resolved) follow
+            // the one yield-binding policy; the standalone-only `YIELD *` is a
+            // call-site rule (`validate_statement_call_sites`).
             Clause::CallProcedure(cp) => {
-                // `YIELD *` is for a standalone CALL only: in-query means
-                // other clauses ride beside it.
-                apply_call_procedure(cp, clauses.len() > 1, bound_vars)?;
+                check_yield_names_not_bound(cp.yields.effective_names(), bound_vars)?
             }
             Clause::CallSubquery(csq) => apply_call_subquery(csq, bound_vars)?,
             // A SHOW/TERMINATE clause's output columns are new bindings,
             // exactly like a `CALL proc() YIELD ...`'s (see the
-            // `apply_call_procedure` policy, which this mirrors): a
+            // `CallProcedure` arm above, which this mirrors): a
             // name that's already bound by an earlier clause in this same
             // statement (a preceding
             // `MATCH`'s pattern variable colliding with a plain or
@@ -163,72 +197,63 @@ fn apply_match(
     Ok(())
 }
 
-/// The WITH policy: the projection resets the scope. Variables projected
-/// through WITH get their types from the expression. If the expression is
-/// a literal (not a variable reference), the resulting variable is
-/// Scalar; a variable reference passes its type through; anything else
-/// constrains nothing.
+/// The variable-kind fold a WITH/RETURN item list projects: a `*` item
+/// passes every incoming kind through, a bare (paren-transparent)
+/// variable passes its own kind under its alias, and a scalar-shaped
+/// expression (a non-null literal, list literal, map literal, or a
+/// non-null plan-cache parameter) projects `Scalar` — everything else
+/// leaves its name unconstrained (absent; its value is decided per row).
+/// One fold, two consumers: the type-conflict pass's WITH arm
+/// ([`apply_with`]) and the constraints walk's kind-tagged scope commit,
+/// so the two passes' projections cannot drift — and the kind payload's
+/// instantiation of [`project_with`], the one star/pacing projection
+/// skeleton every payload fold shares.
+pub(crate) fn projected_var_types(
+    items: &[ReturnItem],
+    bound: &IdentHashMap<SmallName, VarType>,
+) -> IdentHashMap<SmallName, VarType> {
+    project_with(items, bound, |item| {
+        let alias = effective_name(item)?;
+        // The kind of the projected expression — through the
+        // paren-transparent form (LABS-1615/1616), so `WITH (n)` passes
+        // the variable's kind through exactly like `WITH n`. A null
+        // literal constrains nothing (null is compatible with any type);
+        // an expression whose kind is decided per row (a function call,
+        // `coalesce(b, c)`, …) leaves the name unconstrained — absent,
+        // not `Scalar`.
+        let kind = match effective_expr(item) {
+            Expr::Variable(v) => bound.get(v).copied()?,
+            Expr::Literal(LiteralValue::Null) => return None,
+            // Known scalar types: literals, list literals, map literals.
+            // These definitely can't be nodes or relationships.
+            Expr::Literal(_) | Expr::List(_) | Expr::Map(_) => VarType::Scalar,
+            // The literal a plan-cache placeholder replaced. Null still
+            // constrains nothing.
+            Expr::Parameter(name) => match relate_core::auto_literal(name) {
+                Some(value) if !value.is_null() => VarType::Scalar,
+                _ => return None,
+            },
+            // For function calls and other complex expressions we can't
+            // determine the type at compile time (e.g., coalesce(b, c)
+            // could return a node)
+            _ => return None,
+        };
+        Some((alias, kind))
+    })
+}
+
+/// The WITH policy: the projection replaces the kind map through
+/// [`projected_var_types`] and the bound-name set through the canonical
+/// WITH/RETURN projection rule — the same skeleton every other scope
+/// walk uses (a `*` passes the incoming names through, an item
+/// contributes its effective name) — so the name set and the kind map
+/// can never disagree on what the clause projected.
 fn apply_with(
     wc: &WithClause,
     var_types: &mut IdentHashMap<SmallName, VarType>,
     bound_vars: &mut IdentHashSet<SmallName>,
 ) {
-    // Pre-sized (ADR-0505 §4): a `*` passes every existing
-    // typed variable through and each other item contributes
-    // at most one alias, so this is an upper bound.
-    let mut new_types: IdentHashMap<SmallName, VarType> =
-        IdentHashMap::with_capacity_and_hasher(var_types.len() + wc.items.len(), IdentBuildHasher);
-    for item in &wc.items {
-        if item.all {
-            // WITH * passes through all existing variables with their types
-            for (k, v) in var_types.iter() {
-                new_types.insert(k.clone(), *v);
-            }
-            continue;
-        }
-        let Some(alias) = effective_name(item) else {
-            continue;
-        };
-
-        // Determine the type of the projected expression
-        match &item.expr {
-            Expr::Variable(v) => {
-                // Pass through the existing type
-                if let Some(t) = var_types.get(v) {
-                    new_types.insert(alias, *t);
-                }
-                // If unknown, don't constrain it
-            }
-            // Null literal doesn't constrain the variable type (null is compatible with any type)
-            Expr::Literal(LiteralValue::Null) => {}
-            // Known scalar types: literals, list literals, map literals
-            // These definitely can't be nodes or relationships
-            Expr::Literal(_) | Expr::List(_) | Expr::Map(_) => {
-                new_types.insert(alias, VarType::Scalar);
-            }
-            // The literal a plan-cache placeholder replaced.
-            // Null still constrains nothing.
-            Expr::Parameter(name) => {
-                if matches!(
-                    relate_core::auto_literal(name),
-                    Some(value) if !value.is_null()
-                ) {
-                    new_types.insert(alias, VarType::Scalar);
-                }
-            }
-            // For function calls and other complex expressions,
-            // we can't determine the type at compile time
-            // (e.g., coalesce(b, c) could return a node)
-            _ => {}
-        }
-    }
-    *var_types = new_types;
-    // The bound-name set comes from the canonical WITH/RETURN
-    // projection rule — the same skeleton every other scope
-    // walk uses (a `*` passes the incoming names through, an
-    // item contributes its effective name) — so the name set
-    // and the type map built above can never disagree on what
-    // the clause projected.
+    *var_types = projected_var_types(&wc.items, var_types);
     *bound_vars = projected_names(&wc.items, bound_vars);
 }
 
@@ -302,31 +327,6 @@ fn apply_merge(
     // Track new variables from MERGE
     bind_pattern_vars(merge_pattern, bound_vars);
     Ok(())
-}
-
-/// The CALL-procedure policy: `YIELD *` is standalone-only (`in_query`,
-/// resolved by the dispatcher that owns the clause list), and the yielded
-/// names (alias-resolved, decoded once) follow the one yield-binding policy.
-fn apply_call_procedure(
-    cp: &CallProcedureClause,
-    in_query: bool,
-    bound_vars: &mut IdentHashSet<SmallName>,
-) -> Result<(), EngineError> {
-    if cp.yields.mode() == YieldMode::Star && in_query {
-        return Err(EngineError::semantic(
-            ErrorKind::UnexpectedSyntax,
-            "YIELD * is not allowed in in-query CALL".to_string(),
-        ));
-    }
-
-    // The effective variable names (alias takes precedence) come
-    // from the one YieldList model, decoded once.
-    let effective_names: Vec<SmallName> = cp.yields.effective_names().collect();
-
-    // YIELD variables shadow already-bound names, and a
-    // duplicate alias is a collision too — one policy, shared
-    // with the SHOW family (`check_yield_names_not_bound`).
-    check_yield_names_not_bound(effective_names, bound_vars)
 }
 
 /// The CALL-subquery policy: the legacy-importing collision check, then
@@ -411,188 +411,6 @@ fn check_yield_names_not_bound(
     bound_vars.extend(cols);
     Ok(())
 }
-/// Validate match patterns for variable type conflicts.
-///
-/// Checks each pattern path in a MATCH clause. For each variable:
-/// - Node positions => VarType::Node
-/// - Relationship positions => VarType::Relationship
-/// - Named path variables => VarType::Path
-///
-/// If a variable already has a different type, it's a conflict.
-fn validate_match_patterns(
-    patterns: &[PatternPath],
-    var_types: &mut IdentHashMap<SmallName, VarType>,
-) -> Result<(), EngineError> {
-    let usages = collect_pattern_usages(patterns)?;
-    check_usage_conflicts(&usages, var_types)?;
-    // Commit all new types.
-    for usage in usages {
-        var_types.insert(usage.name, usage.var_type);
-    }
-    Ok(())
-}
-
-/// One variable usage a MATCH pattern introduces: the name, the type its
-/// pattern position gives it, and whether a variable-length relationship
-/// bound it (the scalar→varlen rebinding exception
-/// [`check_usage_conflicts`] honors).
-struct PatternUsage {
-    name: SmallName,
-    var_type: VarType,
-    is_varlen: bool,
-}
-
-/// Phase one: every variable usage this MATCH introduces, collected before
-/// any type is committed — in binding order, a path's element variables
-/// (nodes/relationships) before the path variable that names the whole
-/// pattern, and a quantified path's inner elements as group variables
-/// (CIP-28; the group-specific reuse rules are enforced on the lowered IR
-/// by the planner's quantified-path binding, `GroupVariableReuse` in
-/// `relate-planner`). A nested quantified path is the typed
-/// `NestedQuantification` error here (the parser rejects it — CIP-28 Rule
-/// 4 — but a hand-built AST can still reach this validator, LABS-70).
-fn collect_pattern_usages(patterns: &[PatternPath]) -> Result<Vec<PatternUsage>, EngineError> {
-    let mut usages = Vec::new();
-    for path in patterns {
-        // Order matters for the reuse-keyed error kind in
-        // `check_usage_conflicts`: a path's element variables are
-        // considered bound BEFORE the path variable that names the whole
-        // pattern. So in `p = (p)-[]-()` the node `p` is the original
-        // binding and the path variable `p` is the reuse
-        // (VariableAlreadyBound), while in `p = ()-[]-(), (p)` the path
-        // variable is the original and the later node `(p)` is the reuse
-        // (VariableTypeConflict) — matching clauses/match/Match1 scenario
-        // 10 and Match6 scenario 23. Hence the path-variable push is
-        // deferred to after this path's elements.
-        for elem in &path.elements {
-            collect_element_usages(elem, false, &mut usages)?;
-        }
-
-        // Path variable binds after its elements (see the ordering note above).
-        // A named parenthesized subpath binds the same path value, so it is a
-        // path usage too.
-        for name in path.path_names() {
-            usages.push(PatternUsage {
-                name: name.clone(),
-                var_type: VarType::Path,
-                is_varlen: false,
-            });
-        }
-    }
-    Ok(usages)
-}
-
-/// The usages one pattern element contributes — the
-/// element-to-`(name, type, varlen)` mapping written once for the
-/// top-level walk and a quantified path's inner walk alike: a `qpp_inner`
-/// relationship is a group variable (CIP-28), never varlen, and a
-/// quantified path nested inside another is the typed rejection above.
-fn collect_element_usages(
-    elem: &PatternElement,
-    qpp_inner: bool,
-    usages: &mut Vec<PatternUsage>,
-) -> Result<(), EngineError> {
-    match elem {
-        PatternElement::Node(np) => {
-            if let Some(var) = &np.variable {
-                usages.push(PatternUsage {
-                    name: var.clone(),
-                    var_type: VarType::Node,
-                    is_varlen: false,
-                });
-            }
-            Ok(())
-        }
-        PatternElement::Relationship(rp) => {
-            if let Some(var) = &rp.variable {
-                let is_varlen = !qpp_inner && rp.is_variable_length();
-                usages.push(PatternUsage {
-                    name: var.clone(),
-                    var_type: VarType::Relationship,
-                    is_varlen,
-                });
-            }
-            Ok(())
-        }
-        PatternElement::Quantified(_) if qpp_inner => {
-            // The parser rejects nested QPPs, but a
-            // hand-built AST can still reach this validator — return a
-            // typed error, never abort (LABS-70).
-            Err(EngineError::semantic(
-                ErrorKind::SyntaxError,
-                "NestedQuantification: quantified path patterns cannot be nested".to_string(),
-            ))
-        }
-        PatternElement::Quantified(qpp) => {
-            for inner in &qpp.elements {
-                collect_element_usages(inner, true, usages)?;
-            }
-            Ok(())
-        }
-    }
-}
-
-/// Phases two and three over the collected usages: the cross-clause check
-/// against types earlier clauses established, then the within-MATCH check
-/// against earlier usages of the same list — the current usage is the
-/// later one (the reuse), so its type keys the error kind in both
-/// ([`reuse_error_kind`]).
-fn check_usage_conflicts(
-    usages: &[PatternUsage],
-    var_types: &IdentHashMap<SmallName, VarType>,
-) -> Result<(), EngineError> {
-    for (i, usage) in usages.iter().enumerate() {
-        let PatternUsage {
-            name: var,
-            var_type: new_type,
-            is_varlen,
-        } = usage;
-        // Check against already-established types from previous clauses
-        if let Some(existing_type) = var_types.get(var) {
-            if *existing_type != *new_type {
-                // A Scalar variable from WITH can be rebound as a Relationship
-                // in a variable-length pattern (e.g., WITH [r1, r2] AS rs ... [rs*])
-                // because variable-length rel patterns accept list variables.
-                let allowed = *existing_type == VarType::Scalar
-                    && *new_type == VarType::Relationship
-                    && *is_varlen;
-                if !allowed {
-                    // Cross-clause reuse (Match6 21/22 vs Match1 7/8, Match2 9/10).
-                    let kind = reuse_error_kind(*new_type);
-                    return Err(EngineError::semantic(
-                        kind,
-                        format!(
-                            "variable '{}' is already used as a {} but is used as a {} here",
-                            var,
-                            existing_type.name(),
-                            new_type.name(),
-                        ),
-                    ));
-                }
-            }
-        }
-
-        // Check against EARLIER usages within the same MATCH clause: the
-        // current usage is the later one (the reuse), so its type keys the
-        // error kind — reused as a path is VariableAlreadyBound (Match6 23/24),
-        // reused as a node/relationship is VariableTypeConflict (Match1 10).
-        for other in &usages[..i] {
-            if other.name == *var && other.var_type != *new_type {
-                let kind = reuse_error_kind(*new_type);
-                return Err(EngineError::semantic(
-                    kind,
-                    format!(
-                        "variable '{}' is used as both a {} and a {} in the same pattern",
-                        var,
-                        new_type.name(),
-                        other.var_type.name(),
-                    ),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
 
 /// CIP-141 "legacy importing WITH": `CALL { WITH a, b ... }` (no scope-clause
 /// parens) is the pre-CIP-141 idiom for correlating outer variables into a
@@ -611,38 +429,74 @@ fn check_usage_conflicts(
 /// legacy form. Classified once, so the imported set and the seeded vs.
 /// unseeded output computation below follow one match — not a bool plus an
 /// `Option` that silently degrades into "not the legacy form".
-enum LegacyImportForm {
+pub(super) enum LegacyImportForm {
     Star,
     Named(IdentHashSet<SmallName>),
 }
 
 /// Classify a leading WITH's items into the legacy-importing form above,
 /// or `None` when it is not one (an aliased or non-variable item, or an
-/// empty list).
+/// empty list). The variable test reads [`effective_expr`] —
+/// paren-transparent (LABS-1615/1616): `CALL { WITH (n) ... }` imports
+/// `n`, the paren-free spelling of `WITH n`, the lowered item being the
+/// bare variable. A star item is the `Expr::Star` marker and cannot match
+/// the variable arm, so the AST invariant (`all` ⇒ `Star`) needs no
+/// explicit guard here.
 fn legacy_import_form(items: &[ReturnItem]) -> Option<LegacyImportForm> {
     if items.len() == 1 && items[0].all {
         return Some(LegacyImportForm::Star);
     }
     let mut named = IdentHashSet::default();
     for item in items {
-        match (&item.expr, &item.alias) {
-            (Expr::Variable(v), None) if !item.all => {
-                named.insert(v.clone());
-            }
-            _ => return None,
+        // Two linear guards, both failures the same fact — not the legacy
+        // importing form: an aliased item, or a non-variable one.
+        if item.alias.is_some() {
+            return None;
         }
+        named.insert(item_variable(item)?.clone());
     }
     (!named.is_empty()).then_some(LegacyImportForm::Named(named))
+}
+
+/// The import form a subquery body's leading clause takes, USE-skipping:
+/// the one home of "does this body start with an importing WITH" — the
+/// boundary both the constraints walk's CALL seed and the CIP-218
+/// collision check below read. `None` — the body's first non-`USE`
+/// clause is not a WITH, so a naked body imports nothing. A WITH's own
+/// shape classifies through the legacy-importing vocabulary
+/// ([`LegacyImportForm`]): a lone `*` or a list of plain unaliased
+/// variables is the legacy importing form (both import outer names, and
+/// a terminal re-exposure of one is the CIP-218 collision); any other
+/// WITH is an ordinary leading projection, still evaluated against the
+/// outer row, so the walk seeds the outer scope beneath it.
+pub(super) enum LeadingImportForm {
+    Legacy(LegacyImportForm),
+    Other,
+}
+
+/// Classify a subquery body's leading import, USE-skipping, through the
+/// one [`LeadingImportForm`] vocabulary above — the shared probe of the
+/// constraints walk's CALL seed and the CIP-218 collision check.
+pub(super) fn leading_import_form(clauses: &[Clause]) -> Option<LeadingImportForm> {
+    let first = clauses
+        .iter()
+        .find(|clause| !matches!(clause, Clause::Use(_)))?;
+    let Clause::With(first) = first else {
+        return None;
+    };
+    Some(match legacy_import_form(&first.items) {
+        Some(form) => LeadingImportForm::Legacy(form),
+        None => LeadingImportForm::Other,
+    })
 }
 
 fn validate_legacy_import_collision(
     csq: &CallSubqueryClause,
     bound_vars: &IdentHashSet<SmallName>,
 ) -> Result<(), EngineError> {
-    let Some(Clause::With(first)) = csq.statement.clauses.first() else {
-        return Ok(());
-    };
-    let Some(form) = legacy_import_form(&first.items) else {
+    // The one USE-skipping import-boundary probe, the same value the
+    // constraints walk's CALL seed reads.
+    let Some(LeadingImportForm::Legacy(form)) = leading_import_form(&csq.statement.clauses) else {
         return Ok(());
     };
     let (imported, exported) = match form {
@@ -671,6 +525,7 @@ fn validate_legacy_import_collision(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use relate_parser::{PatternElement, PatternPath};
 
     fn parse_and_validate(query: &str) -> Result<(), String> {
         let stmt = relate_parser::parse(query).map_err(|e| e.to_string())?;
@@ -709,63 +564,6 @@ mod tests {
         let err = parse_and_validate("WITH 1 AS n WITH n AS a, * UNWIND [1] AS a RETURN a")
             .expect_err("a name projected before a `*` item stays in scope");
         assert!(err.contains("VariableAlreadyBound"), "{err}");
-    }
-
-    #[test]
-    fn test_rel_var_used_as_node_same_pattern() {
-        // node↔relationship clash (no path) is VariableTypeConflict (Match1[7]).
-        let result = parse_and_validate("MATCH ()-[r]-() MATCH (r) RETURN r");
-        assert!(result.is_err(), "Expected VariableTypeConflict");
-        assert!(result.unwrap_err().contains("VariableTypeConflict"));
-    }
-
-    #[test]
-    fn test_rel_var_used_as_node_in_same_match() {
-        let result = parse_and_validate("MATCH ()-[r]-(r) RETURN r");
-        assert!(result.is_err(), "Expected VariableTypeConflict");
-        assert!(result.unwrap_err().contains("VariableTypeConflict"));
-    }
-
-    #[test]
-    fn test_path_var_used_as_node() {
-        // Cross-clause: reusing a path variable AS A NODE keys on the new
-        // (node) usage -> VariableTypeConflict (Match1[8]).
-        let result = parse_and_validate("MATCH r = ()-[]-() MATCH (r) RETURN r");
-        assert!(result.is_err(), "Expected VariableTypeConflict");
-        assert!(result.unwrap_err().contains("VariableTypeConflict"));
-    }
-
-    #[test]
-    fn test_path_var_used_as_node_same_pattern() {
-        // The path variable `r` binds first, then the later `(r)` node reuses it
-        // -> the reuse is a node -> VariableTypeConflict (Match1[10]).
-        let result = parse_and_validate("MATCH r = ()-[]-(), (r) RETURN r");
-        assert!(result.is_err(), "Expected VariableTypeConflict");
-        assert!(result.unwrap_err().contains("VariableTypeConflict"));
-    }
-
-    #[test]
-    fn test_node_then_path_same_pattern_is_already_bound() {
-        // Node `p` binds first (element), then the path variable `p` reuses it
-        // -> the reuse is a path -> VariableAlreadyBound (Match6[23]).
-        let result = parse_and_validate("MATCH p = (p)-[]-() RETURN p");
-        assert!(result.is_err(), "Expected VariableAlreadyBound");
-        assert!(result.unwrap_err().contains("VariableAlreadyBound"));
-    }
-
-    #[test]
-    fn test_scalar_used_as_node() {
-        // scalar↔node clash (no path) is VariableTypeConflict.
-        let result = parse_and_validate("WITH true AS n MATCH (n) RETURN n");
-        assert!(result.is_err(), "Expected VariableTypeConflict");
-        assert!(result.unwrap_err().contains("VariableTypeConflict"));
-    }
-
-    #[test]
-    fn test_valid_node_reuse() {
-        // Same variable used as node in multiple patterns — valid
-        let result = parse_and_validate("MATCH (n) MATCH (n)-[]-() RETURN n");
-        assert!(result.is_ok(), "Expected valid query: {result:?}");
     }
 
     #[test]
@@ -814,6 +612,20 @@ mod tests {
         // No bare importing WITH at the head of the subquery -- the new
         // check must not fire at all.
         let result = parse_and_validate("CALL { MATCH (n) RETURN n } RETURN n");
+        assert!(result.is_ok(), "Expected valid query: {result:?}");
+    }
+
+    /// LABS-1615/1616's paren family: `WITH (a)` is the legacy importing
+    /// form — redundant parens around the variable are transparent, the
+    /// paren-free spelling of `WITH a` (the lowered item is the bare
+    /// variable). The collision behaves like the bare form's, and a new
+    /// name under the parenthesized import is fine.
+    #[test]
+    fn test_call_subquery_parenthesized_importing_with_imports() {
+        let error = parse_and_validate("WITH 1 AS a CALL { WITH (a) RETURN * } RETURN a")
+            .expect_err("a parenthesized import must collide like the bare one");
+        assert!(error.contains("VariableAlreadyBound"), "{error}");
+        let result = parse_and_validate("WITH 1 AS a CALL { WITH (a) RETURN a AS b } RETURN a, b");
         assert!(result.is_ok(), "Expected valid query: {result:?}");
     }
 

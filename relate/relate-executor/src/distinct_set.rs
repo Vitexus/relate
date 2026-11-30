@@ -44,9 +44,10 @@ use crate::group_key::{row_key, GroupKey, KeyClass, WordTag};
 use crate::hash_seed::{seeded_set, SeededSet};
 use crate::tiered_set::{TieredWordSet, WordHash};
 use crate::workspace::{
-    charge_distinct_delta, distinct_row_insert_delta, distinct_row_set_bytes,
-    group_key_insert_delta, group_key_set_bytes,
+    charge_set_delta, distinct_row_insert_delta, group_key_insert_delta, DISTINCT_PEAK_FAMILY,
 };
+#[cfg(test)]
+use crate::workspace::{distinct_row_set_bytes, group_key_set_bytes};
 
 /// The tag→hasher policy of a word tier (ADR-0507 §4): engine ids hash
 /// under keyless Fx, client-derivable words under the seeded state.
@@ -101,7 +102,21 @@ impl Spill {
         self.word_tiers().map(read).sum()
     }
 
+    /// Distinct keys held in the heap tiers: the parked word tiers and
+    /// the general tables.
+    fn len(&self) -> usize {
+        self.parked_sum(TieredWordSet::len) + self.singles.len() + self.rows.len()
+    }
+
+    /// The accounted bytes of the general tables (the parked word tiers
+    /// bill themselves).
+    #[cfg(test)]
+    fn general_bytes(&self) -> u64 {
+        group_key_set_bytes(&self.singles) + distinct_row_set_bytes(&self.rows)
+    }
+
     /// The uncharged contents copy: parked tiers and general tables.
+    #[cfg(test)]
     fn clone_contents(&self) -> Self {
         Self {
             parked: self
@@ -117,6 +132,7 @@ impl Spill {
     /// refusal propagates (the partially retained copy is dropped,
     /// releasing what it held). The general tables stay uncharged here —
     /// the set's own charge retains them.
+    #[cfg(test)]
     fn try_clone(&self) -> Result<Self> {
         let mut parked: [Option<TieredWordSet>; WordTag::ALL.len()] = Default::default();
         for (copy, tier) in parked.iter_mut().zip(&self.parked) {
@@ -133,13 +149,12 @@ impl Spill {
 /// The tiered distinct set. See the module docs.
 pub(crate) struct DistinctSet {
     null: bool,
-    /// The tag whose words the active tier holds; `None` while no word
-    /// has been taken (an active tier exists but is empty).
-    word_tag: Option<WordTag>,
-    /// The active word tier: the current tag's [`TieredWordSet`], inline
-    /// in the set (the one inline phase), promoted in place on the 17th
-    /// word, parked into its spill slot on a tag switch.
-    words: TieredWordSet,
+    /// The active word tier with the tag whose words it holds, as one
+    /// fact: the current tag's [`TieredWordSet`], inline in the set (the
+    /// one inline phase), promoted in place on the 17th word, parked into
+    /// its spill slot on a tag switch. `None` while no word has been
+    /// taken — no placeholder tier stands in for it.
+    active: Option<(WordTag, TieredWordSet)>,
     spill: Option<Box<Spill>>,
     charge: WorkspaceCharge,
 }
@@ -148,8 +163,7 @@ impl Default for DistinctSet {
     fn default() -> Self {
         Self {
             null: false,
-            word_tag: None,
-            words: TieredWordSet::new(WordHash::Value),
+            active: None,
             spill: None,
             charge: WorkspaceCharge::empty(),
         }
@@ -159,11 +173,14 @@ impl Default for DistinctSet {
 impl DistinctSet {
     /// The contents without a workspace reservation: the copy a consumer
     /// falls back to when it decides a refused retain must not fail.
+    #[cfg(test)]
     pub(crate) fn clone_contents(&self) -> Self {
         Self {
             null: self.null,
-            word_tag: self.word_tag,
-            words: self.words.clone_contents(),
+            active: self
+                .active
+                .as_ref()
+                .map(|(tag, words)| (*tag, words.clone_contents())),
             spill: self
                 .spill
                 .as_ref()
@@ -173,8 +190,9 @@ impl DistinctSet {
     }
 
     /// Every word tier's bytes: the active tier's and the parked ones'.
+    #[cfg(test)]
     fn word_bytes(&self) -> u64 {
-        self.words.bytes()
+        self.active_words().map_or(0, TieredWordSet::bytes)
             + self
                 .spill_ref()
                 .map_or(0, |spill| spill.parked_sum(TieredWordSet::bytes))
@@ -183,23 +201,27 @@ impl DistinctSet {
     /// Clone with the workspace retain propagated: an empty set reserves
     /// nothing, a filled one retains its [`DistinctSet::bytes`], and a
     /// refusal is the caller's to decide (no silent fallback in the set).
+    #[cfg(test)]
     pub(crate) fn try_clone(&self) -> Result<Self> {
         // The word share of bytes() is retained by the tiers' own
         // try_clones (the active tier here, the parked ones in the spill);
         // the general tables' share is the remainder, retained once. The
         // copy is built from those parts, never from a contents copy that
         // is then discarded.
-        let words = self.words.try_clone()?;
+        let active = self
+            .active
+            .as_ref()
+            .map(|(tag, words)| words.try_clone().map(|words| (*tag, words)))
+            .transpose()?;
         let spill = self
             .spill
             .as_ref()
             .map(|spill| spill.try_clone().map(Box::new))
             .transpose()?;
-        let general = self.bytes() - self.word_bytes();
+        let general = self.spill_ref().map_or(0, Spill::general_bytes);
         Ok(Self {
             null: self.null,
-            word_tag: self.word_tag,
-            words,
+            active,
             spill,
             charge: WorkspaceCharge::retain_with(|| general)?,
         })
@@ -229,45 +251,42 @@ impl DistinctSet {
 
     /// Distinct keys held, across every tier.
     pub(crate) fn len(&self) -> usize {
-        let words = self.words.len()
-            + self
-                .spill_ref()
-                .map_or(0, |spill| spill.parked_sum(TieredWordSet::len));
-        let spilled = self
-            .spill_ref()
-            .map_or(0, |spill| spill.singles.len() + spill.rows.len());
-        usize::from(self.null) + words + spilled
+        usize::from(self.null)
+            + self.active_words().map_or(0, TieredWordSet::len)
+            + self.spill_ref().map_or(0, Spill::len)
     }
 
     /// The accounted bytes of every held representation — the walk the
-    /// per-insert deltas must sum to, and the figure a clone retains.
+    /// per-insert deltas must sum to. Test-only: a clone retains its parts'
+    /// own figures.
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 {
-        let mut bytes = self.word_bytes();
-        if let Some(spill) = self.spill_ref() {
-            bytes += group_key_set_bytes(&spill.singles);
-            bytes += distinct_row_set_bytes(&spill.rows);
-        }
-        bytes
+        self.word_bytes() + self.spill_ref().map_or(0, Spill::general_bytes)
+    }
+
+    /// The bytes this set's accounted state holds — every word tier's
+    /// charge plus the general tables' — the seen-set's share of a
+    /// container's retained figure (PROFILE's terminal record).
+    pub(crate) fn retained_bytes(&self) -> u64 {
+        self.active_words().map_or(0, TieredWordSet::charged)
+            + self
+                .spill_ref()
+                .map_or(0, |spill| spill.parked_sum(TieredWordSet::charged))
+            + self.charge.bytes()
     }
 
     /// Whether the word tier has promoted to its per-tag tables (T2).
     #[cfg(test)]
     pub(crate) fn words_promoted(&self) -> bool {
-        self.words.promoted()
+        self.active_words().is_some_and(TieredWordSet::promoted)
             || self
                 .spill_ref()
                 .is_some_and(|spill| spill.word_tiers().any(TieredWordSet::promoted))
     }
 
-    /// The bytes this set's own workspace charge holds: every word tier's
-    /// charge plus the general tables' charge.
-    #[cfg(test)]
-    pub(crate) fn charged(&self) -> u64 {
-        self.words.charged()
-            + self
-                .spill_ref()
-                .map_or(0, |spill| spill.parked_sum(TieredWordSet::charged))
-            + self.charge.bytes()
+    /// The active word tier, when a word has been taken.
+    fn active_words(&self) -> Option<&TieredWordSet> {
+        self.active.as_ref().map(|(_, words)| words)
     }
 
     /// The heap tiers, allocated on first need. Associated-function form
@@ -283,42 +302,41 @@ impl DistinctSet {
     }
 
     fn insert_word(&mut self, tag: WordTag, word: u64) -> Result<bool> {
-        if self.word_tag != Some(tag) {
-            self.switch_word_tier(tag);
-        }
-        self.words.insert(word)
+        self.active_tier(tag).insert(word, DISTINCT_PEAK_FAMILY)
     }
 
-    /// A tag switch (or the first word): park the active tier — promoted
-    /// first, ADR-0507 §6's tag-homogeneous inline phase ends here — in
-    /// its tag's spill slot, then seat the incoming tag's parked tier,
-    /// or a fresh one, as the active tier. A refused charge can leave
-    /// the fresh tier empty with the tag claimed; the next same-tag word
-    /// fills it, and an empty tier is never parked.
-    fn switch_word_tier(&mut self, tag: WordTag) {
-        if let Some(held) = self.word_tag.take() {
-            let mut active = std::mem::replace(&mut self.words, TieredWordSet::new(word_hash(tag)));
-            active.promote_inline();
-            if active.len() > 0 {
-                *Self::spill(&mut self.spill).word_tier_mut(held) = Some(active);
+    /// The active word tier for `tag`: the held one when the tag matches,
+    /// else the incoming tag's parked tier or a fresh one built from
+    /// [`word_hash`] alone (never from insert history). A refused charge
+    /// can leave the fresh tier empty with the tag claimed; the next
+    /// same-tag word fills it.
+    fn active_tier(&mut self, tag: WordTag) -> &mut TieredWordSet {
+        // A held tier of another tag is parked first, promoted — ADR-0507
+        // §6's tag-homogeneous inline phase ends here — in its tag's slot;
+        // an empty tier is never parked.
+        if self.active.as_ref().is_some_and(|(held, _)| *held != tag) {
+            if let Some((held, mut active)) = self.active.take() {
+                active.promote_inline();
+                if active.len() > 0 {
+                    *Self::spill(&mut self.spill).word_tier_mut(held) = Some(active);
+                }
             }
-        } else {
-            // The set's first word: Default's placeholder tier carries the
-            // seeded Value hasher regardless of this tag — seat the tag's
-            // own, so every active tier's hasher derives from word_hash
-            // alone, never from insert history.
-            self.words = TieredWordSet::new(word_hash(tag));
         }
-        // Seating a parked tier must not materialize the spill: a set that
-        // never parks anything stays allocation-free on this path.
-        if let Some(parked) = self
-            .spill
-            .as_deref_mut()
-            .and_then(|spill| spill.word_tier_mut(tag).take())
-        {
-            self.words = parked;
-        }
-        self.word_tag = Some(tag);
+        let spill = &mut self.spill;
+        &mut self
+            .active
+            .get_or_insert_with(|| {
+                // Seating a parked tier must not materialize the spill: a
+                // set that never parks anything stays allocation-free here.
+                let parked = spill
+                    .as_deref_mut()
+                    .and_then(|spill| spill.word_tier_mut(tag).take());
+                (
+                    tag,
+                    parked.unwrap_or_else(|| TieredWordSet::new(word_hash(tag))),
+                )
+            })
+            .1
     }
 
     fn insert_single(&mut self, key: GroupKey) -> Result<bool> {
@@ -346,7 +364,7 @@ where
     K: Eq + Hash + Clone + std::borrow::Borrow<B>,
 {
     if !workspace_accounting() {
-        // Not a second copy of `charge_distinct_delta`'s gate (its delta
+        // Not a second copy of `charge_set_delta`'s gate (its delta
         // closure is already lazy): this skips the clone/undo probe
         // protocol itself when no budget can refuse it.
         return Ok(set.insert(key));
@@ -355,7 +373,7 @@ where
     if !set.insert(key.clone()) {
         return Ok(false);
     }
-    charge_distinct_delta(charge, || {
+    charge_set_delta(charge, DISTINCT_PEAK_FAMILY, || {
         delta(old_len, std::borrow::Borrow::<B>::borrow(&key))
     })
     .inspect_err(|_| {

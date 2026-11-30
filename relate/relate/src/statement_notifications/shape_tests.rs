@@ -1,6 +1,8 @@
 //! Unit tests for the clause-shape detectors in [`super`].
 
+use super::super::scope::{call_imports, observe_subquery_scopes};
 use super::*;
+use relate_ir::Clause;
 use relate_names::SmallName;
 
 fn label(name: &str) -> LabelExpr {
@@ -45,6 +47,56 @@ fn relationship_type_expression_satisfiability_follows_the_one_type_rule() {
                 quantifier: relate_ir::DynamicLabelQuantifier::Default,
             },
         ]),
+        &mut WorkMeter::default()
+    ));
+}
+
+/// The dynamic `all`/default quantifier over a literal list of two or
+/// more distinct types is the runtime spelling of the same unsatisfiable
+/// intersection (TCK `Dynamic Types in MATCH clause`): a single distinct
+/// name, an `any` quantifier, a non-literal list, and a mixed list all
+/// stay undecidable.
+#[test]
+fn dynamic_all_over_a_literal_type_list_is_unsatisfiable() {
+    let dynamic = |expr: Expr, quantifier| LabelExpr::Dynamic {
+        expr: Box::new(expr),
+        quantifier,
+    };
+    let list =
+        |names: &[&str]| Expr::List(names.iter().map(|n| Expr::String((*n).into())).collect());
+    use relate_ir::DynamicLabelQuantifier::{All, Any, Default};
+    for quantifier in [All, Default] {
+        assert!(type_expression_unsatisfiable(
+            &dynamic(list(&["REL1", "REL2"]), quantifier),
+            &mut WorkMeter::default()
+        ));
+        // One distinct name repeats into a satisfiable intersection.
+        assert!(!type_expression_unsatisfiable(
+            &dynamic(list(&["REL1", "REL1"]), quantifier),
+            &mut WorkMeter::default()
+        ));
+    }
+    assert!(!type_expression_unsatisfiable(
+        &dynamic(list(&["REL1", "REL2"]), Any),
+        &mut WorkMeter::default()
+    ));
+    assert!(!type_expression_unsatisfiable(
+        &dynamic(Expr::Parameter("p".into()), All),
+        &mut WorkMeter::default()
+    ));
+    assert!(!type_expression_unsatisfiable(
+        &dynamic(
+            Expr::List(vec![
+                Expr::String("REL1".into()),
+                Expr::Parameter("p".into())
+            ]),
+            All
+        ),
+        &mut WorkMeter::default()
+    ));
+    // An unsatisfiable dynamic member inside a conjunction decides it.
+    assert!(type_expression_unsatisfiable(
+        &LabelExpr::And(vec![label("A"), dynamic(list(&["REL1", "REL2"]), All),]),
         &mut WorkMeter::default()
     ));
 }
@@ -97,6 +149,24 @@ fn wide_type_expression_declines_past_the_work_budget() {
     );
 }
 
+/// The `CREATE` self-reference notifications raised for the `CREATE` inside
+/// the statement's one leading `CALL { … }` body, under a fresh meter.
+fn create_self_reference_count(statement: &str) -> usize {
+    let query = relate_front::parse_and_lower(statement).unwrap();
+    let Clause::CallSubquery { query: inner, .. } = &query.parts[0].clauses[0] else {
+        panic!("expected a CALL subquery");
+    };
+    let Clause::Create { patterns } = &inner.parts[0].clauses[0] else {
+        panic!("expected a CREATE clause");
+    };
+    let mut notifications = Vec::new();
+    observe_create(
+        &mut ShapeCtx::new(&mut notifications, &mut WorkMeter::default()),
+        patterns,
+    );
+    notifications.len()
+}
+
 /// The sibling scans carry the same budget: a `CREATE` whose property map
 /// and created-entity count multiply past `SHAPE_CHECK_WORK_BUDGET`
 /// declines (no notification) instead of testing every pair.
@@ -113,41 +183,16 @@ fn wide_create_self_reference_scan_declines_past_the_work_budget() {
     for index in 1..WIDTH {
         body.push_str(&format!(", (n{index} {{q: n0.p}})"));
     }
-    let query = relate_front::parse_and_lower(&format!(
-        "CALL {{ CREATE {body} RETURN 1 AS one }} RETURN 1"
-    ))
-    .unwrap();
-    let Clause::CallSubquery { query: inner, .. } = &query.parts[0].clauses[0] else {
-        panic!("expected a CALL subquery");
-    };
-    let Clause::Create { patterns } = &inner.parts[0].clauses[0] else {
-        panic!("expected a CREATE clause");
-    };
-    let mut notifications = Vec::new();
-    observe_create(
-        &mut ShapeCtx::new(&mut notifications, &mut WorkMeter::default()),
-        patterns,
-    );
+    let wide = format!("CALL {{ CREATE {body} RETURN 1 AS one }} RETURN 1");
     assert!(
-        notifications.is_empty(),
+        create_self_reference_count(&wide) == 0,
         "a wide CREATE declines instead of testing every (value, name) pair"
     );
-
-    let small =
-        relate_front::parse_and_lower("CALL { CREATE (a), (b {q: a.p}) RETURN 1 AS one } RETURN 1")
-            .unwrap();
-    let Clause::CallSubquery { query: inner, .. } = &small.parts[0].clauses[0] else {
-        panic!("expected a CALL subquery");
-    };
-    let Clause::Create { patterns } = &inner.parts[0].clauses[0] else {
-        panic!("expected a CREATE clause");
-    };
-    let mut notifications = Vec::new();
-    observe_create(
-        &mut ShapeCtx::new(&mut notifications, &mut WorkMeter::default()),
-        patterns,
+    assert_eq!(
+        create_self_reference_count("CALL { CREATE (a), (b {q: a.p}) RETURN 1 AS one } RETURN 1"),
+        1,
+        "a small CREATE is still checked"
     );
-    assert_eq!(notifications.len(), 1, "a small CREATE is still checked");
 }
 
 /// A complex projection item is anything but a variable, literal, or
@@ -399,7 +444,7 @@ fn complex_reference_requires_grouping_or_distinct() {
     observe_projection(
         &mut ShapeCtx::new(&mut plain, &mut WorkMeter::default()),
         std::slice::from_ref(&item),
-        &[order.clone()],
+        std::slice::from_ref(&order),
         None,
         false,
     );
@@ -485,6 +530,59 @@ fn relationship_quantifier_forces_exhaustive_shortest_path() {
         1,
         "a quantifier over a later relationship variable forces the exhaustive evaluation"
     );
+}
+
+/// Over the relationship *variable* every quantifier kind forces the
+/// exhaustive evaluation (the pinned `ALL(r IN rs WHERE type(rs[0]) =
+/// type(r))` row reads the whole list), while `NONE`/`ALL` over the path's
+/// element list stay silent — the two policies are deliberate.
+#[test]
+fn every_quantifier_over_the_relationship_variable_forces_exhaustive() {
+    // The exhaustive match over the real variants is the coverage: a new
+    // `QuantifierKind` fails to compile here until its spelling is added.
+    let spelling = |kind: QuantifierKind| match kind {
+        QuantifierKind::All => "ALL",
+        QuantifierKind::Any => "ANY",
+        QuantifierKind::None => "NONE",
+        QuantifierKind::Single => "SINGLE",
+    };
+    for kind in [
+        QuantifierKind::All,
+        QuantifierKind::Any,
+        QuantifierKind::None,
+        QuantifierKind::Single,
+    ] {
+        let keyword = spelling(kind);
+        assert_eq!(
+            exhaustive_shortest_path_count(&format!(
+                "MATCH p = shortestPath((a)-[r*]-(b)) \
+                 WHERE {keyword}(x IN r WHERE type(r[0]) = type(x)) RETURN p"
+            )),
+            1,
+            "{kind:?}"
+        );
+    }
+}
+
+/// An `ANY`/`SINGLE` over `nodes(p)`/`relationships(p)` is an existential
+/// predicate on the path no graph algorithm answers (03N92); `NONE`/`ALL`
+/// push into the algorithm, so they stay silent.
+#[test]
+fn existential_path_element_predicate_forces_exhaustive_shortest_path() {
+    for (predicate, expected) in [
+        ("ANY(n IN nodes(p) WHERE n:X)", 1),
+        ("SINGLE(r IN relationships(p) WHERE r.w = 1)", 1),
+        ("NONE(n IN nodes(p) WHERE n:X)", 0),
+        ("ALL(n IN nodes(p) WHERE n:X)", 0),
+    ] {
+        assert_eq!(
+            exhaustive_shortest_path_count(&format!(
+                "MATCH p = shortestPath((a)-[*0..]-(b)) WHERE {predicate} RETURN p"
+            )),
+            expected,
+            "{predicate}"
+        );
+    }
 }
 
 /// A `CALL { … }` inside an `EXISTS`/`COUNT`/`COLLECT` expression body

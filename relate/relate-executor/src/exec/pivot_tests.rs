@@ -3,7 +3,7 @@
 //! rescanning its first label, and the named path still assembles under
 //! the pattern's original indices.
 
-use super::hub_join::{take_hub_join_engagements, with_hub_join_disabled};
+use super::hash_join::{take_hub_join_engagements, with_hub_join_disabled};
 use super::pivot::{take_pivot_backward_hops, with_pivot_disabled};
 use super::test_support::exec_cypher;
 use super::*;
@@ -435,12 +435,8 @@ mod gate {
     fn node(variable: Option<&str>, properties: Option<Expr>) -> NodePattern {
         NodePattern {
             variable: variable.map(SmallName::from_name),
-            labels: Vec::new(),
-            label_expr: None,
             properties,
-            prop_keys: Vec::new(),
-            where_clause: None,
-            force_scan: false,
+            ..NodePattern::anonymous()
         }
     }
 
@@ -457,6 +453,7 @@ mod gate {
             max_hops: Some(1),
             where_clause: None,
             quantified: false,
+            legacy_type_separator: false,
         }
     }
 

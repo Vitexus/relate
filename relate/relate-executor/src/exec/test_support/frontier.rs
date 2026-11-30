@@ -15,14 +15,14 @@ use relate_ir::{
     QuantifiedPathPattern, Query, RelPattern,
 };
 
-use super::super::graph_stats::GraphStats;
-use super::super::kernels::frontier::{run, FrontierRun, WalkBudget};
-use super::super::kernels::frontier_match::{
+use super::super::frontier::frontier::{run, FrontierRun, WalkBudget};
+use super::super::frontier::frontier_match::{
     compile_frontier, decode_consumer, Consumer, FrontierContract,
 };
-use super::super::kernels::frontier_tables::fresh_tables;
-use super::super::kernels::nfa::{compile, FrontierNfa, Pool};
-use super::super::kernels::rearival::RuleBuffers;
+use super::super::frontier::frontier_tables::fresh_tables;
+use super::super::frontier::nfa::{compile, FrontierNfa, Pool};
+use super::super::frontier::rearival::RuleBuffers;
+use super::super::graph_stats::GraphStats;
 use super::super::pushdown::flatten_and_owned;
 use super::{build, profiled, served, Builder, Built};
 use crate::ctx::ExecCtx;
@@ -77,6 +77,7 @@ pub(crate) fn one_hop_rel(types: &[&str]) -> RelPattern {
         max_hops: Some(1),
         where_clause: None,
         quantified: false,
+        legacy_type_separator: false,
     }
 }
 
@@ -279,8 +280,19 @@ pub(crate) fn decide<R>(
             Err(decline) => return k(Err(decline)),
         }
     };
+    // The compile's own proof order — the arity first, then the row's
+    // proofs, then the clause's — is the rung's, so a wider statement
+    // declines on the arity exactly as production reads it, never with a
+    // row-gate reason the rung cannot name for that statement.
     k(compile_frontier(
-        graph, patterns, match_mode, row, &conjuncts, consumer, &stats,
+        graph,
+        patterns,
+        match_mode,
+        &conjuncts,
+        std::slice::from_ref(row),
+        consumer,
+        &stats,
+        &params,
     ))
 }
 

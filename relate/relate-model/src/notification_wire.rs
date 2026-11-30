@@ -283,6 +283,18 @@ notification_vocabulary! {
         plan_warning: false,
         occurrence_scoped: false,
     }
+    /// A statement referencing a parameter the caller did not supply.
+    ParameterMissing {
+        code: "Neo.ClientNotification.Statement.ParameterMissing",
+        gql_status: "01N60",
+        severity: NotificationSeverity::Warning,
+        category: NotificationCategory::Performance,
+        title: "Parameter missing",
+        remedy: "Supply the parameter(s): without them the statement can only be \
+                 planned, never run.",
+        plan_warning: false,
+        occurrence_scoped: false,
+    }
     /// A function call resolving to a deprecated catalog entry.
     DeprecatedFunction {
         code: "Neo.ClientNotification.Statement.FeatureDeprecationWarning",
@@ -303,6 +315,18 @@ notification_vocabulary! {
         title: "Deprecated procedure",
         remedy: "Use the registry's `deprecated_by` replacement instead; the replacement is the \
                  remedy.",
+        plan_warning: false,
+        occurrence_scoped: true,
+    }
+    /// A relationship type list written with the deprecated `|:`
+    /// separator (`[:R|:T]`); the plain bar (`[:R|T]`) replaces it.
+    DeprecatedRelationshipTypeSeparator {
+        code: "Neo.ClientNotification.Statement.FeatureDeprecationWarning",
+        gql_status: "01N01",
+        severity: NotificationSeverity::Warning,
+        category: NotificationCategory::Deprecation,
+        title: "Deprecated relationship type separator",
+        remedy: "Separate the relationship types with a single bar: `[:R|T]` instead of `[:R|:T]`.",
         plan_warning: false,
         occurrence_scoped: true,
     }
@@ -796,10 +820,9 @@ pub fn notification_to_neo4j_entries(notification: &Notification) -> Vec<(&'stat
 /// remedy folded into `description` as ` (remedy: <remedy>)` and no `remedy`
 /// or `position` key. Built from [`notification_to_neo4j_entries`].
 ///
-/// `serde_json::Map` is a sorted map in this workspace (it does not enable
-/// `preserve_order`), so the object's key order is sorted, not Bolt's.
-/// Callers that emit ordered entries — Bolt — read
-/// [`notification_to_neo4j_entries`] instead.
+/// The object's key order is the entries' order (ADR-0634) — the Neo4j
+/// five-key order above. Bolt packs the entries through its own packer
+/// and reads [`notification_to_neo4j_entries`] directly.
 pub fn notification_to_neo4j_json(notification: &Notification) -> Value {
     let obj: Map<String, Value> = notification_to_neo4j_entries(notification)
         .into_iter()

@@ -7,17 +7,24 @@
 //! public path is unchanged (`ast::call` and `ast::expr` set the same
 //! precedent).
 
-use relate_names::{NamedToken, SmallName, Token};
+use relate_names::{NamedToken, SmallName};
 
-use super::Expr;
+use super::{Clause, Expr};
 
-/// The token of the pattern-map key `name` from a pattern's `prop_keys`;
-/// a key the plan did not spell reads by name (`Token::Unresolved`).
-pub fn pattern_prop_key(keys: &[NamedToken], name: &str) -> NamedToken {
-    keys.iter()
+/// The entry of `name` in a [`NamedToken`] list (a pattern's labels, types
+/// or `prop_keys`); a name the list does not spell reads by name
+/// (`Token::Unresolved`).
+pub fn named_token(list: &[NamedToken], name: &str) -> NamedToken {
+    list.iter()
         .find(|(known, _)| *known == name)
         .cloned()
-        .unwrap_or_else(|| (SmallName::from_name(name), Token::Unresolved))
+        .unwrap_or_else(|| relate_names::unresolved(SmallName::from_name(name)))
+}
+
+/// The token of the pattern-map key `name` from a pattern's `prop_keys`
+/// ([`named_token`] over that list).
+pub fn pattern_prop_key(keys: &[NamedToken], name: &str) -> NamedToken {
+    named_token(keys, name)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +54,17 @@ pub enum PatternElement {
 }
 
 impl PathPattern {
+    /// Whether node `np` of this CREATE/MERGE path is a *reference* to an
+    /// existing binding of its name instead of a fresh declaration. Only a
+    /// bare variable beside a relationship reuses (`(a)-[:R]->(b)`, the
+    /// openCypher `(n)-[:R]->(n)` rows); a standalone node, or one that adds
+    /// labels or properties, declares — and when an enclosing scope bound
+    /// the name (a `FOREACH` body), the declaration shadows it. The one rule
+    /// the planner's CREATE binder and the executor's materializer share.
+    pub fn node_reuses_binding(&self, np: &NodePattern) -> bool {
+        !self.rels.is_empty() && !np.declares_shape()
+    }
+
     /// The names this pattern binds its path value under, in declaration
     /// order: the outer path variable, then a named parenthesized subpath.
     /// The one enumeration every binder, scope walk and variable collector
@@ -93,22 +111,129 @@ impl PathPattern {
         self.path_names().next().is_some()
     }
 
+    /// Whether `nodes`/`rels` and `elements` are in 1-to-1 alternating
+    /// correspondence (no quantified elements, no path mode, selector, or
+    /// path-level `WHERE`). True for plain patterns and for fixed-length
+    /// patterns whose only GPM feature is inline node/relationship `WHERE`
+    /// predicates — allowing `WHERE` folding and orientation reversal while
+    /// keeping `nodes`/`rels` and `elements` in sync.
+    pub fn has_compact_alternating_elements(&self) -> bool {
+        let f = self.classify_features();
+        !f.path_level_gpm && f.compact_alternating
+    }
+
     /// Whether this path must be matched by the GPM engine rather than the
     /// compact node/rel walker: either the compact `nodes`/`rels`
     /// representation was cleared at lowering (non-alternating or quantified
     /// element sequence), or GPM-only features are present (path mode, path
     /// selector, path-level or element-level predicates).
     pub fn needs_gpm(&self) -> bool {
-        self.nodes.is_empty()
+        let f = self.classify_features();
+        f.path_level_gpm || !f.compact_alternating || f.inline_where
+    }
+
+    fn classify_features(&self) -> PatternFeatures {
+        let path_level_gpm = self.nodes.is_empty()
             || self.mode.is_some()
             || self.selector.is_some()
-            || self.where_clause.is_some()
-            || self.elements.iter().any(|element| match element {
-                PatternElement::Node(node) => node.where_clause.is_some(),
-                PatternElement::Relationship(rel) => rel.where_clause.is_some() || rel.quantified,
-                PatternElement::Quantified(_) => true,
-            })
+            || self.where_clause.is_some();
+        let compact_alternating = self.elements.is_empty()
+            || (self.elements.len() == self.nodes.len() + self.rels.len()
+                && self
+                    .elements
+                    .iter()
+                    .enumerate()
+                    .all(|(i, element)| match element {
+                        PatternElement::Node(_) => i % 2 == 0,
+                        PatternElement::Relationship(rel) => i % 2 == 1 && !rel.quantified,
+                        PatternElement::Quantified(_) => false,
+                    }));
+        let inline_where = self.elements.iter().any(|element| match element {
+            PatternElement::Node(node) => node.where_clause.is_some(),
+            PatternElement::Relationship(rel) => rel.where_clause.is_some(),
+            PatternElement::Quantified(_) => false,
+        }) || self.nodes.iter().any(|n| n.where_clause.is_some())
+            || self.rels.iter().any(|r| r.where_clause.is_some());
+        PatternFeatures {
+            path_level_gpm,
+            compact_alternating,
+            inline_where,
+        }
     }
+}
+
+/// A one-node, relationship-free pattern whose node is the whole node
+/// population ([`PathPattern::whole_population_node`]). The path variable
+/// and the `USING SCAN` flag are facets the caller reads or refuses: the
+/// executor's counts ignore both, the planner's scan-order rewrite
+/// refuses both.
+#[derive(Debug, Clone, Copy)]
+pub struct WholePopulationNode<'a> {
+    pub variable: &'a SmallName,
+    /// The pattern's own path variable (`p = (n)`), if any.
+    pub path_variable: Option<&'a SmallName>,
+    /// `USING SCAN` on the node.
+    pub force_scan: bool,
+}
+
+impl PathPattern {
+    /// The whole-population node of a one-node, relationship-free pattern
+    /// the compact walker owns (no [`Self::needs_gpm`] feature) whose node
+    /// is named and [unconstrained](NodePattern::is_unconstrained). `None`
+    /// for an anonymous node and every other shape.
+    pub fn whole_population_node(&self) -> Option<WholePopulationNode<'_>> {
+        let ([node], true) = (&self.nodes[..], self.rels.is_empty()) else {
+            return None;
+        };
+        if self.needs_gpm() || !node.is_unconstrained() {
+            return None;
+        }
+        Some(WholePopulationNode {
+            variable: node.variable.as_ref()?,
+            path_variable: self.variable.as_ref(),
+            force_scan: node.force_scan,
+        })
+    }
+}
+
+/// A plain `MATCH` clause ([`Clause::plain_match`]): its patterns, and
+/// whether it carries `USING INDEX` / `USING JOIN` hints (a facet: the
+/// executor's recognizers ignore hints, the scan-order rewrite refuses them).
+#[derive(Debug, Clone, Copy)]
+pub struct PlainMatch<'a> {
+    pub patterns: &'a [PathPattern],
+    pub hinted: bool,
+}
+
+impl Clause {
+    /// The clause-level plain-`MATCH` gate: a non-optional `MATCH` in the
+    /// default relationship mode, no `WHERE`, no `SEARCH`. The pattern-level
+    /// gates stay with each caller.
+    pub fn plain_match(&self) -> Option<PlainMatch<'_>> {
+        let Clause::Match {
+            optional: false,
+            match_mode: MatchMode::DifferentRelationships,
+            patterns,
+            where_clause: None,
+            search: None,
+            using_index,
+            using_join,
+        } = self
+        else {
+            return None;
+        };
+        Some(PlainMatch {
+            patterns,
+            hinted: !using_index.is_empty() || !using_join.is_empty(),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PatternFeatures {
+    path_level_gpm: bool,
+    compact_alternating: bool,
+    inline_where: bool,
 }
 
 /// Collect the relationship variables of a pattern element list, recursing
@@ -237,6 +362,33 @@ pub struct NodePattern {
 }
 
 impl NodePattern {
+    /// Whether the node spells a label requirement or a property map: the
+    /// shape that makes an element variable a *declaration* rather than a
+    /// bare reference to an existing binding. The one predicate behind
+    /// [`PathPattern::node_reuses_binding`].
+    pub fn declares_shape(&self) -> bool {
+        !self.labels.is_empty() || self.label_expr.is_some() || self.properties.is_some()
+    }
+
+    /// Whether the node constrains nothing the label/property half could
+    /// check: [`Self::declares_shape`] is false and there is no inline
+    /// `WHERE` — the whole node population. The one predicate behind the
+    /// executor's whole-count arm and [`PathPattern::whole_population_node`].
+    pub fn is_unconstrained(&self) -> bool {
+        !self.declares_shape() && self.where_clause.is_none()
+    }
+
+    /// Whether the label requirement is static: no label expression, or a
+    /// plain conjunction (so `labels` holds its operands, except that a
+    /// nested conjunction keeps its shape only in `label_expr`). The one
+    /// canonical predicate the executor's seek, fold and shortest-path
+    /// guards read; an anonymous node (no requirement) answers `true`.
+    pub fn has_static_labels(&self) -> bool {
+        self.label_expr
+            .as_ref()
+            .is_none_or(LabelExpr::is_static_conjunction)
+    }
+
     /// The implicit anonymous boundary node of a synthesized quantified
     /// group — anonymous and unconstrained, exactly what `(()-[r:T]-()){m,n}`
     /// lowers for its `()`. The one spelling of the shape, at the type's
@@ -289,6 +441,9 @@ pub struct RelPattern {
     pub max_hops: Option<u32>,
     pub where_clause: Option<Expr>,
     pub quantified: bool,
+    /// The type list was written with the deprecated `|:` separator
+    /// (`[:R|:T]`): the one fact the deprecation notification reads.
+    pub legacy_type_separator: bool,
 }
 
 impl RelPattern {
@@ -384,7 +539,7 @@ impl LabelExpr {
             // is constructible: the parser never builds one, but
             // exec/create.rs's post-resolution synthesis can when a
             // dynamic label list resolves empty. Callers (node_ok's
-            // label arm, label_index_seekable) must not trust a
+            // label arm, has_static_labels) must not trust a
             // construction invariant, so `And([])` declines here and
             // routes to the dynamic/scan arms instead (PR #359
             // F-2-6/F-3-2).
@@ -637,7 +792,7 @@ mod tests {
     //! other shape declines — the same decline vocabulary
     //! `is_static_conjunction` keeps for its shapes.
 
-    use super::{Direction, DisjunctionArms, LabelExpr, RelPattern, SmallName, Token};
+    use super::{Direction, DisjunctionArms, LabelExpr, RelPattern, SmallName};
 
     fn label(name: &str) -> LabelExpr {
         LabelExpr::Label(SmallName::from_name(name))
@@ -736,7 +891,7 @@ mod tests {
             variable: None,
             types: types
                 .iter()
-                .map(|name| (SmallName::from_name(name), Token::Unresolved))
+                .map(|name| relate_names::unresolved(SmallName::from_name(name)))
                 .collect(),
             type_expr,
             direction: Direction::Outgoing,
@@ -747,6 +902,7 @@ mod tests {
             max_hops: Some(1),
             where_clause: None,
             quantified: false,
+            legacy_type_separator: false,
         }
     }
 
@@ -770,5 +926,33 @@ mod tests {
         );
         assert!(!rel(&["A"], Some(label("B"))).types_are_complete_filter());
         assert!(!rel(&[], Some(LabelExpr::Wildcard)).types_are_complete_filter());
+    }
+
+    /// The static/dynamic label criterion: no expression, a plain
+    /// conjunction (nested ones included) are static; an empty `And`, a
+    /// disjunction, a negation and the wildcard are dynamic.
+    #[test]
+    fn has_static_labels_splits_static_from_dynamic() {
+        use super::NodePattern;
+        let mut np = NodePattern::anonymous();
+        assert!(np.has_static_labels());
+        np.label_expr = Some(label("A"));
+        assert!(np.has_static_labels());
+        np.label_expr = Some(LabelExpr::And(vec![label("A"), label("B")]));
+        assert!(np.has_static_labels());
+        np.label_expr = Some(LabelExpr::And(vec![
+            LabelExpr::And(vec![label("A"), label("B")]),
+            label("C"),
+        ]));
+        assert!(np.has_static_labels());
+        for dynamic in [
+            LabelExpr::And(Vec::new()),
+            LabelExpr::Or(vec![label("A"), label("B")]),
+            LabelExpr::Not(Box::new(label("A"))),
+            LabelExpr::Wildcard,
+        ] {
+            np.label_expr = Some(dynamic);
+            assert!(!np.has_static_labels());
+        }
     }
 }

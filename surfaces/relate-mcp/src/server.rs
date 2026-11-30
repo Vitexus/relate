@@ -7,7 +7,7 @@ use std::fmt;
 
 use relate::Database;
 use relate_auth::AuthConfig;
-use relate_wire::mcp::{decode_request, Response, RpcError, INVALID_PARAMS, METHOD_NOT_FOUND};
+use relate_wire::mcp::{decode_request, Response, RpcError, METHOD_NOT_FOUND};
 use serde_json::{json, Value};
 
 /// Which wire the server listens on (ADR-0232 §4: both stdio and streamable
@@ -38,13 +38,13 @@ pub struct McpServerConfig {
     /// consults it; stdio skips the challenge entirely.
     pub auth: AuthConfig,
     /// Optional tool-name prefix: with namespace `"db"`, the tools list as
-    /// `db-get-schema`, `db-read-cypher`, `db-write-cypher` (mirrors the
+    /// `db-get_schema`, `db-read_cypher`, `db-write_cypher` (mirrors the
     /// reference server's namespacing).
     pub namespace: String,
-    /// When true, `write-cypher` is not listed and cannot be called (the
+    /// When true, `write_cypher` is not listed and cannot be called (the
     /// reference server's `--read-only`).
     pub read_only: bool,
-    /// Default per-label sample size for `get-schema`; `None` scans every
+    /// Default per-label sample size for `get_schema`; `None` scans every
     /// node (the `-1` of the wire/CLI edge, converted on the way in). A
     /// call's `sample_size` argument overrides it.
     pub schema_sample_size: Option<u64>,
@@ -73,6 +73,11 @@ pub struct McpServerConfig {
     /// declared body cannot hold a worker. `Duration::ZERO` disables it.
     /// The stdio transport has no sockets and ignores it.
     pub body_deadline: std::time::Duration,
+    /// The statement deadline policy (ADR-0692): the default budget of a
+    /// tool call's statement, and the optional ceiling over it and over
+    /// the call's `timeout_seconds`. Default
+    /// [`relate::TimeoutPolicy::SERVED`] (30 s, no ceiling).
+    pub statement_timeout: relate::TimeoutPolicy,
 }
 
 impl McpServerConfig {
@@ -97,6 +102,7 @@ impl Default for McpServerConfig {
             header_deadline: relate_serve::DEFAULT_HEADER_DEADLINE,
             connection_cap: None,
             body_deadline: relate_serve::DEFAULT_BODY_DEADLINE,
+            statement_timeout: relate::TimeoutPolicy::SERVED,
         }
     }
 }
@@ -197,12 +203,12 @@ impl McpServer {
         }
     }
 
-    /// Whether `write-cypher` is disabled.
+    /// Whether `write_cypher` is disabled.
     pub fn read_only(&self) -> bool {
         self.config.read_only
     }
 
-    /// The default `get-schema` sample size (`None` = full scan).
+    /// The default `get_schema` sample size (`None` = full scan).
     pub fn schema_sample_size(&self) -> Option<u64> {
         self.config.schema_sample_size
     }
@@ -236,6 +242,12 @@ impl McpServer {
     /// The absolute header deadline on HTTP connections (zero = disabled).
     pub(crate) fn header_deadline(&self) -> std::time::Duration {
         self.config.header_deadline
+    }
+
+    /// The statement deadline policy tool calls resolve their budget
+    /// against (ADR-0692): default budget and optional ceiling.
+    pub(crate) fn statement_timeout(&self) -> relate::TimeoutPolicy {
+        self.config.statement_timeout
     }
 
     /// The absolute body deadline on HTTP connections (zero = disabled).
@@ -300,14 +312,14 @@ impl McpServer {
     }
 
     fn call_tool(&self, params: &Value) -> Result<Value, RpcError> {
-        let Some(name) = params.get("name").and_then(Value::as_str) else {
-            return Err(RpcError {
-                code: INVALID_PARAMS,
-                message: "Invalid params: tools/call needs a string \"name\"".to_string(),
-            });
-        };
-        let empty = json!({});
-        let arguments = params.get("arguments").unwrap_or(&empty);
+        // The one extraction both surfaces run: a malformed payload is
+        // refused in the shared vocabulary, with the same words the
+        // extension mount answers.
+        let (name, arguments) =
+            crate::tools::call_parts(Some(params)).map_err(|error| RpcError {
+                code: error.code(),
+                message: error.to_string(),
+            })?;
         // One envelope shape; the call's outcome only picks the flag.
         let (text, is_error) = match crate::tools::call_tool(self, name, arguments) {
             Ok(text) => (text, false),

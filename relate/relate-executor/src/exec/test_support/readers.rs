@@ -51,6 +51,13 @@ pub(crate) fn list_cell(value: &Value) -> Option<Value> {
     }
 }
 
+/// Any cell as is: always `Some` — the identity reader beside
+/// [`string_cell`] and [`int_cell`] for a column whose cells are mixed or
+/// legitimately `null`, so no test spells the pass-through closure inline.
+pub(crate) fn value_cell(value: &Value) -> Option<Value> {
+    Some(value.clone())
+}
+
 /// The integer cell of a value: `Some` for [`Value::Int`], `None` for any
 /// other variant — the int-column reader beside [`string_cell`], so no
 /// test spells the extraction conditional inline. Stricter than
@@ -92,4 +99,15 @@ pub(crate) fn path_value(value: &Value) -> Option<Arc<relate_core::Path>> {
         return None;
     };
     Some(Arc::clone(p))
+}
+
+/// The one count cell of a one-row, one-column result.
+pub(crate) fn count_of(result: &QueryResult) -> i64 {
+    let [row] = result.rows.as_slice() else {
+        panic!("one row, got {:?}", result.rows);
+    };
+    let [cell] = row.as_slice() else {
+        panic!("one cell, got {row:?}");
+    };
+    int_cell(cell).unwrap_or_else(|| panic!("an integer cell, got {cell:?}"))
 }

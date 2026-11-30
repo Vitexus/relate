@@ -14,28 +14,57 @@ use relate_core::{ce_messages, Namespace};
 use relate_executor::{is_ontology_store_op, is_ontology_write_procedure};
 use relate_ir::{Clause, Query};
 use relate_planner::{
-    admin_command_heads_statement, composed_show_databases, composed_show_disallowed_clause,
-    is_database_admin_command, is_write, plan_with_tokens, query_type,
-    unsupported_system_clause_names, LogicalPlan, QueryType,
+    admin_command_heads_statement, composed_show_current_user, composed_show_databases,
+    composed_system_offence, is_database_admin_command, is_write, plan_with_tokens, query_type,
+    unsupported_system_clause_names, LogicalPlan, QueryType, SystemComposition,
 };
 
 use crate::connection::Connection;
 use crate::procedures::{call_is_write, validate_calls};
 use crate::{Error, Result, Value};
 
+/// A statement's transaction-mixing class (ADR-0667) — the one
+/// three-valued fact behind the mixing rule, shared by the admission
+/// classification and the open transaction's history: an ontology write
+/// call (`set`, `drop`, `apply`) is a schema update, a data update is
+/// the other class, and a read or a schema command (`CREATE CONSTRAINT`,
+/// …) is neither. The two non-`None` classes are mutually exclusive by
+/// construction: [`Connection::gates_classify_under_guard`] refuses a
+/// statement carrying both, so no stamp, history cell or gate arm ever
+/// re-spells the exclusivity as a negation guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MixClass {
+    /// Neither class: a read or a schema command — a statement that
+    /// records nothing into an open transaction's history.
+    None,
+    /// The statement calls an ontology write procedure (`set`, `drop`,
+    /// `apply`) and performs no data update — a schema update in the
+    /// transaction-mixing sense.
+    OntologySchema,
+    /// The statement performs data updates and calls no ontology write —
+    /// the other side of the mixing rule. Schema commands are not data
+    /// updates (the query type's `s` class excludes them).
+    Data,
+}
+
 /// The metadata stamped onto every `QueryResult` at construction: the
 /// namespace the statement ran in (ADR-0117 §7) and its plan-derived query
 /// type (ADR-0162), plus the auto-commit write-route decision (ADR-0121:
 /// statements calling a `writes`-flagged built-in such as the ontology
 /// write procedures must reach the write path even when no data clause
-/// classifies them as writes). All are resolved in `plan_gate_classify`
-/// above the EXPLAIN/dispatch split and carried into `dispatch` as one
-/// bundle.
+/// classifies them as writes) and the statement's transaction-mixing
+/// class (ADR-0667) — the fact the explicit-transaction arm records into
+/// the open transaction's history after the statement succeeds. All are
+/// resolved in `plan_gate_classify` above the EXPLAIN/dispatch split and
+/// carried into `dispatch` as one bundle.
 #[derive(Clone, Copy)]
 pub(crate) struct ResultStamp {
     pub(crate) namespace: Namespace,
     pub(crate) qtype: QueryType,
     pub(crate) write_route: bool,
+    /// The statement's transaction-mixing class (ADR-0667) — exclusive
+    /// by construction (see [`MixClass`]).
+    pub(crate) mix_class: MixClass,
 }
 
 /// Every procedure call name in a plan (ADR-0121, ADR-0227, ADR-0378),
@@ -84,6 +113,12 @@ fn plan_call_names(logical: &LogicalPlan) -> PlanCallNames {
     PlanCallNames { all, ontology }
 }
 
+/// The shared form of the gates' `Option<Error>` verdict: `None` admits,
+/// `Some` is the statement's rejection.
+fn passes(verdict: Option<Error>) -> Result<()> {
+    verdict.map_or(Ok(()), Err)
+}
+
 impl Connection {
     /// Plan, preview gate, compile-time CALL validation, the namespace gate
     /// and the query-type classification, under one read guard: all of them
@@ -125,6 +160,22 @@ impl Connection {
         query: Query,
         params: &BTreeMap<String, Value>,
     ) -> Result<LogicalPlan> {
+        self.plan_stamped_under_guard(query, params)
+            .map(|(plan, _)| plan)
+    }
+
+    /// [`Self::plan_under_guard`] plus the plan cache's second freshness
+    /// stamp: the per-key statistics epoch the plan was priced at, or
+    /// `None` when planning never consulted the statistics (such a plan
+    /// has nothing to go stale there, so the cache never compares it). The
+    /// epoch is read BEFORE planning, under the same publication read
+    /// guard: a publication that lands while the plan is built moves the
+    /// epoch past the stamp, so the entry replans once, never the reverse.
+    pub(crate) fn plan_stamped_under_guard(
+        &self,
+        query: Query,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<(LogicalPlan, Option<u64>)> {
         let mut is_write_proc = |name: &str| call_is_write(&self.inner.graph, name);
         let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, params);
         // Same bound-literal window the parameterized parse uses, so a
@@ -132,7 +183,39 @@ impl Connection {
         let _auto = relate_core::AutoLiteralGuard::install(params);
         // Deref-coerced down to the store's `Graph`, the token resolver.
         let graph: &relate_executor::Graph = &self.inner.graph;
-        plan_with_tokens(query, &mut is_write_proc, &stats, graph)
+        let epoch = graph.key_stats_epoch();
+        #[cfg(test)]
+        self.consult_key_stats_for_test(&stats);
+        let plan = plan_with_tokens(query, &mut is_write_proc, &stats, graph)?;
+        Ok((plan, stats.consulted_key_stats().then_some(epoch)))
+    }
+
+    /// Tests only: consult the statistics of the store's configured
+    /// `(label, property)` pair, the way a planner rung will.
+    #[cfg(test)]
+    fn consult_key_stats_for_test(&self, stats: &crate::stats::GraphPatternStats<'_>) {
+        use relate_planner::PatternStats;
+        let pair = self.inner.test_plan_consult.lock().unwrap().clone();
+        if let Some((label, property)) = pair {
+            let named =
+                |name: &str| relate_names::unresolved(relate_names::SmallName::from_name(name));
+            let _ = stats.key_stats(&named(&label), &named(&property));
+        }
+    }
+
+    /// The plan's token footprint and the per-token counts it was planned
+    /// against (ADR-0687), under the caller's read guard: the same
+    /// [`crate::stats::GraphPatternStats`] construction (ADR-0218) the
+    /// plan was compiled with, so a recorded count is the one the planner
+    /// was told. The caller holds the guard across both the plan and this
+    /// capture, so no commit can publish between them.
+    pub(crate) fn footprint_under_guard(
+        &self,
+        plan: &LogicalPlan,
+        params: &BTreeMap<String, Value>,
+    ) -> crate::plan_footprint::PlanFootprint {
+        let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, params);
+        crate::plan_footprint::plan_footprint(plan, &stats)
     }
 
     /// The gate-and-classification half of [`Self::plan_gate_classify`],
@@ -153,9 +236,7 @@ impl Connection {
         // validation and every later gate (see `preview_gate_error`), so a
         // disabled `db.ontology.*` call reports the authored preview error
         // even when it is also malformed or routed to `system_ontologies`.
-        if let Some(e) = self.preview_gate_error(&call_names) {
-            return Err(e);
-        }
+        passes(self.preview_gate_error(&call_names))?;
         // ADR-0116 §3: `USE` routes the statement; the planner resolved
         // the target eagerly, so the resolved target picks the graph and
         // the namespace rules it runs under. Derived once here — the one
@@ -176,9 +257,7 @@ impl Connection {
         // namespace.
         namespace.require_visible(self.inner.graph.preview())?;
         validate_calls(&self.inner.graph, logical, params)?;
-        if let Some(e) = self.transaction_gate_error(logical) {
-            return Err(e);
-        }
+        passes(self.transaction_gate_error(logical))?;
         // ADR-0116 §2 (2026-11-04): the 42N79 auto-routing gate — after
         // CALL validation (a doubly-invalid statement reports the
         // procedure error, the ordering the namespace gates below keep)
@@ -190,21 +269,15 @@ impl Connection {
         // the explicit-`USE` rejection outranks the routed-namespace gate.
         // `logical` is already a reference: the cache serves the same plan
         // the fresh path plans.
-        if let Some(e) = self.admin_use_gate_error(logical) {
-            return Err(e);
-        }
+        passes(self.admin_use_gate_error(logical))?;
         // ADR-0116 §4: the gates are plan-based (CE raises 42N17/42N18 at
         // semantic-check time), so they apply to EXPLAIN too.
-        if let Some(e) = self.namespace_gate_error(logical, namespace) {
-            return Err(e);
-        }
+        passes(self.namespace_gate_error(logical, namespace))?;
         // ADR-0121/ADR-0227: the ontology-procedure gates run after the §4
         // namespace gates — after ADR-0229 §1 every procedure routed to
         // `system_ontologies` fails 42N17 there, before the ontology
         // target text, which now fires only on `system`.
-        if let Some(e) = self.ontology_gate_error(logical, namespace, &call_names) {
-            return Err(e);
-        }
+        passes(self.ontology_gate_error(logical, namespace, &call_names))?;
         // ADR-0162: the query type is plan-based and total, classified
         // under the same read guard, so EXPLAIN/PROFILE report the
         // wrapped statement's type without executing it. The predicate
@@ -213,6 +286,18 @@ impl Connection {
         // run — the metadata is per statement, never cached.
         let mut is_write_proc = |name: &str| call_is_write(&self.inner.graph, name);
         let qtype = query_type(logical, &mut is_write_proc);
+        // The statement's transaction-mixing class (ADR-0667), then the
+        // mixing gate that reads it against the open transaction's
+        // history at the sequence's tail — the one gate that reads
+        // transaction state (see `mixing_gate_error`). `statement_writes`
+        // is derived once: the class and the write route both read it.
+        let ontology_schema_update = call_names
+            .ontology
+            .iter()
+            .any(|name| is_ontology_write_procedure(name));
+        let statement_writes = is_write(logical);
+        let mix_class = mixing_class(qtype, ontology_schema_update, statement_writes)?;
+        passes(self.mixing_gate_error(mix_class))?;
         // Auto-commit routing: the write path is also required by a
         // statement whose only write is an ontology write procedure
         // (set/drop/apply push redo; `is_write` alone classifies a
@@ -220,18 +305,13 @@ impl Connection {
         // write-blind). Deliberately NOT `plan_calls_write_procedure` with
         // the full predicate: routing user-registered or other
         // writes-flagged procedures to the write path would change their
-        // admission semantics for nothing — they push no redo. The names
-        // are the ontology subset of the collected call names, filtered by
-        // the executor's registry predicate, not a literal list.
-        let write_route = is_write(logical)
-            || call_names
-                .ontology
-                .iter()
-                .any(|name| is_ontology_write_procedure(name));
+        // admission semantics for nothing — they push no redo.
+        let write_route = statement_writes || ontology_schema_update;
         Ok(ResultStamp {
             namespace,
             qtype,
             write_route,
+            mix_class,
         })
     }
 
@@ -241,8 +321,30 @@ impl Connection {
     /// 2026.10.1 raises GQLSTATUS 25N17 inside an open explicit
     /// transaction).
     fn transaction_gate_error(&self, logical: &LogicalPlan) -> Option<Error> {
-        (self.txn.is_some() && relate_planner::plan_contains_in_transactions(logical))
+        (self.in_transaction() && relate_planner::plan_contains_in_transactions(logical))
             .then(ce_messages::call_in_transactions_implicit_only)
+    }
+
+    /// ADR-0667: the transaction-mixing gate — the one gate that reads
+    /// transaction state (its siblings above are plan-only), which is why
+    /// it sits at the classification tail in
+    /// [`Self::gates_classify_under_guard`], after the plan-only gates:
+    /// an ontology write is a schema update, so it refuses a transaction
+    /// whose history holds data updates, and a data update refuses one
+    /// whose history holds an ontology write. A statement carrying both
+    /// classes never reaches here — the classification refuses it with
+    /// the schema-after-data text before a class exists.
+    fn mixing_gate_error(&self, class: MixClass) -> Option<Error> {
+        let txn = self.txn.as_ref()?;
+        match (class, txn.mix_class_performed()) {
+            (MixClass::OntologySchema, MixClass::Data) => {
+                Some(ce_messages::ontology_schema_after_data())
+            }
+            (MixClass::Data, MixClass::OntologySchema) => {
+                Some(ce_messages::ontology_data_after_schema())
+            }
+            _ => None,
+        }
     }
 
     /// The preview gate (ADR-0371, ADR-0378), enforced at compile time under
@@ -262,12 +364,18 @@ impl Connection {
         })
     }
 
-    /// The ontology-procedure gates (ADR-0121 §3, ADR-0227 §1), enforced
-    /// at compile time — the layer that sees the whole statement — under
-    /// the same read guard as the other gates. `calls` is [`plan_call_names`]'
-    /// one collection: [`PlanCallNames::ontology`] is its ontology subset,
-    /// in walk order, and the other-write predicate below runs over
-    /// [`PlanCallNames::all`], so neither check re-walks the plan.
+    /// The ontology-procedure statement gates (ADR-0121 §3, ADR-0227 §1,
+    /// amended by ADR-0667), enforced at compile time — the layer that
+    /// sees the whole statement — under the same read guard as the other
+    /// gates. `calls` is [`plan_call_names`]'s one collection:
+    /// [`PlanCallNames::ontology`] is its ontology subset, in walk order,
+    /// and the other-write predicate below runs over
+    /// [`PlanCallNames::all`], so neither check re-walks the plan. The
+    /// transaction-mixing rule (set/drop/apply as schema updates) is NOT
+    /// here: it reads the statement's own classes and the open
+    /// transaction's history, so it lives at the classification tail —
+    /// the class derivation and [`Self::mixing_gate_error`] in
+    /// [`Self::gates_classify_under_guard`].
     fn ontology_gate_error(
         &self,
         logical: &LogicalPlan,
@@ -285,17 +393,19 @@ impl Connection {
         if namespace != Namespace::Neo4j {
             return Some(ce_messages::ontology_neo4j_only());
         }
-        let set_or_drop = calls
+        // The no-mixed-writes arm below applies to a statement calling a
+        // store op; a statement whose ontology call is only `apply` (or
+        // `get`) runs it only through the other-write predicate's own
+        // `apply` count.
+        if !calls
             .ontology
             .iter()
-            .find(|name| is_ontology_store_op(name.as_str()))?;
-        // ADR-0121 §3: set/drop are store-level commits of their own —
-        // implicit (auto-commit) transactions only.
-        if self.txn.is_some() {
-            return Some(ce_messages::ontology_implicit_transaction_only(set_or_drop));
+            .any(|name| is_ontology_store_op(name.as_str()))
+        {
+            return None;
         }
         // ADR-0121 §3: a statement calling set/drop may not write anything
-        // else (Neo4j's 42N03 text). "Anything else" is a data/schema write
+        // else (the 42N03 text). "Anything else" is a data/schema write
         // (`is_write`'s procedure predicate is write-blind, so the set/drop
         // call itself is not counted) or another write procedure — the
         // predicate below excludes the two ontology store ops themselves
@@ -358,14 +468,24 @@ impl Connection {
             return None;
         }
         match namespace {
-            // ADR-0116 §4: a `WITH` composing a SHOW command is rejected
-            // first, with CE's composability text — CE's front-end
-            // composability check precedes its plan-level clause whitelist,
-            // and live CE reports the combined `… WITH … MATCH …` shape
-            // with the composability text too. Every other offender keeps
-            // the 42N17 text.
-            Namespace::System => composed_show_disallowed_clause(logical)
-                .map(ce_messages::clauses_not_allowed_on_system_database)
+            // ADR-0116 §4, in order: a `WITH` composing a SHOW command is
+            // rejected first, with CE's composability text (42NA9) — CE's
+            // front-end composability check precedes its plan-level clause
+            // whitelist, and live CE reports the combined `… WITH … MATCH
+            // …` shape with the composability text too; then
+            // `SHOW CURRENT GRAPH TYPE` beside another command (its 42001
+            // `NotAllowedOnSystemDatabase` composition); then a `CALL` beside
+            // a schema catalog (42NA9 again). Only a part with none of these
+            // offences falls through to the 42N17 whitelist.
+            Namespace::System => composed_system_offence(logical)
+                .map(|offence| match offence {
+                    SystemComposition::ClausesNotAllowed(clause) => {
+                        ce_messages::clauses_not_allowed_on_system_database(clause)
+                    }
+                    SystemComposition::GraphTypeNotAlone => {
+                        ce_messages::graph_type_composed_on_system_database()
+                    }
+                })
                 .or_else(|| {
                     unsupported_system_clause_names(logical)
                         .map(|clauses| ce_messages::unsupported_system_clauses(&clauses))
@@ -378,7 +498,38 @@ impl Connection {
             // was already answered 42N79 by `admin_use_gate_error` above, and
             // a `system` target is answered by §4's whitelist arm.)
             Namespace::Neo4j => composed_show_databases(logical)
+                .or_else(|| composed_show_current_user(logical))
                 .map(ce_messages::administration_command_needs_system_database),
         }
+    }
+}
+
+/// The statement's transaction-mixing class (ADR-0667). The classes are
+/// mutually exclusive by construction: the match has no both arm, and a
+/// statement whose ontology write call rides beside data updates
+/// (`CREATE … CALL db.ontology.apply()`, either clause order, implicit or
+/// explicit transaction) is refused here, at the plan gate, with the
+/// schema-after-data text the transaction rule uses — the ontology write
+/// is the schema update, the data clauses beside it are the data updates
+/// it refuses to mix with.
+///
+/// The data arm masks the write bits the ontology write call itself sets
+/// back out (the writers are writes-flagged, so a bare
+/// `CALL db.ontology.set` classifies `w` yet is a schema update, not a
+/// data update): with the call present, only a clause beside it —
+/// `statement_writes`, whose procedure predicate is write-blind — turns
+/// the query type's write classes into a data update.
+fn mixing_class(
+    qtype: QueryType,
+    ontology_schema_update: bool,
+    statement_writes: bool,
+) -> Result<MixClass> {
+    let data_update = matches!(qtype, QueryType::Write | QueryType::ReadWrite)
+        && (!ontology_schema_update || statement_writes);
+    match (ontology_schema_update, data_update) {
+        (false, false) => Ok(MixClass::None),
+        (true, false) => Ok(MixClass::OntologySchema),
+        (false, true) => Ok(MixClass::Data),
+        (true, true) => Err(ce_messages::ontology_schema_after_data()),
     }
 }

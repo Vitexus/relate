@@ -144,6 +144,24 @@ pub(super) fn signature(graph: &Graph) -> GraphSignature {
     (nodes, rels)
 }
 
+/// Open the markdown store at `dir` — the shared harness of the
+/// codec's vault test files: the target (the caller needs it for
+/// checkpoints) beside the graph, the open's own error carried for the
+/// refusal suites. The WAL handle drops here; the writer lease rides
+/// the target the caller drops when it reopens.
+pub(super) fn open_markdown(
+    dir: &std::path::Path,
+) -> relate_core::Result<(crate::StoreTarget, relate_executor::Graph)> {
+    let store = crate::parse_uri_with_options(
+        dir.to_str().unwrap(),
+        None,
+        Some(crate::codec::SnapshotCodecKind::Markdown),
+    )
+    .unwrap();
+    let (graph, _wal) = crate::open_store::<relate_executor::Graph>(&store)?;
+    Ok((store, graph))
+}
+
 /// The suite's one find-node-by-name scan.
 pub(super) fn node_by_name(graph: &Graph, name: &str) -> Node {
     graph
@@ -249,7 +267,7 @@ fn an_explicit_markdown_open_over_an_envelope_only_store_is_refused_before_the_l
     };
     assert!(err.to_string().contains("mixed snapshot codecs"), "{err}");
     assert!(
-        !dir.path().join(".cypherlite").exists(),
+        !dir.path().join(ENGINE_DIR).exists(),
         "the refusal must precede any engine-state creation"
     );
     // (A root manifest.json is engine-reserved namespace in any codec:
@@ -283,13 +301,9 @@ fn a_case_only_key_rename_survives_checkpoint() {
     .unwrap();
     let (graph, _wal) = crate::open_store::<relate_executor::Graph>(&store).unwrap();
     let node = node_by_name(&graph, "ada");
-    graph
-        .load_checkpoint_node(Node {
-            id: node.id,
-            labels: node.labels.clone(),
-            properties: props(&[("name", string("Ada")), ("body", string("body"))]),
-        })
-        .unwrap();
+    graph.begin_write().unwrap();
+    graph.set_property_node(node.id, "name", string("Ada"));
+    graph.commit_write();
     crate::checkpoint(&store, &graph, None).unwrap();
     // The renamed node's file holds the new spelling's content, and the
     // node survives a reopen.
@@ -305,7 +319,7 @@ fn a_case_only_key_rename_survives_checkpoint() {
 fn an_explicit_markdown_open_over_a_classic_store_is_refused_before_the_lease() {
     // The directory already carries a classic codec's root evidence
     // (`graph.json`): an explicit markdown request must fail closed
-    // before the default-WAL lease materializes `.cypherlite/wal` and
+    // before the default-WAL lease materializes `.relate/wal` and
     // its role marker inside that store.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("graph.json"), "{}").unwrap();
@@ -319,7 +333,7 @@ fn an_explicit_markdown_open_over_a_classic_store_is_refused_before_the_lease() 
     };
     assert!(err.to_string().contains("mixed snapshot codecs"), "{err}");
     assert!(
-        !dir.path().join(".cypherlite").exists(),
+        !dir.path().join(ENGINE_DIR).exists(),
         "the refusal must precede any engine-state creation"
     );
 }
@@ -440,14 +454,15 @@ fn an_open_engine_write_survives_its_own_checkpoint_and_reopen() {
     crate::checkpoint(&store, &person_graph(), None).unwrap();
     let (graph, _wal) = crate::open_store::<relate_executor::Graph>(&store).unwrap();
     // A node added in-session (id above the loaded range).
-    graph
-        .load_checkpoint_node(Node {
-            id: 9,
-            labels: Arc::new(vec!["Person".into()]),
-            properties: props(&[("name", string("Mary"))]),
-        })
+    graph.begin_write().unwrap();
+    let mary = graph
+        .create_node(
+            vec!["Person".into()],
+            BTreeMap::from([("name".to_string(), string("Mary"))]),
+        )
         .unwrap();
-    graph.set_next_node_id(10);
+    graph.commit_write();
+    assert!(mary > 3, "the added node lands above the loaded range");
     crate::checkpoint_with_lsn(&store, &graph, 1, None).unwrap();
     assert!(store.vfs().exists("Person/Mary.md").unwrap());
     let (reloaded, _wal) = crate::open_store::<relate_executor::Graph>(&store).unwrap();
@@ -505,6 +520,52 @@ fn fail_closed_rules() {
     graph.set_commit_ts(1);
     let err = crate::checkpoint(&store, &graph, None).unwrap_err();
     assert!(err.to_string().contains("share the key value"), "{err}");
+}
+
+/// Checkpoints a one-node `Source` graph carrying `properties` and
+/// returns the refusal text.
+fn checkpoint_refusal(properties: Arc<PropertyMap>) -> String {
+    let store = crate::memory_store_with_codec(SnapshotCodecKind::Markdown).unwrap();
+    let graph = Graph::default();
+    graph
+        .load_checkpoint_node(Node {
+            id: 1,
+            labels: Arc::new(vec!["Source".into()]),
+            properties,
+        })
+        .unwrap();
+    graph.set_next_node_id(2);
+    graph.set_commit_ts(1);
+    crate::checkpoint(&store, &graph, None)
+        .unwrap_err()
+        .to_string()
+}
+
+#[test]
+fn key_choice_refusals_name_the_committed_ontology_file() {
+    // The refusals that fire on the choice of key property carry the one
+    // remedy suffix (REL8-1997): the committed ontology file declares
+    // per-label keys, so a bad learned-or-inferred key is fixable by
+    // declaration. The expected suffix is the helper's own output.
+    let remedy = super::checkpoint::key_property_remedy("Source");
+    let cases: [(&str, Arc<PropertyMap>, &str); 3] = [
+        ("missing key property", no_props(), "has no 'name' property"),
+        (
+            "non-string key value",
+            props(&[("name", int(42))]),
+            "key property 'name' must be a string",
+        ),
+        (
+            "empty key value",
+            props(&[("name", string(""))]),
+            "no representable characters",
+        ),
+    ];
+    for (case, properties, lead) in cases {
+        let err = checkpoint_refusal(properties);
+        assert!(err.contains(lead), "{case}: {err}");
+        assert!(err.ends_with(&remedy), "{case}: {err}");
+    }
 }
 
 #[test]
@@ -616,3 +677,121 @@ fn node_and_relationship_ids_are_stable_across_checkpoints() {
 /// The ADR-0460 body-properties suite, split from this file's shared
 /// builders (the no-1k-line rule).
 mod bodies;
+
+mod legacy_adoption;
+mod normalization;
+mod ontology_file;
+mod sidecar_bound;
+mod vault_read;
+
+#[cfg(unix)]
+#[test]
+fn the_concurrent_walk_reports_the_serial_passs_first_failure() {
+    // The rust-review corner: sorted-children DFS visits `a/`'s whole
+    // subtree before the sibling `a-b`, even though `a-b` sorts first
+    // bytewise ('-' is 0x2D, below '/' 0x2F). A failure in the
+    // SUBDIRECTORY `a/z` is therefore the serial pass's first failure,
+    // while a plain bytewise minimum over the failing directory paths
+    // would pick the sibling `a-b` — the concurrent walk must report
+    // the serial one. The failures are FIFOs (refused by the walk's
+    // own is_other check, so both platform arms refuse them).
+    let dir = tempfile::tempdir().unwrap();
+    let az = dir.path().join("a/z");
+    let sibling = dir.path().join("a-b");
+    std::fs::create_dir_all(&az).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::write(
+        dir.path().join("a/ok.md"),
+        "---\ntype: Person\ntitle: ok\n---\n",
+    )
+    .unwrap();
+    let mkfifo = |path: &std::path::Path| {
+        let mut cmd = std::process::Command::new("mkfifo");
+        cmd.arg(path);
+        let mut child = cmd.spawn().expect("mkfifo spawns the fixture FIFO");
+        child.wait().expect("mkfifo completes");
+    };
+    mkfifo(&az.join("bad.md"));
+    mkfifo(&sibling.join("bad.md"));
+    let refused = open_markdown(dir.path()).unwrap_err().to_string();
+    assert!(
+        refused.contains("a/z/bad.md") && !refused.contains("a-b/bad.md"),
+        "the DFS-visit order wins over the bytewise one, got {refused}"
+    );
+}
+
+// The fixture needs a filesystem that permits control bytes in
+// names: Windows refuses them at creation (InvalidFilename), the OS
+// itself enforcing the rule the walk implements on unix.
+#[cfg(unix)]
+#[test]
+fn a_control_byte_in_a_non_node_entry_is_skipped_not_fatal() {
+    // The rust round-7 pin: the control-byte refusal scopes to the
+    // entries the walk would load — a foreign non-`.md` name carrying
+    // a control byte (macOS custom-icon `Icon\r` files, extraction
+    // residue) is skipped like any other non-node entry, never fatal
+    // to the open.
+    let dir = tempfile::tempdir().unwrap();
+    let person = dir.path().join("Person");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::write(
+        person.join("Ada.md"),
+        "---\ntype: Person\ntitle: Ada\n---\nbody\n",
+    )
+    .unwrap();
+    std::fs::write(person.join("Icon\r"), b"mac custom icon payload\n").unwrap();
+    let refused = open_markdown(dir.path());
+    assert!(
+        refused.is_ok(),
+        "a non-node control-byte sibling is skipped, not fatal: {:?}",
+        refused.err()
+    );
+    let (_, graph) = refused.unwrap();
+    assert_eq!(graph.all_node_ids().len(), 1, "the node file still loads");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_control_byte_in_a_node_file_name_still_refuses() {
+    // The refusal's own half: a NODE file whose name carries a control
+    // byte can never round-trip — the walk refuses it closed.
+    let dir = tempfile::tempdir().unwrap();
+    let person = dir.path().join("Person");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::write(
+        person.join("Ad\u{1}a.md"),
+        "---\ntype: Person\ntitle: Ada\n---\nbody\n",
+    )
+    .unwrap();
+    let refused = open_markdown(dir.path())
+        .map(|(_, graph)| graph)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("carries a control byte in its name"),
+        "the control-byte node file refuses: {refused}"
+    );
+}
+
+/// The sidecar probe fails closed when the engine directory cannot be
+/// stat'ed: a denied stat is an error naming the engine directory, never
+/// `ManifestProbe::Absent` (which would let the open proceed as fresh).
+#[cfg(unix)]
+#[test]
+fn probe_sidecar_fails_closed_on_a_denied_stat() {
+    use crate::vfs::NativeVfs;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join(LEGACY_ENGINE_DIR);
+    std::fs::create_dir(&engine).unwrap();
+    std::fs::write(engine.join("manifest.json"), b"{}").unwrap();
+    let vfs = NativeVfs::new(dir.path());
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = std::fs::metadata(engine.join("manifest.json")).is_err();
+    let probed = manifest::probe_sidecar(&vfs, SidecarSpelling::Legacy);
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if denied {
+        let err = probed.expect_err("denied stat must be an error");
+        assert!(err.to_string().contains(LEGACY_ENGINE_DIR), "{err}");
+    }
+}

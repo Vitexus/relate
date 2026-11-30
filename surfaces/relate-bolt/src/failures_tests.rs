@@ -114,8 +114,8 @@ fn every_engine_variant_maps_to_its_neo4j_status_code() {
             E::capacity_wal_payload(67_108_864, E::WAL_PAYLOAD_CAP_BYTES),
             "Neo.ClientError.General.TransactionOutOfMemoryError",
             "This statement tried to commit a single WAL record of at least \
-             64 MiB. This is a safety limit protecting against memory \
-             exhaustion — the per-commit WAL payload cap is 64 MiB (ADR-0086); \
+             64 MB. This is a safety limit protecting against memory \
+             exhaustion — the per-commit WAL payload cap is 256 MB (ADR-0650); \
              commit the data in smaller transactions (CALL { … } IN \
              TRANSACTIONS OF n ROWS, or client-side batches).",
         ),
@@ -466,6 +466,55 @@ fn result_cap_failure_is_transaction_out_of_memory() {
         "Neo.ClientError.General.TransactionOutOfMemoryError",
         "query result exceeds max-result-bytes limit of 20 bytes",
     );
+}
+
+/// A streamed result whose later batch exceeds the cap closes with the
+/// out-of-memory FAILURE and hands the engine connection back: the next
+/// statement on the session runs (ADR-0682).
+#[test]
+fn a_streamed_batch_over_the_cap_leaves_the_session_usable() {
+    let mut client = client_with(ConnConfig {
+        limits: ConnLimits {
+            max_result_bytes: 100_000,
+            ..ConnLimits::default()
+        },
+        ..Default::default()
+    });
+    let long = "x".repeat(200);
+    run(
+        &mut client,
+        &format!(
+            "UNWIND range(1, 3000) AS i RETURN CASE WHEN i > 1024 THEN '{long}' ELSE '' END AS s"
+        ),
+        map(vec![]),
+        map(vec![]),
+    );
+    success_map(read_msg(&mut client));
+    pull_all(&mut client);
+    // The first batch's RECORDs, then the FAILURE at the batch that is over.
+    let fields = loop {
+        match read_msg(&mut client) {
+            Pack::Struct { tag: 0x71, .. } => {}
+            other => break failure_map(other),
+        }
+    };
+    assert_eq!(
+        field(&fields, "code"),
+        "Neo.ClientError.General.TransactionOutOfMemoryError"
+    );
+    send_struct(&mut client, 0x0F, vec![]);
+    success_map(read_msg(&mut client));
+    run(&mut client, "RETURN 1 AS n", map(vec![]), map(vec![]));
+    success_map(read_msg(&mut client));
+    pull_all(&mut client);
+    assert_eq!(
+        read_msg(&mut client),
+        Pack::Struct {
+            tag: 0x71,
+            fields: vec![Pack::List(vec![Pack::Int(1)])],
+        }
+    );
+    success_map(read_msg(&mut client));
 }
 
 #[test]

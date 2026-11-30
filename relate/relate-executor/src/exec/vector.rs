@@ -4,47 +4,52 @@
 //! similarity kernels ([`crate::vector_similarity`]) and the shared scan
 //! contract — the index population, ranked ordering and bounded top-k
 //! window — in [`crate::exec::candidates`]. The CIP-240 filter subsystem
-//! lives in [`super::vector_filters`].
+//! lives in [`super::search_filters`].
 
 use std::collections::BTreeMap;
 
-use relate_core::{Error, PropertyMap, Result, Value};
-use relate_ir::SearchFilterPred;
+use relate_core::{Error, Result, Value};
+use relate_ir::SearchIndexSpec;
 use relate_model::EntityKind;
 
 use crate::ctx::ExecCtx;
 use crate::exec::candidates::{
-    index_population, materialize_candidate, resolve_search_index, TopWindow,
+    enumerated_node_prop, expect_enumerated_candidate, index_population, node_population_ids,
+    ranked_candidates, resolve_search_index, TopWindow,
 };
+use crate::exec::count_vector_scan;
 use crate::exec::ddl_options::index_config;
-use crate::exec::vector_filters::{prepare_vector_filters, vector_filter_passes};
+use crate::exec::search_filters::{
+    prepare_search_filters, search_filter_passes, PreparedSearchFilter,
+};
+use crate::metrics::VectorScanCounters;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
-use crate::vector_config::{parse_config, StorableMetric, StoredVectorConfig};
-use crate::vector_similarity::{similarity_values, value_coord, value_coords, PreparedQuery};
+use crate::vector_config::{StorableMetric, StoredVectorConfig};
+use crate::vector_similarity::{similarity_row, value_coords, PreparedQuery};
 
 pub(crate) fn vector_operand(value: &Value) -> Result<Option<Vec<f64>>> {
-    let values = match value {
-        Value::Null => return Ok(None),
-        Value::Vector { values, .. } | Value::List(values) => values,
-        _ => {
-            return Err(Error::ty(
-                "InvalidValueType: vector search requires a numeric list or VECTOR",
-            ))
-        }
+    // The query side converts once per search (ADR-0256) through the one
+    // candidate reader (ADR-0706): a packed VECTOR widens out of its
+    // family, a list keeps the per-element read — both with the scan's
+    // own skip contract for non-numbers.
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+    let Some(coords) = value_coords(value) else {
+        return Err(Error::ty(
+            "InvalidValueType: vector search requires a numeric list or VECTOR",
+        ));
     };
+    let values = coords
+        .to_f64_vec()
+        .ok_or_else(|| Error::ty("InvalidValueType: vector coordinates must be finite numbers"))?;
     if values.is_empty() {
         return Err(Error::ty(
             "InvalidValueType: vector search requires a non-empty vector",
         ));
     }
-    let mut out = Vec::with_capacity(values.len());
-    for value in values.iter() {
-        out.push(value_coord(value).ok_or_else(|| {
-            Error::ty("InvalidValueType: vector coordinates must be finite numbers")
-        })?);
-    }
-    Ok(Some(out))
+    Ok(Some(values))
 }
 
 /// One drift contract for every invalid stored index option: the
@@ -59,32 +64,34 @@ fn invalid_index_option(index_name: &str) -> Error {
 
 /// The stored read of a vector index's options: navigate the outer
 /// `indexConfig` (the one [`index_config`] boundary, shared with the
-/// create side) and reuse the root schema's one parse
-/// ([`crate::vector_config::parse_config`]), mapping any failure onto
-/// the drift contract — a stored entry a CREATE would have rejected is
-/// catalog drift.
+/// create side) and reuse the root schema's stored read
+/// ([`crate::vector_config::parse_stored_config`], the one parse plus
+/// its legacy fold), mapping any failure onto the drift contract — a
+/// stored entry a CREATE would have rejected is catalog drift.
 fn stored_config(
     options: &BTreeMap<String, Value>,
     index_name: &str,
 ) -> Result<StoredVectorConfig> {
     // Absent is the parse over the empty config (the documented
-    // defaults), and every failure folds onto the drift contract.
+    // defaults), and every failure folds onto the drift contract —
+    // through the stored read's parse, whose one legacy fold keeps
+    // indexes older builds created queryable.
     let empty = BTreeMap::new();
     let config = index_config(options)
         .map_err(|_| invalid_index_option(index_name))?
         .unwrap_or(&empty);
-    parse_config(config).map_err(|_| invalid_index_option(index_name))
+    crate::vector_config::parse_stored_config(config).map_err(|_| invalid_index_option(index_name))
 }
 
 /// The catalog-descriptor phase: fetch the index detail and options,
 /// validate the kind and `indexConfig` leaves, and parse the metric and
 /// the one indexed property — everything the scan needs before a
 /// candidate is ever scored.
-fn resolve_vector_index(
+pub(crate) fn resolve_vector_index(
     graph: &ExecGraph<'_>,
     index_name: &str,
     query: &[f64],
-) -> Result<(crate::redo::IndexDetailSpec, String, StorableMetric)> {
+) -> Result<VectorScan> {
     // The shared SEARCH index resolution (stellar round 3, std-6): the
     // schema read, the missing-index policy, and the wrong-kind
     // rejection are the one spelling in `exec::candidates`, shared with
@@ -109,78 +116,202 @@ fn resolve_vector_index(
         )));
     }
     let property = detail.properties[0].clone();
-    Ok((detail, property, metric))
+    Ok(VectorScan {
+        detail,
+        property,
+        metric,
+    })
 }
 
-/// Bundled CIP-240 vector-search inputs: the decomposed filter
-/// predicates (attached at lowering, the binding-variable and RHS-shape checks already enforced there)
-/// and the row their RHS expressions are evaluated against. (Bundled to
-/// avoid `clippy::too_many_arguments`.)
-pub(crate) struct VectorSearchFilter<'a> {
-    pub(crate) filters: &'a [SearchFilterPred],
-    pub(crate) input: &'a Row,
+/// The resolved facts one vector scan needs, from the one canonical
+/// resolver ([`resolve_vector_index`]): the catalog detail (whose
+/// relationship flag is the entity kind's fact — one derivation,
+/// [`crate::redo::IndexDetailSpec::entity_kind`] — and whose labels gate
+/// the population), the single indexed property, and the stored
+/// similarity metric.
+pub(crate) struct VectorScan {
+    pub(crate) detail: crate::redo::IndexDetailSpec,
+    pub(crate) property: String,
+    pub(crate) metric: StorableMetric,
 }
 
-pub(crate) fn vector_index_candidates(
+/// The SEARCH clause's vector candidate generation — the fulltext
+/// orchestration's twin ([`super::fulltext::index_candidates`]): index
+/// resolution, the CIP-240 decomposed predicates prepared against the
+/// input row, the similarity scan, survivor materialization. The
+/// preparation returns the entity kind with the prepared predicates —
+/// the one derivation — and the returned candidates materialize with
+/// that kind.
+pub(crate) fn index_candidates(
     ctx: ExecCtx<'_>,
-    index_name: &str,
+    index: &SearchIndexSpec,
+    input: &Row,
     query: &[f64],
-    offset: usize,
-    limit: usize,
-    filter: VectorSearchFilter<'_>,
+    window: usize,
 ) -> Result<(EntityKind, Vec<(Value, f64)>)> {
     let ExecCtx { graph, params, .. } = ctx;
-    let VectorSearchFilter { filters, input } = filter;
-    let (detail, property, metric) = resolve_vector_index(graph, index_name, query)?;
+    let scan = resolve_vector_index(graph, &index.index_name, query)?;
+    let (kind, prepared) =
+        prepare_search_filters(&index.filters, &scan.detail, graph, input, params)?;
+    let candidates = scan_candidates(ctx, &scan, query, window, kind, &prepared)?;
+    Ok((kind, candidates))
+}
+
+/// The bare similarity scan over resolved facts: every live entity the
+/// index's population covers, scored per candidate and gated by the
+/// prepared filters, the best `limit` survivors materialized through the
+/// one ranked composition. The kind is the caller's — the SEARCH
+/// orchestration passes the preparation's returned value, a procedure
+/// caller the detail's own.
+pub(crate) fn scan_candidates(
+    ctx: ExecCtx<'_>,
+    scan: &VectorScan,
+    query: &[f64],
+    limit: usize,
+    kind: EntityKind,
+    filters: &[PreparedSearchFilter<'_>],
+) -> Result<Vec<(Value, f64)>> {
+    let ExecCtx { graph, .. } = ctx;
     // The per-search query facts (ADR-0256 hoist, stellar round 2 bundle):
     // norm and zero-guard are shared by every candidate's cosine.
     let prepared = PreparedQuery::prepare(query);
-    let kind = EntityKind::from_relationship_flag(detail.relationship);
-    let evaluated_filters = prepare_vector_filters(filters, &detail, kind, graph, input, params)?;
-    // ADR-0256: the unfiltered path never materializes a `Value` per scored
-    // candidate — only the ≤ offset+limit survivors become entities below.
-    // Filtered (CIP-235 `WITH`) searches still evaluate properties per
-    // scored candidate and take the same flat path.
-    // The one per-candidate scan body: indexed-property read, coordinate
-    // parse, score, filter gate. The entity-kind arms below gate on
-    // labels themselves (the rel arm via rel_type, the node arm beside
-    // its computation) and drive this once.
-    let candidate_score = |id: i64, properties: &PropertyMap| -> Result<Option<f64>> {
-        let Some(value) = properties.get(&property) else {
-            return Ok(None);
-        };
-        let Some(coords) = value_coords(value) else {
-            return Ok(None);
-        };
-        let Some(score) = similarity_values(metric, &prepared, coords) else {
-            return Ok(None);
-        };
-        if !vector_filter_passes(graph, id, properties, &evaluated_filters)? {
-            return Ok(None);
-        }
-        Ok(Some(score))
+    // ADR-0705: the packed matrix answers when it can serve this view
+    // exactly; otherwise the `Value` sweep runs unchanged.
+    // The serving path is recorded against the clause (PROFILE's vector-scan
+    // counters), so the matrix's decline is observable, not inferred.
+    let (top, served) = match matrix_window(graph, scan, &prepared, limit, filters).transpose()? {
+        Some(top) => (
+            top,
+            VectorScanCounters {
+                matrix: 1,
+                value_scan: 0,
+            },
+        ),
+        None => (
+            value_window(graph, scan, &prepared, limit, filters)?,
+            VectorScanCounters {
+                matrix: 0,
+                value_scan: 1,
+            },
+        ),
     };
-    let mut top = TopWindow::new(offset, limit);
-    // The one fetch-gate-push tail both enumeration arms drive.
-    let mut keep = |id: i64, properties: &PropertyMap| -> Result<()> {
-        if let Some(score) = candidate_score(id, properties)? {
-            top.push(score, id);
+    count_vector_scan(served);
+    // The survivors materialize through the one ranked composition
+    // (exec::candidates), with the kind the caller passed.
+    Ok(ranked_candidates(graph, kind, top.into_sorted_rows()))
+}
+
+/// The `Value` sweep (ADR-0256): the top-k window filled from the index's
+/// population — every live entity the index covers, already gated by the
+/// population's own per-kind label/type policies — scored per candidate and
+/// filter-gated, [`matrix_window`]'s twin over `Value` coordinate lists.
+/// Node indexes read one property per id (ADR-0706 decision 3) and only the
+/// ≤ limit survivors become entities in `scan_candidates`'s tail; a `WITH`
+/// filter reads a node's other properties only for a row the window would
+/// keep. Relationship indexes sweep the population's records.
+fn value_window(
+    graph: &ExecGraph<'_>,
+    scan: &VectorScan,
+    prepared: &PreparedQuery<'_>,
+    limit: usize,
+    filters: &[PreparedSearchFilter<'_>],
+) -> Result<TopWindow> {
+    let VectorScan {
+        detail,
+        property,
+        metric,
+    } = scan;
+    // The one per-candidate scan body: coordinate parse and score of the
+    // indexed property the arm fetched; the arms differ only in how they
+    // fetch it and in how the filter gate reads the row.
+    let score_of =
+        |value: Option<&Value>| -> Option<f64> { value_coords(value?)?.score(*metric, prepared) };
+    let mut top = TopWindow::vector_window(limit);
+    if detail.relationship {
+        // Relationship carriers: the base has no per-type postings, so the
+        // population is the sweep and each record's properties are in hand.
+        for (id, properties) in index_population(graph, detail) {
+            if let Some(score) = score_of(properties.get(property)) {
+                top.push_if_passes(score, id, || {
+                    search_filter_passes(graph, id, &properties, filters)
+                })?;
+            }
         }
-        Ok(())
+    } else {
+        // Node indexes (ADR-0706 decision 3): one single-key read per id,
+        // never the per-candidate full-map rebuild; the node's other
+        // properties are read only when a filter must see a row the window
+        // would keep.
+        for id in node_population_ids(graph, detail) {
+            let value = enumerated_node_prop(graph, id, property);
+            if let Some(score) = score_of(value.as_ref()) {
+                top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))?;
+            }
+        }
+    }
+    Ok(top)
+}
+
+/// The filter gate of an enumerated node: `true` with no filters (no read),
+/// otherwise the node's record read once for `search_filter_passes`. The
+/// node scan and the matrix scan share it.
+fn node_filters_pass(
+    graph: &ExecGraph<'_>,
+    id: i64,
+    filters: &[PreparedSearchFilter<'_>],
+) -> Result<bool> {
+    if filters.is_empty() {
+        return Ok(true);
+    }
+    let node = expect_enumerated_candidate(graph.node(id), id);
+    search_filter_passes(graph, id, &node.properties, filters)
+}
+
+/// The packed-matrix scan (ADR-0705): the same top-k window the `Value`
+/// scan fills, from the node index's packed `f32` rows. `None` when the
+/// matrix cannot serve this search exactly — a relationship or
+/// multi-label index, or a view with uncommitted writes of its own — or
+/// declines it ([`crate::graph::Graph::with_vector_matrix`]); the caller
+/// then scans `Value`s.
+///
+/// Filters keep their pre-ranking semantics: a row is scored first, and
+/// only a row the window would retain has its properties read and its
+/// filters checked, so a row that fails never enters the window and the
+/// next-best passing rows fill it — the `Value` scan's answer, without
+/// reading the properties of rows that could not place.
+fn matrix_window(
+    graph: &ExecGraph<'_>,
+    scan: &VectorScan,
+    prepared: &PreparedQuery<'_>,
+    limit: usize,
+    filters: &[PreparedSearchFilter<'_>],
+) -> Option<Result<TopWindow>> {
+    let VectorScan {
+        detail,
+        property,
+        metric,
+    } = scan;
+    let [label] = detail.labels.as_slice() else {
+        return None;
     };
-    // The shared index population (exec::candidates): the node arm rides
-    // the exact per-label enumeration, the relationship arm the type-first
-    // sweep — both already enumerated, so a materialization miss there is
-    // that contract's invariant.
-    for (id, properties) in index_population(graph, &detail) {
-        keep(id, &properties)?;
+    if detail.relationship || !graph.has_no_pending_writes() {
+        return None;
     }
-    let rows = top.into_sorted_rows();
-    let mut candidates = Vec::with_capacity(rows.len());
-    for (id, score) in rows {
-        candidates.push((materialize_candidate(graph, kind, id), score));
-    }
-    Ok((kind, candidates))
+    let dim = prepared.dimension();
+    graph
+        .base()
+        .with_vector_matrix(label, property, graph.snapshot_ts(), dim, |matrix| {
+            let mut top = TopWindow::vector_window(limit);
+            for (id, row) in matrix.rows() {
+                let Some(score) = similarity_row(*metric, prepared, row) else {
+                    continue;
+                };
+                // The matrix serves this snapshot, so the row's node is
+                // visible in it.
+                top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))?;
+            }
+            Ok(top)
+        })
 }
 
 #[cfg(test)]

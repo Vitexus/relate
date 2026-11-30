@@ -116,6 +116,16 @@ impl Statement {
         }
     }
 
+    /// The result shape of the statement's projection stage — the one
+    /// derivation, over [`Self::projection_stage`] and [`branch_shape`],
+    /// that the result-header naming paths read (the facade's
+    /// authored-column restore, ADR-0663), never a hand-rolled walk
+    /// beside it. A UNION head's own arm is the shape the composite
+    /// stands for; a sole conditional's is its representative body's.
+    pub fn projection_shape(&self) -> BranchShape<'_> {
+        branch_shape(&self.projection_stage().clauses)
+    }
+
     /// Whether the statement's final stage projects columns: it ends in a
     /// `RETURN`, or in a conditional / nested `CALL` subquery that does. A
     /// unit subquery call with no `RETURN` makes the enclosing arm a
@@ -348,6 +358,22 @@ pub enum Clause {
 }
 
 impl Clause {
+    /// The clause's predicate-position `WHERE` root — the `WHERE` that
+    /// filters the clause's own rows and so is a boolean position: the
+    /// `WHERE` of a `MATCH`, a `WITH` or a `CALL … YIELD … WHERE`. The
+    /// `SHOW` forms' `WHERE` is a catalogue filter, not a row predicate,
+    /// and no other clause carries one. This is the one table of which
+    /// clauses carry a predicate root: walkers and validators read it
+    /// instead of re-matching the vocabulary.
+    pub fn predicate_where(&self) -> Option<&Expr> {
+        match self {
+            Clause::Match(m) => m.where_expr.as_ref(),
+            Clause::With(w) => w.where_expr.as_ref(),
+            Clause::CallProcedure(c) => c.where_expr.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The Cypher clause keyword(s) for this clause — e.g. `"MATCH"`,
     /// `"SHOW INDEXES"`, `"LOAD CSV"`. Exhaustive over the enum, so a new
     /// clause cannot ship without a renderable name; the planner's

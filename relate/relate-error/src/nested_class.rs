@@ -11,6 +11,11 @@ pub const GQLSTATUS_GENERAL: &str = "42000";
 /// The GQLSTATUS of a rejected statement (the `SyntaxError` class).
 pub const GQLSTATUS_SYNTAX: &str = "42N06";
 
+/// The GQLSTATUS of a registered procedure or function call that failed
+/// its own signature — live's `Neo.ClientError.Procedure.ProcedureCallFailed`
+/// reports 42001 (probed 2026-11-20 on Neo4j 2026.10.1).
+pub(crate) const GQLSTATUS_PROCEDURE_CALL: &str = "42001";
+
 /// The GQLSTATUS of an absent query parameter (ADR-0308).
 pub(crate) const GQLSTATUS_PARAMETER_MISSING: &str = "42N02";
 
@@ -59,6 +64,10 @@ const GQLSTATUS_INDEX_DUPLICATED_NAME: &str = "22N71";
 
 /// The index a query names does not exist.
 const GQLSTATUS_INDEX_NOT_FOUND: &str = "22N69";
+
+/// A SEARCH over an index created inside the current transaction: the
+/// index is populating until the transaction commits.
+const GQLSTATUS_INDEX_STILL_POPULATING: &str = "51N63";
 
 /// A constraint's graph-type dependence is incompatible with an existing
 /// constraint.
@@ -126,7 +135,8 @@ nested_error_classes! {
     ConstraintVerificationFailed,
     /// A DDL argument-value rejection (`ArgumentError:`).
     ArgumentError,
-    /// A missing node or relationship (`EntityNotFound:`).
+    /// A well-formed reference to something absent (`EntityNotFound:`):
+    /// live's `EntityNotFound` class, GQLSTATUS `42001`.
     EntityNotFound,
     /// A registered procedure's own failure (`ProcedureError:`).
     ProcedureError,
@@ -167,6 +177,10 @@ nested_error_classes! {
     IncompatibleGraphTypeDependence,
     /// The index a query names does not exist (`22N69`).
     IndexDoesNotExist,
+    /// A SEARCH over an index created inside the current transaction
+    /// (`51N63`): the index is populating until the transaction commits
+    /// (ADR-0678).
+    IndexStillPopulating,
     /// An administration command that needs the system database (`51N28`).
     SystemDatabaseRequired,
     /// An element id whose format cannot be resolved (`50N00`).
@@ -201,6 +215,7 @@ impl NestedErrorClass {
             | NestedErrorClass::EquivalentSchemaRuleAlreadyExists
             | NestedErrorClass::IncompatibleGraphTypeDependence
             | NestedErrorClass::IndexDoesNotExist
+            | NestedErrorClass::IndexStillPopulating
             | NestedErrorClass::SystemDatabaseRequired
             | NestedErrorClass::ElementIdUnexpectedFormat => None,
         }
@@ -277,18 +292,19 @@ pub(crate) fn stringly_gql_status(
         }
         Some(NestedErrorClass::EquivalentSchemaRuleAlreadyExists) => GQLSTATUS_INDEX_EQUIVALENT,
         Some(NestedErrorClass::IndexDoesNotExist) => GQLSTATUS_INDEX_NOT_FOUND,
+        Some(NestedErrorClass::IndexStillPopulating) => GQLSTATUS_INDEX_STILL_POPULATING,
         Some(NestedErrorClass::IncompatibleGraphTypeDependence) => {
             GQLSTATUS_INCOMPATIBLE_GRAPH_TYPE_DEPENDENCE
         }
         Some(NestedErrorClass::SystemDatabaseRequired) => GQLSTATUS_NOT_SYSTEM_DATABASE,
         Some(NestedErrorClass::ElementIdUnexpectedFormat) => GQLSTATUS_EXECUTION_FAILED,
+        Some(NestedErrorClass::EntityNotFound) => GQLSTATUS_PROCEDURE_CALL,
         // The recognized nested classes without a class-specific GQLSTATUS
         // carry the general code, never the variant's own — named, not
         // wildcarded, so a future variant forces its own decision here.
         Some(
             NestedErrorClass::ConstraintVerificationFailed
             | NestedErrorClass::ArgumentError
-            | NestedErrorClass::EntityNotFound
             | NestedErrorClass::ProcedureError
             | NestedErrorClass::SemanticError
             | NestedErrorClass::TransactionError,

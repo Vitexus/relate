@@ -84,7 +84,7 @@ impl ResultHeader {
     /// The one construction every result-metadata site builds: `columns` and
     /// the result's own `rows` go in, the ADR-0224 per-column stamp derives
     /// from the first row here, so `QueryResult::from_exec`,
-    /// `explain_result` and `ExecutionFailure::staged` cannot hand-spell the
+    /// `explain_result` and `Executed::staging_failure` cannot hand-spell the
     /// derivation (and its `column_types` length) apart. `rows` is `&[]`
     /// when the statement has none — a staged failure — which stamps every
     /// column `ANY`. `timing` produces the statement's measured timing as
@@ -102,7 +102,7 @@ impl ResultHeader {
         namespace: Namespace,
         timing: impl FnOnce() -> TimingStamp,
     ) -> Self {
-        let column_types = stamp_column_types(columns.len(), rows);
+        let column_types = stamp_column_types(columns.len(), rows.first().map(Vec::as_slice));
         let timing = timing();
         Self {
             columns,
@@ -407,7 +407,7 @@ impl QueryResult {
 
     /// The statement's plan-cache outcome (LABS-1120): which ADR-0503
     /// stage served the plan — `HitTemplate` / `HitRawFastPath` /
-    /// `ReplanGenerationMismatch` / `Miss` / `Bypassed`,
+    /// `Replan` / `Miss` / `Bypassed`,
     /// rendered on every machine-readable surface through
     /// [`PlanCacheOutcome::as_str`]. The fact that explains a hit's
     /// near-zero [`QueryResult::parse_ms`] and zero fine parse
@@ -429,8 +429,7 @@ impl QueryResult {
 /// column order (the CLI's exec path asserts the same) — so a first row
 /// short of `column_count` is a contract break and fails loudly here,
 /// not a column stamped `ANY`.
-fn stamp_column_types(column_count: usize, rows: &[Vec<Value>]) -> Vec<String> {
-    let first = rows.first();
+pub(crate) fn stamp_column_types(column_count: usize, first: Option<&[Value]>) -> Vec<String> {
     (0..column_count)
         .map(|i| {
             let cell = match first {
@@ -503,7 +502,7 @@ mod tests {
         assert_eq!(result.header.columns, ["id"]);
         assert_eq!(result.header.column_types, ["STRING"]);
 
-        let envelope = crate::query_result_to_wire(&result);
+        let envelope = crate::query_result_to_wire(&result).unwrap();
         assert_eq!(envelope["columnTypes"], serde_json::json!(["STRING"]));
     }
 
@@ -585,9 +584,10 @@ mod tests {
     /// reachable outcome in one session: the first run of a template
     /// misses; the same text again hits the raw fast path (stage 1); a
     /// different literal on the same template hits the template key
-    /// (stage 2); a write bumps the stats generation, so the next read
-    /// re-plans from the carried AST; and the plan-tree path (EXPLAIN)
-    /// bypasses the cache entirely.
+    /// (stage 2); a schema change (CREATE INDEX) moves ADR-0687's
+    /// full-invalidation epoch, so the next read re-plans from the
+    /// carried AST; and the plan-tree path (EXPLAIN) bypasses the cache
+    /// entirely.
     #[test]
     fn plan_cache_outcome_distinguishes_miss_raw_template_replan_and_bypass() {
         use crate::PlanCacheOutcome;
@@ -597,36 +597,39 @@ mod tests {
         let read = |conn: &mut crate::Connection, name: &str| {
             let statement = format!("MATCH (n:Person {{name: '{name}'}}) RETURN n.age");
             let result = conn.query(&statement).unwrap();
-            (result.plan_cache(), result.parse_ms())
+            (result.plan_cache(), result.lex_parse_ms())
         };
         // No entry yet: the first run of the template compiles and inserts.
-        let (first, first_parse) = read(&mut conn, "a");
+        let (first, _) = read(&mut conn, "a");
         assert_eq!(first, PlanCacheOutcome::Miss);
+        // The unindexed equality priced from the per-key statistics
+        // (ADR-0696), which were not built yet: the consult requested the
+        // build and the publication moved the statistics epoch, so the
+        // entry replans once (ADR-0700) and stamps the settled epoch.
+        let (settled, _) = read(&mut conn, "a");
+        assert_eq!(settled, PlanCacheOutcome::Replan);
         // The same text again: stage 1, the raw fast path — no normalizer.
         let (again, _) = read(&mut conn, "a");
         assert_eq!(again, PlanCacheOutcome::HitRawFastPath);
         // A different literal, same template: stage 2 — and the parse
-        // window collapses to the lookup (the fine parse sub-windows are
-        // zero), which is exactly what the outcome explains.
-        let (templated, templated_parse) = read(&mut conn, "zzz-not-there");
+        // window collapses to the lookup, which is exactly what the outcome
+        // explains: a hit parses nothing, so the fine parse sub-window is
+        // exactly zero. The pin is that structural zero, never a
+        // wall-clock comparison against the first compile (REL8-1808: the
+        // `hit < miss` timing assertion was the flake — two sub-millisecond
+        // windows on a loaded runner reorder at will).
+        let (templated, templated_lex_parse) = read(&mut conn, "zzz-not-there");
         assert_eq!(templated, PlanCacheOutcome::HitTemplate);
         assert_eq!(
-            conn.query("MATCH (n:Person {name: 'a'}) RETURN n.age")
-                .unwrap()
-                .lex_parse_ms(),
-            0.0,
+            templated_lex_parse, 0.0,
             "a hit parses nothing: the fine parse sub-windows are zero"
         );
-        assert!(
-            templated_parse < first_parse,
-            "a hit's parse window ({templated_parse}) must be smaller than the first \
-             compile's ({first_parse}) — otherwise the cache never served it"
-        );
-        // A write bumps the stats generation: the next hit re-plans from
-        // the entry's carried AST under the fresh generation.
-        conn.query("CREATE (:Person {name: 'b', age: 1})").unwrap();
+        // Schema DDL moves ADR-0687's full-invalidation epoch: the next
+        // hit re-plans from the entry's carried AST.
+        conn.query("CREATE INDEX person_name FOR (n:Person) ON (n.name)")
+            .unwrap();
         let (replanned, _) = read(&mut conn, "a");
-        assert_eq!(replanned, PlanCacheOutcome::ReplanGenerationMismatch);
+        assert_eq!(replanned, PlanCacheOutcome::Replan);
         // A caller parameter map carrying the reserved `__AUTO_*__` prefix
         // disables the cache for the statement entirely — no stage, not
         // even the raw lookup — while the statement itself runs normally.

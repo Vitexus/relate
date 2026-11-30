@@ -40,6 +40,17 @@ SUMS_VERSION_PREFIX='# relate-release-version: '
 # existed (ADR-0457). A headerless manifest is accepted only at or below it.
 LEGACY_MANIFEST_CEILING=0.14.0
 
+# The Linux glibc floor the release promises (docs/api/cli/spec.md,
+# "Platform requirements"), the same value scripts/check-glibc-floor.sh
+# enforces per release artifact and the APT/RPM builders declare. The
+# harness's section-0 guard holds the three copies together.
+GLIBC_FLOOR=2.35
+
+# What both glibc refusals offer: the distro floor the promise names and
+# the two ways around an unsupported system. One string, so a change to
+# either lands in both messages.
+GLIBC_ADVICE='(Debian 12+, Ubuntu 22.04+, Fedora 36+). Build from source (https://github.com/relatedb/relate) or use the Python wheel: pip install relate-db'
+
 # The release-metadata URL (ADR-0250 §1): the static releases.json on the
 # project file host, the same document the CLI's upgrade reads.
 # RELATE_RELEASES_JSON_URL overrides it at install time (the same dev/test
@@ -57,19 +68,109 @@ RELEASES_JSON_URL='https://relatedb.ai/releases.json'
 # release_channel's REPO) by the harness's section-0 guard.
 DOWNLOAD_BASE='https://github.com/relatedb/relate/releases/download'
 
-# True when the X.Y.Z version $1 is greater than $2. Unparseable input counts
-# as greater, so the caller takes the fail-closed branch.
-version_gt() {
+# The package-managed marker: a package that ships relate writes
+# `.relate-package-managed` beside the real binary, in JSON
+# `{"manager": "<id>", "upgrade": "<command>"}`. `relate upgrade` reads it and
+# refuses to replace the install; this script reads it the same way, so a
+# curl|sh install never overwrites a package's binary.
+MARKER_NAME=.relate-package-managed
+
+# The JSON string value of key $2 in file $1: empty when the key is absent.
+# The marker is one small object written by a package recipe (never nested),
+# so the scan takes the first `"key": "value"` pair; a backslash escape is
+# unwrapped one character, and an unterminated value prints nothing.
+marker_value() { # $1 = file, $2 = key
+	awk -v key="$2" '
+	BEGIN { pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"" }
+	match($0, pat) {
+		rest = substr($0, RSTART + RLENGTH)
+		value = ""
+		while (rest != "") {
+			c = substr(rest, 1, 1)
+			rest = substr(rest, 2)
+			if (c == "\\" && rest != "") {
+				c = substr(rest, 1, 1)
+				rest = substr(rest, 2)
+			} else if (c == "\"") {
+				print value
+				exit
+			}
+			value = value c
+		}
+	}
+	' "$1"
+}
+
+# Refuse when $INSTALL_DIR/$BIN_NAME is owned by a package manager: the real
+# file's directory carries the marker. The install path is usually the
+# package's PATH symlink into its own directory, so the link chain is
+# followed first (a relative target is rebased on the link's directory); no
+# marker at the real path means an unmanaged install, which this script
+# replaces exactly as it always did.
+refuse_package_managed() {
+	pm_target=$INSTALL_DIR/$BIN_NAME
+	[ -e "$pm_target" ] || [ -L "$pm_target" ] || return 0
+	pm_real=$pm_target
+	pm_hops=0
+	while [ -L "$pm_real" ] && [ "$pm_hops" -lt 40 ]; do
+		pm_link=$(readlink "$pm_real") || break
+		case "$pm_link" in
+		/*) pm_real=$pm_link ;;
+		*) pm_real=$(dirname "$pm_real")/$pm_link ;;
+		esac
+		pm_hops=$((pm_hops + 1))
+	done
+	pm_dir=$(CDPATH= cd -P "$(dirname "$pm_real")" 2>/dev/null && pwd -P) || return 0
+	pm_marker=$pm_dir/$MARKER_NAME
+	[ -e "$pm_marker" ] || [ -L "$pm_marker" ] || return 0
+	if [ -L "$pm_marker" ] || [ ! -f "$pm_marker" ]; then
+		die "relate is package-managed; marker $pm_marker is unreadable/invalid: not a regular file"
+	fi
+	pm_manager=$(marker_value "$pm_marker" manager)
+	pm_upgrade=$(marker_value "$pm_marker" upgrade)
+	if [ -z "$pm_manager" ] || [ -z "$pm_upgrade" ]; then
+		die "relate is package-managed; marker $pm_marker is unreadable/invalid: manager and upgrade must be non-empty strings"
+	fi
+	die "relate was installed by $pm_manager; upgrade it with: $pm_upgrade"
+}
+
+# The one dotted-version comparison: components of any count (glibc
+# reports X.Y, release tags X.Y.Z), compared component-wise over the
+# longer operand, a missing component counting as 0. The verdict is the
+# caller's to map. Its statuses are clear of awk's own (1 = usage,
+# 2 = fatal) and of latest_tag_of's (10/11/12, which that function owns
+# for null/no-tag/bad-shape): 0 = the operands are equal, 20 = $1 is
+# below $2, 21 = $1 is above $2, 22 = either operand is not
+# digits-and-dots.
+version_cmp() {
 	awk -v a="$1" -v b="$2" 'BEGIN {
 		na = split(a, A, "."); nb = split(b, B, ".");
-		if (na != 3 || nb != 3) exit 0;
-		for (i = 1; i <= 3; i++) {
-			if (A[i] !~ /^[0-9]+$/ || B[i] !~ /^[0-9]+$/) exit 0;
-			if (A[i] + 0 > B[i] + 0) exit 0;
-			if (A[i] + 0 < B[i] + 0) exit 1;
+		if (na < 1 || nb < 1) exit 22;
+		for (i = 1; i <= na || i <= nb; i++) {
+			x = (i <= na) ? A[i] : "0";
+			y = (i <= nb) ? B[i] : "0";
+			if (x !~ /^[0-9]+$/ || y !~ /^[0-9]+$/) exit 22;
+			if (x + 0 > y + 0) exit 21;
+			if (x + 0 < y + 0) exit 20;
 		}
-		exit 1;
+		exit 0;
 	}'
+}
+
+# The one decoder of version_cmp's statuses: sets $verdict to the named
+# outcome — equal, below, above or invalid — and dies on any status the
+# comparator does not define, so the numeric protocol and that guard exist
+# once and every call site states only which named outcomes it accepts.
+version_verdict() { # $1, $2 = the operands
+	verdict=0
+	version_cmp "$1" "$2" || verdict=$?
+	case "$verdict" in
+	0) verdict=equal ;;
+	20) verdict=below ;;
+	21) verdict=above ;;
+	22) verdict=invalid ;;
+	*) die "internal error: version_cmp exited with unexpected status $verdict" ;;
+	esac
 }
 
 # Piped (`curl ... | bash`), this script runs before anyone has read it, and
@@ -105,11 +206,47 @@ arm64 | aarch64) arch=arm64 ;;
 	;;
 esac
 
+# Raw binaries, no archive concatenation: relate publishes
+# relate-<os>-<arch>. Named here, above the preflight, because both glibc
+# refusals name the artifact they refuse to install.
+asset="${ASSET_PREFIX}-${os}-${arch}"
+
+# The Linux preflight gate: the binary is a glibc build with the
+# $GLIBC_FLOOR symbol floor, so a musl or older-glibc system cannot run it
+# (the dynamic loader refuses at exec — the failure REL8-1841 reported).
+# getconf names the running glibc directly; ldd's first --version line is
+# the fallback for systems without getconf. An invalid verdict — empty, or
+# a foreign token like musl's first line — is its own refusal, never
+# compared against the floor.
+refuse_unsupported_glibc() {
+	glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk 'NR==1 {print $2}') || glibc=''
+	[ -n "$glibc" ] ||
+		glibc=$(ldd --version 2>/dev/null | awk 'NR==1 {print $NF}') || glibc=''
+	version_verdict "$glibc" "$GLIBC_FLOOR"
+	case "$verdict" in
+	equal | above) ;;
+	below)
+		die "glibc $glibc is older than the $GLIBC_FLOOR $asset requires $GLIBC_ADVICE"
+		;;
+	invalid)
+		die "this Linux is not glibc-based (glibc version not determined), but $asset needs glibc $GLIBC_FLOOR or newer $GLIBC_ADVICE"
+		;;
+	esac
+}
+
+if [ "$os" = linux ]; then
+	refuse_unsupported_glibc
+fi
+
 command -v curl >/dev/null 2>&1 ||
 	die "curl is required. Install it and retry."
 
 command -v ssh-keygen >/dev/null 2>&1 ||
 	die "ssh-keygen (openssh-client) is required to verify release signatures; install openssh-client and retry."
+
+# All preflight gates passed; the package-managed refusal needs no network,
+# and it must land before the first request (see refuse_package_managed).
+refuse_package_managed
 
 tmp=$(mktemp -d)
 tmp_out=""
@@ -162,10 +299,6 @@ require_https() { # $1 = seam name, $2 = value
 	esac
 }
 
-# Raw binaries, no archive concatenation: relate publishes
-# relate-<os>-<arch>.
-asset="${ASSET_PREFIX}-${os}-${arch}"
-
 # Dependency-free parse of the releases.json document (ADR-0250 §2),
 # reduced to the one field the installer consumes: the latest release's
 # tag. The publisher serializes the document with jq's default
@@ -175,15 +308,17 @@ asset="${ASSET_PREFIX}-${os}-${arch}"
 # brace; a deeper-indented "tag" (the prerelease slot, the releases
 # window) never matches. The parser owns its three outcomes, so the
 # caller never matches a sentinel value: exit 0 prints the latest.tag
-# on stdout, validated as vX.Y.Z; exit 2 = latest is null; exit 3 = no
-# readable latest.tag; exit 4 = a latest.tag outside the vX.Y.Z shape,
-# printed on stdout for the caller's message. No outcome ever falls
-# back to a guessed tag.
+# on stdout, validated as vX.Y.Z; exit 10 = latest is null; exit 11 = no
+# readable latest.tag; exit 12 = a latest.tag outside the vX.Y.Z shape,
+# printed on stdout for the caller's message. The failure codes sit
+# clear of awk's own statuses (1 = usage, 2 = fatal error), so an awk
+# failure never reads as an outcome. No outcome ever falls back to a
+# guessed tag.
 latest_tag_of() {
 	awk '
-		BEGIN { status = 3 }
+		BEGIN { status = 11 }
 		!latest && /^  "latest"[[:space:]]*:[[:space:]]*null/ {
-			status = 2
+			status = 10
 			exit
 		}
 		!latest && /^  "latest"[[:space:]]*:[[:space:]]*\{/ {
@@ -199,7 +334,7 @@ latest_tag_of() {
 				if (s ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) {
 					status = 0
 				} else {
-					status = 4
+					status = 12
 				}
 				print s
 				exit
@@ -223,7 +358,7 @@ latest_tag_of() {
 metadata_url=${RELATE_RELEASES_JSON_URL:-$RELEASES_JSON_URL}
 # The asset-download base resolves beside the metadata seam, so both
 # seams' contracts are checked before the first request. The https://
-# gate (Oplane REQ-00358639, CWE-295) is deliberately narrower than the
+# gate (CWE-295) is deliberately narrower than the
 # seam's canonical predicate on the CLI side (release_channel http.rs's
 # approved_transport, which admits plain http on the loopback interface
 # for dev/test fixtures): the installer is the end-user curl|sh surface,
@@ -250,9 +385,10 @@ latest_tag=$(latest_tag_of <"$tmp/releases.json") ||
 	latest_status=$?
 case "$latest_status" in
 0) tag=$latest_tag ;;
-2) die "$metadata_fail: latest is null: no stable release is published" ;;
-4) die "$metadata_fail: latest.tag '$latest_tag' is not a vX.Y.Z release tag" ;;
-*) die "$metadata_fail: the document is malformed: no latest.tag" ;;
+10) die "$metadata_fail: latest is null: no stable release is published" ;;
+11) die "$metadata_fail: the document is malformed: no latest.tag" ;;
+12) die "$metadata_fail: latest.tag '$latest_tag' is not a vX.Y.Z release tag" ;;
+*) die "internal error: latest_tag_of exited with unexpected status $latest_status" ;;
 esac
 
 echo "Installing relate $tag ($os/$arch) to $INSTALL_DIR"
@@ -290,11 +426,17 @@ case "$first_line" in
 		die "SHA256SUMS is for $sums_version, not the requested release $tag; installing nothing"
 	;;
 *)
-	if version_gt "${tag#v}" "$LEGACY_MANIFEST_CEILING"; then
-		die "SHA256SUMS from $tag has no signed version header; refusing to install a manifest whose version is not authenticated (legacy manifests are accepted only at or below v$LEGACY_MANIFEST_CEILING); installing nothing"
-	else
+	version_verdict "${tag#v}" "$LEGACY_MANIFEST_CEILING"
+	case "$verdict" in
+	equal | below)
 		echo "install.sh: warning: SHA256SUMS from $tag has no signed version header (legacy manifest, accepted only at or below v$LEGACY_MANIFEST_CEILING)" >&2
-	fi
+		;;
+	above | invalid)
+		# Above the ceiling, or not a version at all (which the tag
+		# grammar upstream already rejects) — both refuse, fail-closed.
+		die "SHA256SUMS from $tag has no signed version header; refusing to install a manifest whose version is not authenticated (legacy manifests are accepted only at or below v$LEGACY_MANIFEST_CEILING); installing nothing"
+		;;
+	esac
 	;;
 esac
 

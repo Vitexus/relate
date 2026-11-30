@@ -22,7 +22,8 @@
 # overrides the 2g default today — re-add a cap knob with the first lane
 # that needs one),
 # BASELINE_CPU_PERIOD_US (10000), BASELINE_CPU_QUOTA_US (period x cpus),
-# BASELINE_BUILD_IMAGE / BASELINE_RUN_IMAGE (the Dockerfile's defaults),
+# BASELINE_BUILD_IMAGE / BASELINE_RUN_IMAGE (pin defaults:
+# scripts/baseline-env.sh, the one home, read via its --print-image mode),
 # PYTHON (python3).
 set -euo pipefail
 
@@ -135,8 +136,18 @@ BASELINE_CPUS="${BASELINE_CPUS:-2}"
 BASELINE_MEMORY="${BASELINE_MEMORY:-${memory}}"
 BASELINE_CPU_PERIOD_US="${BASELINE_CPU_PERIOD_US:-10000}"
 BASELINE_CPU_QUOTA_US="${BASELINE_CPU_QUOTA_US:-$((BASELINE_CPU_PERIOD_US * BASELINE_CPUS))}"
-BASELINE_BUILD_IMAGE="${BASELINE_BUILD_IMAGE:-rust:1.88-bookworm}"
-BASELINE_RUN_IMAGE="${BASELINE_RUN_IMAGE:-debian:bookworm-slim}"
+# The images' digest pins come from their one home, baseline-env.sh
+# (REL8-2081): a floating default here re-resolved the tag on every pull,
+# which is how the memory lanes drifted off the pinned class while the
+# make-driven lanes stayed on it. Read the home only when the caller has
+# not supplied the pair; a home that cannot be read is fatal, not a
+# fallback.
+if [ -z "${BASELINE_BUILD_IMAGE:-}" ]; then
+  BASELINE_BUILD_IMAGE=$(bash "${ROOT}/scripts/baseline-env.sh" --print-image build)
+fi
+if [ -z "${BASELINE_RUN_IMAGE:-}" ]; then
+  BASELINE_RUN_IMAGE=$(bash "${ROOT}/scripts/baseline-env.sh" --print-image run)
+fi
 export BASELINE_CPUS BASELINE_MEMORY BASELINE_CPU_PERIOD_US BASELINE_CPU_QUOTA_US
 export BASELINE_BUILD_IMAGE BASELINE_RUN_IMAGE
 
@@ -150,10 +161,18 @@ if ! docker image inspect "${BASELINE_BUILD_IMAGE}" >/dev/null 2>&1 \
 fi
 
 echo "${label}  image ${image}  container ${BASELINE_MEMORY}"
+# The target-cache suffix follows the resolved build image's toolchain (the
+# one place it is derived; Dockerfile.baseline has no default), so
+# an env override pinning a different Rust moves the cache with it (a
+# non-`rust:<version>-…` image keys the cache on its whole reference).
+BASELINE_TOOLCHAIN="${BASELINE_TOOLCHAIN:-$(printf '%s' "${BASELINE_BUILD_IMAGE}" | sed -n 's/^rust:\([0-9][0-9.]*\)-.*/\1/p')}"
+[ -n "${BASELINE_TOOLCHAIN}" ] || BASELINE_TOOLCHAIN="${BASELINE_BUILD_IMAGE}"
 # The image knobs ride the exported BASELINE_BUILD_IMAGE /
-# BASELINE_RUN_IMAGE (ADR-0070's env contract; defaults in the Dockerfile);
+# BASELINE_RUN_IMAGE (ADR-0070's env contract; the run image's default is
+# in the Dockerfile, the build image has none — this is its one builder);
 # the lane knobs are the three parameters Dockerfile.baseline is built for.
 DOCKER_BUILDKIT=1 docker build \
+    --build-arg BASELINE_TOOLCHAIN="$BASELINE_TOOLCHAIN" \
     --build-arg BASELINE_BUILD_IMAGE="$BASELINE_BUILD_IMAGE" \
     --build-arg BASELINE_RUN_IMAGE="$BASELINE_RUN_IMAGE" \
     --build-arg LANE_BINS="$bins" \

@@ -44,10 +44,13 @@
 //! The pipeline stays off a stage the held path serves better or carries
 //! behaviour a per-batch run would lose: a `MATCH` an aggregate fold
 //! answers in one pass over the whole entering row set, a `MATCH` with a
-//! limit cap (its early exit lives in the walker), a lone trailing `WITH`
-//! that would only hand a collector the rows the sink projection already
-//! builds, and a PROFILE run (per-clause facts are attributed to clauses
-//! run one after the other).
+//! limit cap (its early exit lives in the walker), and a lone trailing
+//! `WITH` that would only hand a collector the rows the sink projection
+//! already builds. PROFILE runs the pipeline too: a held path under
+//! PROFILE would materialize the clause's whole output, changing the
+//! memory shape of the very statement PROFILE reports. Each consumed
+//! stage records its own facts instead — the sidecar in
+//! `profile_chain.rs` ([`StageStats`]).
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
@@ -56,23 +59,28 @@ use relate_core::Result;
 use relate_ir::{Clause, Expr, MatchMode, PathPattern};
 
 use crate::ctx::ExecCtx;
+use crate::metrics::ParkedRecord;
 use crate::overlay::{ExecGraph, RetainedTotal};
 use crate::row::Row;
 
 use super::aggregate::Aggregation;
 use super::classification::ProjectionClass;
+use super::feed::RowStream;
 use super::match_clause::{
-    charge_finished_container, run_match_operator_ladder, LadderRun, MatchClauseInputs,
+    charge_and_fold, run_match_operator_ladder, LadderRun, MatchClauseInputs,
 };
+use super::match_consumer::{open_sink, Sink};
 use super::match_folds::fold_would_take;
 use super::pattern_policies::{MatchFold, RowFold};
+use super::profile_chain::{CountingFold, StageStats};
 use super::project::{
-    maps_each_row, open_match_fold, project_rows, streams_into_projection, RowSource,
+    maps_each_row, open_match_fold, project_rows, streams_into_projection, ProjectionInput,
+    RowSource,
 };
 use super::pushdown::{live_from, match_limit_cap, trim_rows};
 use super::scope::{carry_scope_bindings, ProjectionFields};
 use super::sink::{sinkable_projection, SinkProjection};
-use super::RowFeed;
+use super::{RowFeed, StageDelta};
 
 /// The most rows a stage buffers before it runs its transform over them
 /// (ADR-0555: bounded batches, low hundreds by default).
@@ -114,6 +122,9 @@ enum Next<'a> {
     Stage(Box<Stage<'a>>),
     /// The aggregation of the barrier after the run.
     Fold(Box<MatchFold<'a>>),
+    /// The bounded sink of the barrier after the run (ADR-0555 §3): the last
+    /// stage's projected rows fold into it as they arrive.
+    Sink(Box<Sink<'a>>),
     /// The vector the barrier after the run receives.
     Rows(Collector),
 }
@@ -125,6 +136,7 @@ impl Next<'_> {
         match self {
             Next::Stage(stage) => stage.as_ref(),
             Next::Fold(fold) => fold.as_ref(),
+            Next::Sink(sink) => sink.as_fold(),
             Next::Rows(collector) => collector,
         }
     }
@@ -133,26 +145,51 @@ impl Next<'_> {
 /// The run's retained output: what the barrier after the run takes as its
 /// input rows, charged per row (ADR-0463).
 struct Collector {
-    /// What the barrier after the run still names; `None` keeps every
-    /// binding — decided once at open: a sink projection's rows (their
-    /// columns are the output) and a `WITH`'s (its projection already
-    /// dropped the rest) are never trimmed.
-    live: Option<HashSet<String>>,
-    /// Whether the rows are bindings or the sink projection's columns.
-    source: RowSource,
+    shape: Collected,
     rows: RefCell<Vec<Row>>,
     retained: RefCell<RetainedTotal>,
 }
 
+/// What a collector's rows are, decided once at open.
+enum Collected {
+    /// Bindings; the set is what the barrier after the run still names,
+    /// `None` keeps every binding. A `WITH`'s rows (its projection already
+    /// dropped the rest) are never trimmed.
+    Bindings(Option<HashSet<String>>),
+    /// The sink projection's columns (their columns are the output),
+    /// never trimmed.
+    SinkProjected,
+}
+
+impl Collected {
+    fn source(&self) -> RowSource {
+        match self {
+            Self::Bindings(_) => RowSource::Bindings,
+            Self::SinkProjected => RowSource::SinkProjected,
+        }
+    }
+}
+
 impl RowFold for Collector {
     fn offer(&self, graph: &ExecGraph<'_>, mut row: Row) -> Result<()> {
-        if let Some(live) = &self.live {
-            trim_rows(std::slice::from_mut(&mut row), live);
+        if let Collected::Bindings(Some(live)) = &self.shape {
+            trim_rows(graph, std::slice::from_mut(&mut row), live);
         }
         self.retained.borrow_mut().add_row(graph, row.values())?;
         self.rows.borrow_mut().push(row);
         Ok(())
     }
+}
+
+/// A stage's PROFILE observation: the record the stage reports through —
+/// the statement's site with the head clause's index — beside the facts
+/// it reports (`profile_chain.rs`), one optional value whose presence is
+/// the whole run's "observes itself" bit. The untimed run pays no sidecar
+/// (the guarantee `StageStats`' own doc states); an observing run carries
+/// one on every stage, by the one construction all stages share.
+struct Observed<'a> {
+    record: ParkedRecord<'a>,
+    stats: StageStats,
 }
 
 /// One clause of the run: its transform, its input buffer and its consumer.
@@ -163,6 +200,15 @@ struct Stage<'a> {
     /// Whether the transform has run at least once.
     ran: Cell<bool>,
     next: Next<'a>,
+    /// Rows offered into the stage across its batches — the head stage's
+    /// figure is the head clause's offered-row fact (what its walk fed
+    /// the run), the count the landing reports. A production fact, not an
+    /// instrumentation one: one `Cell` add per batch, the
+    /// `MatchFold::offer` and `StreamedStats::note_row` precedent.
+    rows_in: Cell<u64>,
+    /// The stage's PROFILE observation, present only when the run observes
+    /// itself, reported once it drains.
+    observed: Option<Observed<'a>>,
 }
 
 /// A run of streamed clauses after a `MATCH`: the push consumer of the
@@ -171,15 +217,6 @@ pub(crate) struct MatchChain<'a> {
     head: Stage<'a>,
     /// How many clauses after the head the run covers.
     stages: usize,
-}
-
-/// What the run leaves for the clause after it.
-enum ChainOutput<'a> {
-    /// The last stage streamed into the aggregation of the barrier after
-    /// the run; no rows are held.
-    Folded(Box<Aggregation<'a>>),
-    /// The last stage's retained output.
-    Rows { rows: Vec<Row>, source: RowSource },
 }
 
 /// The stage `clauses[0]` is, or `None` when it is a barrier.
@@ -233,7 +270,7 @@ fn stage_transform<'a>(
             }))
         }
         Clause::With { .. } => {
-            let spec = ProjectionFields::of_projection(&clauses[0]);
+            let spec = ProjectionFields::of_projection(&clauses[0])?;
             Ok(maps_each_row(&spec).then_some(Transform::With { spec, scope }))
         }
         _ => Ok(None),
@@ -268,7 +305,10 @@ fn stage_run<'a>(
 }
 
 /// Open the pipeline for the `MATCH` at `clauses[0]`: the stages that
-/// follow it, ending at the first barrier. `None` when no clause after the
+/// follow it, ending at the first barrier. `record` is the statement's
+/// PROFILE site paired with the head clause's index (the consumed stages
+/// report at `head clause + 1 + position`), `None` for an untimed run.
+/// `None` when no clause after the
 /// head streams. The caller has already decided the head streams to no
 /// other consumer (no cap or fold) and is neither `OPTIONAL` nor a
 /// `SEARCH`. `class_slot` is the part's one aggregation classification slot; it is
@@ -277,7 +317,9 @@ pub(crate) fn open_match_chain<'a>(
     ctx: ExecCtx<'a>,
     clauses: &'a [Clause],
     class_slot: &'a OnceCell<ProjectionClass<'a>>,
+    sink_class: &'a OnceCell<ProjectionClass<'a>>,
     scope: Option<&'a Row>,
+    record: Option<ParkedRecord<'a>>,
 ) -> Result<Option<MatchChain<'a>>> {
     let mut transforms = stage_run(ctx, &clauses[1..], scope)?;
     let stages = transforms.len();
@@ -292,26 +334,39 @@ pub(crate) fn open_match_chain<'a>(
     let terminal = match open_match_fold(graph, after, class_slot, params, scope)? {
         Some(fold) => Next::Fold(Box::new(fold)),
         None => {
+            // A last `MATCH` owns the barrier's sink projection. When that
+            // barrier has a bounded form, its projected rows fold into the
+            // sink instead of a collector; every other barrier keeps the
+            // collector.
+            let mut sink = None;
             let mut collector = Collector {
-                live: None,
-                source: RowSource::Bindings,
+                shape: Collected::Bindings(None),
                 rows: RefCell::new(Vec::new()),
                 retained: RefCell::new(graph.retain_bytes(0)?),
             };
-            // A last `MATCH` owns the barrier's sink projection, else
-            // its bindings are trimmed to what the barrier names.
             if let Some(Transform::Match { projection, .. }) = transforms.last_mut() {
-                *projection = after.and_then(sinkable_projection);
+                *projection = after.and_then(|next| sinkable_projection(graph, next));
                 if projection.is_some() {
-                    collector.source = RowSource::SinkProjected;
+                    collector.shape = Collected::SinkProjected;
+                    sink = match after {
+                        Some(next) => open_sink(ctx, next, sink_class, None)?,
+                        None => None,
+                    };
                 } else {
-                    collector.live = live_from(&clauses[1 + stages..]);
+                    collector.shape = Collected::Bindings(live_from(&clauses[1 + stages..]));
                 }
             }
-            Next::Rows(collector)
+            match sink {
+                Some(sink) => Next::Sink(Box::new(sink)),
+                None => Next::Rows(collector),
+            }
         }
     };
-    // Built back to front: each stage owns the stage after it.
+    // Built back to front: each stage owns the stage after it. The
+    // observation is one value cloned into every stage — the record the
+    // stage reports through beside its own sidecar — so "this run observes
+    // itself" has one owner, the `Option`'s presence, agreed on by
+    // construction and never re-derived.
     let mut run = transforms.into_iter().rev();
     let last = run.next().expect("a non-empty run");
     let stage = |transform, next| Stage {
@@ -320,6 +375,11 @@ pub(crate) fn open_match_chain<'a>(
         buffer: RefCell::new(Vec::new()),
         ran: Cell::new(false),
         next,
+        rows_in: Cell::new(0),
+        observed: record.clone().map(|record| Observed {
+            record,
+            stats: StageStats::new(),
+        }),
     };
     let head = run.fold(stage(last, terminal), |after, transform| {
         stage(transform, Next::Stage(Box::new(after)))
@@ -330,9 +390,43 @@ pub(crate) fn open_match_chain<'a>(
 impl<'a> Stage<'a> {
     /// Run the transform over the buffered rows and pass what it emits on.
     fn flush(&self, graph: &ExecGraph<'_>) -> Result<()> {
+        self.window(graph, || self.run_batch(graph))
+    }
+
+    /// Run `work` inside the stage's PROFILE window when the run observes
+    /// itself, bare otherwise — the one place the sidecar's presence
+    /// decides, so `flush` and `finish` state only what they wrap.
+    fn window<T>(&self, graph: &ExecGraph<'_>, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        match &self.observed {
+            Some(observed) => observed.stats.window(graph, work),
+            None => work(),
+        }
+    }
+
+    /// One transform run: the buffered batch through the transform, its
+    /// output offered to the consumer. The PROFILE window — the batch
+    /// flush, or the drain inside [`Stage::finish`] — is the caller's, so
+    /// the stats' windows nest exactly once per run; the walk-start swap
+    /// lives in the window (`profile_chain.rs`), and a `MATCH` transform
+    /// captures its own first walk start while its ladder holds the slot.
+    fn run_batch(&self, graph: &ExecGraph<'_>) -> Result<()> {
         let mut batch = std::mem::take(&mut *self.buffer.borrow_mut());
         graph.check_cancelled()?;
         self.ran.set(true);
+        self.rows_in.set(self.rows_in.get() + batch.len() as u64);
+        let stats = self.observed.as_ref().map(|observed| &observed.stats);
+        // The stage's consumer, wrapped to count at the emission boundary
+        // when the run observes itself: a fold consumer takes rows as they
+        // are offered, so the transform's returned vector holds none of
+        // them and cannot be the count.
+        let next_consumer = self.next.consumer();
+        let counting;
+        let consumer: &dyn RowFold = if let Some(stats) = stats {
+            counting = CountingFold::new(next_consumer, stats);
+            &counting
+        } else {
+            next_consumer
+        };
         let rows = match &self.transform {
             Transform::Match {
                 patterns,
@@ -342,13 +436,14 @@ impl<'a> Stage<'a> {
                 tail,
             } => {
                 if let Some(live) = live_in {
-                    trim_rows(&mut batch, live);
+                    trim_rows(graph, &mut batch, live);
                 }
                 // A stage hands its walk the stage after it as the fold, so
                 // the walk pushes row by row; the last stage's rows come
                 // back (a sink projection) for the collector.
-                let fold = (!matches!(self.next, Next::Rows(_))).then(|| self.next.consumer());
-                let LadderRun { rows, .. } = run_match_operator_ladder(
+                let fold =
+                    (!matches!(self.next, Next::Rows(_) | Next::Sink(_))).then_some(consumer);
+                let LadderRun { rows, facts } = run_match_operator_ladder(
                     self.ctx,
                     batch,
                     MatchClauseInputs {
@@ -361,16 +456,20 @@ impl<'a> Stage<'a> {
                     projection.as_ref(),
                     tail,
                     fold,
+                    None,
                 )?;
+                if let Some(stats) = stats {
+                    stats.note_facts(facts);
+                    stats.note_start(super::take_walk_start());
+                }
                 rows
             }
             Transform::With { spec, scope } => {
                 let mut rows = project_rows(
                     self.ctx,
-                    RowFeed::Held(batch),
+                    ProjectionInput::Feed(RowFeed::Held(RowStream::held(batch))),
                     spec,
                     false,
-                    RowSource::Bindings,
                     *scope,
                 )?;
                 // An importing subquery's scope bindings survive a `WITH`.
@@ -380,22 +479,65 @@ impl<'a> Stage<'a> {
                 rows
             }
         };
-        let consumer = self.next.consumer();
         rows.into_iter()
             .try_for_each(|row| consumer.offer(graph, row))
     }
 
     /// Run the remaining buffered rows, then close the stages after this
     /// one. A stage that never ran still runs its transform once over no
-    /// rows, as the held clause does.
+    /// rows, as the held clause does. One PROFILE window covers the whole
+    /// drain — this stage's last batch and every downstream stage's — so
+    /// the stage's totals keep covering everything downstream did.
     fn finish(&self, graph: &ExecGraph<'_>) -> Result<()> {
+        self.window(graph, || self.drain(graph))
+    }
+
+    /// The drain itself: this stage's last batch, then the stages after
+    /// it closing in turn.
+    fn drain(&self, graph: &ExecGraph<'_>) -> Result<()> {
         if !self.buffer.borrow().is_empty() || !self.ran.get() {
-            self.flush(graph)?;
+            self.run_batch(graph)?;
         }
         match &self.next {
             Next::Stage(stage) => stage.finish(graph),
-            Next::Fold(_) | Next::Rows(_) => Ok(()),
+            Next::Fold(_) | Next::Sink(_) | Next::Rows(_) => Ok(()),
         }
+    }
+
+    /// Report this stage's own consumed-clause facts, tail-first: the
+    /// stage after it reports first and hands its totals back as exactly
+    /// the subtrahend — the downstream stage's totals contain every stage
+    /// below it, so summing the tail would count each deeper stage twice —
+    /// then this stage's record reports its own facts (its totals minus
+    /// that subtrahend, keyed `head clause + 1 + position`, `position`
+    /// counting from the head stage). The terminal stage's record carries
+    /// the retention its collector or sink holds until the barrier
+    /// consumes it — the container's own charged total, the one figure
+    /// both terminal forms report; every other stage's in-flight batch is
+    /// bounded and reports zero. Returns the stage's window totals for the
+    /// stage above (the head's, the arm's own delta to subtract); `None`
+    /// on an untimed run, which reports nothing and neither traverses the
+    /// stages nor reads the terminal's bytes.
+    fn report(&self, position: usize) -> Option<StageDelta> {
+        let Some(observed) = &self.observed else {
+            return None;
+        };
+        let (downstream, memory_bytes) = match &self.next {
+            Next::Stage(next) => (
+                next.report(position + 1)
+                    .expect("an observing run carries every stage's sidecar"),
+                0,
+            ),
+            Next::Sink(sink) => (StageDelta::default(), sink.retained_bytes()),
+            Next::Rows(collector) => (StageDelta::default(), collector.retained.borrow().total()),
+            Next::Fold(_) => (StageDelta::default(), 0),
+        };
+        Some(observed.stats.report(
+            &observed.record.site,
+            observed.record.clause + 1 + position,
+            downstream,
+            memory_bytes,
+        ))
     }
 }
 
@@ -415,33 +557,57 @@ impl RowFold for Stage<'_> {
     /// A rung's finished container headed to a stage is retained until it
     /// is offered; the pipeline bounds that figure as the held path did.
     fn offer_container(&self, graph: &ExecGraph<'_>, rows: Vec<Row>) -> Result<()> {
-        charge_finished_container(graph, &rows)?;
-        rows.into_iter().try_for_each(|row| self.offer(graph, row))
+        charge_and_fold(self, graph, rows)
     }
 }
 
 impl<'a> MatchChain<'a> {
-    /// Run what is still buffered through every stage and hand over what
-    /// the last one left.
-    fn finish(self, graph: &ExecGraph<'_>) -> Result<ChainOutput<'a>> {
+    /// Run what is still buffered through every stage and hand the run's
+    /// [`Landing`] back with its PROFILE evidence beside it: the head
+    /// clause's offered-row count (the head stage's input count, complete
+    /// only once the drain has flushed its last batch, so it is read here
+    /// and never before), the covered-clause count, what the terminal
+    /// left, and — only when the run observes itself — the run's window
+    /// totals for the arm's delta to subtract. The consumed stages'
+    /// PROFILE records are written in the same tail-first report, before
+    /// the terminal's rows leave the run — the terminal stage's record
+    /// carries the bytes its collector retains.
+    fn finish(self, graph: &ExecGraph<'_>) -> Result<(Option<StageDelta>, Landing<'a>)> {
         self.head.finish(graph)?;
+        let offered = self.head.rows_in.get();
+        // The one tail-first report walk: each consumed stage's own record
+        // (its totals minus the immediate downstream stage's), and the
+        // head's window totals — which contain every stage below it — back
+        // as the arm's own delta to subtract, so the head clause's record
+        // states its own clause's work and never the run's. PROFILE's own
+        // evidence, produced only when the run observes itself; an untimed
+        // run reports nothing and neither traverses the stages nor reads
+        // the terminal's bytes. The landing stays production-only.
+        let observed = self.head.report(0);
         let mut stage = self.head;
-        loop {
+        let kind = loop {
             match stage.next {
                 Next::Stage(next) => stage = *next,
-                Next::Fold(fold) => {
-                    return Ok(ChainOutput::Folded(Box::new((*fold).into_parts().0)))
-                }
+                Next::Fold(fold) => break LandingKind::Folded(Box::new((*fold).into_parts().0)),
+                Next::Sink(sink) => break sink.finish().kind,
                 Next::Rows(collector) => {
                     let mut rows = collector.rows.into_inner();
                     Row::share_schemas(&mut rows);
-                    return Ok(ChainOutput::Rows {
+                    break LandingKind::Rows {
                         rows,
-                        source: collector.source,
-                    });
+                        source: collector.shape.source(),
+                    };
                 }
             }
-        }
+        };
+        Ok((
+            observed,
+            Landing {
+                offered,
+                consumed: self.stages,
+                kind,
+            },
+        ))
     }
 }
 
@@ -458,50 +624,69 @@ impl RowFold for MatchChain<'_> {
 /// What takes a `MATCH`'s rows as they are emitted instead of the clause
 /// collecting them: the aggregation of a following aggregating
 /// `WITH`/`RETURN`, or the run of stages after it.
+// The chain's PROFILE window totals (one `StageDelta`, now carrying the memo
+// counters) put its size past the lint's variant-difference budget; a consumer
+// is built once per clause and moves by value, so boxing it buys nothing.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum MatchConsumer<'a> {
     Fold(MatchFold<'a>),
     Chain(MatchChain<'a>),
+    Sink(Sink<'a>),
 }
 
-/// What a consumer leaves for the clause after the clauses it covered.
-pub(crate) enum Landing<'a> {
-    /// The rows went into an aggregation. `offered` counts the rows a
-    /// directly fed fold took (the clause's PROFILE row count); a run's
-    /// fold does not report it.
-    Folded {
-        aggregation: Box<Aggregation<'a>>,
-        offered: Option<u64>,
-        /// The clauses after the head the consumer covered.
-        consumed: usize,
-    },
-    /// The last stage's retained output.
-    Rows {
-        rows: Vec<Row>,
-        source: RowSource,
-        consumed: usize,
-    },
+/// What a consumer leaves for the clause after the clauses it covered:
+/// the two facts every landing shares — the rows the head clause's walk
+/// offered the consumer (its PROFILE row count, the same fact for a
+/// directly fed fold and for a run of stages) and the clauses the run
+/// covered — plus what the terminal left.
+pub(crate) struct Landing<'a> {
+    pub(crate) offered: u64,
+    pub(crate) consumed: usize,
+    pub(crate) kind: LandingKind<'a>,
+}
+
+/// The terminal's own leaving: the rows went into an aggregation, or the
+/// last stage's retained output (the terminal stage's PROFILE record
+/// reports the retention its collector held until the barrier consumed
+/// it).
+pub(crate) enum LandingKind<'a> {
+    Folded(Box<Aggregation<'a>>),
+    Rows { rows: Vec<Row>, source: RowSource },
 }
 
 /// The consumer for the uncapped, non-`OPTIONAL` `MATCH` at `clauses[0]`,
 /// or `None` when its rows are collected. An aggregating clause right after
-/// takes them directly; otherwise the stages after it do, unless
-/// `streaming_stages` is off (PROFILE attributes per-clause facts to
-/// clauses run one after the other, so it keeps the held path).
+/// takes them directly; otherwise the stages after it do — under PROFILE
+/// too. PROFILE observes the streamed run instead of holding the path —
+/// through the head clause's offered-row count and each consumed stage's
+/// own facts (`StageStats`) — because a held path under PROFILE would
+/// materialize the clause's whole output, changing the memory shape of the
+/// very statement PROFILE reports.
 pub(crate) fn open_match_consumer<'a>(
     ctx: ExecCtx<'a>,
     clauses: &'a [Clause],
     class_slot: &'a OnceCell<ProjectionClass<'a>>,
+    sink_class: &'a OnceCell<ProjectionClass<'a>>,
     scope: Option<&'a Row>,
-    streaming_stages: bool,
+    record: Option<ParkedRecord<'a>>,
 ) -> Result<Option<MatchConsumer<'a>>> {
     let ExecCtx { graph, params, .. } = ctx;
     if let Some(fold) = open_match_fold(graph, clauses.get(1), class_slot, params, scope)? {
         return Ok(Some(MatchConsumer::Fold(fold)));
     }
-    if !streaming_stages {
-        return Ok(None);
+    if let Some(chain) = open_match_chain(ctx, clauses, class_slot, sink_class, scope, record)? {
+        return Ok(Some(MatchConsumer::Chain(chain)));
     }
-    Ok(open_match_chain(ctx, clauses, class_slot, scope)?.map(MatchConsumer::Chain))
+    // No intermediate stage: a named `DISTINCT` or an `ORDER BY … LIMIT`
+    // right after the head folds the head's rows into the bounded sink, the
+    // sink projection evaluating the items per row.
+    let Some(next) = clauses.get(1) else {
+        return Ok(None);
+    };
+    let Some(projection) = sinkable_projection(graph, next) else {
+        return Ok(None);
+    };
+    Ok(open_sink(ctx, next, sink_class, Some(projection))?.map(MatchConsumer::Sink))
 }
 
 impl<'a> MatchConsumer<'a> {
@@ -510,35 +695,30 @@ impl<'a> MatchConsumer<'a> {
         match self {
             MatchConsumer::Fold(fold) => fold,
             MatchConsumer::Chain(chain) => chain,
+            MatchConsumer::Sink(sink) => sink.as_fold(),
         }
     }
 
-    /// Close the consumer once the head clause has emitted everything.
-    pub(crate) fn finish(self, graph: &ExecGraph<'_>) -> Result<Landing<'a>> {
+    /// Close the consumer once the head clause has emitted everything:
+    /// the landing, and — only when a run of stages observed itself — its
+    /// window totals (a directly fed fold's offer-time grouping is the
+    /// head clause's own work, the established fold semantics, so a fold
+    /// lands no evidence).
+    pub(crate) fn finish(self, graph: &ExecGraph<'_>) -> Result<(Option<StageDelta>, Landing<'a>)> {
         match self {
             MatchConsumer::Fold(fold) => {
                 let (aggregation, offered) = fold.into_parts();
-                Ok(Landing::Folded {
-                    aggregation: Box::new(aggregation),
-                    offered: Some(offered),
-                    consumed: 0,
-                })
-            }
-            MatchConsumer::Chain(chain) => {
-                let consumed = chain.stages;
-                Ok(match chain.finish(graph)? {
-                    ChainOutput::Folded(aggregation) => Landing::Folded {
-                        aggregation,
-                        offered: None,
-                        consumed,
+                Ok((
+                    None,
+                    Landing {
+                        offered,
+                        consumed: 0,
+                        kind: LandingKind::Folded(Box::new(aggregation)),
                     },
-                    ChainOutput::Rows { rows, source } => Landing::Rows {
-                        rows,
-                        source,
-                        consumed,
-                    },
-                })
+                ))
             }
+            MatchConsumer::Chain(chain) => chain.finish(graph),
+            MatchConsumer::Sink(sink) => Ok((None, sink.finish())),
         }
     }
 }

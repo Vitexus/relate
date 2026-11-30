@@ -44,6 +44,62 @@ fn resolve_vector_metric_arg(lowered_name: &str, args: &mut [mdb::Expr]) {
     }
 }
 
+/// Lower a pattern comprehension to the collect subquery that is its
+/// meaning (ADR-0685): `[(n)-[:R]->(m) WHERE p | f]` becomes
+/// `collect { MATCH (n)-[:R]->(m) WHERE p RETURN f }` — the projection
+/// unaliased, since the collector reads the body's single column and
+/// discards its name. The body and the name its path variable shadows are
+/// built together, so the two cannot be derived apart. The body is
+/// synthesized after the validation battery has read the comprehension
+/// form — one MATCH carrying the pattern with its path variable attached,
+/// one RETURN of the projection. Outer variables import and join (a
+/// pattern element an outer variable names is bound to that value);
+/// variables new to the pattern bind inside; no match is the
+/// empty list. The nested engine plans and bounds the body exactly as a
+/// user-written `collect { … }` (ADR-0685), so the comprehension inherits
+/// its planning and its admission instead of a materializing eval walk.
+fn lower_pattern_comprehension_body(
+    p: &cl::PatternComprehensionExpr,
+) -> Result<(mdb::Query, Option<SmallName>)> {
+    let mut pattern = p.pattern.clone();
+    // The path variable the pattern binds is the name the body shadows —
+    // one value, handed to both ends.
+    let path_shadow = p.path_variable.clone().or(pattern.variable.clone());
+    pattern.variable = path_shadow.clone();
+    let statement = cl::Statement {
+        clauses: vec![
+            cl::Clause::Match(cl::MatchClause {
+                optional: false,
+                // Spelled, not `Default::default()`: the existence
+                // rewrite's recognizer (`lower/existence.rs`) reads this
+                // same spelling, so writer and reader share one fact.
+                match_mode: cl::MatchMode::DifferentRelationships,
+                pattern: vec![pattern],
+                using_scan: Vec::new(),
+                using_index: Vec::new(),
+                using_join: Vec::new(),
+                where_expr: p.where_expr.clone(),
+                search: None,
+            }),
+            cl::Clause::Return(cl::ReturnClause {
+                group_by: None,
+                distinct: false,
+                items: vec![cl::ReturnItem {
+                    expr: p.map_expr.clone(),
+                    alias: None,
+                    all: false,
+                    source_text: None,
+                }],
+                order_by: Vec::new(),
+                skip: None,
+                limit: None,
+            }),
+        ],
+        ..Default::default()
+    };
+    Ok((super::lower_statement_impl(&statement)?, path_shadow))
+}
+
 /// The IR name for a parsed function call: the alias table's lowered
 /// spelling (aggregate display, CIP-128; scalar rename, CIP-245), or the
 /// parsed spelling when the name is not an alias.
@@ -57,7 +113,7 @@ fn lower_function_name(f: &cl::FunctionCallExpr, lowered_name: &str) -> SmallNam
 /// the expression names anything else (a variable, a parameter, a call),
 /// which is a fold decline, never an error: the unfolded expression keeps
 /// its per-evaluation semantics.
-fn literal_value(e: &mdb::Expr) -> Option<Value> {
+pub(super) fn literal_value(e: &mdb::Expr) -> Option<Value> {
     match e {
         mdb::Expr::Null => Some(Value::Null),
         mdb::Expr::Bool(b) => Some(Value::Bool(*b)),
@@ -129,6 +185,9 @@ pub fn lower_expr(e: &cl::Expr) -> Result<mdb::Expr> {
             }
         }
         cl::Expr::List(xs) => mdb::Expr::List(map_exprs(xs)?),
+        cl::Expr::PathConstruct(xs) => mdb::Expr::PathConstruct {
+            elements: map_exprs(xs)?,
+        },
         cl::Expr::Map(pairs) => mdb::Expr::Map(
             pairs
                 .iter()
@@ -162,42 +221,16 @@ pub fn lower_expr(e: &cl::Expr) -> Result<mdb::Expr> {
                 args,
             })
         }
-        cl::Expr::Binary(b) => {
-            let op = bin_op(b.op)?;
-            // The reference engine's rewriter folds the absorbing boolean
-            // cases before variable resolution: `x OR true` and `x AND
-            // false` become the constant, so the unreachable operand is
-            // never planned or evaluated (`MiscAcceptance` "IN predicate
-            // with undefined variable is accepted when it can be rewritten
-            // away"). Exact under Cypher's three-valued logic (`null OR
-            // true` is `true`, `null AND false` is `false`).
-            match op {
-                mdb::BinaryOp::Or
-                    if is_bool_literal(&b.left, true) || is_bool_literal(&b.right, true) =>
-                {
-                    mdb::Expr::Bool(true)
-                }
-                mdb::BinaryOp::And
-                    if is_bool_literal(&b.left, false) || is_bool_literal(&b.right, false) =>
-                {
-                    mdb::Expr::Bool(false)
-                }
-                _ => mdb::Expr::Binary {
-                    op,
-                    left: Box::new(lower_expr(&b.left)?),
-                    right: Box::new(lower_expr(&b.right)?),
-                },
-            }
-        }
+        cl::Expr::Binary(b) => binary_expr(b)?,
         cl::Expr::Unary(u) => mdb::Expr::Unary {
             op: unary_op(u.op)?,
             expr: Box::new(lower_expr(&u.expr)?),
         },
-        cl::Expr::Comparison(c) => mdb::Expr::Binary {
-            op: cmp_op(c.op)?,
-            left: Box::new(lower_expr(&c.left)?),
-            right: Box::new(lower_expr(&c.right)?),
-        },
+        cl::Expr::Comparison(c) => super::existence::comparison_expr(
+            cmp_op(c.op)?,
+            lower_expr(&c.left)?,
+            lower_expr(&c.right)?,
+        ),
         cl::Expr::In(i) => mdb::Expr::Binary {
             op: mdb::BinaryOp::In,
             left: Box::new(lower_expr(&i.expr)?),
@@ -262,15 +295,15 @@ pub fn lower_expr(e: &cl::Expr) -> Result<mdb::Expr> {
             key_expr: Box::new(lower_expr(&mc.key_expr)?),
             value_expr: Box::new(lower_expr(&mc.value_expr)?),
         },
-        cl::Expr::PatternComprehension(p) => mdb::Expr::PatternComp {
-            path: {
-                let mut path = lower_path(&p.pattern)?;
-                path.variable = p.path_variable.clone().or(path.variable);
-                path
-            },
-            predicate: lower_boxed(p.where_expr.as_ref(), lower_expr)?,
-            projection: Box::new(lower_expr(&p.map_expr)?),
-        },
+        cl::Expr::PatternComprehension(p) => {
+            // The body and its shadowed path variable come from the one
+            // builder; the shadow is an assignment, not a join
+            // (ADR-0685), so neither the planner's nested scope nor the
+            // executor's seed imports it, and every reference resolves
+            // to the body's own path.
+            let (query, path_shadow) = lower_pattern_comprehension_body(p)?;
+            mdb::Expr::CollectSubquery { query, path_shadow }
+        }
         cl::Expr::ShortestPath(s) => mdb::Expr::ShortestPath {
             all: s.all,
             path: lower_shortest_expr_path(s)?,
@@ -336,6 +369,10 @@ pub fn lower_expr(e: &cl::Expr) -> Result<mdb::Expr> {
         },
         cl::Expr::CollectSubquery(s) => mdb::Expr::CollectSubquery {
             query: lower_statement_impl(&s.statement)?,
+            // A user-written `collect { … }` shadows nothing: rebinding
+            // an outer name in its body is the ordinary
+            // `VariableAlreadyBound` rejection.
+            path_shadow: None,
         },
         cl::Expr::Reduce(r) => mdb::Expr::Reduce {
             accumulator: r.accumulator.clone(),
@@ -470,6 +507,29 @@ fn is_bool_literal(e: &cl::Expr, want: bool) -> bool {
     matches!(e, cl::Expr::Literal(cl::LiteralValue::Bool(v)) if *v == want)
 }
 
+/// The top-level `AND` conjuncts of a boolean expression, flattened
+/// left-recursively and paren-transparent — the one spelling every
+/// AND-splitting reader of the parser AST calls (the SEARCH inner-WHERE
+/// grammar walk and the outer WHERE's window split alike, ADR-0678): a
+/// conjunct is either a top-level `AND` (both halves recurse) or the
+/// whole term, read through [`unparen`](crate::ast::tree::unparen) first
+/// so `(a AND s)` splits exactly like its paren-free spelling — the
+/// engine's WHERE evaluation is paren-transparent, and the two
+/// AND-splitting consumers must not diverge from it. Non-`AND`
+/// connectives stay whole. Beside [`bin_op`], the operator vocabulary it
+/// reads.
+pub(super) fn flatten_and<'a>(expr: &'a cl::Expr, out: &mut Vec<&'a cl::Expr>) {
+    let expr = crate::ast::tree::unparen(expr);
+    if let cl::Expr::Binary(b) = expr {
+        if matches!(bin_op(b.op), Ok(mdb::BinaryOp::And)) {
+            flatten_and(&b.left, out);
+            flatten_and(&b.right, out);
+            return;
+        }
+    }
+    out.push(expr);
+}
+
 pub(super) fn bin_op(op: &str) -> Result<mdb::BinaryOp> {
     Ok(match op {
         "OR" => mdb::BinaryOp::Or,
@@ -506,4 +566,29 @@ pub(super) fn unary_op(op: &str) -> Result<mdb::UnaryOp> {
         "-" => mdb::UnaryOp::Minus,
         _ => return Err(nyi(&format!("unary op {op}"))),
     })
+}
+
+/// A boolean connective's absorbing-constant fold (the reference engine's
+/// rewriter folds it before variable resolution, so the unreachable operand
+/// is never planned or evaluated: `MiscAcceptance` "IN predicate with
+/// undefined variable is accepted when it can be rewritten away"). Exact
+/// under Cypher's three-valued logic (`null OR true` is `true`, `null AND
+/// false` is `false`).
+fn binary_expr(b: &cl::BinaryExpr) -> Result<mdb::Expr> {
+    let op = bin_op(b.op)?;
+    match op {
+        mdb::BinaryOp::Or if is_bool_literal(&b.left, true) || is_bool_literal(&b.right, true) => {
+            Ok(mdb::Expr::Bool(true))
+        }
+        mdb::BinaryOp::And
+            if is_bool_literal(&b.left, false) || is_bool_literal(&b.right, false) =>
+        {
+            Ok(mdb::Expr::Bool(false))
+        }
+        _ => Ok(mdb::Expr::Binary {
+            op,
+            left: Box::new(lower_expr(&b.left)?),
+            right: Box::new(lower_expr(&b.right)?),
+        }),
+    }
 }

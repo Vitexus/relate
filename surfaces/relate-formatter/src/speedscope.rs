@@ -8,7 +8,7 @@
 use std::io::{self, Write};
 
 use indexmap::IndexMap;
-use relate_model::wire::plan_node_wire;
+use relate_model::wire::{plan_node_wire, PlanNodeWire};
 use relate_model::CypherValue;
 use serde_json::{json, Value};
 
@@ -91,7 +91,7 @@ fn speedscope_document(plan: &CypherValue) -> io::Result<Value> {
         .time_ns;
     let mut frames: Vec<String> = Vec::new();
     let mut events: Vec<Value> = Vec::new();
-    walk_events(plan, 0, root_time, &mut frames, &mut events)?;
+    walk_events(&root, 0, root_time, &mut frames, &mut events)?;
     Ok(json!({
         "$schema": SCHEMA_URL,
         "shared": { "frames": frames.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>() },
@@ -112,31 +112,37 @@ fn speedscope_document(plan: &CypherValue) -> io::Result<Value> {
 /// The operator's interval is `[start, start + duration]`; children are
 /// laid out sequentially inside it (scaled down to fit when their
 /// inclusive times sum past it — see [`Formatter::format_speedscope`]).
+/// The node arrives already parsed, so one `plan_node_wire` call per
+/// operator feeds the fused skip, the time read and the recursion.
 fn walk_events(
-    plan: &CypherValue,
+    node: &PlanNodeWire<'_>,
     start: i64,
     duration: i64,
     frames: &mut Vec<String>,
     events: &mut Vec<Value>,
 ) -> io::Result<()> {
-    let node = plan_node_wire(plan);
     let frame = frames.len();
     frames.push(format!("{} {}", node.operator_type, node.id));
     events.push(json!({ "type": "O", "frame": frame, "at": start }));
-    // The children's own inclusive times — each child must carry PROFILE
-    // metrics too; a half-metriced tree is a wire-contract break, kept loud.
-    let child_times: Vec<i64> = node
-        .children
+    // The executed children with their own inclusive times — each must
+    // carry PROFILE metrics too; a half-metriced tree is a wire-contract
+    // break, kept loud. A fused virtual child is a display-only breakdown
+    // step: its measured pair is a phase of this parent's clause totals,
+    // so it is skipped rather than laid out a second time. The times are
+    // projected once, in child order, and the layout is zipped back onto
+    // the same children.
+    let executed: Vec<PlanNodeWire<'_>> = node.executed_children().collect();
+    let child_times = executed
         .iter()
         .map(|child| {
-            plan_node_wire(child)
+            child
                 .metrics
+                .map(|metrics| metrics.time_ns)
                 .ok_or_else(|| no_profile_times("an operator carries no PROFILE metrics"))
-                .map(|m| m.time_ns)
         })
-        .collect::<Result<_, _>>()?;
+        .collect::<io::Result<Vec<i64>>>()?;
     for (child, (child_start, child_span)) in
-        node.children
+        executed
             .iter()
             .zip(laid_out_children(&child_times, start, duration))
     {

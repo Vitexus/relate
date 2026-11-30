@@ -64,8 +64,12 @@ fn open_migrates_v1_and_v2_manifest_stores_then_takes_zero_hops() {
             let target = parse_uri(uri.to_str().unwrap()).unwrap();
             legacy_monolith_store(&target, version);
 
-            let (graph, wal, _, report) =
-                open_store_with_report::<relate_executor::Graph>(&target).unwrap();
+            let opened = open_store_with_report::<relate_executor::Graph>(
+                &target,
+                relate_core::Error::WAL_PAYLOAD_CAP_BYTES,
+            )
+            .unwrap();
+            let (graph, wal, report) = (opened.store.graph, opened.store.wal, opened.report);
             assert_eq!(
                 report.migrations.migration(),
                 Some((
@@ -98,8 +102,12 @@ fn open_migrates_v1_and_v2_manifest_stores_then_takes_zero_hops() {
 
             // Second open: current format detected, zero hops.
             let target = parse_uri(uri.to_str().unwrap()).unwrap();
-            let (graph, _wal, _, report) =
-                open_store_with_report::<relate_executor::Graph>(&target).unwrap();
+            let opened = open_store_with_report::<relate_executor::Graph>(
+                &target,
+                relate_core::Error::WAL_PAYLOAD_CAP_BYTES,
+            )
+            .unwrap();
+            let (graph, report) = (opened.store.graph, opened.report);
             assert!(
                 report.migrations.migration().is_none(),
                 "second open must not migrate: {}",
@@ -122,8 +130,12 @@ fn memory_open_performs_no_migration_writes() {
         legacy_monolith_store(&store, version);
         let before = snapshot::get_object(&store, "manifest.json").unwrap();
 
-        let (graph, _wal, _, report) =
-            open_store_with_report::<relate_executor::Graph>(&store).unwrap();
+        let opened = open_store_with_report::<relate_executor::Graph>(
+            &store,
+            relate_core::Error::WAL_PAYLOAD_CAP_BYTES,
+        )
+        .unwrap();
+        let (graph, report) = (opened.store.graph, opened.report);
         // The legacy reader still serves the old store...
         assert_eq!(graph.live_node_count(), 2, "v{version}");
         // ...but :memory: never migrates (ADR-0127 Decision 7): no hops,
@@ -186,8 +198,12 @@ fn open_migrates_legacy_json_value_encoding_then_takes_zero_hops() {
                 .unwrap();
         snapshot::put_object(&target, "graph.json", LEGACY_JSON_GRAPH.as_bytes()).unwrap();
 
-        let (graph, wal, _, report) =
-            open_store_with_report::<relate_executor::Graph>(&target).unwrap();
+        let opened = open_store_with_report::<relate_executor::Graph>(
+            &target,
+            relate_core::Error::WAL_PAYLOAD_CAP_BYTES,
+        )
+        .unwrap();
+        let (graph, wal, report) = (opened.store.graph, opened.store.wal, opened.report);
         assert_eq!(
             report.migrations.migration(),
             Some((
@@ -213,8 +229,12 @@ fn open_migrates_legacy_json_value_encoding_then_takes_zero_hops() {
         let target =
             parse_uri_with_options(uri.to_str().unwrap(), None, Some(SnapshotCodecKind::Json))
                 .unwrap();
-        let (graph, _wal, _, report) =
-            open_store_with_report::<relate_executor::Graph>(&target).unwrap();
+        let opened = open_store_with_report::<relate_executor::Graph>(
+            &target,
+            relate_core::Error::WAL_PAYLOAD_CAP_BYTES,
+        )
+        .unwrap();
+        let (graph, report) = (opened.store.graph, opened.report);
         assert!(
             report.migrations.migration().is_none(),
             "second open must not migrate: {}",
@@ -232,8 +252,12 @@ fn memory_json_open_performs_no_migration_writes() {
     snapshot::put_object(&store, "graph.json", LEGACY_JSON_GRAPH.as_bytes()).unwrap();
     let before = snapshot::get_object(&store, "graph.json").unwrap();
 
-    let (graph, _wal, _, report) =
-        open_store_with_report::<relate_executor::Graph>(&store).unwrap();
+    let opened = open_store_with_report::<relate_executor::Graph>(
+        &store,
+        relate_core::Error::WAL_PAYLOAD_CAP_BYTES,
+    )
+    .unwrap();
+    let (graph, report) = (opened.store.graph, opened.report);
     assert_eq!(graph.live_node_count(), 1);
     assert!(
         report.migrations.migration().is_none(),
@@ -288,8 +312,12 @@ fn crash_between_payload_write_and_manifest_publish_remigrates_identically() {
         // the crashed attempt's orphan payloads are swept and the contents
         // are identical to a clean migration.
         let target = parse_uri(uri.to_str().unwrap()).unwrap();
-        let (graph, wal, _, report) =
-            open_store_with_report::<relate_executor::Graph>(&target).unwrap();
+        let opened = open_store_with_report::<relate_executor::Graph>(
+            &target,
+            relate_core::Error::WAL_PAYLOAD_CAP_BYTES,
+        )
+        .unwrap();
+        let (graph, wal, report) = (opened.store.graph, opened.store.wal, opened.report);
         assert_eq!(
             report.migrations.migration(),
             Some((
@@ -314,8 +342,12 @@ fn crash_between_payload_write_and_manifest_publish_remigrates_identically() {
 
         // The re-migrated store is current: a further open takes zero hops.
         let target = parse_uri(uri.to_str().unwrap()).unwrap();
-        let (graph, _wal, _, report) =
-            open_store_with_report::<relate_executor::Graph>(&target).unwrap();
+        let opened = open_store_with_report::<relate_executor::Graph>(
+            &target,
+            relate_core::Error::WAL_PAYLOAD_CAP_BYTES,
+        )
+        .unwrap();
+        let (graph, report) = (opened.store.graph, opened.report);
         assert!(
             report.migrations.migration().is_none(),
             "post-crash re-open must not migrate: {}",
@@ -358,70 +390,6 @@ fn corrupt_legacy_json_store_error_names_the_detected_version() {
     );
 }
 
-/// Read-counting VFS (the `snapshot::native::tests` `InjectVfs` pattern):
-/// counts read-only opens per path to prove detection costs no extra I/O.
-struct ReadCountingVfs {
-    inner: Arc<dyn Vfs>,
-    opens: std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
-}
-
-impl ReadCountingVfs {
-    fn new(inner: Arc<dyn Vfs>) -> Self {
-        Self {
-            inner,
-            opens: std::sync::Mutex::new(std::collections::BTreeMap::new()),
-        }
-    }
-
-    fn read_opens(&self, path: &str) -> usize {
-        self.opens.lock().unwrap().get(path).copied().unwrap_or(0)
-    }
-}
-
-impl Vfs for ReadCountingVfs {
-    fn durable(&self) -> bool {
-        self.inner.durable()
-    }
-    fn create_dir_all(&self, path: &str) -> Result<()> {
-        self.inner.create_dir_all(path)
-    }
-    fn create_dir_all_for_atomic(&self, path: &str) -> Result<()> {
-        self.inner.create_dir_all_for_atomic(path)
-    }
-    fn list_dir(&self, path: &str) -> Result<Vec<String>> {
-        self.inner.list_dir(path)
-    }
-    fn exists(&self, path: &str) -> Result<bool> {
-        self.inner.exists(path)
-    }
-    fn metadata(&self, path: &str) -> Result<VfsMeta> {
-        self.inner.metadata(path)
-    }
-    fn open(&self, path: &str, opts: VfsOpen) -> Result<Box<dyn VfsFile>> {
-        if opts.read && !opts.write && !opts.append && !opts.create && !opts.truncate {
-            *self
-                .opens
-                .lock()
-                .unwrap()
-                .entry(path.to_string())
-                .or_insert(0) += 1;
-        }
-        self.inner.open(path, opts)
-    }
-    fn remove_file(&self, path: &str) -> Result<()> {
-        self.inner.remove_file(path)
-    }
-    fn remove_dir_all(&self, path: &str) -> Result<()> {
-        self.inner.remove_dir_all(path)
-    }
-    fn rename(&self, from: &str, to: &str) -> Result<()> {
-        self.inner.rename(from, to)
-    }
-    fn sync_dir(&self, path: &str) -> Result<()> {
-        self.inner.sync_dir(path)
-    }
-}
-
 /// ADR-0127 Decision 2: detection is the marker the loader already
 /// decoded, so opening a current-format JSON store reads `graph.json`
 /// exactly once — there is no separate detection read or re-parse.
@@ -434,11 +402,15 @@ fn current_json_open_reads_graph_json_exactly_once() {
     wal.recycle(cut).unwrap();
     drop(wal);
 
-    let counting = Arc::new(ReadCountingVfs::new(store.vfs()));
+    let counting = Arc::new(ReadLogVfs::new(store.vfs()));
     let mut counted = store.clone();
     counted.vfs = counting.clone();
-    let (graph, _wal, _, report) =
-        open_store_with_report::<relate_executor::Graph>(&counted).unwrap();
+    let opened = open_store_with_report::<relate_executor::Graph>(
+        &counted,
+        relate_core::Error::WAL_PAYLOAD_CAP_BYTES,
+    )
+    .unwrap();
+    let (graph, report) = (opened.store.graph, opened.report);
     assert_eq!(graph.live_node_count(), 1);
     assert!(
         report.migrations.migration().is_none(),
@@ -446,9 +418,8 @@ fn current_json_open_reads_graph_json_exactly_once() {
         report.migrations
     );
     assert_eq!(
-        counting.read_opens("graph.json"),
+        counting.log.read_opens("graph.json"),
         1,
-        "graph.json read-only opens: {:?}",
-        counting.opens.lock().unwrap()
+        "graph.json must be read exactly once"
     );
 }

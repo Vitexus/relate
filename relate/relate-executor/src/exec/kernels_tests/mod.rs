@@ -24,6 +24,7 @@
 mod chain;
 mod chain_count;
 mod chain_gate;
+mod chain_tally;
 mod gate;
 mod halt;
 mod hub_star;
@@ -67,10 +68,42 @@ pub(super) fn families() -> Graph {
     g
 }
 
+/// The hand-built adversarial multigraph — the shared differential corpus
+/// ([`crate::graph::test_support::adversarial_multigraph`]) at its native
+/// one-rel-per-edge scale: self-loops at the start, middle and end,
+/// parallel same-type and cross-type edges, reciprocal pairs, a hub,
+/// unlabelled nodes.
+pub(super) fn adversarial_graph() -> Graph {
+    crate::graph::test_support::adversarial_multigraph(1).0
+}
+
+/// Whether a differential expects a kernel to take the statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExpectedEngagement {
+    /// A kernel takes the statement exactly once.
+    Engaged,
+    /// No kernel takes it (a gate decline).
+    Declined,
+}
+
+impl ExpectedEngagement {
+    /// The kernel-engagement count this expectation asserts.
+    fn count(self) -> u32 {
+        match self {
+            ExpectedEngagement::Engaged => 1,
+            ExpectedEngagement::Declined => 0,
+        }
+    }
+}
+
 /// The differential: `cypher` must answer identically with the kernels on
-/// and forced off, and (when `engages`) a kernel must have taken it exactly
+/// and forced off, and (when [`ExpectedEngagement::Engaged`]) a kernel must have taken it exactly
 /// once. Returns the kernel-path result.
-pub(super) fn differential(g: &Graph, cypher: &str, engages: bool) -> super::QueryResult {
+pub(super) fn differential(
+    g: &Graph,
+    cypher: &str,
+    engages: ExpectedEngagement,
+) -> super::QueryResult {
     differential_with(cypher, engages, || try_exec_cypher(g, cypher))
 }
 
@@ -83,7 +116,7 @@ pub(super) fn differential(g: &Graph, cypher: &str, engages: bool) -> super::Que
 /// [`error_differential`]).
 pub(super) fn differential_with(
     label: &str,
-    engages: bool,
+    engages: ExpectedEngagement,
     run: impl Fn() -> Result<super::QueryResult>,
 ) -> super::QueryResult {
     // The run first, the counter taken on both outcomes: an errored
@@ -94,9 +127,9 @@ pub(super) fn differential_with(
     let kernaled = ran.unwrap_or_else(|error| panic!("the differential runs {label}: {error}"));
     assert_eq!(
         engagements,
-        u32::from(engages),
+        engages.count(),
         "engagement for {label}: expected {}, took {}",
-        u32::from(engages),
+        engages.count(),
         engagements
     );
     let per_row = with_kernels_disabled(run)

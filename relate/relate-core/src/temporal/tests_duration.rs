@@ -154,6 +154,40 @@ fn duration_construction_keeps_integer_components_exact() {
     assert_eq!(from_map.iso_string(), "PT2562047788015215H30M7S");
 }
 
+/// REL8-1164: a fractional sub-second field beside a seconds lane at the
+/// `f64` mantissa edges folds the lanes apart as Neo4j does — the seconds
+/// lane is one `double` (ties-to-even, `2^63` saturating), the sub-second
+/// lane truncates alone. The three values are live (Neo4j 2026.10.1,
+/// 2026-11-08, per the ticket); the common sub-2^53 values keep the
+/// combined fold.
+#[test]
+fn duration_map_fraction_beside_a_huge_seconds_lane_matches_neo4j() {
+    for (seconds, nanoseconds, expected) in [
+        (
+            9_223_372_036_854_775_807_i64,
+            0.1,
+            "PT2562047788015215H30M7S",
+        ),
+        (9_223_372_036_854_775, 0.5, "PT2562047788015H12M56S"),
+        (9_007_199_254_740_993, 0.5, "PT2501999792983H36M32S"),
+    ] {
+        assert_eq!(
+            map_text(&[
+                ("seconds", Value::Int(seconds)),
+                ("nanoseconds", Value::Float(nanoseconds)),
+            ]),
+            expected,
+            "{seconds} s + {nanoseconds} ns"
+        );
+    }
+    // Below the mantissa edge the exact combined fold stands.
+    assert_eq!(
+        map_text(&[("seconds", Value::Float(2.3))]),
+        "PT2.3S",
+        "a common fractional second keeps its tail"
+    );
+}
+
 /// LABS-712: the CIP-228 pattern path keeps an integer component above
 /// 2^53 exact instead of rounding through `f64`.
 #[test]
@@ -393,28 +427,29 @@ fn duration_map_bound_matches_the_iso_spelling() {
     assert_eq!(map, parse_iso("duration", "PT9223372036854775809S"));
 }
 
-/// LABS-711: the integral map path sums the same lanes the float path and
-/// the ISO parser do — `quarters` rides the months lane, so the integral and
-/// float spellings construct identically (the integral path once dropped it).
+/// REL8-1063: the duration map rejects `quarters` — Neo4j's 22G0I
+/// `Unknown field: quarters` — for the integral, float and mixed
+/// spellings alike (LABS-711's months-lane sum, which this test once
+/// pinned, is gone with the field's map-key spelling; the pattern
+/// spelling `q` keeps constructing with quarters).
 #[test]
-fn duration_map_quarters_sum_into_the_months_lane() {
-    assert_eq!(
-        duration_map(&[("quarters", Value::Int(2))]),
-        parse_iso("duration", "P6M")
-    );
-    assert_eq!(
-        duration_map(&[("quarters", Value::Float(2.0))]),
-        parse_iso("duration", "P6M")
-    );
-    // Mixed with the months lane's other fields.
-    assert_eq!(
-        duration_map(&[
-            ("years", Value::Int(1)),
-            ("quarters", Value::Int(1)),
-            ("months", Value::Int(2))
-        ]),
-        parse_iso("duration", "P1Y5M")
-    );
+fn duration_map_rejects_the_quarters_field() {
+    let reject = |entries: &[(&str, Value)]| {
+        assert_eq!(
+            duration_map(entries),
+            Err(Error::ty("Unknown field: quarters")),
+            "{entries:?}"
+        )
+    };
+    // The unknown key wins over any contribution the map's other entries
+    // would make (the mixed years/months case).
+    reject(&[("quarters", Value::Int(2))]);
+    reject(&[("quarters", Value::Float(2.0))]);
+    reject(&[
+        ("years", Value::Int(1)),
+        ("quarters", Value::Int(1)),
+        ("months", Value::Int(2)),
+    ]);
 }
 
 /// LABS-711: a pattern run is a contiguous stretch of one *token type*, not

@@ -6,6 +6,13 @@ use crate::unicode_identifier;
 mod ascii;
 mod number;
 mod string;
+// The interpolation pattern's escape resolution shares the lexer's one
+// `\uXXXX` window reader (ADR-0619's consolidation) and the string
+// grammar's one-character escape table, so those names — not the whole
+// `string` module — cross the sibling module boundary.
+pub(crate) use string::{
+    decode_escape_char, unicode_escape_window, unicode_surrogate_pair, UNICODE_ESCAPE_SPAN,
+};
 
 /// Parse-affecting preview options: the ADR-0371 preview gates that widen
 /// what the parser accepts (the lexer's token stream and the parser's own
@@ -28,6 +35,15 @@ pub struct ParseOptions {
     /// operator. Off (the floor), every CIP-40/CIP-14 mixing rejection
     /// keeps firing.
     pub mixed_label_syntax: bool,
+    /// The `cypher-annotations` gate (CIP-281): `@` lexes as
+    /// [`TokenType::At`], the clause-level annotation introducer, instead of
+    /// the `unexpected character: @` error token.
+    pub cypher_annotations: bool,
+    /// The `path-construction` gate: a one-element `PATH [x]` reads as the
+    /// path constructor when no identifier spelled `path` appears in the
+    /// statement outside such a `PATH [` opener (ADR-0637). Off, it stays
+    /// the subscript it has always been.
+    pub path_construction: bool,
 }
 
 /// Tokenizes a Cypher query string into a list of tokens.
@@ -104,6 +120,20 @@ struct Lexer<'a> {
     options: ParseOptions,
 }
 
+/// One classified run of whitespace between tokens, in the shape the
+/// ASCII batch's `ascii::ws_run_summary` reports: the byte span, the
+/// newline count, and the bytes after the last newline (zero when there
+/// is none). A decoded non-ASCII character and a `\uXXXX` escape whose
+/// character is whitespace (ADR-0619) are one-character runs of the same
+/// shape — only a decoded `\n` counts as a newline (the ASCII batch
+/// consumes a literal one before the decoded path is reached) — so every
+/// spelling takes the same consume step, [`Lexer::advance_ws_span`].
+struct WhitespaceRun {
+    bytes: usize,
+    newlines: usize,
+    after_last_newline: usize,
+}
+
 impl<'a> Lexer<'a> {
     fn new(input: &'a str, options: ParseOptions) -> Self {
         Lexer {
@@ -171,6 +201,10 @@ impl<'a> Lexer<'a> {
                 b';' => {
                     self.advance();
                     self.emit(TokenType::Semicolon, ";", line, col);
+                }
+                b'@' if self.options.cypher_annotations => {
+                    self.advance();
+                    self.emit(TokenType::At, "@", line, col);
                 }
                 b'|' => {
                     if self.peek_at(1) == Some(b'|') {
@@ -306,16 +340,31 @@ impl<'a> Lexer<'a> {
                     self.read_string(line, col);
                 }
                 b'`' => {
-                    self.read_backtick_identifier(line, col);
+                    // The one canonical backtick scan (string.rs): it
+                    // returns the decoded name and owns the
+                    // unterminated-backtick error; this arm owns the token
+                    // type. An empty backtick-quoted name (` `` `) emits an
+                    // Identifier with an empty literal — the historical
+                    // behavior, unchanged here and pinned by
+                    // `test_empty_backtick_identifier_lexes_as_today` —
+                    // unlike the parameter path, whose empty literal is the
+                    // reserved `$(expr)` sentinel and therefore rejected.
+                    if let Some(name) = self.read_backtick_name(line, col) {
+                        self.emit(TokenType::Identifier, name, line, col);
+                    }
                 }
                 b'0'..=b'9' => {
                     self.read_number(line, col);
                 }
                 // The remaining bytes open either an identifier or one
-                // invalid character; the decoded-character decision lives in
-                // `at_ident_start`, so `read_identifier` has exactly this one
-                // call site (ADR-0182).
-                _ if self.at_ident_start() => {
+                // invalid character; the decoded-character decision lives
+                // in `at_ident_start`, widened for the source-escape
+                // spelling (ADR-0619) by `at_widened_ident_start`, so
+                // `read_identifier` has exactly this one call site
+                // (ADR-0182). Parameters keep the plain predicate — that
+                // split is how the escape's rejection boundary
+                // (ADR-0619) is encoded in code.
+                _ if self.at_widened_ident_start() => {
                     self.read_identifier(line, col);
                 }
                 _ => {
@@ -442,36 +491,96 @@ impl<'a> Lexer<'a> {
             // CIP-88: the GQL/Java Unicode whitespace set (Zs + Zl + Zp
             // categories plus separators, i.e. Rust's char::is_whitespace)
             // is also accepted between tokens — e.g. NBSP U+00A0. Verified
-            // against Neo4j 2026.09.0. The byte at the cursor is not ASCII
-            // whitespace, so only a non-ASCII character can still qualify;
-            // the decoded path decides.
-            if let Some((c, len)) = self.peek_char() {
-                if c.is_whitespace() {
-                    self.advance_by(len);
-                    continue;
-                }
+            // against Neo4j 2026.09.0. A source-level `\uXXXX` escape
+            // whose character is whitespace (ADR-0619) — the reference
+            // server's own spelling for the separators its documentation
+            // cannot write as characters — is that whitespace too. The
+            // byte at the cursor is not ASCII whitespace, so only a
+            // non-ASCII character or an escape can still qualify; the
+            // one classification point decides both spellings, and the
+            // one consume step settles either.
+            if let Some(run) = self.peek_whitespace() {
+                self.advance_ws_span(run);
+                continue;
             }
             break;
         }
     }
 
-    /// Consume the `n`-byte ASCII whitespace run `[0, n)` of word `w`'s
-    /// lanes, settling line and column in one step — exactly `n` calls to
-    /// [`Lexer::advance`] would leave: the line advances by the run's
-    /// newline count, and the column restarts after the last one. The
-    /// `ascii` module hands back that settled run summary; the per-lane
-    /// bit layout never crosses the module boundary.
-    fn advance_ws_run(&mut self, w: u64, n: usize) {
-        let (newlines, after_last_newline) = ascii::ws_run_summary(w, n);
-        self.line += newlines;
-        if newlines == 0 {
-            self.col += n;
+    /// The whitespace run at the cursor — a decoded non-ASCII character,
+    /// or a `\uXXXX` escape whose character is whitespace (ADR-0619) —
+    /// or `None` when the cursor opens no whitespace. The one
+    /// classification point for the character-at-a-time spellings: one
+    /// selection (the escape first, the raw character otherwise), one
+    /// decision. The ASCII run is classified in bulk by the `ascii` word
+    /// path before this is consulted, and reaches the same consume step.
+    ///
+    /// An escape's run spans its six source bytes and counts no newline,
+    /// whatever character it decoded to: `line` and `col` stay *source*
+    /// positions, so the byte offset `token_start_byte` derives from them
+    /// still indexes the source (ADR-0503).
+    fn peek_whitespace(&self) -> Option<WhitespaceRun> {
+        if let Some(c) = self.peek_source_escape() {
+            return c.is_whitespace().then_some(WhitespaceRun {
+                bytes: string::UNICODE_ESCAPE_SPAN,
+                newlines: 0,
+                after_last_newline: 0,
+            });
+        }
+        let (c, bytes) = self.peek_char()?;
+        c.is_whitespace().then_some(WhitespaceRun {
+            bytes,
+            newlines: usize::from(c == '\n'),
+            after_last_newline: 0,
+        })
+    }
+
+    /// A well-formed source-level `\uXXXX` escape at the cursor
+    /// (ADR-0619): backslash, `u`, four hex digits, a scalar value —
+    /// a surrogate or out-of-range value is not an escape and keeps
+    /// the historical `unexpected character: \` rejection. Returns the
+    /// decoded character without consuming anything; the spelling's
+    /// byte span is [`string::UNICODE_ESCAPE_SPAN`]. The window decode
+    /// is the one the string-literal escapes share
+    /// (`string::unicode_escape_value`); consulted only where the
+    /// escape widens acceptance (whitespace, identifier text) — every
+    /// other position rejects it, the boundary ADR-0619 records.
+    fn peek_source_escape(&self) -> Option<char> {
+        string::unicode_escape_value(self.input.get(self.pos..)?).and_then(char::from_u32)
+    }
+
+    /// Settle the cursor past one whitespace run: the line advances by
+    /// the run's newline count, the column by its byte span — the
+    /// position one [`Lexer::advance`] per source byte would leave, moved
+    /// in one step. A decoded `\uXXXX` escape is whitespace by its
+    /// character but still six source bytes on the line it is spelled on,
+    /// so it advances the column by six and never the line. The one
+    /// consume step for every spelling whitespace can take between
+    /// tokens; the ASCII batch and the decoded/escape path both end here.
+    fn advance_ws_span(&mut self, run: WhitespaceRun) {
+        self.line += run.newlines;
+        if run.newlines == 0 {
+            self.col += run.bytes;
         } else {
             // The column after the last newline is the run's bytes past
             // it, +1.
-            self.col = after_last_newline + 1;
+            self.col = run.after_last_newline + 1;
         }
-        self.pos += n;
+        self.pos += run.bytes;
+    }
+
+    /// Consume the `n`-byte ASCII whitespace run `[0, n)` of word `w`'s
+    /// lanes through the one whitespace consume step,
+    /// [`Lexer::advance_ws_span`]. The `ascii` module hands back the
+    /// settled run summary; the per-lane bit layout never crosses the
+    /// module boundary.
+    fn advance_ws_run(&mut self, w: u64, n: usize) {
+        let (newlines, after_last_newline) = ascii::ws_run_summary(w, n);
+        self.advance_ws_span(WhitespaceRun {
+            bytes: n,
+            newlines,
+            after_last_newline,
+        });
     }
 
     /// The length of the run of consecutive `*` starting at the cursor.
@@ -484,17 +593,57 @@ impl<'a> Lexer<'a> {
         n
     }
 
+    /// The one cursor classification both identifier predicates share: an
+    /// ASCII byte decided from the class table with no decoding, or (only
+    /// for a byte >= 0x80) a decoded `char` asked of the hand-written
+    /// Unicode predicate (ADR-0182) — one decode-or-classify step, so the
+    /// two classes below can never diverge on how a character is read.
+    fn at_ident_class(&self, ascii: fn(u8) -> bool, unicode: fn(char) -> bool) -> bool {
+        let b = self.peek();
+        if b < 0x80 {
+            return ascii(b);
+        }
+        self.peek_char().is_some_and(|(c, _)| unicode(c))
+    }
+
     /// True when the character at the cursor is an identifier start: an
     /// ASCII `[A-Za-z_]` byte, decided from the class table with no
     /// decoding, or a non-ASCII `char` accepted by the hand-written
-    /// Unicode predicate (ADR-0182) — only a byte >= 0x80 is decoded.
+    /// Unicode predicate (ADR-0182).
     fn at_ident_start(&self) -> bool {
-        let b = self.peek();
-        if b < 0x80 {
-            return ascii::ascii_ident_start(b);
-        }
-        self.peek_char()
-            .is_some_and(|(c, _)| unicode_identifier::is_identifier_start(c))
+        self.at_ident_class(
+            ascii::ascii_ident_start,
+            unicode_identifier::is_identifier_start,
+        )
+    }
+
+    /// True when the character at the cursor continues an identifier: an
+    /// ASCII `[A-Za-z0-9_]` byte from the class table, or a non-ASCII
+    /// `char` accepted by the hand-written Unicode predicate's *part*
+    /// class (ADR-0182) — the ident-part image of
+    /// [`Lexer::at_ident_start`], a sibling predicate rather than a
+    /// widening of it. The one consumer is
+    /// [`Self::number_has_trailing_ident`], the number scanner's glue
+    /// policy.
+    fn at_ident_part(&self) -> bool {
+        self.at_ident_class(
+            ascii::ascii_ident_part,
+            unicode_identifier::is_identifier_part,
+        )
+    }
+
+    /// True when the cursor opens an identifier: a plain identifier-start
+    /// character ([`Lexer::at_ident_start`]), or a `\uXXXX` escape whose
+    /// character is one (ADR-0619) — the escape is a spelling of the
+    /// character, not a distinct token class. Deliberately a second
+    /// predicate rather than a widening of `at_ident_start`:
+    /// `read_parameter` keeps the plain form, so an escape cannot spell
+    /// a parameter name — ADR-0619's boundary, encoded at the call site.
+    fn at_widened_ident_start(&self) -> bool {
+        self.at_ident_start()
+            || self
+                .peek_source_escape()
+                .is_some_and(unicode_identifier::is_identifier_start)
     }
 
     /// Consume the remaining identifier-part run from `start` and return it
@@ -585,9 +734,36 @@ impl<'a> Lexer<'a> {
         );
     }
 
+    /// The identifier text from the cursor: the escape-free run,
+    /// borrowed whole (ADR-0505) — or, when the run carries a
+    /// source-level `\uXXXX` escape (ADR-0619), owned text synthesized
+    /// from the borrowed prefix, each decoded character, and the
+    /// escape-free run that follows it. `take_ident_run` stops at the
+    /// backslash, so the diversion begins with the borrowed prefix
+    /// already in hand. An escape continues the identifier exactly when
+    /// its character is an identifier part — the predicate
+    /// [`Lexer::take_ident_part`] applies to a decoded character,
+    /// stated once, at the loop head.
+    fn take_ident_text(&mut self) -> Cow<'a, str> {
+        let borrowed = self.take_ident_run(self.pos);
+        let mut owned: Option<String> = None;
+        while let Some(c) = self.peek_source_escape() {
+            if !unicode_identifier::is_identifier_part(c) {
+                break;
+            }
+            let text = owned.get_or_insert_with(|| borrowed.to_string());
+            text.push(c);
+            self.advance_by(string::UNICODE_ESCAPE_SPAN);
+            text.push_str(self.take_ident_run(self.pos));
+        }
+        match owned {
+            Some(text) => Cow::Owned(text),
+            None => Cow::Borrowed(borrowed),
+        }
+    }
+
     fn read_identifier(&mut self, line: usize, col: usize) {
-        let start = self.pos;
-        let literal = self.take_ident_run(start);
+        let literal = self.take_ident_text();
         // CIP-261: a lone `s`/`S` immediately followed by a quote starts an
         // interpolated string literal (`s'...'` / `s"..."`). Anything else
         // stays a normal identifier/keyword.
@@ -598,7 +774,7 @@ impl<'a> Lexer<'a> {
             self.read_interpolation(line, col);
             return;
         }
-        let tok_type = lookup_keyword(literal);
+        let tok_type = lookup_keyword(&literal);
         self.emit(tok_type, literal, line, col);
     }
 
@@ -608,38 +784,73 @@ impl<'a> Lexer<'a> {
         // Neo4j reference (LABS-209): a part-only character such as `€` is
         // rejected with the reference's error shape; an arbitrary name (spaces,
         // part-only characters) is spelled through the backtick form
-        // `$`name``, which this lexer does not offer yet (LABS-209's
-        // acceptance criteria).
-        // `(` after `$` is the dynamic-expression opener (`$(expr)`,
-        // e.g. `n IS LABELED $('A')`): it lexes as an empty parameter token
-        // whose expansion the parser owns, so it stays on the pass-through
-        // path below.
-        let start_ok = self.at_ident_start()
-            || self
-                .peek_char()
-                .is_some_and(|(c, _)| c.is_ascii_digit() || c == '(');
+        // $`name`, offered through the shared backtick scan below (LABS-1602
+        // delivering LABS-209's acceptance criteria).
+        // `(` glued to the `$` is the dynamic-expression opener (`$(expr)`,
+        // e.g. `n IS LABELED $('A')`): it lexes as an intentionally empty
+        // Parameter token whose expansion the parser owns. Glued only —
+        // whitespace between the sigil and the `(` is not this opener (the
+        // empty-literal sentinel keeps exactly the shape it had before
+        // LABS-1612's whitespace skip existed). The `$all(...)`/`$any(...)`
+        // quantifier openers are names followed by `(` — they follow the
+        // name rule, whitespace-transparent like any parameter name
+        // (pinned in the label-expression quantifier table).
+        if self.peek() == b'(' {
+            self.emit(TokenType::Parameter, "", line, col);
+            return;
+        }
+        // Whitespace may sit between the `$` and the name (LABS-1612): a
+        // space, tab or newline — `$ p2` names `p2` — so the whitespace
+        // skip runs before the start rules; whatever follows it still faces
+        // them (`$ €`, or whitespace to end of input, keeps the rejection).
+        self.skip_whitespace();
+        if self.peek() == b'`' {
+            // The backtick form: the one canonical backtick scan, emitted
+            // as a Parameter token with the unescaped name (a doubled
+            // backtick collapses to one), so a name that is not
+            // identifier-shaped at all — $`p 1` — is one Parameter token.
+            // An empty backtick-quoted name ($``) is rejected: the empty
+            // Parameter literal is the reserved sentinel of the `$(expr)`
+            // dynamic opener, never a parameter's name.
+            if let Some(name) = self.read_backtick_name(line, col) {
+                if name.is_empty() {
+                    self.reject_parameter_name("", line, col);
+                } else {
+                    self.emit(TokenType::Parameter, name, line, col);
+                }
+            }
+            return;
+        }
+        let start_ok =
+            self.at_ident_start() || self.peek_char().is_some_and(|(c, _)| c.is_ascii_digit());
         // One consume-and-derive for both outcomes: the accepted name and
         // the rejected run are the same identifier-part run from the same
         // position; the guard above only classifies its first character.
         let start = self.pos;
         let run = self.take_ident_run(start);
         if !start_ok {
-            // The offending run becomes one error token, not a cascade (the
-            // `emit_malformed_number` shape).
-            let literal = if run.is_empty() {
-                Cow::Borrowed("Invalid input after '$': expected an identifier or an integer value")
-            } else {
-                Cow::Owned(format!(
-                    "Invalid input '{run}': expected an identifier or an integer value"
-                ))
-            };
-            self.emit_error_detail(literal, line, col, "InvalidParameterName");
+            self.reject_parameter_name(run, line, col);
             return;
         }
         self.emit(TokenType::Parameter, run, line, col);
     }
+
+    /// The one InvalidParameterName rejection (LABS-209's reference error
+    /// shape): the offending run — empty for a bare `$` or an empty
+    /// backtick-quoted name — becomes one error token, not a cascade (the
+    /// `emit_malformed_number` shape). The message's two spellings (the
+    /// bare-`$` and the run-naming one) and the detail code live here, so
+    /// every rejection path in `read_parameter` emits the same shape.
+    fn reject_parameter_name(&mut self, offending: &str, line: usize, col: usize) {
+        const EXPECTED: &str = "expected an identifier or an integer value";
+        let literal = if offending.is_empty() {
+            format!("Invalid input after '$': {EXPECTED}")
+        } else {
+            format!("Invalid input '{offending}': {EXPECTED}")
+        };
+        self.emit_error_detail(Cow::Owned(literal), line, col, "InvalidParameterName");
+    }
 }
 
 #[cfg(test)]
-#[path = "lexer_tests.rs"]
 mod tests;

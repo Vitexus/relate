@@ -1,3 +1,4 @@
+mod checkpoint;
 mod codec;
 #[cfg(not(target_arch = "wasm32"))]
 mod info;
@@ -5,8 +6,11 @@ mod manifest;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_ownership;
 mod open;
+#[cfg(not(target_arch = "wasm32"))]
+mod open_uri;
 mod schema_files;
 mod snapshot;
+mod store_config;
 mod version;
 mod vfs;
 mod wal;
@@ -20,13 +24,31 @@ use native_ownership::reset_native_with;
 pub use native_ownership::{take_writer_lease, WriterLease};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
-pub use native_ownership::{LOCK_MARKER, ROOT_ROLE, WAL_ROLE, WRITER_LEASE};
+pub use native_ownership::{
+    LEGACY_LOCK_MARKER, LEGACY_ROOT_ROLE, LEGACY_WAL_ROLE, LEGACY_WRITER_LEASE, LOCK_MARKER,
+    ROOT_ROLE, WAL_ROLE, WRITER_LEASE,
+};
 use relate_core::{Error, Result};
 
+pub use checkpoint::{
+    checkpoint, checkpoint_at, checkpoint_at_image, checkpoint_with_lsn, has_published_snapshot,
+    init_empty_wal, published_checkpoint_lsn, snapshot_data_bytes,
+};
+pub use codec::cut::{CheckpointCut, Rewrite};
 pub use codec::markdown::recorded_body_properties;
 pub use codec::markdown::MarkdownBodyProperties;
 pub use codec::open_config::CodecOpenConfig;
+pub use codec::vortex::shard_object_name;
+/// The Vortex shard codec's install hook (ADR-0665), compiled only behind
+/// the `vortex-store` feature (ADR-0703).
+#[cfg(feature = "vortex-store")]
+#[doc(hidden)]
+pub use codec::vortex_shard::install as install_vortex_shard_codec;
 pub use codec::SnapshotCodecKind;
+/// The shard-codec install hook the experiment crate calls (ADR-0665),
+/// with the encode/decode types its signature names.
+#[doc(hidden)]
+pub use codec::{install_shard_codec, ShardDecode, ShardEncode};
 #[cfg(not(target_arch = "wasm32"))]
 pub use info::{store_info, store_info_uri, StoreInfo, StoreLayout, StoreSnapshot};
 pub use manifest::Manifest;
@@ -36,12 +58,27 @@ pub use open::{
 #[doc(hidden)]
 pub use open::{
     open_store_notifying, open_store_readonly_with_ontology, open_store_with_report,
-    open_writer_wal_notifying, OpenReport,
+    open_writer_wal_notifying, OpenReport, OpenedStore, ReadonlyStore,
 };
-pub use relate_core::{cypher_to_value, value_to_cypher};
+/// The preview-feature set type [`StoreConfig::preview`] returns —
+/// re-exported so the declaration's type is nameable where the config
+/// travels (ADR-0719).
+pub use relate_core::PreviewFeatures;
+pub use relate_core::{
+    cypher_to_value, plan_value_to_cypher, value_to_cypher, MAX_PLAN_WIRE_DEPTH,
+};
 #[cfg(parquet_codec)]
 pub use snapshot::native::{window_width, DEFAULT_SHARD_TARGET_BYTES};
-pub use snapshot::ShardPart;
+pub use snapshot::{CommittedIndex, CommittedSchema, ShardPart};
+/// The publish/clone carry (ADR-0719): the store's committed files —
+/// the config file, and into a markdown destination the committed
+/// ontology file — written verbatim into a destination the engine is
+/// creating.
+#[doc(hidden)]
+pub use store_config::carry as carry_committed_files;
+pub use store_config::{
+    peek_directory_config, peek_vfs_config, StoreConfig, LOADED_STORE_CONFIG_FILE,
+};
 pub use vfs::{
     atomic_write, is_bundle_path, read_to_vec, MemoryVfs, Vfs, VfsEntryKind, VfsFile, VfsMeta,
     VfsOpen, BUNDLE_EXTENSION, LEGACY_BUNDLE_EXTENSION,
@@ -49,7 +86,7 @@ pub use vfs::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use vfs::{BundleVfs, NativeVfs};
 #[doc(hidden)]
-pub use wal::MAGIC;
+pub use wal::{check_payload_cap, MAGIC, MAX_RECORD_PAYLOAD};
 pub use wal::{
     AppendCommitStats, EncodedOps, PayloadTally, TrimmedTail, Wal, WalCatchUp, WalPreflight,
     WalRecord,
@@ -108,8 +145,11 @@ pub(crate) fn storage_context(error: Error, context: impl std::fmt::Display) -> 
 /// How a filesystem URI opens its destination (ADR-0136 read-only,
 /// ADR-0161 exclusive create). One enum, not two booleans: the meaningless
 /// read-only-plus-exclusive-create combination is unrepresentable.
+/// Public as the mode [`StoreTarget::from_vfs_with_codec_opening`]
+/// threads — the typed twin of the writability bool it replaces, so no
+/// call site negates a read-only predicate into it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpenMode {
+pub enum OpenMode {
     /// Adopt an existing store or create a missing one.
     OpenOrCreate,
     /// Shared locks on an existing store; never creates (ADR-0136).
@@ -265,149 +305,9 @@ fn parse_filesystem_uri(
 ) -> Result<StoreTarget> {
     let path = PathBuf::from(filesystem_uri_path(uri));
     if is_bundle_path(&path) {
-        if wal_dir.is_some() {
-            return Err(Error::storage(
-                "wal_dir is not supported for .rl single-file databases",
-            ));
-        }
-        // A bundle this open will create resolves the requested codec or
-        // the build default, so a markdown-only codec configuration is
-        // decidable — and refused — before the create materializes the
-        // bundle, the same pre-create contract the native arm's
-        // pre-lease refusal below upholds. An existing bundle keeps the
-        // post-resolution install: its store, not this decision, names
-        // the codec.
-        let creates_bundle = match mode {
-            OpenMode::CreateExclusive => true,
-            // The same emptiness fact `open_or_create` initializes on: a
-            // missing or zero-length host file is a create.
-            OpenMode::OpenOrCreate => BundleVfs::open_would_initialize(&path)?,
-            OpenMode::ReadOnly => false,
-        };
-        if creates_bundle {
-            if let Some(config) = &config {
-                // A bundle always resolves Parquet (its snapshot is the
-                // bundle's Parquet objects), so the pre-lease gate judges
-                // against that — the WAL-layout hint cannot name Parquet.
-                config.ensure_pre_lease(Some(SnapshotCodecKind::Parquet))?;
-            }
-        }
-        let bundle = match mode {
-            OpenMode::OpenOrCreate => BundleVfs::open_or_create(&path)?,
-            OpenMode::ReadOnly => BundleVfs::open_read_only(&path)?,
-            OpenMode::CreateExclusive => BundleVfs::open_create_exclusive(&path)?,
-        };
-        let vfs: Arc<dyn Vfs> = Arc::new(bundle);
-        let mut target = on_vfs(vfs, SnapshotCodecKind::Parquet);
-        target.codec = codec::resolve_codec(&target, requested)?;
-        // No native lease behind a bundle; the installer's own refusal
-        // covers a mismatched configuration (a created-exclusive bundle
-        // is removed by the publish path's cleanup).
-        return install_config(target, config);
+        return open_uri::open_bundle_uri(&path, wal_dir, requested, mode, config);
     }
-    // A markdown store's engine state lives under `.cypherlite/`
-    // (ADR-0406 §3), so its default WAL is `<vault>/.cypherlite/wal`.
-    // The codec is probed from the requested kind or the sidecar
-    // manifest before the lease; `resolve_codec` below stays
-    // authoritative for conflicts.
-    // An explicit markdown request must not create engine state (the
-    // lease below materializes a WAL directory and its role marker —
-    // the default under `.cypherlite/`, or a caller-supplied `wal_dir`)
-    // inside a directory that already carries a classic codec's root
-    // evidence — refuse before the lease, whichever WAL directory the
-    // open would use; `resolve_codec` below stays authoritative for
-    // every other conflict shape. A sidecar-driven hint is never
-    // refused here: the sidecar probe already classified the directory
-    // fail-closed.
-    // One hint decision, derived once: the codec whose evidence this open
-    // proves before the lease — `Some(Markdown)` when the open is markdown
-    // (requested, or an engine-written sidecar says so), otherwise `None`:
-    // no evidence, the classic family's shared `wal/` layout. The bundle
-    // create-check above does not read the hint at all: a created bundle
-    // always resolves Parquet, so it hands the codec-config gate that
-    // proof directly. `resolve_codec` after the lease stays authoritative
-    // for every other conflict shape.
-    let hint = markdown_wal_hint(&path, requested);
-    refuse_markdown_over_classic_evidence(&path, requested)?;
-    // The codec-specific open-time configuration installs — or is
-    // refused — before the lease below materializes a WAL directory and
-    // its role marker, so a refused open on a fresh path leaves nothing
-    // behind (the fail-before-lease contract the CSV and memory-limit
-    // knobs established).
-    if let Some(config) = &config {
-        config.ensure_pre_lease(hint.or(requested))?;
-    }
-    let wal_path = match wal_dir {
-        Some(dir) => dir,
-        // The hint codec's `wal_dir` owns the directory layout for both
-        // arms (ADR-0406 §3); no evidence takes the build default's, the
-        // classic codecs' shared `wal/`.
-        None => path.join(hint.unwrap_or(SnapshotCodecKind::Json).wal_dir()),
-    };
-    let (dir, wal, lease) = match mode {
-        OpenMode::OpenOrCreate => native_ownership::lease(&path, &wal_path)?,
-        OpenMode::ReadOnly => native_ownership::lease_readonly(&path, &wal_path)?,
-        OpenMode::CreateExclusive => native_ownership::lease_creating(&path, &wal_path)?,
-    };
-    let vfs: Arc<dyn Vfs> = Arc::new(NativeVfs::with_lease(dir.clone(), Arc::clone(&lease)));
-    // The default root/wal can be an alias. Never resolve that alias again
-    // after leasing its canonical target, including on WAL open and rotation.
-    let wal_vfs: Arc<dyn Vfs> = Arc::new(NativeVfs::with_lease(wal.clone(), lease));
-    let mut target = StoreTarget {
-        vfs,
-        wal_vfs,
-        wal_prefix: String::new(),
-        native_root: Some(dir),
-        wal_native: Some(wal),
-        codec: SnapshotCodecKind::Parquet,
-        codec_config: None,
-    };
-    target.codec = codec::resolve_codec(&target, requested)?;
-    install_config(target, config)
-}
-
-/// The codec this open proves before the lease, for the pre-lease
-/// default-WAL routing: `Some(`[`SnapshotCodecKind::Markdown`]`)` when the
-/// open is markdown — requested, or an engine-written sidecar says so —
-/// otherwise `None`, no evidence (the classic codecs share one `wal/`
-/// layout). A folder of markdown files alone is not a store until it is
-/// opened as one. (The reset guard is the probe's other consumer, through
-/// `codec::markdown::refuse_reset` → `probe_path`, manifest.rs.)
-#[cfg(not(target_arch = "wasm32"))]
-fn markdown_wal_hint(
-    path: &Path,
-    requested: Option<SnapshotCodecKind>,
-) -> Option<SnapshotCodecKind> {
-    // The sidecar classification — including the present-but-unparseable
-    // fail-closed verdict — is the codec's one typed probe.
-    if requested == Some(SnapshotCodecKind::Markdown) || codec::markdown::probe_path(path) {
-        Some(SnapshotCodecKind::Markdown)
-    } else {
-        None
-    }
-}
-
-/// The explicit-markdown pre-lease guard: refuses only an *explicit*
-/// markdown request (a sidecar-driven hint was already classified
-/// fail-closed by its probe) over a directory carrying a classic codec's
-/// root-level store evidence (`graph.json`, a Parquet object family) —
-/// routing the default WAL into `.cypherlite/` and leasing it would write
-/// engine state into another codec's store before `resolve_codec` could
-/// refuse the mismatched request.
-#[cfg(not(target_arch = "wasm32"))]
-fn refuse_markdown_over_classic_evidence(
-    path: &Path,
-    requested: Option<SnapshotCodecKind>,
-) -> Result<()> {
-    if requested == Some(SnapshotCodecKind::Markdown)
-        && crate::snapshot::has_classic_store_evidence_at(path)
-    {
-        return Err(Error::storage(
-            "mixed snapshot codecs: the directory carries snapshot-file evidence; an \
-             explicit markdown open would create WAL engine state inside it",
-        ));
-    }
-    Ok(())
+    open_uri::open_native_uri(&path, wal_dir, requested, mode, config)
 }
 
 pub fn memory_store() -> StoreTarget {
@@ -470,6 +370,18 @@ pub fn adopt_native_default_wal(root: &Path) -> Result<()> {
     native_ownership::adopt_default_wal(root)
 }
 
+/// Manual because the trait-object fields cannot derive it: the
+/// identifying facts only — the codec, and whether a native root
+/// stands behind the store.
+impl std::fmt::Debug for StoreTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreTarget")
+            .field("codec", &self.codec)
+            .field("native_root", &self.native_root)
+            .finish()
+    }
+}
+
 impl StoreTarget {
     /// Snapshot and WAL on one caller-supplied [`Vfs`] (ADR-0145).
     ///
@@ -482,9 +394,53 @@ impl StoreTarget {
 
     /// [`from_vfs`](Self::from_vfs) with an explicit codec. A codec this build
     /// cannot write fails before the store is returned.
+    ///
+    /// The constructor is ADR-0623's writable pass on a caller-supplied
+    /// VFS ([`from_vfs_with_codec_opening`](Self::from_vfs_with_codec_opening)
+    /// at [`OpenMode::OpenOrCreate`]): a legacy `.cypherlite/` engine
+    /// directory is adopted through one [`Vfs::rename`] before the
+    /// sidecar is first read, with the same shape classification and
+    /// refusals as the native adoption. [`from_vfs`] never adopts — it
+    /// cannot fail — so the cold reads keep theirs.
     pub fn from_vfs_with_codec(vfs: Arc<dyn Vfs>, codec: SnapshotCodecKind) -> Result<Self> {
+        Self::from_vfs_with_codec_opening(vfs, codec, OpenMode::OpenOrCreate, None)
+    }
+
+    /// [`from_vfs_with_codec`](Self::from_vfs_with_codec) carrying the
+    /// open's mode and codec-specific open-time configuration — the
+    /// `parse_uri_opening_with_config` shape for a caller-supplied VFS:
+    /// the configuration is gated **before** ADR-0623's pre-read step,
+    /// so a config-refused construction never reaches the writable
+    /// leg's adoption rename — the native leg's fail-before-mutation
+    /// order (every refusing check first, the rename last), shared by
+    /// both legs. The pre-read step then runs mode-aware inside the
+    /// construction (`codec::markdown::prepare_legacy_engine_dir_vfs`,
+    /// the twin of the native open's pre-lease legs), so the mode
+    /// threads past the refusal into the adoption itself — no bare
+    /// writability bool at this boundary, the same way `open_store`
+    /// threads `read_only` and `follow`. A writable construction adopts
+    /// a legacy `.cypherlite/` engine directory; a read-only one refuses
+    /// an un-adopted legacy markdown sidecar and leaves the mirror-only
+    /// legacy shape (a classic store's schema mirror alone) inert —
+    /// never renaming, exactly as the native read-only open behaves;
+    /// a create-exclusive construction is left untouched. `None`
+    /// configures nothing and gates nothing.
+    pub fn from_vfs_with_codec_opening(
+        vfs: Arc<dyn Vfs>,
+        codec: SnapshotCodecKind,
+        mode: OpenMode,
+        config: Option<CodecOpenConfig>,
+    ) -> Result<Self> {
         codec::check_available(codec)?;
-        Ok(on_vfs(vfs, codec))
+        // The codec-configuration gate runs before the pre-read step:
+        // the writable leg's adoption rename is a mutation, and a
+        // config-refused construction must leave the caller's tree
+        // untouched. The requested codec is the gate's proof — it is
+        // the codec this construction resolves, mirroring the native
+        // leg's `ensure_pre_lease(hint.or(requested))`.
+        codec::open_config::ensure_pre_lease(config.as_ref(), Some(codec))?;
+        codec::markdown::prepare_legacy_engine_dir_vfs(&*vfs, mode)?;
+        install_config(on_vfs(vfs, codec), config)
     }
 
     /// In-process WAL (`:memory:`). No timed checkpoint (ADR-0041).
@@ -653,75 +609,6 @@ fn reset_filesystem_uri(uri: &str, wal_override: Option<&Path>) -> Result<()> {
         return Ok(());
     }
     reset_native_with(path, wal_override, |_| Ok(()))
-}
-
-pub fn checkpoint(
-    target: &StoreTarget,
-    graph: &dyn relate_engine_api::GraphImport,
-    ontology: Option<&str>,
-) -> Result<()> {
-    checkpoint_at(target, graph, 0, graph.commit_ts(), ontology)
-}
-
-pub fn checkpoint_with_lsn(
-    target: &StoreTarget,
-    graph: &dyn relate_engine_api::GraphImport,
-    checkpoint_lsn: u64,
-    ontology: Option<&str>,
-) -> Result<()> {
-    checkpoint_at(target, graph, checkpoint_lsn, graph.commit_ts(), ontology)
-}
-
-/// Snapshot of rows visible at `snapshot_ts` (ADR-0020 / ADR-0022 / ADR-0050).
-///
-/// `ontology` is the store's current ontology document (ADR-0120), opaque
-/// to storage: the Parquet codec publishes it as an immutable
-/// `ontology/<128-bit-hex>.json` object selected by a v4 manifest, the JSON
-/// codec inlines it in `graph.json` at `value_encoding` 3; `None` keeps
-/// both codecs at the previous format.
-pub fn checkpoint_at(
-    target: &StoreTarget,
-    graph: &dyn relate_engine_api::GraphImport,
-    checkpoint_lsn: u64,
-    snapshot_ts: u64,
-    ontology: Option<&str>,
-) -> Result<()> {
-    // The codec vocabulary's one behavioral surface (see `open::codec_ops`):
-    // a codec's writer is one table entry, not an arm here.
-    (crate::open::codec_ops(target.codec).dump)(
-        target,
-        graph,
-        checkpoint_lsn,
-        snapshot_ts,
-        ontology,
-    )
-}
-
-/// Create an empty WAL positioned at `checkpoint_lsn` (ADR-0156).
-///
-/// A later open replays nothing and the next commit is `checkpoint_lsn + 1`.
-/// The caller has already published a snapshot at that LSN.
-pub fn init_empty_wal(target: &StoreTarget, checkpoint_lsn: u64) -> Result<()> {
-    let (vfs, prefix) = target.wal_vfs();
-    let _wal = Wal::open(vfs, prefix, checkpoint_lsn)?;
-    Ok(())
-}
-
-pub fn snapshot_data_bytes(target: &StoreTarget) -> Result<u64> {
-    // The codec vocabulary's one behavioral surface (see `open::codec_ops`):
-    // a codec's sizer is one table entry, not an arm here.
-    (crate::open::codec_ops(target.codec).snapshot_data_bytes)(target)
-}
-
-/// Published checkpoint LSN, or 0 when the store has no manifest yet.
-///
-/// Reads the codec envelope (`codec`, `checkpoint_lsn`, `commit_ts`). A
-/// Parquet manifest carries extra fields and a JSON manifest is only the
-/// envelope, so both builds report the same LSN.
-pub fn published_checkpoint_lsn(target: &StoreTarget) -> Result<u64> {
-    Ok(codec::read_envelope(target)?
-        .map(|env| env.checkpoint_lsn)
-        .unwrap_or(0))
 }
 
 #[cfg(test)]

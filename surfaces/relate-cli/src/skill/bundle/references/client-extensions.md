@@ -3,7 +3,9 @@
 Command-kind extensions: userland commands that install as packages and
 mount as `relate run <name> [flags]` (ADR-0429), speaking MCP stdio to
 a host that alone owns the store (ADR-0442, ADR-0447). The child is a
-minimal MCP client over the two pipes — an MCP SDK works unchanged, and so
+minimal MCP client over the two pipes — an MCP SDK's protocol layer works
+once it has read the envelope line and runs over a client transport on the
+child's own pipes (the SDKs' stock stdio transport spawns a server), and so
 does a shell script that writes one JSON-RPC line per request.
 
 ## Install
@@ -30,7 +32,7 @@ error — a query run never fetches anything.
 | Verb | What it does |
 | --- | --- |
 | `extension init <name> [--lang sh\|py\|ts\|rust]` | Scaffold a package into a new `<name>/` directory: the manifest, the language's minimal MCP client generated inline (no published dependency to install), a TODO-marked `walk()`, a README quickstart |
-| `extension install <name> [--github REPO@TAG\|@SHA \| --url URL \| --from DIR] [--version V] [--force] [--re-approve \| --approve SHA]` | Put a package on the machine — the signed first-party channel by default, `--github` the commit-pinned GitHub release, `--from DIR` the offline local act, `--url` the explicit third-party one |
+| `extension install <name> [--github REPO@TAG\|@SHA \| --url URL \| --from DIR\|URL] [--version V] [--force] [--re-approve \| --approve SHA]` | Put a package on the machine — the signed first-party channel by default, `--github` the commit-pinned GitHub release, `--from DIR` the offline local act, `--from URL` the remote-manifest one (https only: the manifest the URL names — or the path `extension.json` is appended to — plus the executable beside it; a pasted github.com blob URL works), `--url` the explicit third-party tarball one |
 | `extension list [--available \| --trust]` | The installed set (offline), the channel's catalog with `--available`, or the recorded GitHub pins with `--trust` |
 | `extension remove <name> [--forget-pin]` | Take a package off (the provenance marker is required); `--forget-pin` also clears its recorded GitHub pin |
 | `extension check <dir>` | Run a package directory through the mount's six stages without a store or network (see below) |
@@ -55,7 +57,11 @@ the check verb's stages are in `docs/api/extensions/spec.md`.
 Fastest path: `relate extension init my-ext` writes a complete package
 (`./my-ext/` — manifest, executable, README), then `extension install my-ext
 --from ./my-ext` and `relate run my-ext -d ./store` run it as it is.
-Edit only `walk()`; the glue around it is generated. The author loop
+Edit only `walk()`; the glue around it is generated. Remote: `relate extension
+install so-to-graph-py --from <github blob URL of extension.python.json>` (unsigned,
+`third-party`; the executable is fetched beside the manifest; refused over an
+existing `local` install of the same name).
+ The author loop
 (`init → edit → check → install --from → run`), the language tiers and the
 transport contract are `docs/api/extensions/authoring.md`; the trust tiers
 and what the install prints are `docs/api/extensions/install.md`.
@@ -96,7 +102,7 @@ relate query --database ./graph "MATCH (n:N) RETURN count(n) AS n"
 The full walkthrough (every flag kind, a positional, the summary's
 starter queries, the discovery error) is
 `docs/api/extensions/examples/run.md`; the same fixture runs in CI as
-`surfaces/relate-cli/tests/e2e_run.rs`.
+`surfaces/relate-cli/tests/integration/e2e_run.rs`.
 
 ## The MCP wire
 

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use relate_core::{Error, Node, Relationship, Result, Value};
-use relate_engine_api::{CheckpointTheater, IndexKindSpec};
+use relate_engine_api::{CheckpointTheater, GraphExport, IndexKindSpec};
 use relate_markdown as md;
 use serde_json::Value as Json;
 
@@ -18,13 +18,11 @@ use super::super::model::SnapshotContents;
 use super::super::SnapshotCodecKind;
 use super::journal;
 use super::manifest::{read_manifest, write_manifest, FileStat, LearnedSchema, VaultManifest};
-use super::vault::{
-    file_name, prune_empty_dirs, vault_matches, vault_stats, walk_vault, walk_view_paths,
-};
+use super::vault::{prune_empty_dirs, vault_matches, vault_stats, walk_vault, walk_view_paths};
 use super::views;
 use super::{
-    codec_error, infer_key_for_checkpoint, raw_node_doc, rel_identity, vault_key,
-    MarkdownBodyProperties, VAULT_LABEL,
+    infer_key_for_checkpoint, raw_node_doc, rel_identity, vault_key, MarkdownBodyProperties,
+    VAULT_LABEL,
 };
 use crate::vfs::{atomic_write, read_to_vec, Vfs};
 use crate::StoreTarget;
@@ -38,7 +36,7 @@ fn checkpoint_millis() -> Result<u64> {
     web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map(|since| since.as_millis() as u64)
-        .map_err(|e| codec_error(format!("the system clock is before the epoch: {e}")))
+        .map_err(|e| md::vault_error(format!("the system clock is before the epoch: {e}")))
 }
 
 /// The node's primary label: the alphabetically first label — the one
@@ -131,9 +129,15 @@ pub(super) struct NodePlan {
     /// `primary_label` and the vector-property filter key.
     primary: String,
     /// The sanitized label directory; the reserved `Vault` for a root
-    /// file's round-trip. The view render reads it (a root file renders
-    /// no label index).
+    /// file's round-trip.
     pub(super) label_dir: String,
+    /// The plan loop's own root-vs-directory verdict, made exactly
+    /// once (the primary label's fold, ADR-0406 §2) — the view render
+    /// reads it as data and never re-derives it from the sanitized
+    /// directory (a label like `` `Vault ` `` sanitizes into the
+    /// reserved root directory while not being a root label; the plan
+    /// refuses that case, so the two spellings cannot disagree).
+    pub(super) root: bool,
     /// The sanitized key value — the filename stem.
     name: String,
     /// The vault key `label_dir/name` — the codec's identity
@@ -147,13 +151,6 @@ pub(super) struct NodePlan {
     path: String,
 }
 
-/// Whether a path's file name is a reserved generated view — the
-/// grammar crate's one predicate over the vault walk's own
-/// [`file_name`] extractor (the guarded-stats filter's class rule).
-fn path_is_view(path: &str) -> bool {
-    md::is_reserved_view_file_name(file_name(path))
-}
-
 /// Plan every node's file: the learned key property → filename, the
 /// reserved-view refusal, the :Vault root round-trip, the raw
 /// passthrough tolerance, and the collision check. Returns the
@@ -164,7 +161,7 @@ fn path_is_view(path: &str) -> bool {
 fn plan_node_files(
     nodes: &[Node],
     learned: &LearnedSchema,
-    existing_by_path: &BTreeMap<String, Vec<u8>>,
+    existing_by_fold: &BTreeMap<String, &Vec<u8>>,
     bodies: &MarkdownBodyProperties,
 ) -> Result<(BTreeMap<i64, NodePlan>, BTreeSet<String>)> {
     let mut plans: BTreeMap<i64, NodePlan> = BTreeMap::new();
@@ -176,11 +173,20 @@ fn plan_node_files(
     // case-insensitive filesystems).
     let mut planned_paths_folded: BTreeSet<String> = BTreeSet::new();
     let mut raw_live: BTreeSet<String> = BTreeSet::new();
+    // The raw-frontmatter paths under the same identity fold the
+    // existing-path view uses — the plan's composed spelling must
+    // find a raw file the walk recorded under a decomposed one.
+    let raw_files_folded: BTreeSet<String> = learned
+        .raw_files
+        .iter()
+        .map(|path| md::fold_case(path))
+        .collect();
     for node in nodes {
         let (plan, raw_path) = plan_node(
             node,
             learned,
-            existing_by_path,
+            &raw_files_folded,
+            existing_by_fold,
             &mut planned_paths_folded,
             bodies,
         )?;
@@ -190,6 +196,97 @@ fn plan_node_files(
         plans.insert(node.id, plan);
     }
     Ok((plans, raw_live))
+}
+
+/// The key-choice refusals' one remedy suffix (REL8-1997): a
+/// learned-or-inferred key property is not the only spelling — the
+/// vault's committed ontology file (ADR-0649) declares per-label key
+/// properties, and its declarations bind the load and the checkpoint
+/// alike. Every refusal that fires on the *choice* of key property
+/// carries this suffix through the one helper, never a hand-spelled
+/// copy per message; the file-name spellings come from the ontology
+/// module's one table.
+pub(super) fn key_property_remedy(label: &str) -> String {
+    format!(
+        "pin another property by declaring key: true on the :{label} node type \
+         in the vault's committed ontology file ({} or {} at the vault root, or \
+         the file {}'s markdown.ontology names)",
+        super::ontology::VAULT_ONTOLOGY_YAML,
+        super::ontology::VAULT_ONTOLOGY_JSON,
+        relate_core::STORE_CONFIG_FILE
+    )
+}
+
+/// One node's key choice: the primary label, the learned key property's
+/// name and string value, and the sanitized vault name derived from it.
+struct KeyChoice<'a> {
+    primary: &'a str,
+    key_name: String,
+    key_value: &'a str,
+    name: String,
+}
+
+/// The one constructor of the key-choice refusals (REL8-1997): `message`
+/// is the refusal's complete lead text (its own prefix included); the
+/// shared remedy suffix and separator are owned here, never per message.
+fn key_choice_refusal(message: String, label: &str, vault_prefixed: bool) -> Error {
+    let text = format!("{message}; {}", key_property_remedy(label));
+    if vault_prefixed {
+        md::vault_error(text)
+    } else {
+        Error::storage(text)
+    }
+}
+
+/// The node's key-choice pass: primary-label resolution, the key
+/// property lookup (missing vs non-string), and the name sanitization —
+/// the three refusals that fire on the choice of key property.
+fn key_choice<'a>(node: &'a Node, learned: &LearnedSchema) -> Result<KeyChoice<'a>> {
+    let primary = primary_label(node).ok_or_else(|| {
+        md::vault_error(format!(
+            "node {} has no label; the markdown vault requires at least one label per node",
+            node.id
+        ))
+    })?;
+    // The by-label inference pass keyed every labeled node, so the
+    // missing-key case is the authored error below, never a silent default.
+    let key_name = learned
+        .keys
+        .get(primary)
+        .expect("the by-label inference pass keyed every labeled node")
+        .clone();
+    let key_value = match node.properties.get(&key_name) {
+        Some(Value::String(value)) => value.as_ref(),
+        None => {
+            return Err(key_choice_refusal(
+                format!(
+                    "node {} of label {primary} has no '{key_name}' property; the markdown \
+                     vault requires a non-null unique '{key_name}' on :{primary}",
+                    node.id
+                ),
+                primary,
+                true,
+            ))
+        }
+        Some(_) => {
+            return Err(key_choice_refusal(
+                format!(
+                    "node {} of label {primary}: key property '{key_name}' must be a string",
+                    node.id
+                ),
+                primary,
+                true,
+            ))
+        }
+    };
+    let name = md::sanitize_name_path(key_value)
+        .map_err(|e| key_choice_refusal(format!("node {}: {e}", node.id), primary, false))?;
+    Ok(KeyChoice {
+        primary,
+        key_name,
+        key_value,
+        name,
+    })
 }
 
 /// One node's plan decision — the plan loop's per-node body as one
@@ -204,50 +301,37 @@ fn plan_node_files(
 fn plan_node(
     node: &Node,
     learned: &LearnedSchema,
-    existing_by_path: &BTreeMap<String, Vec<u8>>,
+    raw_files_folded: &BTreeSet<String>,
+    existing_by_fold: &BTreeMap<String, &Vec<u8>>,
     planned_paths_folded: &mut BTreeSet<String>,
     bodies: &MarkdownBodyProperties,
 ) -> Result<(NodePlan, Option<String>)> {
-    let primary = primary_label(node).ok_or_else(|| {
-        codec_error(format!(
-            "node {} has no label; the markdown vault requires at least one label per node",
-            node.id
-        ))
-    })?;
-    // The by-label inference pass above keyed every labeled node,
-    // so the missing-key case is the authored error below, never a
-    // silent default.
-    let key_name = learned
-        .keys
-        .get(primary)
-        .expect("the by-label inference pass keyed every labeled node")
-        .clone();
-    let Value::String(key_value) = node.properties.get(&key_name).ok_or_else(|| {
-        codec_error(format!(
-            "node {} of label {primary} has no '{key_name}' property; the markdown \
-             vault requires a non-null unique '{key_name}' on :{primary}",
-            node.id
-        ))
-    })?
-    else {
-        return Err(codec_error(format!(
-            "node {} of label {primary}: key property '{key_name}' must be a string",
-            node.id
-        )));
-    };
-    let name = md::sanitize_name_path(key_value)
-        .map_err(|e| Error::storage(format!("node {}: {e}", node.id)))?;
+    let KeyChoice {
+        primary,
+        key_name,
+        key_value,
+        name,
+    } = key_choice(node, learned)?;
     // The engine never writes to the vault root (ADR-0406 §2): a
     // :Vault node round-trips only into the exact root path it
     // loaded from — decided by provenance (the walked root file),
     // never by the ambient directory shape.
-    let root_roundtrip = primary == VAULT_LABEL;
+    // The root round-trip asks the codec's one root-label home — the
+    // same fold the load's collision refusal asks — so a
+    // user-created `:vault`/`:VAULT` node round-trips through the
+    // root like any `:Vault` node, never into a `vault/` directory
+    // the next open would refuse.
+    let root_roundtrip = super::is_root_label(primary);
     // The label's directory segment is sanitized like the name
     // segment: a backticked label can carry characters that are
     // illegal in a path segment (`/`, `:`, …). Plain identifier
-    // labels sanitize to themselves.
+    // labels sanitize to themselves. A root round-trip speaks the
+    // load's identity — the canonical reserved label the load always
+    // derives for a root file — never the node's observed case: the
+    // vault key, the sidecar's id/rel maps and the embedding keys all
+    // agree with what the next open derives.
     let label_dir = if root_roundtrip {
-        primary.to_string()
+        VAULT_LABEL.to_string()
     } else {
         md::sanitize_label(primary).map_err(|e| Error::storage(format!("node {}: {e}", node.id)))?
     };
@@ -256,6 +340,18 @@ fn plan_node(
     } else {
         format!("{label_dir}/{name}.md")
     };
+    // A non-root label whose *sanitized* directory folds to the
+    // reserved root label is refused here: its files would render into
+    // a `Vault/` directory the next open refuses (the load's root-label
+    // collision), a checkpoint-to-unopenable loop — the label has to be
+    // renamed before it can round-trip.
+    if !root_roundtrip && super::is_root_label(&label_dir) {
+        return Err(md::vault_error(format!(
+            "node {} of label {primary} sanitizes to the reserved root directory \
+             '{VAULT_LABEL}'; rename the label",
+            node.id
+        )));
+    }
     // A node whose file would land on a reserved view name is
     // refused here — judged on the planned path's final segment,
     // through the same case fold the walk applies, so a nested key
@@ -264,8 +360,8 @@ fn plan_node(
     // regenerated view would overwrite them at the same path and the
     // node would silently disappear at the next open (ADR-0406 §4 —
     // the walk skips the reserved names at every level).
-    if path_is_view(&path) {
-        return Err(codec_error(format!(
+    if super::vault::path_is_view(&path) {
+        return Err(md::vault_error(format!(
             "node {} of label {primary} would render to the reserved view file \
              '{path}'; rename its '{key_name}' value",
             node.id
@@ -277,13 +373,13 @@ fn plan_node(
     // files and label files alike, exact and case-only collisions
     // both included.
     if planned_paths_folded.contains(&md::fold_case(&path)) {
-        return Err(codec_error(format!(
+        return Err(md::vault_error(format!(
             "two nodes of label {primary} share the key value '{key_value}'; the vault \
              filename would collide"
         )));
     }
-    if root_roundtrip && !existing_by_path.contains_key(&path) {
-        return Err(codec_error(format!(
+    if root_roundtrip && !existing_by_fold.contains_key(&md::fold_case(&path)) {
+        return Err(md::vault_error(format!(
             "node {} has the reserved root label :{VAULT_LABEL} but no existing root file; \
              the engine never writes to the vault root — give it a real label directory",
             node.id
@@ -295,8 +391,8 @@ fn plan_node(
     // whose raw file is gone) fails closed instead of having the
     // modification silently discarded by the passthrough.
     let mut raw_path: Option<String> = None;
-    if learned.raw_files.contains(&path) {
-        let unmodified = match existing_by_path.get(&path) {
+    if raw_files_folded.contains(&md::fold_case(&path)) {
+        let unmodified = match existing_by_fold.get(&md::fold_case(&path)) {
             Some(bytes) => raw_file_unmodified(
                 node,
                 primary,
@@ -308,7 +404,7 @@ fn plan_node(
             None => false,
         };
         if !unmodified {
-            return Err(codec_error(format!(
+            return Err(md::vault_error(format!(
                 "node {} is a raw-frontmatter file the engine modified in-session; the \
                  vault's raw text never carries engine writes — edit the file by hand \
                  and reopen",
@@ -323,6 +419,7 @@ fn plan_node(
     let plan = NodePlan {
         primary: primary.to_string(),
         label_dir,
+        root: root_roundtrip,
         name,
         vault_key,
         extra_labels: labels[1..].to_vec(),
@@ -472,22 +569,43 @@ fn render_node_files(
 
 pub(crate) fn checkpoint_at(
     target: &StoreTarget,
-    graph: &dyn relate_engine_api::GraphImport,
-    checkpoint_lsn: u64,
-    snapshot_ts: u64,
-    ontology: Option<&str>,
+    cut: &crate::codec::cut::CheckpointCut<'_>,
+    _rewrite: crate::codec::cut::Rewrite,
 ) -> Result<()> {
+    let ontology = cut.ontology_document();
+    let snapshot_ts = cut.snapshot_ts();
+    // The timestamp half keeps this codec's authored refusal — the shared
+    // guard's generic wording would not say which codec refused — while the
+    // id half is the shared one.
     if snapshot_ts == u64::MAX {
-        return Err(codec_error("markdown snapshot timestamp exhausted"));
+        return Err(md::vault_error("markdown snapshot timestamp exhausted"));
     }
+    crate::codec::ensure_dump_ids(cut.next_node_id(), cut.next_rel_id())?;
     journal::recover(target)?;
     let previous = read_manifest(target)?;
     let vfs = target.vfs();
     let existing = walk_vault(&*vfs)?;
     let existing_stats = vault_stats(&existing);
+    // The raw on-disk census: the publish phase's own view — the
+    // deletion diff and the byte-identical skip — which must see the
+    // raw spellings (a decomposed name is deleted by its own bytes,
+    // the heal's delete-before-write rename).
     let existing_by_path: BTreeMap<String, Vec<u8>> = existing
         .into_iter()
         .map(|f| (f.walked.path, f.bytes))
+        .collect();
+    // The plan phase's lookup view, keyed by the vault's one identity
+    // relation (`fold_case` — the case fold composed to NFC,
+    // ADR-0647): the plan's paths are the composed canonical spelling
+    // while the walk's are the raw on-disk spelling, so an exact-byte
+    // lookup would miss every decomposed name — a vault-root file
+    // left decomposed by a normalizing copy would trip the root-file
+    // existence refusal instead of healing, and a decomposed
+    // raw-frontmatter file would miss its passthrough and be
+    // re-rendered, discarding the user's raw text.
+    let existing_by_fold: BTreeMap<String, &Vec<u8>> = existing_by_path
+        .iter()
+        .map(|(path, bytes)| (md::fold_case(path), bytes))
         .collect();
     // The external-write guard (ADR-0406 §5): with a manifest, the vault
     // must byte-match the last checkpoint; without one, everything the
@@ -495,7 +613,7 @@ pub(crate) fn checkpoint_at(
     // engine-owned for this first checkpoint.
     if let Some(previous) = &previous {
         if !vault_matches(&existing_stats, previous) {
-            return Err(codec_error(
+            return Err(md::vault_error(
                 "the vault changed on disk while the database was open; close the \
                  database, let your edits in, and reopen (concurrent writers are not \
                  merged)",
@@ -503,8 +621,8 @@ pub(crate) fn checkpoint_at(
         }
     }
 
-    let contents = SnapshotContents::from_graph(graph, snapshot_ts)?;
-    let theater = graph.checkpoint_theater_for_write()?;
+    let contents = SnapshotContents::from_graph(cut, snapshot_ts)?;
+    let theater = cut.checkpoint_theater_for_write()?;
     let vector_props = vector_indexed_properties(&contents, &theater);
     let learned = regenerate_learned(previous.as_ref(), &contents)?;
     // The body-property configuration resolves through the one
@@ -521,7 +639,7 @@ pub(crate) fn checkpoint_at(
     // unchanged configuration is carried forward byte-equal.
     let recorded = super::recorded_bodies(target, &previous_bodies);
 
-    let (plans, raw_live) = plan_node_files(&contents.nodes, &learned, &existing_by_path, &bodies)?;
+    let (plans, raw_live) = plan_node_files(&contents.nodes, &learned, &existing_by_fold, &bodies)?;
     let (links_by_start, rel_ids) = build_links(&contents.relationships, &plans)?;
     let (mut planned, embeddings) = render_node_files(
         &contents.nodes,
@@ -537,8 +655,8 @@ pub(crate) fn checkpoint_at(
     // only while their node is still live: an in-session delete stays
     // deleted.
     for path in &raw_live {
-        if let Some(bytes) = existing_by_path.get(path) {
-            planned.insert(path.clone(), bytes.clone());
+        if let Some(bytes) = existing_by_fold.get(&md::fold_case(path)) {
+            planned.insert(path.clone(), (*bytes).clone());
         }
     }
 
@@ -549,7 +667,7 @@ pub(crate) fn checkpoint_at(
     // provably see the same file set.
     let guarded_stats: BTreeMap<String, FileStat> = planned
         .iter()
-        .filter(|(path, _)| !path_is_view(path))
+        .filter(|(path, _)| !super::vault::path_is_view(path))
         .map(|(path, bytes)| (path.clone(), FileStat::of(bytes)))
         .collect();
     let changes = changes_since(previous.as_ref(), &guarded_stats);
@@ -563,7 +681,7 @@ pub(crate) fn checkpoint_at(
     // The new manifest, published last.
     let manifest = VaultManifest {
         codec: Some(SnapshotCodecKind::Markdown),
-        checkpoint_lsn,
+        checkpoint_lsn: cut.lsn(),
         commit_ts: snapshot_ts,
         value_encoding: Some(crate::version::value_encoding::version_for_write(
             ontology.is_some(),
@@ -590,7 +708,7 @@ pub(crate) fn checkpoint_at(
 
     apply_checkpoint(
         target,
-        graph,
+        cut,
         &*vfs,
         &planned,
         &rendered_views,
@@ -606,7 +724,7 @@ pub(crate) fn checkpoint_at(
 /// checkpoint pipeline.
 fn apply_checkpoint(
     target: &StoreTarget,
-    graph: &dyn relate_engine_api::GraphImport,
+    graph: &dyn relate_engine_api::GraphExport,
     vfs: &dyn Vfs,
     planned: &BTreeMap<String, Vec<u8>>,
     rendered_views: &[(String, String)],
@@ -641,7 +759,7 @@ fn apply_checkpoint(
         .collect();
     for path in deletable {
         vfs.remove_file(&path)
-            .map_err(|e| codec_error(format!("removing {path}: {e}")))?;
+            .map_err(|e| md::vault_error(format!("removing {path}: {e}")))?;
     }
     for (path, bytes) in planned {
         // The byte-identical skip compares against the pre-deletion
@@ -664,7 +782,7 @@ fn apply_checkpoint(
     for view in walk_view_paths(vfs)? {
         if !planned_views.contains(view.as_str()) {
             vfs.remove_file(&view)
-                .map_err(|e| codec_error(format!("removing stale view {view}: {e}")))?;
+                .map_err(|e| md::vault_error(format!("removing stale view {view}: {e}")))?;
         }
     }
     prune_empty_dirs(vfs)?;

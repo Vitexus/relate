@@ -117,7 +117,7 @@ fn foreign_thread_engine_use_raises_typed_error_not_panic() {
         (db, keep)
     });
     let refusal = std::thread::spawn(move || {
-        Python::with_gil(|py| {
+        Python::attach(|py| {
             match db.call_method(py, "execute", ("MATCH (n) RETURN n",), None) {
                 // A panic here (pyo3's unsendable assertion) is exactly the
                 // regression this test guards against (GH #352 / LABS-700).
@@ -151,7 +151,7 @@ fn foreign_thread_drop_runs_deferred_cleanup_and_persists() {
         // Releasing the last reference here runs the pyclass `Drop` (the
         // deferred checkpoint) on this thread — the unsendable design turned
         // this into an unraisable RuntimeError (GH #352 / LABS-700).
-        Python::with_gil(|_py| drop(db));
+        Python::attach(|_py| drop(db));
     })
     .join()
     .unwrap();
@@ -164,7 +164,7 @@ fn foreign_thread_drop_runs_deferred_cleanup_and_persists() {
 #[test]
 fn read_only_rejects_writes_and_skips_checkpoint() {
     with_py(|py| {
-        let mut db = Database::new(py, ":memory:".to_string(), "neo4j".to_string(), true).unwrap();
+        let mut db = try_new_database_mode(":memory:", "neo4j", true).unwrap();
         db.execute(py, "RETURN 1 AS n", None).unwrap();
         let err = db.execute(py, "CREATE ()", None).unwrap_err();
         assert_eq!(err_attr(&err, py, "kind"), "WriteOnReadOnlyAccessDatabase");
@@ -174,8 +174,7 @@ fn read_only_rejects_writes_and_skips_checkpoint() {
         assert_eq!(err_attr(&err, py, "kind"), "WriteOnReadOnlyAccessDatabase");
         db.close(py).unwrap();
 
-        let writable =
-            Database::new(py, ":memory:".to_string(), "neo4j".to_string(), false).unwrap();
+        let writable = new_database(":memory:");
         writable.execute(py, "CREATE ()", None).unwrap();
     });
 }

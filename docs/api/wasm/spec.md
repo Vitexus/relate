@@ -45,6 +45,14 @@ Constraints (ADR-0085, ADR-0145):
 - **Single-threaded.** No background checkpoint timer. `:memory:` calls
   may run on the page thread. OPFS calls run in a dedicated worker.
 
+## No statement timeout (ADR-0692)
+
+The browser build has no timer thread, so the engine's statement deadline
+(`Connection::set_statement_timeout`, the `--timeout` / `tx_timeout` /
+`maxExecutionTime` family on the other surfaces) never fires there and the
+package exposes no timeout option. A host that must bound a statement runs
+the engine in a Web Worker and terminates the worker.
+
 ## Build
 
 ```sh
@@ -63,13 +71,22 @@ wasm32-unknown-unknown` on `surfaces/relate-wasm`, then
 to `surfaces/relate-wasm/pkg/`. In `--mode dev` it uses the workspace
 `release` profile and `wasm-opt -O2`. A host that serves the bundle
 itself copies `relate.js`, `relate.d.ts`, `relate_bg.wasm`,
-`relate_bg.wasm.d.ts`, `trap.js`, `opfs.js`, and the `snippets/`
-directory the glue imports from `pkg/`.
+`relate_bg.wasm.d.ts`, every file in `js/` (`trap.js`, `trap.d.ts`,
+`opfs.js`, `opfs.d.ts` — the pair of `.d.ts` files is what keeps the
+`@relate/relate-wasm/trap.js` and `/opfs.js` subpath exports typed for
+TypeScript consumers), and the `snippets/` directory the glue imports
+into `pkg/`, plus the stamped `package.json` and the package README.
+The npm manifest's `files` list, its `exports` map and the files the
+build emits cannot drift: `cargo xtask check-boundaries` runs a
+wasm-package guard (REL8-1234) that fails when a file the build emits
+is missing from the template's `files` array, a `files` entry names no
+file the build produces, or an `exports` subpath points at a file
+outside `files`.
 
 Local prerequisites (CI installs these automatically):
 
 - `wasm-bindgen-cli` matching the crate version in `Cargo.lock`
-  (currently 0.2.128): `cargo install wasm-bindgen-cli --version 0.2.128 --locked`
+  (currently 0.2.130): `cargo install wasm-bindgen-cli --version 0.2.130 --locked`
 - `binaryen` 110 or newer (provides `wasm-opt`): `brew install binaryen`
   (macOS) or `bash scripts/install-binaryen.sh DIR` (Linux x86_64 and aarch64; unpacks
   the release CI pins into `DIR`, then add `DIR/bin` to `PATH`). Ubuntu
@@ -90,7 +107,7 @@ const wireJson = db.execute("RETURN 1 AS n", null);
 const result = JSON.parse(wireJson);
 // result.columns: string[]
 // result.columnTypes: string[]             // engine-stamped per-column type names (ADR-0224)
-// result.rows: Array<Record<string, unknown>>   // e.g. [{ n: 1 }]
+// result.rows: Array<Record<string, unknown>>   // e.g. [{ n: 1 }] — objects keyed by column, in the columns order (ADR-0634); read `columns` for the authoritative order
 // result.stats: { nodes_created, ... }
 // result.plan: Record<string, unknown> | null // ADR-0381; null on a plain run
 // result.notifications: Array<Record<string, unknown>> // ADR-0363; [] on a plain run
@@ -98,14 +115,23 @@ const result = JSON.parse(wireJson);
 // result.error: string | null              // null on success
 ```
 
-`new RelateDb(readOnly?)` — opens `:memory:` and takes one
+`new RelateDb(readOnly?, preview?)` — opens `:memory:` and takes one
 `Connection`. `readOnly` true loads once and refuses writes (ADR-0136);
 omitting it, or passing false, stays writable, so `new RelateDb()` is
-unchanged. Throws a JS `Error` if the underlying open fails.
+unchanged. `preview` is the typed preview opt-in (ADR-0719) — a
+comma-separated feature-name list, the same grammar as the CLI's
+`--preview`; wasm has no process environment, so this parameter and the
+store's own `relate.yaml` are the only preview sources a page has,
+unioned once at the open. A bad name throws. The opt-in survives
+`reset()`. Throws a JS `Error` if the underlying open fails.
 
-`await RelateDb.open(uri, readOnly?)` — opens a durable OPFS database
+`await RelateDb.open(uri, readOnly?, preview?)` — opens a durable OPFS
+database
 (ADR-0145). `readOnly` true loads once and refuses writes; omit it to stay
-writable. `uri` is `opfs://<name>` with `<name>` one segment of 1–64
+writable. `preview` is the typed preview opt-in (ADR-0719), as the
+constructor's — a store opened from many pages resolves the same
+surface when its OPFS root carries a `relate.yaml` declaring it. `uri`
+is `opfs://<name>` with `<name>` one segment of 1–64
 characters from `[A-Za-z0-9_-]`. The call must run in a dedicated
 worker: on the page thread it throws an error that says OPFS needs a
 dedicated worker. The worker prepares a catalog file and 64 slot files
@@ -184,13 +210,23 @@ Throws on an envelope that is not wire JSON.
 `scripts/build-wasm.sh` ships next to `relate.js`. True when `err`,
 thrown by a call into the bundle, means the instance trapped and must be
 replaced; false for any other error, after which the instance is still
-usable. The relate-web playground and cookbook pages use it.
+usable. A Rust panic arrives as a `WebAssembly.RuntimeError`; stack
+exhaustion arrives as each engine words it (Chromium/WebKit `Maximum
+call stack size exceeded`, Firefox `too much recursion`), and an
+overflowed instance throws `recursive use of an object detected…` on the
+next call — that instance is just as dead. Only Error values are
+classified: a trap always crosses the boundary as a `WebAssembly.RuntimeError`
+or a plain Error carrying its message (a RuntimeError cannot be
+structured-cloned out of a worker), and anything that is not an Error never
+came from the bundle. The relate-web playground and
+cookbook pages use it.
 
 ## Examples
 
 Runnable examples live in [`examples/`](examples/): `return_one.js`
 (one round-trip), `execute_script.js` (a multi-statement script and a
-failing one), and `render_result.js` (a recording). CI runs them against
+failing one), `render_result.js` (a recording), and `is_wasm_trap.js`
+(trap classification, per-engine wording). CI runs them against
 the release bundle (the `wasm` job):
 
 ```sh

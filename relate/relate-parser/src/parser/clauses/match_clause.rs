@@ -1,31 +1,89 @@
 use super::*;
 
+/// The USING-hint kind words, one table: recognition of the contextual
+/// word after `USING`, the dispatch, and the fallthrough error's
+/// expected-list all read [`UsingHintKind::ALL`] — a new kind forces the
+/// enum, the table, and (through the exhaustive `match`) an arm, so the
+/// three cannot drift apart. The index family is one variant carrying
+/// its AST kind ([`IndexOf`]): a new index spelling is an
+/// [`IndexHintKind`] variant plus one `ALL` row, never a copied arm, and
+/// the spelling a row renders comes from [`Self::as_written`] — for the
+/// index family [`IndexHintKind::as_written`], the one home of that
+/// fact — so the table stores no text column to drift from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsingHintKind {
+    /// The index-hint family: which [`IndexHintKind`] the introducer
+    /// word names — the plain `INDEX`, `RANGE INDEX` and `TEXT INDEX`
+    /// spellings are rows of this one variant, parsed by one dispatch
+    /// arm.
+    IndexOf(IndexHintKind),
+    Join,
+    Scan,
+}
+
+impl UsingHintKind {
+    /// (kind, introducer word) — the one table; the rendered spelling is
+    /// derived ([`Self::as_written`]), never stored beside it.
+    const ALL: [(Self, &'static str); 5] = [
+        (Self::IndexOf(IndexHintKind::Index), "index"),
+        (Self::IndexOf(IndexHintKind::RangeIndex), "range"),
+        (Self::IndexOf(IndexHintKind::TextIndex), "text"),
+        (Self::Join, "join"),
+        (Self::Scan, "scan"),
+    ];
+
+    /// The kind a contextual introducer word names, or `None`. The table
+    /// owns the case-insensitive comparison (`eq_ignore_ascii_case` —
+    /// the same recognition `peek_is_ident` applies to contextual
+    /// words), so no caller allocates a lowered copy and case cannot
+    /// silently break recognition.
+    fn from_introducer(word: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .find(|(_, introducer)| introducer.eq_ignore_ascii_case(word))
+            .map(|(kind, _)| *kind)
+    }
+
+    /// The kind as the fallthrough error's expected-list spells it —
+    /// the index family's spellings come from
+    /// [`IndexHintKind::as_written`] (the one home of the fact: the
+    /// 42N76/01N31 renderings and this list share it); `JOIN` and
+    /// `SCAN` are their own.
+    fn as_written(&self) -> &'static str {
+        match self {
+            Self::IndexOf(kind) => kind.as_written(),
+            Self::Join => "JOIN",
+            Self::Scan => "SCAN",
+        }
+    }
+
+    /// The kinds as the fallthrough error lists them —
+    /// `INDEX, RANGE INDEX, TEXT INDEX, JOIN, or SCAN` — rendered from
+    /// [`Self::ALL`] through [`Self::as_written`].
+    fn rendered_list() -> String {
+        let rendered: Vec<&str> = Self::ALL
+            .iter()
+            .map(|(kind, _)| kind.as_written())
+            .collect();
+        // ALL is a fixed non-empty table; an empty kind list is a state
+        // the type cannot produce, so it is a loud invariant failure —
+        // never a fabricated empty expected-list.
+        let (last, init) = rendered
+            .split_last()
+            .expect("UsingHintKind::ALL is never empty");
+        format!("{}, or {last}", init.join(", "))
+    }
+}
+
 impl<'a> Parser<'a> {
     pub(in crate::parser) fn parse_match(&mut self, optional: bool) -> ParseResult<Clause> {
-        // Cypher 25 (Neo4j 2025.06, CIP-60): the path variable declaration
-        // may precede the clause-level match-mode phrase --
-        // `MATCH p = REPEATABLE ELEMENTS (pattern)` -- exactly as it
-        // precedes a path-mode/selector prefix (`p = TRAIL (...)`, CIP-51).
-        // Recognized up front by lookahead (`name =`
-        // followed by a match-mode phrase) so the phrase itself is still
-        // consumed by `parse_match_mode_prefix` and the declared variable
-        // lands on the first parsed path pattern.
         self.next_token(); // consume MATCH
-        let mut lead_path_var: Option<SmallName> = None;
-        if self.peek_named_path_prefix(0) && self.peek_match_mode_at(2).is_some() {
-            let tok = self.next_token(); // consume the path variable
-            self.next_token(); // consume =
-            lead_path_var = Some(SmallName::from_name(&tok.literal));
-        }
+                           // The match-mode phrase is legal only in this position — directly
+                           // after MATCH; `parse_pattern_path_named` rejects it at every other
+                           // pattern start (the rationale lives there, at the enforcing site).
         let explicit_mode = self.parse_match_mode_prefix();
         let match_mode = explicit_mode.unwrap_or(MatchMode::DifferentRelationships);
-        // The one path-variable production parses the leading variable with
-        // the path (it wins over any inner subpath variable, the same
-        // precedence `parse_pattern_path` gives its own outer-var binding).
-        let pattern = match lead_path_var {
-            Some(variable) => self.parse_pattern_after_leading_variable(variable)?,
-            None => self.parse_pattern()?,
-        };
+        let pattern = self.parse_pattern()?;
         self.validate_path_modes(&pattern, match_mode, explicit_mode.is_some())?;
 
         // Query-planner hints (CIP-79) -- `USING INDEX`/`USING INDEX SEEK`/`USING
@@ -75,13 +133,16 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// CIP-79: zero or more `USING INDEX <var>:<Label>(<prop>[, <prop>...])`
-    /// / `USING INDEX SEEK ...` / `USING JOIN ON <var>[, <var>...]` /
-    /// `USING SCAN <var>:<Label>` planner hints directly after a MATCH
-    /// clause's pattern. `USING` is a non-reserved word (never added to
-    /// `token.rs`'s keyword table), recognized by spelling like `SEARCH`/
-    /// `FILTER` above. The SCAN variable is returned because the executor
-    /// must honour it, and the INDEX hints because the front end validates
+    /// CIP-79: zero or more USING planner hints directly after a MATCH
+    /// clause's pattern — `USING INDEX [SEEK] <var>:<Label>(<prop>[,
+    /// <prop>...])`, `USING RANGE INDEX <var>:<Label>(<prop>[, ...])`
+    /// and `USING TEXT INDEX <var>:<Label>(<prop>[, ...])` (neither
+    /// typed spelling takes a SEEK modifier), `USING SCAN <var>:<Label>`
+    /// and `USING JOIN ON <var>[, <var>...]`. `USING` is a non-reserved
+    /// word (never added to `token.rs`'s keyword table), recognized by
+    /// spelling like `SEARCH`/`FILTER` above. The SCAN variable is
+    /// returned because the executor must honour it, and the INDEX hints
+    /// (plain and typed alike) because the front end validates
     /// their fulfillability; the JOIN hints are returned because the
     /// planner never fulfils one and the `01N30` plan-time notification
     /// reports each (see [`MatchClause::using_scan`] /
@@ -91,60 +152,45 @@ impl<'a> Parser<'a> {
         while self.peek_is_ident("using") {
             self.next_token(); // consume USING
             let kind_tok = self.next_token();
-            match kind_tok.literal.to_ascii_lowercase().as_str() {
-                "index" => {
-                    // Optional `SEEK` after `INDEX` (`USING INDEX SEEK
-                    // n:Label(prop)`) -- same hint, just a stronger one.
-                    if self.peek_is_ident("seek") {
+            match UsingHintKind::from_introducer(&kind_tok.literal) {
+                Some(UsingHintKind::IndexOf(ast_kind)) => {
+                    // The index family, one arm; the spellings differ
+                    // only in what follows the kind word. A typed
+                    // spelling (`RANGE INDEX`, `TEXT INDEX`): the INDEX
+                    // word is part of the spelling, gated exactly like
+                    // the join arm's `ON` (a bare `USING RANGE` or
+                    // `USING TEXT` names no hint). The plain spelling:
+                    // the kind word *was* the INDEX token, and the
+                    // optional `SEEK` modifier may follow --
+                    // `USING INDEX [SEEK] n:Label(prop)` -- same hint,
+                    // just a stronger one.
+                    if ast_kind != IndexHintKind::Index {
+                        self.expect(TokenType::INDEX)?;
+                    } else if self.peek_is_ident("seek") {
                         self.next_token();
                     }
-                    let variable = self.parse_bare_name("identifier")?; // variable
-                    self.expect(TokenType::Colon)?;
-                    let label = self.parse_label_name()?;
-                    self.expect(TokenType::LeftParen)?;
-                    let mut properties = Vec::new();
-                    loop {
-                        properties.push(self.parse_bare_name("identifier")?); // property
-                        if self.peek_type() == TokenType::Comma {
-                            self.next_token();
-                            continue;
-                        }
-                        break;
-                    }
-                    self.expect(TokenType::RightParen)?;
-                    hints.index.push(crate::ast::IndexHint {
-                        variable,
-                        label,
-                        properties,
-                    });
+                    hints.index.push(self.parse_index_hint_tail(ast_kind)?);
                 }
-                "join" => {
+                Some(UsingHintKind::Join) => {
                     // `ON` is mandatory in `USING JOIN ON <var>…` — every
                     // sibling parse of the keyword in this crate expects
                     // it, and live Neo4j rejects the bare form.
                     self.expect(TokenType::ON)?;
-                    let mut variables = Vec::new();
-                    loop {
-                        variables.push(self.parse_bare_name("identifier")?); // variable
-                        if self.peek_type() == TokenType::Comma {
-                            self.next_token();
-                            continue;
-                        }
-                        break;
-                    }
+                    let variables = self.parse_identifier_list()?;
                     hints.join.push(crate::ast::JoinHint { variables });
                 }
-                "scan" => {
+                Some(UsingHintKind::Scan) => {
                     let variable = self.parse_bare_name("identifier")?;
                     self.expect(TokenType::Colon)?;
                     let label = self.parse_label_name()?;
                     hints.scan.push(crate::ast::ScanHint { variable, label });
                 }
-                _ => {
+                None => {
                     return Err(self.error_at_token(
                         &kind_tok,
                         format!(
-                            "expected INDEX, JOIN, or SCAN after USING, got {:?}",
+                            "expected {} after USING, got {:?}",
+                            UsingHintKind::rendered_list(),
                             kind_tok.literal
                         ),
                     ))
@@ -154,34 +200,90 @@ impl<'a> Parser<'a> {
         Ok(hints)
     }
 
-    /// The CIP-51/CIP-60 match mode whose two-word phrase
+    /// The index-hint tail after the kind words —
+    /// `<variable>:<Label>(<property>[, …])` — shared by the plain,
+    /// RANGE and TEXT spellings: the one parse of the variable, label
+    /// and property list.
+    fn parse_index_hint_tail(&mut self, kind: IndexHintKind) -> ParseResult<crate::ast::IndexHint> {
+        let variable = self.parse_bare_name("identifier")?; // variable
+        self.expect(TokenType::Colon)?;
+        let label = self.parse_label_name()?;
+        self.expect(TokenType::LeftParen)?;
+        let properties = self.parse_identifier_list()?;
+        self.expect(TokenType::RightParen)?;
+        Ok(crate::ast::IndexHint {
+            kind,
+            variable,
+            label,
+            properties,
+        })
+    }
+
+    /// The CIP-51/CIP-60 match mode whose keyword phrase
     /// (`REPEATABLE ELEMENTS` / `DIFFERENT RELATIONSHIPS`) starts at the
     /// token `offset` ahead, or `None` when no match-mode phrase starts
-    /// there. The single spelling table for both positions a match mode
-    /// can be written: directly after `MATCH`
-    /// (`parse_match_mode_prefix`) and after a path variable declaration
-    /// (`p = REPEATABLE ELEMENTS (...)`, looked ahead in `parse_match`).
+    /// there. The single spelling table for every reader of the phrase:
+    /// `parse_match_mode_prefix` consumes it in the one legal position
+    /// (directly after `MATCH`), and `parse_pattern_path_body` rejects it
+    /// at a pattern-body start (`MATCH p = REPEATABLE ELEMENTS (...)`, a
+    /// comma-separated later path, a `shortestPath(...)` argument), where
+    /// the phrase is illegal — Neo4j accepts the mode only between `MATCH`
+    /// and the graph pattern.
     /// Both keyword pairs are contextual -- plain identifiers everywhere
     /// else in the grammar -- and both are admitted in the singular too
     /// (`DIFFERENT RELATIONSHIP` per MatchModes [1.2]; `REPEATABLE
     /// ELEMENT` verified against live Neo4j 2026.10, which parses and
-    /// executes it exactly like the plural).
+    /// executes it exactly like the plural). The optional third word
+    /// `BINDINGS` (ADR-0679) extends either spelling: the phrase maps onto
+    /// its element twin's mode, which is the semantics the match-mode
+    /// corpus pins for it.
+    /// The match-mode phrase's mode at the token `offset` ahead — the
+    /// mode half of [`Self::peek_match_mode_phrase_at`], the recognizer
+    /// that owns the phrase's whole contract.
     pub(in crate::parser) fn peek_match_mode_at(&self, offset: usize) -> Option<MatchMode> {
+        self.peek_match_mode_phrase_at(offset).map(|(mode, _)| mode)
+    }
+
+    /// The match-mode phrase starting at the token `offset` ahead: its
+    /// mode and its word count. Both keyword pairs
+    /// (`REPEATABLE ELEMENT[S]` / `DIFFERENT RELATIONSHIP[S]`) are
+    /// contextual — plain identifiers everywhere else in the grammar —
+    /// and both are admitted in the singular too; the phrase extends to
+    /// a third word when the optional `BINDINGS` follows (ADR-0679).
+    /// This is the one statement of the phrase's extent: the
+    /// legal-position consumer advances exactly the words it reports,
+    /// and the pattern-body rejection recognizes the phrase through
+    /// [`Self::peek_match_mode_at`].
+    fn peek_match_mode_phrase_at(&self, offset: usize) -> Option<(MatchMode, usize)> {
         // The first keyword is an identifier by construction; the second is
         // matched on its literal alone (it may lex as a keyword token).
         let second = &self.peek_at(offset + 1).literal;
-        if self.peek_at_is_ident(offset, "repeatable")
+        let mode = if self.peek_at_is_ident(offset, "repeatable")
             && (second.eq_ignore_ascii_case("element") || second.eq_ignore_ascii_case("elements"))
         {
-            Some(MatchMode::RepeatableElements)
+            MatchMode::RepeatableElements
         } else if self.peek_at_is_ident(offset, "different")
             && (second.eq_ignore_ascii_case("relationship")
                 || second.eq_ignore_ascii_case("relationships"))
         {
-            Some(MatchMode::DifferentRelationships)
+            MatchMode::DifferentRelationships
         } else {
-            None
-        }
+            return None;
+        };
+        // The optional `BINDINGS` third word. A pattern that starts with
+        // an identifier can only be a path-variable declaration —
+        // `p = (…)` — so an identifier followed by `=` here is that
+        // pattern start (a path variable may be named `bindings`), and
+        // any other identifier can only extend the phrase. The twin
+        // mapping is this function's, stated once.
+        let words = if self.peek_at_is_ident(offset + 2, "bindings")
+            && !self.peek_at(offset + 3).literal.eq_ignore_ascii_case("=")
+        {
+            3
+        } else {
+            2
+        };
+        Some((mode, words))
     }
 
     /// Parses the optional CIP-51/CIP-60 match-mode prefix
@@ -195,9 +297,13 @@ impl<'a> Parser<'a> {
     /// the identical-valued implicit default (needed for the
     /// explicit-match-mode-vs-shortestPath-function mixing check).
     pub(in crate::parser) fn parse_match_mode_prefix(&mut self) -> Option<MatchMode> {
-        let mode = self.peek_match_mode_at(0)?;
-        self.next_token();
-        self.next_token();
+        // The recognizer states the phrase's extent (two words, or three
+        // with the optional `BINDINGS`); the consumer advances exactly
+        // that — the phrase's shape is spelled once.
+        let (mode, words) = self.peek_match_mode_phrase_at(0)?;
+        for _ in 0..words {
+            self.next_token();
+        }
         Some(mode)
     }
 

@@ -2,8 +2,11 @@
 //! external vault, stub materialization, closed-engine edit pickup,
 //! the walk's fail-closed rules, and the fold and set semantics.
 
-use super::super::tests::{int, node_by_name, person_graph, props, signature, string};
+use super::super::tests::{
+    int, node_by_name, open_markdown, person_graph, props, signature, string,
+};
 use super::*;
+use crate::codec::markdown::manifest::FileStat;
 use crate::codec::SnapshotCodecKind;
 use crate::vfs::atomic_write;
 use relate_core::Relationship;
@@ -40,7 +43,7 @@ fn write_external_vault(root: &std::path::Path) {
 fn a_root_level_wal_label_directory_is_user_content_not_the_direct_wal_slot() {
     // A `:wal` label's files land in a root-level `wal/` directory —
     // exactly the classic codecs' direct-WAL spelling. The vault's
-    // engine WAL is the `.cypherlite/` sidecar, so the label directory
+    // engine WAL is the `.relate/` sidecar, so the label directory
     // must never be misread as the direct-WAL slot (an ambiguity the
     // open would otherwise refuse): the engine must open the layout it
     // itself writes.
@@ -340,4 +343,223 @@ fn set_semantics_dedupes_identical_relationships() {
     let (loaded, _wal) = crate::open_store::<relate_executor::Graph>(&store).unwrap();
     let (_, rels) = signature(&loaded);
     assert_eq!(rels.len(), 1, "exact duplicates collapse: {rels:?}");
+}
+
+/// F-17-27: the corrupt-sidecar guard judges a restored id against the
+/// recorded seed, not the live allocator head. A key without an id takes
+/// the seed first; a later key whose recorded id equals that fresh id sits
+/// below the advanced head but not below the seed, and must be refused
+/// instead of colliding.
+#[test]
+fn restore_ids_refuses_a_recorded_id_colliding_with_an_earlier_fresh_id() {
+    let parsed_file = |key: &str| ParsedFile {
+        path: format!("Person/{key}.md"),
+        key: key.to_string(),
+        label: "Person".to_string(),
+        name: key.to_string(),
+        doc: md::NodeDoc::default(),
+    };
+    let mut manifest = VaultManifest {
+        next_node_id: 1,
+        ..VaultManifest::default()
+    };
+    manifest.node_ids.insert("Person/B".to_string(), 1);
+    let parsed = [parsed_file("Person/A"), parsed_file("Person/B")];
+    let error = restore_ids(&parsed, &manifest)
+        .err()
+        .expect("a recorded id at the seed is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("not below the recorded next id 1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_publication_gate_compares_every_overwritten_field() {
+    // The gate is one whole-value comparison, so every field the load
+    // overwrites participates by construction: each field alone, with
+    // every other left equal, is drift and republishes — pinned per
+    // field so a future derivation that decouples one cannot skip the
+    // re-baseline, and a future eighth overwrite joins the gate for
+    // free instead of hunting a hand-kept list.
+    let store = crate::memory_store_with_codec(SnapshotCodecKind::Markdown).unwrap();
+    crate::checkpoint(&store, &person_graph(), None).unwrap();
+    let manifest = read_manifest(&store).unwrap().unwrap();
+
+    fn alone(manifest: &VaultManifest, field: &str, mutate: impl Fn(&mut VaultManifest)) {
+        let mut drifted = manifest.clone();
+        mutate(&mut drifted);
+        assert!(drifted != *manifest, "{field} alone must be drift");
+    }
+    alone(&manifest, "files", |m| {
+        m.files.insert("Person/X.md".into(), FileStat::of(b"x"));
+    });
+    alone(&manifest, "bodies", |m| {
+        m.bodies.default.push("summary".into());
+    });
+    alone(&manifest, "learned", |m| {
+        m.learned.rel_types.insert("STALE".into());
+    });
+    alone(&manifest, "node_ids", |m| {
+        m.node_ids.insert("Person/X".into(), 99);
+    });
+    alone(&manifest, "rel_ids", |m| {
+        m.rel_ids.insert("stale identity".into(), 99);
+    });
+    alone(&manifest, "next_node_id", |m| {
+        m.next_node_id += 1;
+    });
+    alone(&manifest, "next_rel_id", |m| {
+        m.next_rel_id += 1;
+    });
+    // The untouched recording is never drift: an unchanged vault keeps
+    // its sidecar.
+    assert!(manifest.clone() == manifest);
+}
+
+/// The REL8-2039 vault shape: a conversion-debris `Draft`-primary file
+/// carries the real `Source` label as an extra label and sorts before
+/// every `Source/` file in walk order, while the todos' frontmatter
+/// links `[[Source/ledger_todos]]` — the container rewire. The extra
+/// label claim must not hijack the named label's own namespace.
+#[test]
+fn a_full_form_link_resolves_at_its_own_label_namespace_not_an_extra_label_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for label in ["Draft", "Source", "Todo"] {
+        std::fs::create_dir_all(root.join(label)).unwrap();
+    }
+    // The debris stub under Draft, first in walk order.
+    std::fs::write(
+        root.join("Draft/ledger_todos.md"),
+        "---\ntype: Draft\nname: ledger_todos\n---\n",
+    )
+    .unwrap();
+    // The extra-label claim: a Draft-primary file carrying Source —
+    // walk order puts it before every real Source/ file.
+    std::fs::write(
+        root.join("Draft/wip.md"),
+        "---\ntype: Draft\nname: wip\nlabels:\n  - Source\n---\n",
+    )
+    .unwrap();
+    // The real container, in its own namespace.
+    std::fs::write(
+        root.join("Source/ledger_todos.md"),
+        "---\ntype: Source\nname: ledger_todos\nkind: ledger\n---\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Todo/task.md"),
+        "---\ntype: Todo\nname: task\nPART_OF:\n  - \"[[Source/ledger_todos]]\"\n  - \"[[Source/LEDGER_TODOS]]\"\n---\n",
+    )
+    .unwrap();
+
+    let (store, graph) = open_markdown(root).unwrap();
+    let declared = signature(&graph);
+    assert_eq!(
+        declared.1,
+        vec![(
+            "Todo/task".to_string(),
+            "PART_OF".to_string(),
+            "Source/ledger_todos".to_string()
+        )],
+        "the link resolves at the named label's own namespace, not the extra-label claim; \\
+         the case-variant key spelling folds onto the same relationship (set semantics, no \\
+         duplicate stub)"
+    );
+    // The cycle the rewire runs through: load -> checkpoint -> reload
+    // keeps the link the file declared (the pre-fix cycle rewrote the
+    // file back to the Draft stub, silently reverting the rewire).
+    crate::checkpoint(&store, &graph, None).unwrap();
+    let task = std::fs::read_to_string(root.join("Todo/task.md")).unwrap();
+    assert!(
+        task.contains("- \"[[Source/ledger_todos]]\""),
+        "the todo file keeps its declared link: {task}"
+    );
+    let (reloaded, _) = crate::open_store::<relate_executor::Graph>(&store).unwrap();
+    assert_eq!(
+        signature(&reloaded),
+        declared,
+        "the rewire survives the round trip"
+    );
+}
+
+/// The secondary-label mapping ADR-0406 §2 defines: a link naming a
+/// label no node carries as primary substitutes to the primary path of
+/// the file that carries it as extra; a miss stubs under the **named**
+/// label (§4: the stub's label comes from the wikilink), never under
+/// the substituted primary. The extra label (`Writer`) sorts after the
+/// directory label, so the node's primary label (the alphabetically
+/// first) stays `Person` and the substitution is what the link exercises.
+#[test]
+fn a_secondary_label_link_substitutes_and_a_miss_stubs_under_the_named_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("Person")).unwrap();
+    std::fs::write(
+        root.join("Person/Ada.md"),
+        "---\ntype: Person\nname: Ada\nlabels:\n  - Writer\nKNOWS:\n  - \"[[writer/zed]]\"\n---\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Person/Grace.md"),
+        "---\ntype: Person\nname: Grace\nKNOWS:\n  - \"[[Writer/Ada]]\"\n  - \"[[Writer/Zed]]\"\n---\n",
+    )
+    .unwrap();
+
+    let (store, graph) = open_markdown(root).unwrap();
+    let (nodes, rels) = signature(&graph);
+    // The hit substitutes to Person/Ada; both novel-target links —
+    // Ada's case-variant `[[writer/zed]]` (walk order: Ada first) and
+    // Grace's `[[Writer/Zed]]` — end at ONE stub node, keyed by the
+    // first link's spelling: fold identity, one node, never a second
+    // stub under the same fold.
+    assert_eq!(
+        rels,
+        vec![
+            (
+                "Person/Ada".to_string(),
+                "KNOWS".to_string(),
+                "writer/zed".to_string()
+            ),
+            (
+                "Person/Grace".to_string(),
+                "KNOWS".to_string(),
+                "Person/Ada".to_string()
+            ),
+            (
+                "Person/Grace".to_string(),
+                "KNOWS".to_string(),
+                "writer/zed".to_string()
+            ),
+        ]
+    );
+    let stubs: Vec<&String> = nodes
+        .keys()
+        .filter(|key| relate_markdown::fold_case(key) == relate_markdown::fold_case("Writer/Zed"))
+        .collect();
+    assert_eq!(
+        stubs.len(),
+        1,
+        "exactly one stub node for the one novel target (fold identity): {nodes:?}"
+    );
+    // The checkpoint renders the substituted hit at its canonical path
+    // and materializes the stub as a real file in its own namespace.
+    crate::checkpoint(&store, &graph, None).unwrap();
+    let grace = std::fs::read_to_string(root.join("Person/Grace.md")).unwrap();
+    assert!(
+        grace.contains("- \"[[Person/Ada]]\"") && grace.contains("- \"[[writer/zed]]\""),
+        "canonical render: {grace}"
+    );
+    let ada = std::fs::read_to_string(root.join("Person/Ada.md")).unwrap();
+    assert!(
+        ada.contains("- \"[[writer/zed]]\""),
+        "the case-variant link renders at the stub's canonical spelling: {ada}"
+    );
+    assert!(
+        root.join("writer/zed.md").exists(),
+        "the stub gets a real file under the named label"
+    );
 }

@@ -83,7 +83,7 @@ const NODE_POOL: usize = 6;
 /// inside one node's adjacency.
 const TYPES: [&str; 3] = ["TA", "TB", "TC"];
 
-/// One hop in the reference model: `(ts, id)`, mirroring `AdjHop`.
+/// One hop in the reference model: `(ts, id)`, mirroring `Hop`.
 type ModelHop = (Option<i64>, RelId);
 
 /// A node's chunk list in one direction: `(type_id, hops)` pairs in
@@ -99,8 +99,8 @@ type ModelChunks = Vec<(u32, Vec<ModelHop>)>;
 /// The chunks mirror the physical `TypedAdj` policy exactly: a delete only
 /// tombstones (the hop keeps its slot), while a reposition removes-then-
 /// reinserts and so drops an emptied chunk before pushing the type afresh
-/// at the end. Emptied chunks are dropped at comparison time, on both
-/// sides — that is the observable shape `for_each_typed_ends` exposes.
+/// at the end. Emptied chunks are dropped at comparison time, on both sides — that is
+/// the observable shape `for_each_typed_ends` exposes.
 #[derive(Debug, Default)]
 struct ModelAdj {
     /// `(node, is_outgoing)` → chunks.
@@ -252,35 +252,50 @@ fn adj_op_strategy() -> impl Strategy<Value = AdjOp> {
 /// sealed.
 fn observable(g: &Graph, node: NodeId, out: bool) -> ModelChunks {
     let side = if out { g.out_side() } else { g.in_side() };
-    let Some(adj) = side.delta.get(&node) else {
+    let Some(adj) = side.delta().get(&node) else {
         return Vec::new();
     };
-    let region = side.sealed.get(&node);
+    let region = side.sealed().region(node);
     let ts = g.commit_ts();
     adj.chunks
         .iter()
-        .map(|(type_id, _)| {
+        .map(|chunk| {
             let mut hops = Vec::new();
-            adj.for_each_hop_of(region.as_deref(), *type_id, ts, |hop| {
-                hops.push((hop.ts, hop.id))
-            });
+            adj.for_each_hop_of(region, chunk.type_id, ts, |hop| hops.push((hop.ts, hop.id)));
             let hops: Vec<ModelHop> = hops
                 .into_iter()
                 .filter(|(_, id)| g.rel_exists(*id))
                 .collect();
-            (*type_id, hops)
+            (chunk.type_id, hops)
         })
         .filter(|(_, hops)| !hops.is_empty())
         .collect()
 }
 
 /// The full-adjacency assertion after every op: every node's chunks, both
-/// directions, byte-identical between the real store and the model.
-fn assert_adjacency_eq(g: &Graph, model: &ModelAdj, nodes: &[NodeId]) {
+/// directions, byte-identical between the real store and the model, with
+/// `normalise` applied to both sides' chunk lists first.
+///
+/// The unfolded tests pass the identity — the store's chunk order is
+/// first-seen order and is pinned there. The confluence test passes a
+/// type-id sort: a fold moves a chunk's hops into the sealed stream, so the
+/// delta chunk that held them can be empty, and an emptied delta chunk is
+/// dropped only when no sealed stream covers the type (`TypedAdj::remove`)
+/// while a reposition of an already-sealed hop finds nothing in the delta
+/// at all. The reference model has no sealed tier and cannot reproduce that
+/// slot bookkeeping, and a node's chunk *order* is not part of the store's
+/// contract. Everything else stays exact: the chunk set, each chunk's hops
+/// and their order, both directions, dead hops filtered.
+fn assert_observed_eq(
+    g: &Graph,
+    model: &ModelAdj,
+    nodes: &[NodeId],
+    normalise: impl Fn(ModelChunks) -> ModelChunks,
+) {
     for &node in nodes {
         for out in [true, false] {
-            let real = observable(g, node, out);
-            let expected = model.observable(node, out);
+            let real = normalise(observable(g, node, out));
+            let expected = normalise(model.observable(node, out));
             assert_eq!(
                 real, expected,
                 "adjacency divergence for node {node} (out={out})"
@@ -354,6 +369,21 @@ fn apply_op(
     }
 }
 
+/// The seeded graph both proptests start from: [`NODE_POOL`] nodes
+/// created in one write, and the [`TYPES`] alphabet interned up front so
+/// chunk type ids are stable across the whole case.
+fn graph_fixture() -> (Graph, Vec<NodeId>, Vec<u32>) {
+    let g = Graph::default();
+    let mut nodes = Vec::with_capacity(NODE_POOL);
+    g.begin_write().unwrap();
+    for _ in 0..NODE_POOL {
+        nodes.push(g.create_node(vec!["N".into()], BTreeMap::new()).unwrap());
+    }
+    g.commit_write();
+    let type_ids: Vec<u32> = TYPES.iter().map(|t| g.interner.intern(t)).collect();
+    (g, nodes, type_ids)
+}
+
 proptest! {
     #![proptest_config(config())]
 
@@ -364,22 +394,13 @@ proptest! {
     /// semantics; it is the red-line guard for the sealed+delta rework.
     #[test]
     fn adjacency_matches_reference_model(ops in prop::collection::vec(adj_op_strategy(), 0..=200)) {
-        let g = Graph::default();
-        let mut nodes = Vec::with_capacity(NODE_POOL);
-        g.begin_write().unwrap();
-        for _ in 0..NODE_POOL {
-            nodes.push(g.create_node(vec!["N".into()], BTreeMap::new()).unwrap());
-        }
-        g.commit_write();
-        // Intern the type alphabet up front so chunk type ids are stable
-        // across the whole case.
-        let type_ids: Vec<u32> = TYPES.iter().map(|t| g.interner.intern(t)).collect();
+        let (g, nodes, type_ids) = graph_fixture();
 
         let mut model = ModelAdj::default();
         let mut live: Vec<RelId> = Vec::new();
         for op in &ops {
             apply_op(&g, &mut model, &nodes, &mut live, &type_ids, op);
-            assert_adjacency_eq(&g, &model, &nodes);
+            assert_observed_eq(&g, &model, &nodes, |chunks| chunks);
         }
     }
 
@@ -388,18 +409,13 @@ proptest! {
     /// reclaimable — and never moves observable adjacency. The never-folded
     /// model is the reference. Folding twice at the same watermark is the
     /// same as folding once (idempotence): the second pass finds nothing due.
+    /// Chunk *order* is compared canonically here — see
+    /// [`assert_observed_eq`].
     #[test]
     fn adjacency_model_proptest_compaction_confluence(
         steps in prop::collection::vec((adj_op_strategy(), any::<bool>()), 0..=200)
     ) {
-        let g = Graph::default();
-        let mut nodes = Vec::with_capacity(NODE_POOL);
-        g.begin_write().unwrap();
-        for _ in 0..NODE_POOL {
-            nodes.push(g.create_node(vec!["N".into()], BTreeMap::new()).unwrap());
-        }
-        g.commit_write();
-        let type_ids: Vec<u32> = TYPES.iter().map(|t| g.interner.intern(t)).collect();
+        let (g, nodes, type_ids) = graph_fixture();
 
         let mut model = ModelAdj::default();
         let mut live: Vec<RelId> = Vec::new();
@@ -409,7 +425,10 @@ proptest! {
                 g.compact_adjacency_at_watermark(u64::MAX);
                 g.compact_adjacency_at_watermark(u64::MAX);
             }
-            assert_adjacency_eq(&g, &model, &nodes);
+            assert_observed_eq(&g, &model, &nodes, |mut chunks| {
+                chunks.sort_by_key(|(type_id, _)| *type_id);
+                chunks
+            });
         }
     }
 }

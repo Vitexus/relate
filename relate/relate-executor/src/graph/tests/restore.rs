@@ -1,9 +1,6 @@
 use super::*;
-use crate::graph::count_state::CountStats;
-use crate::graph::degree_stats::DegreeHistograms;
 use crate::graph::rebuild::take_adj_builds;
-use crate::graph::shard::take_shards_run;
-use crate::graph::test_support::endpoints;
+use crate::graph::test_support::{live_rows, node_adjacencies, node_expansions};
 use std::sync::Arc;
 
 #[test]
@@ -63,24 +60,25 @@ fn restored_graph(rels: RelId) -> Graph {
 
 /// LABS-1658: a store reopened from its checkpoint carries the folded
 /// chunks its GC pass had folded — the wholesale build emits the durable
-/// shape directly (ADR-0608), not a fresh all-delta rebuild.
+/// shape directly (ADR-0608), not a fresh all-delta rebuild. The build's
+/// gate is this tier's own 4-hop break-even, below the write path's floor.
 #[test]
 fn a_restore_builds_the_durable_folded_shape() {
-    let floor = crate::adjacency::COMPACTION_DELTA_FLOOR;
-    // Reset the thread-local seam, then count only this build's emission —
-    // the count is per-thread, so a sibling test's regions may still sit in
-    // it, exactly as `take_adj_builds` above.
-    crate::graph::take_sealed_builds();
-
+    let floor = crate::adjacency::RESTORE_SEAL_HOPS;
     let restored = restored_graph(floor as RelId);
     restored.finish_restore();
+    let type_id = restored.interner.get_id("T").unwrap();
 
     // Both endpoints carry a floor-sized `:T` chunk here (node 0's out
-    // side, node 1's in side), so the build folds two regions.
+    // side, node 1's in side), so the build folds both.
     assert_eq!(
-        crate::graph::take_sealed_builds(),
-        2,
-        "the restore emitted the floor chunks folded (LABS-1658)"
+        crate::graph::test_support::sealed_chunk_len(&restored.out_side(), 0, type_id),
+        floor,
+        "the restore emitted the floor chunk folded (LABS-1658)"
+    );
+    assert_eq!(
+        crate::graph::test_support::sealed_chunk_len(&restored.in_side(), 1, type_id),
+        floor
     );
     // The fold is a layout, not a fact: the adjacency answers the same.
     assert_eq!(restored.degree_out(0).len(), floor);
@@ -90,10 +88,13 @@ fn a_restore_builds_the_durable_folded_shape() {
     // build nothing folded.
     let below = restored_graph(floor as RelId - 1);
     below.finish_restore();
-    assert_eq!(
-        crate::graph::take_sealed_builds(),
-        0,
-        "a run below the floor stays delta"
+    assert!(
+        below.out_side().sealed().region(0).is_none(),
+        "below the floor"
+    );
+    assert!(
+        below.in_side().sealed().region(1).is_none(),
+        "below the floor"
     );
 }
 
@@ -119,6 +120,78 @@ fn restored_rel(start: NodeId, end: NodeId, rel_type: &str, ts: i64) -> Relation
             Value::Int(ts),
         )])),
     }
+}
+
+/// A multi-element slice install equals the one-element slice install of
+/// the same rows: two node part windows and three rel part windows, the
+/// shape the Parquet codec hands one part over in batch-sized slices. The
+/// batch methods are required, so this also pins the per-row default
+/// adapters over a one-element slice.
+#[test]
+fn multi_element_slice_install_equals_one_element_slice_install() {
+    let node_parts: Vec<Vec<Node>> = vec![
+        (0..3).map(|id| restored_node(id, "N", "n")).collect(),
+        (3..6).map(|id| restored_node(id, "M", "m")).collect(),
+    ];
+    let rel_parts: Vec<Vec<Relationship>> = vec![
+        (0..3)
+            .map(|id| Relationship {
+                id,
+                ..restored_rel(id, (id + 1) % 3, "T", id)
+            })
+            .collect(),
+        vec![
+            Relationship {
+                id: 3,
+                ..restored_rel(0, 3, "U", 3)
+            },
+            Relationship {
+                id: 4,
+                ..restored_rel(3, 4, "T", 4)
+            },
+        ],
+        vec![Relationship {
+            id: 5,
+            ..restored_rel(4, 5, "U", 5)
+        }],
+    ];
+
+    let bulk = Graph::default();
+    for part in &node_parts {
+        bulk.load_checkpoint_nodes(part).unwrap();
+    }
+    for part in &rel_parts {
+        bulk.load_checkpoint_rels(part).unwrap();
+    }
+    let serial = Graph::default();
+    for node in node_parts.iter().flatten() {
+        serial.load_checkpoint_node(node.clone()).unwrap();
+    }
+    for rel in rel_parts.iter().flatten() {
+        serial.load_checkpoint_rel(rel.clone()).unwrap();
+    }
+    for g in [&bulk, &serial] {
+        g.set_commit_ts(1);
+        g.finish_restore();
+        g.rebuild_indexes();
+    }
+
+    let (bulk_nodes, bulk_rels) = live_rows(&bulk, 1);
+    let (serial_nodes, serial_rels) = live_rows(&serial, 1);
+    let catalog = |g: &Graph| -> (Vec<String>, Vec<String>) {
+        let catalog = g.catalog.lock().unwrap();
+        (
+            catalog.labels.iter().cloned().collect(),
+            catalog.rel_types.iter().cloned().collect(),
+        )
+    };
+
+    assert_eq!(bulk_nodes, serial_nodes);
+    assert_eq!(bulk_rels, serial_rels);
+    assert_eq!(node_adjacencies(&bulk), node_adjacencies(&serial));
+    assert_eq!(catalog(&bulk), catalog(&serial));
+    assert_eq!(bulk.next_node_id(), serial.next_node_id());
+    assert_eq!(bulk.next_rel_id(), serial.next_rel_id());
 }
 
 /// Overlapping legacy parts (ADR-0183) can restore an id twice; the later
@@ -167,12 +240,9 @@ fn restoring_a_rel_twice_keeps_one_version_and_one_hop_per_endpoint() {
     assert_eq!(g.rels.get(&0).unwrap().len(), 1);
     // Restore leaves adjacency to `finish_restore`.
     assert!(g.degree_out(0).is_empty());
-    g.set_commit_ts(1);
-    g.finish_restore();
-    assert_eq!(g.degree_out(0), [0]);
-    assert_eq!(g.degree_in(1), [0]);
     // Other endpoints and type: the later row wins entirely.
     g.load_checkpoint_rel(restored_rel(2, 3, "S", 3)).unwrap();
+    g.set_commit_ts(1);
     g.finish_restore();
     assert_eq!(g.rels.get(&0).unwrap().len(), 1);
     let rel = g.rel(0).unwrap();
@@ -246,6 +316,29 @@ fn restore_during_an_open_write_is_a_storage_error() {
     assert_eq!(g.all_node_ids(), [0, written]);
 }
 
+/// The refusal keys on the restore phase, not on a slot's chain shape: a
+/// committed single-version write leaves the `Inline` chain a restored row
+/// holds, and the load is still refused, the written row untouched.
+#[test]
+fn restore_over_a_committed_single_version_write_is_refused() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let written = g.create_node(vec!["W".into()], BTreeMap::new()).unwrap();
+    g.commit_write();
+    assert!(g.nodes.get(&written).unwrap().is_inline());
+
+    assert!(matches!(
+        g.load_checkpoint_node(restored_node(written, "N", "restored")),
+        Err(relate_core::Error::Storage(ref message))
+            if message == "checkpoint restore into a graph with committed writes"
+    ));
+    assert_eq!(g.nodes.get(&written).unwrap().len(), 1);
+    assert_eq!(
+        g.node(written).unwrap().labels.as_slice(),
+        ["W".to_string()].as_slice()
+    );
+}
+
 #[test]
 fn restore_over_a_committed_write_is_a_storage_error() {
     let g = Graph::default();
@@ -267,23 +360,6 @@ fn restore_over_a_committed_write_is_a_storage_error() {
         g.node(0).unwrap().properties,
         restored_node(0, "N", "second").properties
     );
-}
-
-/// Every live node's adjacency, raw and as each direction expands it.
-type NodeAdjacency = (NodeId, Vec<RelId>, Vec<RelId>, [Vec<RelId>; 3]);
-
-fn adjacency(g: &Graph) -> Vec<NodeAdjacency> {
-    use relate_ir::Direction;
-
-    let ts = g.commit_ts();
-    g.all_node_ids_at(ts)
-        .into_iter()
-        .map(|id| {
-            let expands = [Direction::Outgoing, Direction::Incoming, Direction::Both]
-                .map(|dir| g.neighbors_at(id, dir, ts));
-            (id, g.degree_out(id), g.degree_in(id), expands)
-        })
-        .collect()
 }
 
 fn create_rel(id: RelId, start: NodeId, end: NodeId, rel_type: &str) -> RedoOp {
@@ -337,16 +413,7 @@ fn checkpoint_load_and_wal_replay_build_adjacency_once() {
     // The writer commits the checkpointed rows, then the tail.
     let writer = Graph::default();
     writer.apply_redo(checkpointed, 1).unwrap();
-    let nodes: Vec<Node> = writer
-        .all_node_ids_at(1)
-        .into_iter()
-        .map(|id| writer.node_at(id, 1).unwrap())
-        .collect();
-    let rels: Vec<Relationship> = writer
-        .all_rel_ids_at(1)
-        .into_iter()
-        .map(|id| writer.rel_at(id, 1).unwrap())
-        .collect();
+    let (nodes, rels) = live_rows(&writer, 1);
     for (ops, ts) in tail.iter().cloned().zip(2..) {
         writer.apply_redo(ops, ts).unwrap();
     }
@@ -368,11 +435,15 @@ fn checkpoint_load_and_wal_replay_build_adjacency_once() {
     assert_eq!(take_adj_builds(), 1);
 
     assert_eq!(opened.commit_ts(), writer.commit_ts());
-    assert_eq!(adjacency(&opened), adjacency(&writer));
+    assert_eq!(node_adjacencies(&opened), node_adjacencies(&writer));
     // Relationships the tail deleted expand nowhere.
-    for (id, _, _, expands) in adjacency(&opened) {
-        for rels in expands {
-            assert!(!rels.contains(&0) && !rels.contains(&4), "{id}: {rels:?}");
+    for adj in node_adjacencies(&opened) {
+        for rels in adj.expands {
+            assert!(
+                !rels.contains(&0) && !rels.contains(&4),
+                "{}: {rels:?}",
+                adj.id
+            );
         }
     }
 }
@@ -385,8 +456,6 @@ fn checkpoint_load_and_wal_replay_build_adjacency_once() {
 /// their tombstones against the folded chunks exactly as the writer's did.
 #[test]
 fn compaction_restore_roundtrip_rebuilds_the_durable_shape() {
-    use relate_ir::Direction;
-
     let floor = crate::adjacency::COMPACTION_DELTA_FLOOR;
     let mut checkpointed: Vec<RedoOp> = (0..2)
         .map(|id| RedoOp::CreateNode {
@@ -399,26 +468,25 @@ fn compaction_restore_roundtrip_rebuilds_the_durable_shape() {
 
     let writer = Graph::default();
     writer.apply_redo(checkpointed, 1).unwrap();
-    let nodes: Vec<Node> = writer
-        .all_node_ids_at(1)
-        .into_iter()
-        .map(|id| writer.node_at(id, 1).unwrap())
-        .collect();
-    let rels: Vec<Relationship> = writer
-        .all_rel_ids_at(1)
-        .into_iter()
-        .map(|id| writer.rel_at(id, 1).unwrap())
-        .collect();
+    let (nodes, rels) = live_rows(&writer, 1);
     let serialized = |g: &Graph| -> u64 {
         let nodes: u64 = g
             .all_node_ids_at(1)
             .into_iter()
-            .filter_map(|id| g.node_checkpoint_bytes(id, 1).unwrap())
+            .map(|id| {
+                g.node_checkpoint_bytes(id, 1)
+                    .unwrap()
+                    .expect("a live node at ts has checkpoint bytes")
+            })
             .sum();
         let rels: u64 = g
             .all_rel_ids_at(1)
             .into_iter()
-            .filter_map(|id| g.rel_checkpoint_bytes(id, 1).unwrap())
+            .map(|id| {
+                g.rel_checkpoint_bytes(id, 1)
+                    .unwrap()
+                    .expect("a live rel at ts has checkpoint bytes")
+            })
             .sum();
         nodes + rels
     };
@@ -429,7 +497,7 @@ fn compaction_restore_roundtrip_rebuilds_the_durable_shape() {
     writer.gc_versions();
     let type_id = writer.interner.get_id("T").unwrap();
     assert_eq!(
-        writer.out_side().sealed.get(&0).unwrap().chunk_len(type_id),
+        crate::graph::test_support::sealed_chunk_len(&writer.out_side(), 0, type_id),
         floor
     );
     assert_eq!(
@@ -475,17 +543,6 @@ fn compaction_restore_roundtrip_rebuilds_the_durable_shape() {
     }
     opened.rebuild_indexes();
 
-    let observable = |g: &Graph| -> Vec<(NodeId, [Vec<RelId>; 3])> {
-        let ts = g.commit_ts();
-        g.all_node_ids_at(ts)
-            .into_iter()
-            .map(|id| {
-                let expands = [Direction::Outgoing, Direction::Incoming, Direction::Both]
-                    .map(|dir| g.neighbors_at(id, dir, ts));
-                (id, expands)
-            })
-            .collect()
-    };
     assert_eq!(opened.commit_ts(), writer.commit_ts());
     // The restore rebuilt the durable shape (ADR-0608): the fold-sized
     // chunks folded, as the writer's checkpoint GC left them — the
@@ -493,11 +550,11 @@ fn compaction_restore_roundtrip_rebuilds_the_durable_shape() {
     // the way it did on the writer.
     let type_id = opened.interner.get_id("T").unwrap();
     assert_eq!(
-        opened.out_side().sealed.get(&0).unwrap().chunk_len(type_id),
+        crate::graph::test_support::sealed_chunk_len(&opened.out_side(), 0, type_id),
         floor,
         "the restore folded the checkpointed chunk"
     );
-    assert_eq!(observable(&opened), observable(&writer));
+    assert_eq!(node_adjacencies(&opened), node_adjacencies(&writer));
 
     // The dumped rows are the whole durable state: the next checkpoint's
     // fold reclaims the replayed delete's tombstone, so the sealed stream
@@ -505,102 +562,79 @@ fn compaction_restore_roundtrip_rebuilds_the_durable_shape() {
     // before the tail.
     opened.gc_versions();
     assert_eq!(
-        opened.out_side().sealed.get(&0).unwrap().chunk_len(type_id),
+        crate::graph::test_support::sealed_chunk_len(&opened.out_side(), 0, type_id),
         floor - 1,
         "the restored fold reclaims, without the deleted hop"
     );
-    assert_eq!(observable(&opened), observable(&writer));
+    assert_eq!(node_expansions(&opened), node_expansions(&writer));
 }
 
-/// An aborted write drops its relationships from adjacency: `abort_write`
-/// still rebuilds it from the live versions.
+/// The wholesale build's emission (ADR-0599 / ADR-0608): a restored store's
+/// chunks at or above [`crate::adjacency::RESTORE_SEAL_HOPS`] seal in the
+/// build pass itself, those below stay delta — the measured break-even, not
+/// the write path's 32-hop floor — and both directions fold.
 #[test]
-fn abort_write_rebuilds_adjacency() {
-    let g = Graph::default();
-    let (a, b) = endpoints(&g);
-    g.begin_write().unwrap();
-    let kept = g.create_rel(a, b, "R".into(), BTreeMap::new()).unwrap();
-    g.commit_write();
-    g.begin_write().unwrap();
-    g.create_rel(a, b, "R".into(), BTreeMap::new()).unwrap();
-    take_adj_builds();
-    g.abort_write();
-    assert_eq!(take_adj_builds(), 1);
-    assert_eq!(g.degree_out(a), [kept]);
-    assert_eq!(g.degree_in(b), [kept]);
-}
+fn restore_seals_multi_hop_chunks_and_leaves_short_ones_delta() {
+    use crate::adjacency::RESTORE_SEAL_HOPS;
 
-/// Everything `rebuild_adj` publishes: both adjacency directions with their
-/// hop order, the degree histograms, the count bundle itself, and the
-/// `used_bytes` the rebuild's tail recomputes from them. The bundle is held
-/// whole, not re-listed field by field — a field added to `CountStats`
-/// later is covered by this comparison, not silently escaped by it, and
-/// this is the one test that would catch a new fold's sharding bug.
-#[derive(Debug, PartialEq)]
-struct RebuildState {
-    adjacency: Vec<NodeAdjacency>,
-    histograms: DegreeHistograms,
-    stats: CountStats,
-    used_bytes: u64,
-}
-
-fn rebuild_state(g: &Graph) -> RebuildState {
-    RebuildState {
-        adjacency: adjacency(g),
-        histograms: g.degree_histograms.lock().unwrap().clone(),
-        stats: g.count_stats.lock().unwrap().clone(),
-        used_bytes: g.used_bytes.load(std::sync::atomic::Ordering::Relaxed),
-    }
-}
-
-/// The sharded rebuild is the single-shard one. `shard::shard_rows` keys
-/// on a node endpoint, so a shard owns every row of every node it carries
-/// and nothing the rebuild publishes depends on where the shard boundaries
-/// fall: `from_runs` derives each node's chunk order from its own runs'
-/// first rel ids and sorts its hops `cmp_ts_desc`, both total orders over
-/// that node's hops, and both folds are order-independent aggregates.
-#[test]
-fn sharded_rebuild_matches_the_single_shard_one() {
-    let g = Graph::default();
-    g.begin_write().unwrap();
-    let starts: Vec<NodeId> = (0..6)
-        .map(|i| {
-            g.create_node(vec![format!("S{}", i % 3)], BTreeMap::new())
-                .unwrap()
+    // Node 0 carries two out types: one at and above the threshold, one
+    // below. Their far endpoints (1 and 2) get the matching incoming chunks.
+    let long = RESTORE_SEAL_HOPS as RelId + 1;
+    let short = RESTORE_SEAL_HOPS as RelId - 1;
+    let mut checkpointed: Vec<RedoOp> = (0..3)
+        .map(|id| RedoOp::CreateNode {
+            id,
+            labels: Arc::new(vec!["N".into()]),
+            properties: relate_core::PropertyMap::share(BTreeMap::new()),
         })
         .collect();
-    let ends: Vec<NodeId> = (0..5)
-        .map(|i| {
-            g.create_node(vec![format!("E{}", i % 2)], BTreeMap::new())
-                .unwrap()
-        })
-        .collect();
-    // Every start node carries one rel per type, so its out-adjacency has
-    // several chunks to order and hops to sort; the ends take several rels
-    // each, the same on the incoming side. The vocabulary is bound once: the
-    // loop bound and the name both read it, so neither can drift.
-    const TYPES: [&str; 3] = ["T0", "T1", "T2"];
-    for (i, &start) in starts.iter().enumerate() {
-        for j in 0..TYPES.len() {
-            g.create_rel(
-                start,
-                ends[(i + j) % ends.len()],
-                TYPES[(i + j) % TYPES.len()].to_string(),
-                BTreeMap::new(),
-            )
-            .unwrap();
-        }
-    }
-    g.commit_write();
+    checkpointed.extend((0..long).map(|id| create_rel(id, 0, 1, "LONG")));
+    checkpointed.extend((long..long + short).map(|id| create_rel(id, 0, 2, "SHORT")));
 
-    g.rebuild_adj();
-    // One rebuild is four `run_shards` calls — both adjacency sides, the
-    // degree fold, the count fold — so the single-shard run accumulates 4
-    // and the four-shard run 16. Asserting the sum pins every one of the
-    // four, the adjacency build included.
-    assert_eq!(take_shards_run(), 4);
-    let serial = rebuild_state(&g);
-    crate::graph::shard::with_workers(4, || g.rebuild_adj());
-    assert_eq!(take_shards_run(), 16);
-    assert_eq!(rebuild_state(&g), serial);
+    let writer = Graph::default();
+    writer.apply_redo(checkpointed, 1).unwrap();
+    let (nodes, rels) = live_rows(&writer, 1);
+
+    // The open sequence: restore the rows, then the completion steps. The
+    // build inside `finish_restore` is the emission; no pass follows it.
+    let opened = Graph::default();
+    opened.set_commit_ts(1);
+    for node in nodes {
+        opened.load_checkpoint_node(node).unwrap();
+    }
+    for rel in rels {
+        opened.load_checkpoint_rel(rel).unwrap();
+    }
+    opened.finish_restore();
+    opened.rebuild_indexes();
+
+    // The build ends with both arenas at exact size (ADR-0599): every
+    // buffer at the capacity its floor charges, the byte buffer at its
+    // encoded length. No entry carries a tombstone at a fresh restore.
+    assert_eq!(opened.out_side().sealed().assert_fit(), 0);
+    assert_eq!(opened.in_side().sealed().assert_fit(), 0);
+
+    // (delta hops, sealed hops) of `node`'s `rel_type` chunk in one direction.
+    let lens = |node: NodeId, rel_type: &str, out: bool| -> (usize, usize) {
+        let type_id = opened.interner.get_id(rel_type).unwrap();
+        let side = if out {
+            opened.out_side()
+        } else {
+            opened.in_side()
+        };
+        side.delta()
+            .get(&node)
+            .unwrap()
+            .chunk_lens(side.sealed().region(node))
+            .find(|(tid, _, _)| *tid == type_id)
+            .map(|(_, delta, sealed)| (delta, sealed))
+            .unwrap()
+    };
+
+    // The long type seals on both sides: no delta left, its hops in the stream.
+    assert_eq!(lens(0, "LONG", true), (0, long as usize));
+    assert_eq!(lens(1, "LONG", false), (0, long as usize));
+    // The short type stays delta: nothing sealed, its hops untouched.
+    assert_eq!(lens(0, "SHORT", true), (short as usize, 0));
+    assert_eq!(lens(2, "SHORT", false), (short as usize, 0));
 }

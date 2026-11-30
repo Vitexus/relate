@@ -1,15 +1,48 @@
-//! Logical snapshot contents shared by the JSON and Parquet codecs.
+//! Logical snapshot contents and the row model shared by the checkpoint
+//! codecs.
 //!
 //! Each codec still writes its own bytes (ADR-0050): JSON a full `graph.json`,
-//! Parquet id-window shards. This struct is only the in-memory field list both
-//! fill before encoding.
+//! Vortex row shards, Parquet id-window shards. These structs are only the
+//! in-memory field lists and wire rows the codecs share before encoding.
 
 use relate_catalog::{ConstraintDef, IndexDef};
 use relate_core::{Node, Relationship, Result};
+use serde::{Deserialize, Serialize};
 
 use super::catalog::{self, CatalogWire};
+use super::convert::{props_from_cypher_json, props_to_cypher_json};
+use crate::storage_context;
 use relate_core::Error;
 use relate_engine_api::{CheckpointTheater, SnapshotGraph};
+
+/// Refuse a dump whose next-id counters went negative — the one spelling
+/// both the write side ([`SnapshotContents::from_graph`]) and the read side
+/// ([`SnapshotRows::into_graph`]) consult.
+pub(crate) fn ensure_dump_ids(next_node_id: i64, next_rel_id: i64) -> Result<()> {
+    if next_node_id < 0 || next_rel_id < 0 {
+        return Err(Error::storage("snapshot has unsupported next ID"));
+    }
+    Ok(())
+}
+
+/// Refuse a dump whose shape cannot round-trip: an exhausted snapshot
+/// timestamp or a negative next-id counter — the one spelling every writer
+/// consults ([`SnapshotContents::from_graph`], the sharded Parquet writer
+/// and the markdown writer); [`SnapshotRows::into_graph`] re-consults the
+/// id half on the read side. Each refusal keeps its own authored text —
+/// the dedup is of the code path, never of the message a caller sees. The
+/// markdown writer keeps its own authored refusal for the timestamp half,
+/// so the re-export's only caller is the sharded Parquet writer.
+pub(crate) fn ensure_dump_shape(
+    snapshot_ts: u64,
+    next_node_id: i64,
+    next_rel_id: i64,
+) -> Result<()> {
+    if snapshot_ts == u64::MAX {
+        return Err(Error::storage("snapshot timestamp exhausted"));
+    }
+    ensure_dump_ids(next_node_id, next_rel_id)
+}
 
 pub(crate) struct SnapshotContents {
     pub nodes: Vec<Node>,
@@ -25,22 +58,14 @@ impl SnapshotContents {
     /// Every node and relationship visible at `snapshot_ts`, plus catalog
     /// fields. Node order follows `all_node_ids_at`. The dump
     /// preconditions — a usable snapshot timestamp and non-negative
-    /// next ids — are refused here, the funnel every writer that builds
-    /// its contents through this constructor passes through (the JSON and
-    /// experimental codecs). The Parquet and markdown writers keep their
-    /// own dump paths and their own copies of the guard (see
-    /// `snapshot::native`); unifying those onto one shared check is a
-    /// follow-up, not this change.
+    /// next ids — are refused here through [`ensure_dump_shape`], the one
+    /// guard every writer consults (the sharded and markdown writers call
+    /// it on their own dump paths too).
     pub(crate) fn from_graph(
-        graph: &dyn relate_engine_api::GraphImport,
+        graph: &dyn relate_engine_api::GraphExport,
         snapshot_ts: u64,
     ) -> Result<Self> {
-        if snapshot_ts == u64::MAX {
-            return Err(Error::storage("snapshot timestamp exhausted"));
-        }
-        if graph.next_node_id() < 0 || graph.next_rel_id() < 0 {
-            return Err(Error::storage("snapshot has unsupported next ID"));
-        }
+        ensure_dump_shape(snapshot_ts, graph.next_node_id(), graph.next_rel_id())?;
         Ok(Self {
             nodes: Self::nodes_in(graph, snapshot_ts, &graph.all_node_ids_at(snapshot_ts))?,
             relationships: Self::rels_in(graph, snapshot_ts, &graph.all_rel_ids_at(snapshot_ts))?,
@@ -52,41 +77,64 @@ impl SnapshotContents {
         })
     }
 
-    /// Nodes for a Parquet id window. Missing ids are skipped, matching the
-    /// previous direct `node_at` loop.
+    /// Nodes for `ids`, ids the graph enumerated at `snapshot_ts`: an id
+    /// with no node at that timestamp breaks the enumeration's contract and
+    /// is refused, never skipped.
     pub(crate) fn nodes_in(
-        graph: &dyn relate_engine_api::GraphImport,
+        graph: &dyn relate_engine_api::GraphExport,
         snapshot_ts: u64,
         ids: &[i64],
     ) -> Result<Vec<Node>> {
-        let mut nodes = Vec::new();
-        for id in ids {
-            let Some(n) = graph.node_at(*id, snapshot_ts) else {
-                continue;
-            };
-            relate_core::validate_persisted_id(n.id, "node ID")?;
-            nodes.push(n);
-        }
-        Ok(nodes)
+        rows_in(
+            ids,
+            "node",
+            snapshot_ts,
+            |id| graph.node_at(id, snapshot_ts),
+            |n| relate_core::validate_persisted_id(n.id, "node ID"),
+        )
     }
 
+    /// Relationships for `ids`, under [`nodes_in`](Self::nodes_in)'s contract.
     pub(crate) fn rels_in(
-        graph: &dyn relate_engine_api::GraphImport,
+        graph: &dyn relate_engine_api::GraphExport,
         snapshot_ts: u64,
         ids: &[i64],
     ) -> Result<Vec<Relationship>> {
-        let mut rels = Vec::new();
-        for id in ids {
-            let Some(r) = graph.rel_at(*id, snapshot_ts) else {
-                continue;
-            };
-            relate_core::validate_persisted_id(r.id, "relationship ID")?;
-            relate_core::validate_persisted_id(r.start, "relationship start ID")?;
-            relate_core::validate_persisted_id(r.end, "relationship end ID")?;
-            rels.push(r);
-        }
-        Ok(rels)
+        rows_in(
+            ids,
+            "relationship",
+            snapshot_ts,
+            |id| graph.rel_at(id, snapshot_ts),
+            |r| {
+                relate_core::validate_persisted_id(r.id, "relationship ID")?;
+                relate_core::validate_persisted_id(r.start, "relationship start ID")?;
+                relate_core::validate_persisted_id(r.end, "relationship end ID")
+            },
+        )
     }
+}
+
+/// The rows `read` returns for `ids`, each validated: the one
+/// enumerate/refuse/validate loop behind `nodes_in` and `rels_in`. An id
+/// `read` cannot return is refused, naming the `what` it was.
+fn rows_in<T>(
+    ids: &[i64],
+    what: &str,
+    snapshot_ts: u64,
+    read: impl Fn(i64) -> Option<T>,
+    validate: impl Fn(&T) -> Result<()>,
+) -> Result<Vec<T>> {
+    let mut rows = Vec::new();
+    for id in ids {
+        let Some(row) = read(*id) else {
+            return Err(Error::storage(format!(
+                "{what} {id} enumerated at snapshot {snapshot_ts} is not readable"
+            )));
+        };
+        validate(&row)?;
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 /// The decoded rows of a snapshot — the read side of the contents split.
@@ -100,35 +148,69 @@ pub(crate) struct SnapshotRows {
     pub(crate) next_rel_id: i64,
 }
 
+/// Rows per install slice: one batch-sized run — the ceiling every
+/// graph-install loop in the codec consults (ADR-0555's bounded
+/// batches), so the load paths and the decoded-row tail share one
+/// install policy.
+pub(crate) const INSTALL_SLICE_ROWS: usize = 1024;
+
+/// Decoded row bytes per install slice: the memory cap a loader that
+/// stages decoded rows layers on [`INSTALL_SLICE_ROWS`]. Such a loader
+/// installs once its staged rows reach either bound, so a slice of wide
+/// rows installs before it is a full row ceiling — the Parquet load's
+/// workers each stage one slice beside their decode batch, not the batch
+/// decoded over again.
+#[cfg(parquet_codec)]
+pub(crate) const INSTALL_SLICE_BYTES: u64 = 256 << 10;
+
+/// The decoded-byte install bound in force: [`INSTALL_SLICE_BYTES`], or
+/// a test's override.
+#[cfg(parquet_codec)]
+pub(crate) fn install_slice_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(bytes) = TEST_INSTALL_SLICE_BYTES.get() {
+        return bytes;
+    }
+    INSTALL_SLICE_BYTES
+}
+
+#[cfg(all(parquet_codec, test))]
+thread_local! {
+    static TEST_INSTALL_SLICE_BYTES: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with the decoded-byte install bound at `bytes`.
+#[cfg(all(parquet_codec, test))]
+pub(crate) fn with_test_install_slice<T>(bytes: u64, f: impl FnOnce() -> T) -> T {
+    crate::codec::with_test_override(&TEST_INSTALL_SLICE_BYTES, bytes, f)
+}
+
 impl SnapshotRows {
     /// Rebuild the in-memory graph from these rows — the load tail every
     /// codec that decodes into rows shares: id validation, next-id
     /// seeding, the checkpoint rows, the commit-timestamp floor, then the
-    /// catalog restore. Takes `self` and moves the rows out: no caller
-    /// needs them afterwards, and a shared tail must not add a clone per
-    /// row to the load path.
+    /// catalog restore. Each kind installs in bounded slices: the graph's
+    /// bulk impl reads a slice in place, and the row order is kept, so the
+    /// later row of an id still wins.
     pub(crate) fn into_graph<G: SnapshotGraph>(
-        mut self,
+        self,
         wire: CatalogWire,
         envelope_commit_ts: Option<u64>,
         theater: Option<CheckpointTheater>,
     ) -> Result<G> {
-        if self.next_node_id < 0 || self.next_rel_id < 0 {
-            return Err(Error::storage("snapshot has unsupported next ID"));
-        }
-        // Row ids are not re-validated here: the loaders below install
-        // each row through `load_checkpoint_node`/`load_checkpoint_rel`,
-        // which validate the identical ids (one pass per row type, not
-        // two).
+        ensure_dump_ids(self.next_node_id, self.next_rel_id)?;
+        // Row ids are not re-validated here: the bulk installers below
+        // validate the identical ids (one pass per row type, not two).
         let graph = G::default();
         graph.set_next_node_id(self.next_node_id);
         graph.set_next_rel_id(self.next_rel_id);
         let rows = self.nodes.len() + self.relationships.len();
-        for n in self.nodes.drain(..) {
-            graph.load_checkpoint_node(n)?;
+        for slice in self.nodes.chunks(INSTALL_SLICE_ROWS) {
+            graph.load_checkpoint_nodes(slice)?;
         }
-        for r in self.relationships.drain(..) {
-            graph.load_checkpoint_rel(r)?;
+        for slice in self.relationships.chunks(INSTALL_SLICE_ROWS) {
+            graph.load_checkpoint_rels(slice)?;
         }
         if let Some(ts) = envelope_commit_ts {
             graph.set_commit_ts(ts);
@@ -136,6 +218,79 @@ impl SnapshotRows {
         crate::snapshot::ensure_commit_ts(&graph, rows);
         catalog::restore(&graph, wire, theater)?;
         Ok(graph)
+    }
+}
+
+/// One serialized node row: the JSON codec writes them inside `graph.json`,
+/// the Vortex codec as one encoded row per shard line. The field names are
+/// the durable `graph.json` spelling, and both codecs encode and decode
+/// through [`NodeRow::encode`] / [`NodeRow::decode`].
+#[derive(Serialize, Deserialize)]
+pub(crate) struct NodeRow {
+    id: i64,
+    labels: std::sync::Arc<Vec<String>>,
+    properties: serde_json::Map<String, serde_json::Value>,
+}
+
+/// One serialized relationship row, on the same shared wire as [`NodeRow`].
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RelRow {
+    id: i64,
+    #[serde(rename = "type")]
+    rel_type: String,
+    start_node: i64,
+    end_node: i64,
+    properties: serde_json::Map<String, serde_json::Value>,
+}
+
+impl NodeRow {
+    pub(crate) fn encode(node: &Node) -> Result<Self> {
+        Ok(Self {
+            id: node.id,
+            // The Arc clone is a refcount bump (serde's `rc` feature
+            // carries Arc<T> through both directions) — the previous
+            // spelling pre-cloned the Arc, so unwrap_or_clone's try_unwrap
+            // could never win and every node's labels deep-copied per
+            // checkpoint write.
+            labels: node.labels.clone(),
+            properties: props_to_cypher_json(&node.properties)
+                .map_err(|e| storage_context(e, format_args!("node {}", node.id)))?,
+        })
+    }
+
+    pub(crate) fn decode(self, value_encoding: u64) -> Result<Node> {
+        let properties = props_from_cypher_json(&self.properties, value_encoding)
+            .map_err(|e| storage_context(e, format_args!("node {}", self.id)))?;
+        Ok(Node {
+            id: self.id,
+            labels: self.labels,
+            properties: relate_core::PropertyMap::share(properties),
+        })
+    }
+}
+
+impl RelRow {
+    pub(crate) fn encode(rel: &Relationship) -> Result<Self> {
+        Ok(Self {
+            id: rel.id,
+            rel_type: rel.rel_type.clone(),
+            start_node: rel.start,
+            end_node: rel.end,
+            properties: props_to_cypher_json(&rel.properties)
+                .map_err(|e| storage_context(e, format_args!("relationship {}", rel.id)))?,
+        })
+    }
+
+    pub(crate) fn decode(self, value_encoding: u64) -> Result<Relationship> {
+        let properties = props_from_cypher_json(&self.properties, value_encoding)
+            .map_err(|e| storage_context(e, format_args!("relationship {}", self.id)))?;
+        Ok(Relationship {
+            id: self.id,
+            start: self.start_node,
+            end: self.end_node,
+            rel_type: self.rel_type,
+            properties: relate_core::PropertyMap::share(properties),
+        })
     }
 }
 

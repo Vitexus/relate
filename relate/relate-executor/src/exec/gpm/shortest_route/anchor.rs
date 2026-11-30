@@ -13,18 +13,19 @@ use relate_ir::NodePattern;
 use crate::ctx::ExecCtx;
 use crate::exec::pushdown::expr_ready;
 use crate::pattern_walk::{
-    binding, bound_node, node_candidates, node_candidates_capped, prepared, scan_answers_exactly,
-    Binding, Capped, NodeBinding, Prepared, Seek,
+    admitted, binding, bound_node, node_candidates, node_candidates_capped,
+    point_candidates_capped, Admitted, Capped, NodeBinding,
 };
 use crate::shortest::Search;
 
+use super::end_filter::SideCell;
 use super::far_set::FarSet;
 use super::route::Route;
 
 /// The pair product's candidate bound: past it, the product's
 /// bidirectional searches would out-count the fan's one ball per start,
 /// and the fan covers the shape.
-const SEEK_PAIR_LIMIT: usize = 16;
+pub(super) const SEEK_PAIR_LIMIT: usize = 16;
 
 /// The most candidates one over-bound side is listed in full — the
 /// both-sides-over fan needs both lists to pick the shorter (ADR-0567).
@@ -50,7 +51,7 @@ fn list_limit() -> usize {
 /// Run `f` with the listing limit lowered to `limit` on this thread.
 #[cfg(test)]
 pub(super) fn with_list_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
-    super::with_override(&LIST_LIMIT, limit, f)
+    crate::exec::test_support::with_override(&LIST_LIMIT, limit, f)
 }
 
 #[cfg(test)]
@@ -58,15 +59,33 @@ thread_local! {
     static FAR_SET_OFF: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The far-side set of a listed side, `None` for a length-only side or when
+/// The far-side set of a listed side, `None` when its ids span too wide or
 /// the test override turns the far set off (the per-reached-node end test
 /// is the oracle).
-fn far_set(side: &Side) -> Option<FarSet> {
+fn far_set(ids: &[NodeId]) -> Option<FarSet> {
     #[cfg(test)]
     if FAR_SET_OFF.with(Cell::get) {
         return None;
     }
-    side.ids().and_then(FarSet::of)
+    let set = FarSet::of(ids);
+    #[cfg(test)]
+    if set.is_some() {
+        FAR_LISTINGS.with(|c| c.set(c.get() + 1));
+    }
+    set
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAR_LISTINGS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Take and reset this thread's count of far sets built — the fans whose
+/// far side was listed (the `take_batches` and [`take_anchor_arms`]
+/// precedent).
+#[cfg(test)]
+pub(super) fn take_far_listings() -> u64 {
+    FAR_LISTINGS.with(|c| c.replace(0))
 }
 
 /// Run `f` with the far set disabled on this thread.
@@ -118,15 +137,36 @@ pub(super) enum Anchor {
         origins: Side,
         way: Way,
         /// The listed side the fan does not drive from; `None` when that
-        /// side is a pattern or length-only, tested per reached node.
+        /// side is a pattern or over the pair bound, or its ids span too
+        /// wide ([`far_set`]'s `None` reasons, the one spelling) — tested
+        /// per reached node.
         far: Option<FarSet>,
     },
     /// One unbound variable at both ends (`(a)-[*]-(a)`): the (s, s)
-    /// partition of every start candidate.
-    Loop,
+    /// partition of every start candidate — the loop's starts are a
+    /// materialized list by construction (the pre-check above excludes a
+    /// row-bound start), resolved once here.
+    Loop { starts: Vec<NodeId> },
 }
 
 impl Anchor {
+    /// Whether the pair product of two listed sides is within
+    /// [`SEEK_PAIR_LIMIT`] — the one home of the pair bound's decision,
+    /// read by [`Route::listed`] and the count-selector early block.
+    fn fits_pair(starts: &Side, ends: &Side) -> bool {
+        starts.ids().len().saturating_mul(ends.ids().len()) <= SEEK_PAIR_LIMIT
+    }
+
+    /// A fan from `origins` along `way` with no listed far side: each
+    /// reached node is tested against the end pattern alone.
+    fn fan(origins: Side, way: Way) -> Self {
+        Anchor::Fan {
+            origins,
+            way,
+            far: None,
+        }
+    }
+
     /// The arm this anchoring is — the one derivation of [`AnchorArm`], so
     /// the recorded vocabulary cannot drift from the variants.
     #[cfg(test)]
@@ -139,47 +179,83 @@ impl Anchor {
             Anchor::Fan {
                 way: Way::Backward, ..
             } => AnchorArm::FanBackward,
-            Anchor::Loop => AnchorArm::Loop,
+            Anchor::Loop { .. } => AnchorArm::Loop,
         }
     }
 }
 
 /// One resolved endpoint side of a routed pattern: a row-bound endpoint
-/// is one node, a property seek or the start scan is a candidate list, and
-/// a seek matching more than [`SEEK_PAIR_LIMIT`] nodes is a length-only
-/// side — its list was never built, so it counts one past the bound and
-/// the one pair-versus-fan decision ([`Route::listed`]) reads it like any
-/// other side.
+/// is one node, a property seek or the start scan is a candidate list.
+/// A side past [`SEEK_PAIR_LIMIT`] is not a `Side`: its list was never
+/// built ([`Probed::Over`]).
 pub(super) enum Side {
     One(NodeId),
     Many(Vec<NodeId>),
-    Over,
 }
 
 impl Side {
-    /// Candidate count: a bound node is one, an over-bound side one past
-    /// the pair bound.
-    fn len(&self) -> usize {
+    /// The candidates, in list order.
+    pub(super) fn ids(&self) -> &[NodeId] {
         match self {
-            Side::One(_) => 1,
-            Side::Many(ids) => ids.len(),
-            Side::Over => SEEK_PAIR_LIMIT + 1,
+            Side::One(id) => std::slice::from_ref(id),
+            Side::Many(ids) => ids,
         }
     }
 
-    /// The candidates, in list order; `None` for a length-only side.
-    fn ids(&self) -> Option<&[NodeId]> {
+    /// Whether the side has enough origins for a fan's work to be shared:
+    /// at least two — one origin has nothing to share, and a listing per
+    /// input row would re-list the far side for it. The one home of the
+    /// threshold.
+    pub(super) fn shares(&self) -> bool {
+        self.ids().len() >= 2
+    }
+}
+
+/// One endpoint's bounded resolution ([`Route::probe`]).
+enum Probed {
+    /// Scan territory: the fan answers the endpoint itself. `props_ready`
+    /// is the side's map readiness, answered once by [`Route::probe`] (a
+    /// side with no map is ready): the far listing reads it instead of
+    /// asking again.
+    Scan { props_ready: bool },
+    /// More than [`SEEK_PAIR_LIMIT`] nodes match: no list was built, and
+    /// the side counts as longer than any listed one. The ask that
+    /// produced it rides along: the full listing ([`Route::listed_side`])
+    /// re-asks through the same entry, never a re-derived one.
+    Over(Ask),
+    /// The complete candidate list, at most [`SEEK_PAIR_LIMIT`] long.
+    Within(Side),
+}
+
+/// A fan's far side that is scan territory: its pattern and the map
+/// readiness the probe already answered.
+#[derive(Clone, Copy)]
+struct ScanFar<'a> {
+    np: &'a NodePattern,
+    props_ready: bool,
+}
+
+impl Probed {
+    /// The far side `np` when this probe left it scan territory: the only
+    /// far side a fan lists on its own behalf. An over-bound side is
+    /// `None`; a listed side never reaches a fan's far position.
+    fn scan_side(self, np: &NodePattern) -> Option<ScanFar<'_>> {
         match self {
-            Side::One(id) => Some(std::slice::from_ref(id)),
-            Side::Many(ids) => Some(ids),
-            Side::Over => None,
+            Probed::Scan { props_ready } => Some(ScanFar { np, props_ready }),
+            Probed::Over(_) | Probed::Within(_) => None,
         }
     }
+}
 
-    /// Whether the side's list was never built.
-    fn is_over(&self) -> bool {
-        matches!(self, Side::Over)
-    }
+/// The funnel entry a side is asked through — the vocabulary of
+/// [`Route::asked`]'s dispatch table, shared by every ask: the capped probe
+/// ([`Probed::Over`] carries it back to the full listing), the full
+/// listing and the far listing. A scan side is never asked, so `Scan` is
+/// unrepresentable here.
+#[derive(Clone, Copy)]
+enum Ask {
+    Point,
+    Map,
 }
 
 /// The endpoint a fan search starts from.
@@ -220,80 +296,174 @@ impl Way {
 }
 
 impl Route<'_> {
-    /// `None` declines a count selector (ADR-0607) before the one step that
-    /// would materialize a fan's origins: a count selector answers pair
-    /// partitions only, so a fan it cannot use is never built.
+    /// `None` declines a count selector (ADR-0607) before any row is
+    /// pushed: a count selector answers pair partitions only, so the rule
+    /// has one home, the early block after the probes. It declines before
+    /// any side is listed or the starts are scanned, so a two-over pair
+    /// degenerates to no route rather than the ADR-0567 refusal
+    /// `listed_side` would raise.
     pub(super) fn anchor(&self) -> Result<Option<Anchor>> {
-        let counted = self.shape.selection.counted().is_some();
+        let counted = self.counted();
         let (start, end) = (self.shape.start, self.shape.end);
         // The one shape pre-check: one unbound variable at both ends
         // (`(a)-[*]-(a)`) is the (s, s) partition of every start
         // candidate.
         if start.variable.is_some() && start.variable == end.variable && self.bound(start).is_none()
         {
-            return Ok(Some(Anchor::Loop));
+            if self.shape.qpp_inner.is_some() {
+                return Ok(None);
+            }
+            return Ok(Some(Anchor::Loop {
+                starts: self.start_candidates()?,
+            }));
         }
         // Each endpoint resolves once, bounded: a row-bound node is a
         // one-element side, a property map is a seeked list of at most
-        // `SEEK_PAIR_LIMIT`, and a bigger match is the length-only
-        // `Side::Over` — its list is built only where both sides are over
-        // (below). `None` is scan territory the fan answers itself.
-        Ok(Some(match (self.probe(start)?, self.probe(end)?) {
+        // `SEEK_PAIR_LIMIT`, and a bigger match is [`Probed::Over`] — its
+        // list is built only where both sides are over (below).
+        // [`Probed::Scan`] is territory the fan answers itself.
+        let side_caches = &self.caches.ends;
+        let probed = (
+            self.probe(start, &side_caches.start)?,
+            self.probe(end, &side_caches.end)?,
+        );
+        // A count selector answers pair partitions only (ADR-0607), decided
+        // once, before any listing or fan construction: only the listed
+        // pair product within the bound is answered; every other shape is
+        // declined without listing a side or scanning the starts.
+        if counted {
+            return Ok(match probed {
+                (Probed::Within(starts), Probed::Within(ends)) => {
+                    Anchor::fits_pair(&starts, &ends).then_some(Anchor::Pair { starts, ends })
+                }
+                _ => None,
+            });
+        }
+        let anchor = match probed {
             // Both past the bound: the fan runs from the shorter side,
             // which needs both lists in full.
-            (Some(Side::Over), Some(Side::Over)) if counted => return Ok(None),
-            (Some(Side::Over), Some(Side::Over)) => {
-                Self::listed(self.listed_side(start)?, self.listed_side(end)?)
+            (Probed::Over(start_ask), Probed::Over(end_ask)) => Self::listed(
+                self.listed_side(start, start_ask)?,
+                self.listed_side(end, end_ask)?,
+            ),
+            (Probed::Within(starts), Probed::Within(ends)) => Self::listed(starts, ends),
+            // One listed side against a side with no list (over the bound,
+            // or scan territory): the fan runs from the listed side, or
+            // nothing when the listed side is empty — the same empty-side
+            // policy either way. The end side drives only when its list is
+            // bounded: one full-depth fan per property match must not beat
+            // the start scan's one ball per start (a non-selective map
+            // makes the backward fan pay |ends| balls).
+            (Probed::Within(starts), far @ (Probed::Over(_) | Probed::Scan { .. })) => {
+                self.fan_or_empty(starts, Way::Forward, far.scan_side(end))?
             }
-            (Some(starts), Some(ends)) => Self::listed(starts, ends),
-            (Some(starts), None) if !starts.is_over() => Anchor::Fan {
-                origins: starts,
-                way: Way::Forward,
-                far: None,
-            },
-            // The end side drives only when its list is bounded: one
-            // full-depth fan per property match must not beat the start
-            // scan's one ball per start (a non-selective map makes the
-            // backward fan pay |ends| balls). Past the bound the start
-            // candidates fan forward.
-            (None, Some(ends)) if !ends.is_over() => Anchor::Fan {
-                origins: ends,
-                way: Way::Backward,
-                far: None,
-            },
-            _ if counted => return Ok(None),
-            _ => Anchor::Fan {
-                origins: Side::Many(self.start_candidates()?),
-                way: Way::Forward,
-                far: None,
-            },
-        }))
+            (far @ (Probed::Over(_) | Probed::Scan { .. }), Probed::Within(ends)) => {
+                self.fan_or_empty(ends, Way::Backward, far.scan_side(start))?
+            }
+            // Neither side has a list: the start candidates fan forward —
+            // through the same empty-side policy, so an empty scan is the
+            // empty pair like an empty listed side.
+            (_, far) => self.fan_or_empty(
+                Side::Many(self.start_candidates()?),
+                Way::Forward,
+                far.scan_side(end),
+            )?,
+        };
+        if self.shape.qpp_inner.is_some() && !matches!(anchor, Anchor::Pair { .. }) {
+            return Ok(None);
+        }
+        Ok(Some(anchor))
     }
 
-    /// Both endpoints as sides, an over-bound one length-only: the pair
-    /// product while it is within [`SEEK_PAIR_LIMIT`], else a fan from the
-    /// shorter side (fewer full-depth balls) — the over side, one past the
-    /// bound, is never the shorter. An empty side makes the product empty:
-    /// a pair of nothing, whatever the other side is, so a length-only
-    /// side never reaches [`Route::each_side`].
+    /// The pair of nothing: an empty side makes the product empty, whatever
+    /// the other side is.
+    fn empty_pair() -> Anchor {
+        Anchor::Pair {
+            starts: Side::Many(Vec::new()),
+            ends: Side::Many(Vec::new()),
+        }
+    }
+
+    /// A fan from the listed side of a pair whose other side is not
+    /// listed within the pair bound; an empty listed side is the empty
+    /// pair. `scan_far` is the far side's pattern when that side is scan
+    /// territory ([`Probed::scan_side`]); it is listed on the fan's
+    /// behalf, for a fan of several origins, when it fits the full-listing
+    /// bound ([`Self::far_listing`]): the fan then has a far set, the
+    /// batched sweep and the early stop of ADR-0612. An over-bound side
+    /// (`None`) stays unlisted (ADR-0567: its listing is never
+    /// materialized unasked).
+    fn fan_or_empty(
+        &self,
+        origins: Side,
+        way: Way,
+        scan_far: Option<ScanFar<'_>>,
+    ) -> Result<Anchor> {
+        if origins.ids().is_empty() {
+            return Ok(Self::empty_pair());
+        }
+        // One origin has nothing to share, and a row-by-row loop would
+        // re-list the side per input row: the listing is for fans that
+        // share ([`Side::shares`]), whose own list is already in full.
+        let listing = match scan_far {
+            Some(far) if origins.shares() => self.far_listing(far)?,
+            _ => None,
+        };
+        Ok(match listing {
+            // An exactly listed side with no member matches nothing.
+            Some(far) if far.is_empty() => Self::empty_pair(),
+            Some(far) => Anchor::Fan {
+                far: far_set(&far),
+                origins,
+                way,
+            },
+            None => Anchor::fan(origins, way),
+        })
+    }
+
+    /// The nodes the unlisted far side of a fan matches, when they number
+    /// at most [`SEEK_LIST_LIMIT`] and the scan answers them exactly. Unlike
+    /// [`Self::listed_side`] this never refuses: a side over the bound or
+    /// with no exact scan answer stays unlisted and each reached node is
+    /// tested against the end pattern, as before. The one home of the
+    /// "may this side be listed" policy: it needs a label bucket
+    /// (a retained label conjunction; a disjunction endpoint never reaches
+    /// the route, `shortest::followable`) and a map the input row resolves
+    /// (the probe's readiness).
+    fn far_listing(&self, far: ScanFar<'_>) -> Result<Option<Vec<NodeId>>> {
+        let ScanFar { np, props_ready } = far;
+        // A label-less side has no bucket to list: it would read the whole
+        // node store per input row, so it stays the fan's to test. A map
+        // reading a variable the walk binds later cannot be resolved from
+        // the input row either.
+        if np.labels.is_empty() || !props_ready {
+            return Ok(None);
+        }
+        Ok(match self.asked(np, Ask::Map, list_limit())? {
+            Some(Capped::Within(ids)) => Some(ids),
+            Some(Capped::Over) | None => None,
+        })
+    }
+
+    /// Both endpoints as listed sides: the pair product while it is within
+    /// [`SEEK_PAIR_LIMIT`], else a fan from the shorter side (fewer
+    /// full-depth balls), the other side being its far set. An empty side
+    /// makes the product empty.
     fn listed(starts: Side, ends: Side) -> Anchor {
-        let (s, e) = (starts.len(), ends.len());
+        let (s, e) = (starts.ids().len(), ends.ids().len());
         if s == 0 || e == 0 {
-            Anchor::Pair {
-                starts: Side::Many(Vec::new()),
-                ends: Side::Many(Vec::new()),
-            }
-        } else if s.saturating_mul(e) <= SEEK_PAIR_LIMIT {
+            Self::empty_pair()
+        } else if Anchor::fits_pair(&starts, &ends) {
             Anchor::Pair { starts, ends }
         } else if e < s {
             Anchor::Fan {
-                far: far_set(&starts),
+                far: far_set(starts.ids()),
                 origins: ends,
                 way: Way::Backward,
             }
         } else {
             Anchor::Fan {
-                far: far_set(&ends),
+                far: far_set(ends.ids()),
                 origins: starts,
                 way: Way::Forward,
             }
@@ -301,88 +471,95 @@ impl Route<'_> {
     }
 
     /// One endpoint's bounded resolution, once: a row-bound node is
-    /// listed (`None`: scan territory); a row-resolvable property map (or a served `WHERE` point seek) is seeked through the capped
-    /// funnel — the scan stops at the first match past
+    /// listed; a row-resolvable property map (or a served `WHERE` point
+    /// seek) is seeked through the capped funnel — the scan stops at the first match past
     /// [`SEEK_PAIR_LIMIT`], so a non-selective map never materializes
     /// every match to learn the pair product is over the bound.
-    fn probe(&self, np: &NodePattern) -> Result<Option<Side>> {
-        // The one admission table, read once — the funnel's own
-        // classification of the endpoint: a null or non-node binding
-        // matches nothing (its empty answer, never scan territory, whose
-        // fan would run one search per row that the admission then
-        // rejects); a row-bound endpoint is one node; a nameless pattern
-        // has no variable a seek targets.
+    fn probe(&self, np: &NodePattern, cell: &SideCell) -> Result<Probed> {
         let class = binding(np, self.row);
-        match class {
-            Binding::Mismatch => return Ok(Some(Side::Many(Vec::new()))),
-            Binding::Bound(id) => return Ok(Some(Side::One(id))),
-            Binding::Anonymous | Binding::Unbound(_) => {}
-        }
-        if !self.seekable(np, class) {
-            return Ok(None);
-        }
-        Ok(Some(match self.capped_candidates(np, SEEK_PAIR_LIMIT)? {
-            Capped::Within(ids) => Side::Many(ids),
-            Capped::Over(_) => Side::Over,
-        }))
+        // The classification's one table ([`admitted`]), read here as the
+        // sides it already answers — a row-bound endpoint is one node, a
+        // null or non-node binding matches nothing, never scan territory,
+        // whose fan would run one search per row the admission rejects —
+        // and the single fact the sizing needs: whether a named unbound
+        // variable the funnel may seek is present.
+        let unbound = match admitted(class) {
+            Admitted::One(id) => return Ok(Probed::Within(Side::One(id))),
+            Admitted::Empty => return Ok(Probed::Within(Side::Many(Vec::new()))),
+            Admitted::Scan => false,
+            Admitted::Seek(_) => true,
+        };
+        // The sizing, decided once: no ask answers a scan-territory side
+        // through the fan; the ask it chose rides into the over answer —
+        // one vocabulary, no re-projection.
+        // The map's readiness, answered once: the sizing reads it, and a
+        // side that stays scan territory carries it to the far listing.
+        let props_ready = np
+            .properties
+            .as_ref()
+            .is_none_or(|props| expr_ready(props, self.row));
+        let Some(ask) = self.side_sizing(np, unbound, props_ready) else {
+            return self.scanned_side(np, class, cell, props_ready);
+        };
+        Ok(match self.asked(np, ask, SEEK_PAIR_LIMIT)? {
+            Some(Capped::Within(ids)) => Probed::Within(Side::Many(ids)),
+            Some(Capped::Over) => Probed::Over(ask),
+            // No ask answers this side: the side keeps the fan's own
+            // handling.
+            None => self.scanned_side(np, class, cell, props_ready)?,
+        })
     }
 
-    /// One side's candidates through the one per-candidate loop.
-    pub(super) fn each_side(&self, side: &Side, f: impl FnMut(NodeId) -> Result<()>) -> Result<()> {
-        match side {
-            Side::One(id) => self.each_of(&[*id], f),
-            Side::Many(ids) => self.each_of(ids, f),
-            // `listed` turns every product with an over-bound side into a
-            // fan from the other side or an empty pair, so no caller
-            // iterates a list that was never built.
-            Side::Over => Err(Error::internal(
-                "shortest-path route: an over-bound side has no candidate list",
-            )),
-        }
+    /// The side no funnel ask answers (scan territory, or a point ask
+    /// that declined): a scan filtered by the side's own `WHERE` may still
+    /// list it (see `end_filter`); the fan's own seek answers it otherwise
+    /// — the one spelling of that fallback, every path into it.
+    fn scanned_side(
+        &self,
+        np: &NodePattern,
+        class: NodeBinding<'_>,
+        cell: &SideCell,
+        props_ready: bool,
+    ) -> Result<Probed> {
+        Ok(self
+            .filtered_side(np, class, cell)?
+            .map_or(Probed::Scan { props_ready }, Probed::Within))
     }
 
-    /// Whether `np` is seekable: the funnel's scan answers its label shape
-    /// with exact matches ([`scan_answers_exactly`]; a negated label's
-    /// all-nodes superset would read as a match count and could trip the
-    /// listing refusal on a handful of real matches), and either a
-    /// row-resolvable property map is present or an endpoint-only `WHERE`
-    /// conjunct is a point seek (`=` / `IN` / id) an index serves
-    /// ([`point_seek_served`]; the conjunct form never seeks a side no
-    /// index serves, so that side keeps the fan's own handling). A bare
-    /// label or unbound variable is scan territory, answered by the fan's
-    /// own seek.
-    fn seekable(&self, np: &NodePattern, class: NodeBinding<'_>) -> bool {
-        // The map must resolve from the input row: a variable the walk
-        // binds later (the start's own `a` in `(a)-[*]->(b {id: a.id})`)
-        // is fan territory — the fan resolves the start first, and the
-        // partition's admission then reads the map with it bound. The
-        // canonical readiness kernel (pushdown) answers it. An unready map
-        // keeps the side unseeked even beside a seekable conjunct: the
-        // funnel would read the map against the same unresolvable row.
-        if !scan_answers_exactly(np) {
-            return false;
-        }
+    /// Which funnel ask, if any, answers `np`'s side — the one home of
+    /// the sizing, over the classification's `unbound` fact (a named
+    /// unbound variable the funnel may seek is present) and the map's
+    /// readiness `props_ready`, answered once by the probe: a
+    /// row-resolvable property map is seeked through the full capped
+    /// funnel ([`Ask::Map`]), and that named, unbound variable's
+    /// endpoint-only `WHERE` conjuncts are asked point-only (an index
+    /// point lookup must serve it — [`Ask::Point`]). `None`: scan
+    /// territory, the fan's own answer.
+    ///
+    /// A shape whose scan is a superset (the funnel's own no-answer) is
+    /// not tested
+    /// here: the funnel reports it in its own answer, so the sizing stays
+    /// a statement about the facts the ask needs, never about how the
+    /// funnel would answer.
+    ///
+    /// The map must resolve from the input row: a variable the walk binds
+    /// later (the start's own `a` in `(a)-[*]->(b {id: a.id})`) is fan
+    /// territory — the fan resolves the start first, and the partition's
+    /// admission then reads the map with it bound. The canonical readiness
+    /// kernel (pushdown) answers it. An unready map keeps the side
+    /// unseeked even beside a seekable conjunct: the funnel would read the
+    /// map against the same unresolvable row.
+    ///
+    /// The split: a row-resolvable property map asks as
+    /// [`Ask::Map`]; a named, unbound variable with no map asks as
+    /// [`Ask::Point`] (a point seek serves it, or the side keeps the
+    /// fan's handling); anything else — a nameless pattern, an unready
+    /// map — is `None` (scan territory, the fan's own answer).
+    fn side_sizing(&self, np: &NodePattern, unbound: bool, props_ready: bool) -> Option<Ask> {
         match np.properties.as_ref() {
-            Some(props) => expr_ready(props, self.row),
-            // The conjunct form seeks only a named, unbound variable, and
-            // only a point seek (`=` / `IN` / id) an index actually serves:
-            // an endpoint no index serves keeps its scan-territory handling
-            // instead of being sized from a label scan the residual never
-            // narrowed. A union-only seek (an indexed seek under a
-            // label-disjunction fold, LABS-1083) yields — a sizing decision
-            // cannot use a union answer — while a fold's label-blind ids
-            // seek still answers, point-shaped, as the funnel serves it.
-            None => {
-                let Binding::Unbound(v) = class else {
-                    return false;
-                };
-                let ExecCtx { graph, params, .. } = self.ctx;
-                // `prepared` answers `None` under `USING SCAN`: no seek may
-                // answer the variable, the funnel's own arm scans it.
-                prepared(v, np, &self.filters.endpoint, graph, self.row, params).is_some_and(
-                    |p: Prepared<'_>| p.first_served_seek(graph).is_some_and(Seek::is_point),
-                )
-            }
+            Some(_) if props_ready => Some(Ask::Map),
+            None if unbound => Some(Ask::Point),
+            _ => None,
         }
     }
 
@@ -392,31 +569,53 @@ impl Route<'_> {
         bound_node(np, self.row)
     }
 
-    /// A probed-`Over` side's full list, through the capped funnel: a side
+    /// A probed-over side's full list, through the capped funnel: a side
     /// matching more than `limit` nodes is refused with the typed capacity
     /// error (ADR-0567) — never truncated, never listed unbounded. The
     /// funnel's contract is ascending and deduplicated, so the list needs
-    /// no re-sorting.
-    fn listed_side(&self, np: &NodePattern) -> Result<Side> {
+    /// no re-sorting. The ask is the one the probe handed over
+    /// ([`Probed::Over`]): the listing re-asks through the same entry,
+    /// never a re-derived sizing.
+    fn listed_side(&self, np: &NodePattern, ask: Ask) -> Result<Side> {
         let limit = list_limit();
-        match self.capped_candidates(np, limit)? {
-            Capped::Within(ids) => Ok(Side::Many(ids)),
-            Capped::Over(stop) => Err(Error::capacity_seek_candidates(stop, limit as u64)),
-        }
+        let capped = self.asked(np, ask, limit)?.ok_or_else(|| {
+            Error::internal("shortest-path route: a probed side lost its point seek")
+        })?;
+        Ok(match capped {
+            Capped::Within(ids) => Side::Many(ids),
+            // Over the bound: the first count past it is `limit + 1`.
+            Capped::Over => {
+                return Err(Error::capacity_seek_candidates(
+                    limit as u64 + 1,
+                    limit as u64,
+                ))
+            }
+        })
     }
 
-    /// The funnel's capped scan or seek for `np` (the counted funnel — the
-    /// seek phase is stamped inside it), from the route's endpoint-only
-    /// residual, stopped at the first match past `cap`: the pair bound's probe ([`SEEK_PAIR_LIMIT`]) and the full listing's
-    /// bound ([`SEEK_LIST_LIMIT`]).
-    fn capped_candidates(&self, np: &NodePattern, cap: usize) -> Result<Capped> {
+    /// The ask-to-entry dispatch, the one table ([`Ask`]'s two
+    /// entries), from the route's endpoint-only residual through the
+    /// counted funnel (the seek phase stamped inside it), stopped at the
+    /// first match past `cap` — the pair bound's probe
+    /// ([`SEEK_PAIR_LIMIT`]) and the full listing's bound
+    /// ([`SEEK_LIST_LIMIT`]): the full funnel for a map side
+    /// ([`Ask::Map`]), the point ask for a conjunct side
+    /// ([`Ask::Point`], no property map). Both answer
+    /// `Option<Capped>` — `None` is "no ask answers this side", the one
+    /// fact each caller declines on (a superset scan, or a point seek
+    /// that served nothing).
+    fn asked(&self, np: &NodePattern, ask: Ask, cap: usize) -> Result<Option<Capped>> {
         let ExecCtx { graph, params, .. } = self.ctx;
-        node_candidates_capped(graph, np, self.row, params, &self.filters.endpoint, cap)
+        let conjuncts = &self.filters.endpoint;
+        Ok(match ask {
+            Ask::Point => point_candidates_capped(graph, np, self.row, params, conjuncts, cap)?,
+            Ask::Map => node_candidates_capped(graph, np, self.row, params, conjuncts, cap)?,
+        })
     }
 
     /// The unbound start pattern's full candidate list through the counted
-    /// funnel (the fan anchor's driver — the same call `each_start` makes for
-    /// the loop anchor); a `WHERE`-borne `=` / `IN` on the side seeks it.
+    /// funnel (the fan anchor's and the loop anchor's one driver); a
+    /// `WHERE`-borne `=` / `IN` on the side seeks it.
     fn start_candidates(&self) -> Result<Vec<NodeId>> {
         let ExecCtx { graph, params, .. } = self.ctx;
         node_candidates(
@@ -426,12 +625,5 @@ impl Route<'_> {
             params,
             &self.filters.endpoint,
         )
-    }
-
-    /// Call `f` with every candidate of the unbound start pattern (the
-    /// loop anchor's driver).
-    pub(super) fn each_start(&self, f: impl FnMut(NodeId) -> Result<()>) -> Result<()> {
-        let starts = self.start_candidates()?;
-        self.each_of(&starts, f)
     }
 }

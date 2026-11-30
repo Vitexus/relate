@@ -33,9 +33,10 @@ issue form, exists only in their interactive run, and sends nothing.
 `unexpected_behavior`, and `missing_capability`. `--expected` and
 `--observed` are required. `agent-feedback` prints one JSON outcome line on
 stdout: `{"outcome": ..., "reason": ..., "request_id": ..., ...}`. Exit
-codes: **0** when the report was sent or skipped (telemetry opted out), **1**
-when it was locally rejected, the send failed, or no grant is recorded, **2**
-for a usage error. A locally rejected report records no payload in the local
+codes: **0** only when the report was sent, **1** when it was not sent
+(locally rejected, the send failed or timed out, or no grant is recorded), **2**
+for a usage error. Every outcome carries a plain `message` (also on stderr)
+saying whether it went out; `DO_NOT_TRACK` does not block a granted send. A locally rejected report records no payload in the local
 receipt.
 
 ## The grant comes first
@@ -49,9 +50,21 @@ terminal — ask them to run:
 relate feedback enable   # authorize agent reports for 30 days
 ```
 
-The CLI also asks once on the person's first interactive feedback command
-(one line, default no). Never try to grant it yourself: the agent-mode
-command does not exist, and a piped `enable` is refused.
+The CLI also asks the person directly, one line, default **yes** (an empty
+answer or `y`/`yes` grants; any other answer declines): once on their first
+interactive feedback command, and on `skill install` and `relate upgrade`
+runs — once per 30-day window, so a lapsed or declined grant is asked about
+again near its end. An opted-out telemetry ladder suppresses the ask
+entirely. Never try to grant it yourself: the agent-mode command does not
+exist, and a piped `enable` is refused.
+
+Agent-mode error output also points here: an agent run's diagnostics carry a
+one-line hint to this flow, exactly once per run — prefilled with the failing
+command and its error code when the CLI knows them (closed-set values only),
+worded by the grant (a live grant gets the draft → ask → send instruction
+with that command; no grant gets the `relate feedback enable` pointer, never
+a draft it cannot send). `relate agent-context` carries the same synopsis in its `Feedback:`
+block, and agent-mode `relate --help` ends with one pointer line.
 
 ## Gotchas
 
@@ -59,7 +72,10 @@ command does not exist, and a piped `enable` is refused.
   not approval of *this* draft; an unapproved draft is never sent.
 - **Free text is validated and redacted before any send.** Emails, URLs, host
   names, IP addresses, file paths, data filenames, secrets, Cypher snippets
-  and pasted output are rejected whole (never rewritten); the one exception
+  and pasted output are rejected whole (never rewritten); a port-less token
+  in a known procedure namespace (`apoc.…`, `gds.…`, `db.ontology.…`) is an
+  identifier, not a host name — a token with an explicit port is always
+  assessed as a host; the one exception
   is a documentation link to this project's own docs or repository, by path
   (`relatedb.ai/<path>`, `github.com/relatedb/relate/<path>`), or to the
   Neo4j Cypher manual (`neo4j.com/docs/`). A bare host URL with no path
@@ -80,6 +96,18 @@ command does not exist, and a piped `enable` is refused.
 - **Local receipts** — `feedback-receipts.jsonl` in the config directory
   (`$XDG_CONFIG_HOME/relate/` or `~/.config/relate/`) records every rejection
   and send attempt.
+- **Fused plan children** — in the `{"plan": …}` machine modes a seek-started
+  `MATCH` nests display-only children marked by `FusedInto` (ADR-0622);
+  skip them when counting executed operators. They carry no `Rows`/`TimeNs`/`DbHits`.
+- **Batched body children** — a `CALL { … } IN TRANSACTIONS` nests its body's
+  operators marked by `BodyOf` (REL8-2047); they run inside the operator's
+  batch, so skip them too when counting executed operators, and they carry no
+  metric block either.
+- **Memo counters** — a `PROFILE` table gains a `Memo` column (`hits/probes`,
+  `*` when a memo gave up) only when the statement used an expression memo; the
+  machine modes carry `MemoProbes`/`MemoHits`/`MemoInserts`/`MemoRefused`/
+  `MemoBytes`/`MemoDisabledCount` (and the root's `MemoKinds`) on those operators
+  only (ADR-0654). `MemoBytes` is not part of `MemoryBytes`.
 
 Full contract: `docs/api/cli/spec.md` (flag tables, mode gating, exit codes,
 environment, state files).

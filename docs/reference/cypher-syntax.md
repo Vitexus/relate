@@ -1,6 +1,6 @@
 # Cypher Syntax Reference
 
-Relate implements the [openCypher](https://opencypher.org/) query language (measured by the spec harness against the openCypher TCK — reporting-only, ADR-0482, ADR-0520) plus a large slice of Neo4j's post-standard Cypher (GQL alignment), verified against an evaluation suite derived from ~200 Neo4j CIP documents. This page documents the openCypher base first, then the Neo4j / GQL extensions.
+Relate implements the [openCypher](https://opencypher.org/) query language (measured by the spec harness against the openCypher TCK — coverage reported per PR, regressions gated, ADR-0482, ADR-0520, ADR-0661) plus a large slice of Neo4j's post-standard Cypher (GQL alignment), verified against an evaluation suite derived from ~200 Neo4j CIP documents. This page documents the openCypher base first, then the Neo4j / GQL extensions.
 
 For the full language semantics behind the extensions, consult the
 [Neo4j Cypher Manual](https://neo4j.com/docs/cypher-manual/current/introduction/)
@@ -197,7 +197,8 @@ is mandatory, and an optional `SCORE AS <var>` exposes the relevance score:
 -- Vector search (exact top-k): nearest neighbours of a query vector
 MATCH (n:Doc)
 SEARCH n IN (VECTOR INDEX doc_embed FOR $queryVector LIMIT 10)
-RETURN n.title, score AS relevance;
+SCORE AS relevance
+RETURN n.title, relevance;
 
 -- Full-text search: term match over the indexed string properties
 MATCH (n:Doc)
@@ -211,22 +212,44 @@ Rules, matching Neo4j:
 - the binding variable (the `n` after `SEARCH`) must be declared by the same
   `MATCH` pattern the SEARCH annotates, and the search query cannot reference it
 - the index must exist and be of the matching kind (a full-text search over a
-  vector index raises `WrongIndexType`)
-- `WHERE` inside the search is **vector-search only**; it may reference only the
-  index's `WITH [...]`-declared properties, with simple comparisons joined by
-  `AND`. A full-text search with `WHERE` is rejected
+  vector index raises `WrongIndexType`); an index created inside the open
+  transaction is still populating — searching it raises the transient
+  `IndexStillPopulating` rejection until the transaction ends; a
+  full-text index created eventually consistent (its
+  `fulltext.eventually_consistent` config) raises
+  `EventuallyConsistentIndexNotSupported` — the
+  `db.index.fulltext.query*` procedures remain the supported surface for
+  such an index, and `CALL
+  db.index.fulltext.awaitEventuallyConsistentIndexRefresh()` is the
+  void no-op that waits for nothing (committed updates apply
+  synchronously)
+- `WHERE` inside the search serves both index kinds; its predicates name the
+  binding variable and may read the index's `WITH [...]`-declared properties
+  (a vector source's declared set — a full-text source's inner WHERE reads
+  the entity's own properties, whatever they are), test the entity itself
+  (`n IN <expr>`, the match filter), or test its id (`id(n) IN <expr>`). A
+  right-hand side may be any expression over the incoming row, a correlated
+  `COLLECT` subquery included
 - `SKIP`/`OFFSET` is **full-text only**; on a vector search it is rejected
-- `WITH ANALYZER <expr>` is accepted on full-text searches (analyzers are not
-  differentiated: Relate tokenizes lowercase alphanumeric terms)
-- the searched `MATCH` pattern is a single node or single-hop
-  relationship, binding one variable, with predicates only on it. The
-  `RELATE_PREVIEW=complex-search-patterns` preview gate (ADR-0371 /
-  ADR-0467; mirrors
-  Neo4j's own mode) lifts that
-  shape restriction, admitting multi-component, multi-hop, variable-length,
-  quantified, selected and multi-variable patterns; without the opt-in the
-  base-shape rejections stay (`SearchClauseTooComplexPattern`,
-  `SearchClauseMultipleBoundVariables`, `SearchClauseInvalidPredicates`)
+- `WITH ANALYZER <expr>` is accepted on full-text searches: a STRING names
+  one of the admitted analyzers (`db.index.fulltext.listAvailableAnalyzers`
+  lists them) and overrides the query side only; null is no override, so
+  the index's own analyzer runs
+- the searched `MATCH` pattern may be any pattern the general `MATCH`
+  machinery accepts: multi-component, multi-hop, variable-length,
+  quantified, selected and multi-variable patterns all carry a SEARCH
+  clause (the shape restriction and its preview gate were retired with
+  the reference implementation's own graduation, ADR-0678)
+
+The window — `SKIP` and `LIMIT` — pages over the entities the whole
+`MATCH` statement keeps: the pattern's own labels and predicates, the
+outer `WHERE` (written before or after the SEARCH), and a binding the
+earlier clauses already bound all restrict the candidate set before the
+window, so the `LIMIT` counts surviving entities rather than raw hits and
+a WHERE-passing entity ranked below the raw top-k still enters. A
+constraint the index definition already implies (its own labels or types)
+restricts nothing, so such patterns keep the unrestricted window. Every
+row of a kept entity rides along: the window counts entities, not rows.
 
 #### Hybrid search (COMBINE, preview)
 
@@ -452,6 +475,9 @@ LOAD CSV FROM 'file.csv' AS row
 RETURN row;
 ```
 
+Sources are local files under the directory `--load-csv-dir` allows. With the
+CLI's `--load-csv-remote`, an `http://` or `https://` URL also works.
+
 ## Schema clauses
 
 ### CREATE INDEX
@@ -631,13 +657,20 @@ YIELD node, score
 RETURN node.title, score;
 ```
 
-`db.index.fulltext.queryNodes(indexName, query)` and
-`db.index.fulltext.queryRelationships(indexName, query)` query a FULLTEXT
-index, yielding `(node, score)` or `(relationship, score)` respectively.
+`db.index.fulltext.queryNodes(indexName, query [, options])` and
+`db.index.fulltext.queryRelationships(indexName, query [, options])` query
+a FULLTEXT index, yielding `(node, score)` or `(relationship, score)`
+respectively.
 `queryNodes` matches the labels of a node index, `queryRelationships` the
 types of a relationship index; both take the index name and the query
-string in the Lucene-style query syntax below. The `SEARCH` clause (see
-SEARCH) is the current-search replacement and takes the same syntax.
+string in the Lucene-style query syntax below. The optional third
+argument is the options map: `{skip: N, limit: M}` pages the ranked hits
+(the whole ranking without it), `{}` is the whole ranking, and
+`analyzer` names the query-side analyzer exactly as
+`SEARCH ... WITH ANALYZER` does (an unknown name is rejected with the
+analyzer reader's own error; null is no override). Any other key is
+rejected with an argument error. The `SEARCH` clause
+(see SEARCH) is the current-search replacement and takes the same syntax.
 
 Fulltext query syntax (shared by `SEARCH ... FULLTEXT INDEX` and the
 procedures):
@@ -652,20 +685,44 @@ procedures):
 | `term^B` | multiply the clause's score by B (a non-negative number); matching is unchanged |
 | `field:term~N^B` | the forms combine |
 
-A FULLTEXT index created with `fulltext.analyzer: 'standard-folding'` folds Latin
-diacritics and ligatures (`é` to `e`, `ß` to `ss`, `æ` to `ae`) in its stored
-tokens and in analyzed query terms, so `eifrem` finds `Eifrém`; Greek and
-Cyrillic are not folded. Wildcard terms are folded too on a folding index, so `Müll*`,
+A FULLTEXT index's configured `fulltext.analyzer` analyzes its stored tokens
+and — without `WITH ANALYZER` — its query terms: `standard-folding` folds Latin
+diacritics and ligatures (`é` to `e`, `ß` to `ss`, `æ` to `ae`) in both, so
+`eifrem` finds `Eifrém` (Greek and Cyrillic are not folded), and `english`
+drops English stop words and Porter-stems both, so `refunds` finds `refund`
+and `charge` finds `charged` while `the` matches nothing; `cjk` emits
+overlapping bigrams over Han, Hiragana and Katakana runs, so `中文` finds
+`中文搜索引擎` (a one-character run yields no bigram and is not searchable
+under `cjk`); every other
+admitted name keeps the plain tokenizer (no stemming, no stop-word filtering —
+the default analyzer is `standard-no-stop-words`). The tokenizer itself
+splits the scripts written without spaces between words the way UAX #29
+has it — one term per Han ideograph and per Hiragana character, a whole
+Katakana run as one term — so `搜索` finds `中文搜索引擎` under the default
+analyzer too (ADR-0672). Wildcard terms are folded too on a folding index, so `Müll*`,
 `mull*` and `MÜLL*` all find `Müller` (a deliberate deviation from Neo4j, which
-leaves wildcards unfolded; ADR-0583). Fuzzy terms are lowercased only, as in
-Neo4j: `eifrém~0` misses on a folding index. Without `WITH ANALYZER`, a query uses the index's folding (not its
-stemming); `WITH ANALYZER` changes the query side only.
+leaves wildcards unfolded; ADR-0583); wildcard and fuzzy terms are never
+stemmed. Fuzzy terms are lowercased only, as in
+Neo4j: `eifrém~0` misses on a folding index. `WITH ANALYZER` changes the query
+side only; `WITH ANALYZER null` is no override.
 
 A malformed suffix (`term^x`, `term^`, `term^-1`, `term~1.5`, a suffix with no term) is a
-syntax error rather than a stray term. Phrase quotes add no adjacency
-constraint and `+`/`-` clause modifiers are not read. Fuzzy and boost
+syntax error rather than a stray term. So is every Lucene construct this
+query syntax does not implement — grouping parentheses and field groups
+(`(a OR b) AND c`, `body:(a OR b)`), ranges (`[a TO b]`, `{a TO b}`),
+regular expressions (`/re/`, also after a field prefix), the
+`+`/`-`/`!` clause modifiers (also after a field prefix), a literal term the
+analyzer reads as more than one term (a quoted phrase, an escaped space, a
+quoted `a.b`), an operator with no term
+on both sides
+(`a AND`, `AND a`, `a OR OR b`), and an empty query. Quotes make one term
+literal (`"tok1*"` is the term `tok1`, also after a field prefix as in
+`title:"alpha"`), so a quoted operator or modifier (`"AND"`, `"+alpha"`,
+`"/re/"`) is that text and nothing more; quotes add no adjacency
+constraint.
+Fuzzy and boost
 behaviour follows Lucene's classic query parser and is calibrated against
-Neo4j 2026.09-enterprise (ADR-0578, ADR-0583).
+Neo4j 2026.09-enterprise (ADR-0578, ADR-0583, ADR-0672).
 
 ```cypher
 CREATE FULLTEXT INDEX relNotes FOR ()-[r:RELATED_TO]-() ON EACH [r.note];
@@ -674,8 +731,10 @@ YIELD relationship, score
 RETURN relationship.note, score;
 ```
 
-The `db.ontology.*` procedures (ADR-0121, ADR-0226, ADR-0227, ADR-0364 —
-Neo4j's CIP-287 surface) manage the store's single ontology document. They
+The `db.ontology.*` procedures (ADR-0121, ADR-0226, ADR-0227, ADR-0364)
+manage the store's single ontology document, their contracts revised
+(ADR-0667 — see the
+[ontology procedures reference](ontology-procedures.md)). They
 require `RELATE_PREVIEW=ontology` (ADR-0378; ADR-0371's opt-in): with it
 off, every call fails with `SemanticError: preview feature 'ontology' is not
 enabled: set RELATE_PREVIEW=ontology` and `SHOW PROCEDURES` omits them;
@@ -685,24 +744,18 @@ same opt-in gates the `system_ontologies` namespace's visibility
 act on the session or `USE`-target database, which must be `neo4j`:
 
 ```cypher
-CALL db.ontology.set($ontology);        -- validate + store a JSON or YAML document (implicit transactions only)
+CALL db.ontology.set($ontology);        -- validate + store a JSON or YAML document (a null or empty argument clears)
 CALL db.ontology.get() YIELD ontology;  -- the stored document, 'yaml' by default, 'json' on request, null when unset
-CALL db.ontology.apply();               -- set the current graph type from the stored ontology (fails on violating data)
+CALL db.ontology.apply() YIELD ontology, constraintsCreated, constraintsDropped, skipped;
+                                        -- set the current graph type from the stored ontology and report the delta
 CALL db.ontology.drop();                -- remove the stored ontology (succeeds when unset)
 ```
 
 `set` accepts the published Ontology Graph Spec 1.1.0 document shape
-(ADR-0364, raised by ADR-0487)
-under the exact `schema` URI
-`https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json`: `version` is
-a string, property existence is `must_exist`, and `constraints` is an
-id-keyed map with `type: EXISTS | KEY | UNIQUE | PROPERTY_TYPE`. A pre-bump
-document (including the 1.0.0 main dialect) fails at `set`; there is no
-dual gate or migration.
-
-`set` and `drop` run only in implicit (auto-commit) transactions, and a
-statement calling them may not write anything else. `get` reads the calling
-transaction's captured document; `apply` may run in explicit transactions.
+(ADR-0364, raised by ADR-0487): `version` is a string, property existence
+is `must_exist`, and `constraints` is an id-keyed map with `type: EXISTS |
+KEY | UNIQUE | PROPERTY_TYPE`. A pre-bump document (including the 1.0.0
+main dialect) fails at `set`; there is no dual gate or migration.
 The `system_ontologies` namespace is visible only under the same
 `RELATE_PREVIEW=ontology` opt-in (ADR-0593): without it the namespace is
 invisible — `SHOW DATABASES` lists the two CE rows, and `USE
@@ -717,9 +770,9 @@ fails with 42N17 `This database is not queryable. Use the db.ontology.*
 procedures on the user database 'neo4j' instead.`; only the ADR-0116 §2
 database-administration commands still run from there, and the stored
 document is reachable only through the procedures. See the
-[ontology procedures reference](ontology-procedures.md) for the full
-signatures, modes, transaction and namespace rules, storage behavior and
-runnable examples.
+[ontology procedures reference](ontology-procedures.md) for the preview
+and namespace gates, the accepted document shape, the storage behavior
+and runnable examples.
 
 `db.schema.nodeTypeProperties()` infers the property schema of the stored node
 categories by scanning the data (ADR-0112). `nodeType` is the full sorted label
@@ -810,6 +863,52 @@ RETURN size(relationships) AS relationshipCount;
 
 These procedures report no counts; use plain Cypher
 (`MATCH (n:Label) RETURN count(n)`) for aggregates.
+
+`db.stats.retrieve('GRAPH COUNTS')` (ADR-0497, ADR-0696) returns one row of
+`section` (the argument echoed back) and `data`, a map with three lists:
+`constraints` and `indexes` (one entry per named constraint or index, the
+rows `SHOW CONSTRAINTS` and `SHOW INDEXES` render) and `keyStatistics`, the
+per-key value statistics the engine has built. Any other section name is an
+`InvalidArgumentValue` error, and a `null` section is rejected the same way.
+
+`keyStatistics` lists one entry per `(label, property)` whose statistics are
+**currently built**, ordered by label then property. The engine builds a
+label's statistics lazily, on the first planning consult of one of its keys
+(one scan of the label covers all of its keys), and serves the build after a
+later statement completes; a write burst past a threshold ages them out. So
+a label nothing has consulted is absent, and **reading the counts never
+builds or requests a build**: the list is the built set as of the statement.
+Only value types worth an estimate are measured: integers, booleans, floats
+(not NaN), temporal values, points, node and relationship references and
+strings up to 64 bytes; a key whose values are mostly long strings, lists or
+vectors has no entry. Each entry is a map:
+
+| Key | Type | Meaning |
+|-----|------|---------|
+| `label`, `property` | `STRING` | the decoded names |
+| `provenance` | `STRING` | `sketched` (an estimate); `upperBound` and `exact` are reserved for answers read off an index or a built equality pair |
+| `count` | `INTEGER` | values measured |
+| `declined` | `INTEGER` | values of the key the type gate skipped |
+| `distinct` | `INTEGER` | estimated number of distinct values (a sketch, about 3% error), never above `count` |
+| `min`, `max` | value or `null` | smallest and largest value, for a key whose values are numbers, booleans or one temporal kind; `null` otherwise (strings, mixed kinds) |
+| `sum`, `mean` | `INTEGER`/`FLOAT` or `null` | for numeric keys; `null` for other keys, and `mean` is `null` when the sum is not finite |
+| `heavy` | `LIST<MAP>` | the values clearly frequent (roughly above a tenth of the rows), each `{value, count}`; the `count` is an upper bound, and a key with no dominant value lists none |
+
+```cypher
+CREATE (:City {country: 'DE', pop: 3600000}), (:City {country: 'DE', pop: 1800000});
+-- statistics are built after a planning consult, so the first statements
+-- over a label list nothing; then:
+CALL db.stats.retrieve('GRAPH COUNTS')
+YIELD data
+RETURN data.keyStatistics AS keyStatistics;
+```
+
+The statistics are best effort (a bounded budget keeps the structured keys
+first when a graph has very many) and are recomputed, not persisted: they
+are empty after a restart until a consult asks again. The procedure is the
+same row of `SHOW PROCEDURES`; only its payload grew. These behaviours are
+pinned by the executor tests in `graph_counts/key_statistics_tests.rs` and the
+`Connection` tests in `tests/key_statistics_counts.rs`.
 
 ### EXISTS subquery
 
@@ -1075,6 +1174,28 @@ CALL { MATCH (n:Row) RETURN n } IN TRANSACTIONS;
 
 `ON ERROR RETRY`, `IN n CONCURRENT TRANSACTIONS` (adapted to sequential batching in the embedded engine), and per-batch rollback are supported. Each batch commits independently (ADR-0210): a committed batch stays committed and durable even when a later batch fails under `ON ERROR FAIL`, and live memory during the statement is bounded by the batch size rather than the total write volume. This independent-commit behavior applies to auto-commit statements; inside an explicit transaction the batches accumulate in the statement's overlay and commit with the enclosing transaction (ADR-0210 Consequences).
 
+### Clause annotations (`@name(params)`, preview)
+
+A clause may be preceded by one or more annotations (Neo4j's CIP-281, behind
+the `RELATE_PREVIEW=cypher-annotations` preview gate, ADR-0371 / ADR-0454).
+An annotation is parsed and checked, then discarded: it has no runtime effect
+and the query answers exactly as it does without it.
+
+```cypher
+@profile() MATCH (n) RETURN n
+@owner(name: "search", tier: 2) MATCH (n:Person) RETURN n.name
+```
+
+Parameters are literals only: a boolean, string, integer or float (a numeric
+literal may carry a sign), or a list of those, or a map of those and lists of
+those — no nested maps, `null`, expressions, variables or query parameters.
+One parameter may be positional or named; two or more must all be named, and
+names are unique within one annotation. Annotations go before a clause, never
+inside a clause or a pattern; one followed by `ORDER BY`, `SKIP`, `OFFSET`,
+`LIMIT` or `UNION` is rejected rather than splitting a clause from its tail.
+Without the opt-in `@` is the ordinary
+`unexpected character: @` syntax error.
+
 ### Local callables (DEFINE, preview)
 
 `DEFINE PROCEDURE` / `DEFINE FUNCTION` name a query-local callable and
@@ -1211,6 +1332,35 @@ authored `preview feature '<name>' is not enabled` error):
   be dropped while a child implies it). Derived constraints enforce it: a
   child's nodes must carry the parent's labels and satisfy its rules.
 
+`SHOW CURRENT GRAPH TYPE` also has two display variants (CIP-275,
+ADR-0638) behind the `graph-type-show-variants` preview gate. Both only
+change what is shown — nothing is altered or persisted — and they are
+mutually exclusive, written before `AS GRAPH`:
+
+- `AS CONSOLIDATED` — independent property-existence and property-type
+  constraints (on labels and relationship types that identify no element
+  type) shown as the element types they would be: a type constraint is
+  `p :: T`, an existence constraint `p :: ANY NOT NULL`, both `p :: T NOT
+  NULL`. Key and unique constraints stay constraints. The result is what
+  to `ALTER CURRENT GRAPH TYPE SET` to switch from constraints to element
+  types (it may be rejected when the pieces conflict).
+- `AS FLATTENED` — every node element type with everything it inherits
+  through its implied labels, transitively: all implied labels, the
+  effective properties (defaults included) and the undesignated
+  constraints of every ancestor; independent constraints on implied labels
+  count as if dependent. Not a graph type to `SET`: it is the overview of
+  which rules actually apply to a node element type.
+
+```cypher
+ALTER CURRENT GRAPH TYPE SET {
+  (:A => :B {p1 :: STRING}),
+  (:C => :A&D {p2 :: FLOAT NOT NULL}),
+  CONSTRAINT FOR (n:D) REQUIRE n.p IS :: INTEGER
+};
+SHOW CURRENT GRAPH TYPE AS CONSOLIDATED;   -- adds (:D => {p :: INTEGER})
+SHOW CURRENT GRAPH TYPE AS FLATTENED AS GRAPH;
+```
+
 ### Cypher version selection
 
 One Cypher version is supported: 25. The `CYPHER 25` statement preamble is
@@ -1235,6 +1385,35 @@ narrowed by ADR-0584).
 Beyond the openCypher function set, Relate adds GQL string functions (`trim(BOTH/LEADING/TRAILING x FROM s)`, `normalize(s, NFC)`, `char_length`), IEEE-conformant and hyperbolic math, the `||` string/list concatenation operator, `NULLIF`, `allReduce()`, `elementId()`, `valueType()`, aggregate set-quantifiers (`count(DISTINCT x)`), and many GQL function aliases. See the [Functions reference](./functions.md).
 
 Three function names accepted into a CIP that no reference release ships sit behind `RELATE_PREVIEW` *name* gates (ADR-0497): `coll.zip` (`coll-zip`), the `coll.hasAnyOf`/`coll.hasAllOf`/`coll.hasNoneOf` family (`coll-has`) and the GQL `stddev_samp`/`stddev_pop` aliases (`gql-stddev-aliases`). They hide a name rather than a syntax, so a gated call while off is the ordinary unknown-function error, and the default dialect lists none of them in `SHOW FUNCTIONS`.
+
+### Path construction and concatenation (preview)
+
+Build a path from parts with `PATH [ ... ]`, and join two paths with `||`.
+Both are preview features (ADR-0637): `RELATE_PREVIEW=path-construction`
+enables the constructor and `RELATE_PREVIEW=path-concatenation` enables `||`
+on paths; while `path-construction` is off the constructor fails with the authored
+`preview feature … is not enabled` error, and while `path-concatenation` is
+off `||` on paths keeps the existing `||` operand type error. `||` on
+strings and lists is unaffected.
+
+```cypher
+MATCH (a:Person)-[r:KNOWS]->(b:Person)
+RETURN PATH [a, r, b] AS p;
+
+MATCH p1 = (a:Person)-[:KNOWS]->(b), p2 = (b)-[:LIKES]->(c)
+RETURN p1 || p2 AS joined;
+```
+
+The list alternates node, relationship, node, ... and starts and ends with a
+node; anything else, or a relationship that does not connect its neighbours,
+is an error. A one-element `PATH [n]` builds a zero-length path, provided the
+statement uses the word `path` (any case) nowhere else, not even as a label
+or property name, and the constructor is not inside an interpolated-string
+embed; otherwise it stays a subscript. A relationship matches in
+either stored direction and keeps it. A null element or list gives `null`.
+`p1 || p2` requires the last node of `p1` to be the first node of `p2` (same
+node id), shared once in the result; otherwise it is an error. A null operand
+gives `null`; a non-path operand is an invalid argument type error.
 
 ### Scope note
 

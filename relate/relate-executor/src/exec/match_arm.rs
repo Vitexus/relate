@@ -7,17 +7,20 @@ use std::cell::OnceCell;
 
 use relate_core::Result;
 use relate_ir::Clause;
+use relate_planner::MatchStrategy;
 
 use crate::ctx::ExecCtx;
+use crate::metrics::{ParkedRecord, PlanMetricsSite};
 use crate::row::Row;
 
 use super::aggregate::Aggregation;
 use super::classification::ProjectionClass;
-use super::match_chain::{open_match_consumer, Landing, MatchConsumer};
+use super::match_chain::{open_match_consumer, Landing, LandingKind, MatchConsumer};
 use super::match_clause::{
     charge_finished_container, run_match_operator_ladder, LadderFacts, LadderRun, MatchClauseInputs,
 };
 use super::match_folds::try_match_folds;
+use super::profile_tick::StreamedClause;
 use super::project::RowSource;
 use super::pushdown::{live_from, match_limit_cap, trim_rows};
 use super::search::search_match_clause;
@@ -37,24 +40,36 @@ pub(super) struct MatchArm<'a> {
     /// `MATCH` operator ran (a fold answered it).
     pub(super) ladder: Option<LadderFacts>,
     /// The aggregation a streamed `MATCH` fed, waiting for its consumer.
-    pub(super) pending_fold: Option<Aggregation<'a>>,
+    pub(super) folded: Option<Aggregation<'a>>,
     /// Whether the rows already carry the next projection's columns.
     pub(super) rows_source: RowSource,
-    /// Rows a directly fed fold took (the clause's PROFILE row count).
-    pub(super) streamed_rows: Option<u64>,
+    /// The whole fact a streamed consumer took as rows were emitted — the
+    /// rows that flowed through and the bytes this clause is accountable
+    /// for holding — the fact the dispatcher's tick reads when its own
+    /// output rows hold only what the run left behind.
+    pub(super) streamed: Option<StreamedClause>,
 }
 
-/// Run the `MATCH` at `clauses[i]`. `profiled` says a PROFILE sink is
-/// attached, which keeps the stage-streaming consumers off (PROFILE
-/// attributes facts to clauses run one after the other).
+/// Run the `MATCH` at `clauses[i]`. A consumer that can take the rows as
+/// they are emitted (the following aggregation, or the run of stages
+/// `match_chain.rs`) streams them — PROFILE included: `profile`, the
+/// statement's PROFILE site when one is attached, rides the run so every
+/// consumed stage records its own facts, and the tick observes the head
+/// clause through [`MatchArm::streamed`] instead of the clause holding
+/// its output for attribution.
+// The two classification slots are distinct cells (a sink must never claim
+// the fold's), so the arm takes both beside its clause/scope arguments.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn exec_match_arm<'a>(
     ctx: ExecCtx<'a>,
     mut rows: Vec<Row>,
     clauses: &'a [Clause],
     i: usize,
     fold_class: &'a OnceCell<ProjectionClass<'a>>,
+    sink_class: &'a OnceCell<ProjectionClass<'a>>,
     scope: Option<&'a Row>,
-    profiled: bool,
+    profile: Option<PlanMetricsSite<'a>>,
+    planned_strategy: Option<MatchStrategy>,
 ) -> Result<MatchArm<'a>> {
     let ExecCtx { graph, params, .. } = ctx;
     let Clause::Match {
@@ -75,38 +90,91 @@ pub(super) fn exec_match_arm<'a>(
         last_result: None,
         skip: 0,
         ladder: None,
-        pending_fold: None,
+        folded: None,
         rows_source: RowSource::Bindings,
-        streamed_rows: None,
+        streamed: None,
     };
     if let Some(search) = search {
+        // The SEARCH walk takes the same consumer as the ladder's
+        // `MATCH`: a following aggregation (or a run of stages) folds
+        // each matched row as it is produced, so the clause's whole
+        // output is never held (ADR-0555, ADR-0660's `expand`
+        // disposition). An `OPTIONAL` SEARCH keeps the held path: its
+        // null row is the input row, which the consumer's landing does
+        // not carry.
+        let consumer = if optional {
+            None
+        } else {
+            open_match_consumer(
+                ctx,
+                &clauses[i..],
+                fold_class,
+                sink_class,
+                scope,
+                profile.map(|site| ParkedRecord::at(site, i)),
+            )?
+        };
         rows = search_match_clause(
             ctx,
             rows,
-            optional,
-            match_mode,
-            patterns,
-            where_clause.as_ref(),
+            MatchClauseInputs {
+                optional,
+                match_mode,
+                patterns,
+                where_clause: where_clause.as_ref(),
+            },
             search,
+            consumer.as_ref().map(MatchConsumer::as_fold),
         )?;
         // A SEARCH MATCH resolves its candidate window from
         // the vector index and then walks the pattern with the
         // per-row `match_clause` directly (`exec/search.rs`),
         // never the ladder — its rung is the walker (LABS-1117).
         out.ladder = Some(LadderFacts::walker());
-        if let Some(live) = live_from(&clauses[i + 1..]) {
-            trim_rows(&mut rows, &live);
+        if let Some(consumer) = consumer {
+            let (
+                observed,
+                Landing {
+                    offered,
+                    consumed,
+                    kind,
+                },
+            ) = consumer.finish(graph)?;
+            out.skip = consumed;
+            out.streamed = Some(StreamedClause {
+                rows: offered,
+                downstream: observed.unwrap_or_default(),
+            });
+            match kind {
+                LandingKind::Folded(aggregation) => out.folded = Some(*aggregation),
+                LandingKind::Rows {
+                    rows: landed,
+                    source,
+                } => {
+                    rows = landed;
+                    out.rows_source = source;
+                }
+            }
+        } else {
+            if let Some(live) = live_from(&clauses[i + 1..]) {
+                trim_rows(graph, &mut rows, &live);
+            }
+            // The same ADR-0463 (LABS-781) MATCH-container charge
+            // as the ladder landing below, through the one bulk
+            // spelling — the SEARCH arm's own ownership statement:
+            // it reports the walker's rung, but its walker runs
+            // are per-candidate, so the clause-level container is
+            // only whole — and only chargeable — here, and this
+            // arm charges it itself rather than arriving charged.
+            charge_finished_container(graph, &rows)?;
         }
-        // The same ADR-0463 (LABS-781) MATCH-container charge
-        // as the ladder landing below, through the one bulk
-        // spelling — the SEARCH arm's own ownership statement:
-        // it reports the walker's rung, but its walker runs
-        // are per-candidate, so the clause-level container is
-        // only whole — and only chargeable — here, and this
-        // arm charges it itself rather than arriving charged.
-        charge_finished_container(graph, &rows)?;
     } else {
-        let folded = if !optional {
+        // ADR-0737: when the planner selected HashJoinCrossClause, skip the
+        // aggregate-fold shortcuts (such as morsel_agg) so execution enters
+        // try_cross_clause_hash_join directly.
+        let skip_folds_for_join =
+            planned_strategy == Some(MatchStrategy::HashJoinCrossClause) && !hash_join_disabled();
+        let folded = if !optional && !skip_folds_for_join {
             try_match_folds(graph, &rows, &clauses[i..], params)?
         } else {
             None
@@ -140,12 +208,21 @@ pub(super) fn exec_match_arm<'a>(
                 // or the stages after this MATCH that map rows
                 // to rows (ADR-0555, `match_chain.rs`).
                 let consumer = if cap.is_none() && !optional {
-                    open_match_consumer(ctx, &clauses[i..], fold_class, scope, !profiled)?
+                    open_match_consumer(
+                        ctx,
+                        &clauses[i..],
+                        fold_class,
+                        sink_class,
+                        scope,
+                        profile.map(|site| ParkedRecord::at(site, i)),
+                    )?
                 } else {
                     None
                 };
                 let projection = if consumer.is_none() {
-                    clauses.get(i + 1).and_then(sinkable_projection)
+                    clauses
+                        .get(i + 1)
+                        .and_then(|next| sinkable_projection(graph, next))
                 } else {
                     None
                 };
@@ -170,6 +247,7 @@ pub(super) fn exec_match_arm<'a>(
                     projection.as_ref(),
                     &clauses[i + 1..],
                     consumer.as_ref().map(MatchConsumer::as_fold),
+                    planned_strategy,
                 )?;
                 rows = ladder_rows;
                 let streamed = consumer.is_some();
@@ -179,25 +257,36 @@ pub(super) fn exec_match_arm<'a>(
                 if let Some(consumer) = consumer {
                     // The consumer trimmed its own inputs and
                     // output; its last stage's rows (or the
-                    // aggregation it fed) are what is left.
-                    match consumer.finish(graph)? {
-                        Landing::Folded {
-                            aggregation,
+                    // aggregation it fed) are what is left. The two
+                    // facts every landing shares — the clauses it
+                    // covered and the rows the head's walk offered —
+                    // are set once, here; each arm then does only its
+                    // own work.
+                    let (
+                        observed,
+                        Landing {
                             offered,
                             consumed,
-                        } => {
-                            out.pending_fold = Some(*aggregation);
-                            out.skip = consumed;
-                            out.streamed_rows = offered;
+                            kind,
+                        },
+                    ) = consumer.finish(graph)?;
+                    out.skip = consumed;
+                    out.streamed = Some(StreamedClause {
+                        rows: offered,
+                        // No chain evidence — a directly fed fold — is the
+                        // default delta: nothing to subtract.
+                        downstream: observed.unwrap_or_default(),
+                    });
+                    match kind {
+                        LandingKind::Folded(aggregation) => {
+                            out.folded = Some(*aggregation);
                         }
-                        Landing::Rows {
+                        LandingKind::Rows {
                             rows: landed,
                             source,
-                            consumed,
                         } => {
                             rows = landed;
                             out.rows_source = source;
-                            out.skip = consumed;
                         }
                     }
                 } else if projection.is_some() {
@@ -207,7 +296,7 @@ pub(super) fn exec_match_arm<'a>(
                     // bindings the next clause does not name.
                     // Trimming here would keep the pre-projection
                     // variables and discard the output columns.
-                    trim_rows(&mut rows, &live);
+                    trim_rows(graph, &mut rows, &live);
                 }
                 // ADR-0463 (LABS-781,
                 // OPLANE_REQ-00345609): the MATCH output
@@ -229,4 +318,15 @@ pub(super) fn exec_match_arm<'a>(
     }
     out.rows = rows;
     Ok(out)
+}
+
+fn hash_join_disabled() -> bool {
+    #[cfg(test)]
+    {
+        super::join::HASH_JOIN_DISABLED.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }

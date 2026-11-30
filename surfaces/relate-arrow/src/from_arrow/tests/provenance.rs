@@ -329,7 +329,10 @@ fn nested_struct_spatial_children_reuse_preflighted_srid() {
     );
 
     let mut metadata = child.metadata().clone();
-    metadata.insert(RELATE_SRID_KEY.into(), "bad".into());
+    // arrow-schema 60's typed Metadata::insert takes impl Into<String>:
+    // both args are &str and satisfy it directly — no .into() needed
+    // (and a blanket .into() is now ambiguous against the bound).
+    metadata.insert(RELATE_SRID_KEY, "bad");
     let invalid = Arc::new(
         StructArray::try_new(
             vec![Arc::new(child.with_metadata(metadata))].into(),
@@ -361,11 +364,10 @@ fn unmarked_structs_are_maps_and_fixed_size_lists_are_lists() {
 
     let (cols, rows) = one_col(
         "x",
-        vec![CypherValue::Vector {
-            coord: VectorCoordKind::Int8,
-            dim: 2,
-            values: vec![CypherValue::Int(1), CypherValue::Int(2)],
-        }],
+        vec![CypherValue::vector(
+            VectorCoordKind::Int8,
+            VectorCoords::from_int(vec![1, 2]),
+        )],
     );
     let source = result_to_record_batch(&cols, &rows).unwrap();
     let unmarked = batch(
@@ -538,11 +540,7 @@ fn invalid_vector_children_error_and_real_nulls_survive() {
         "x",
         vec![
             CypherValue::Null,
-            CypherValue::Vector {
-                coord: VectorCoordKind::Int8,
-                dim: 2,
-                values: vec![CypherValue::Int(1), CypherValue::Int(2)],
-            },
+            CypherValue::vector(VectorCoordKind::Int8, VectorCoords::from_int(vec![1, 2])),
         ],
     );
     let source = result_to_record_batch(&cols, &rows).unwrap();

@@ -4,10 +4,10 @@
 use std::collections::HashMap;
 
 use relate_core::{Error, Result};
-use relate_ir::{Expr, PathPattern, PatternElement};
+use relate_ir::{Expr, PathPattern, PatternElement, Projection};
 use relate_names::SmallName;
 
-use crate::expr_check::literal::{static_literal, LiteralKind};
+use crate::literal::{static_literal, LiteralKind};
 
 /// What kind of value a name in scope is bound to. The binder tracks only
 /// what later checks need: entity-ness and literal-ness for type-conflict
@@ -79,10 +79,22 @@ pub(crate) fn shadowable_imports(env: &Env) -> std::collections::HashSet<String>
         .collect()
 }
 
+/// The one undefined-variable check: `name` must already be bound in `env`.
+pub(crate) fn require_bound(env: &Env, name: &SmallName) -> Result<()> {
+    if env.contains_name(name) {
+        Ok(())
+    } else {
+        Err(name.with_str(Error::undefined_variable))
+    }
+}
+
 /// Whether a NEW pattern binding of `name` collides with the scope. A
-/// shadowable non-entity import is *fresh* for a pattern binding (the
-/// pattern rebinds it), so it does not count as already bound — the binder's
-/// own answer, shared with the 42N66 rule so the two cannot disagree.
+/// shadowable *non-entity* import is *fresh* for a pattern binding (the
+/// pattern rebinds it), so it does not count as already bound — the
+/// binder's own answer, shared with the 42N66 rule so the two cannot
+/// disagree. The kind gate stays here: callers hand over name sets that
+/// are wider than the policy (the FOREACH scope hands over every outer
+/// name), so the predicate is what keeps an entity binding unshadowable.
 pub(crate) fn effectively_bound(
     env: &Env,
     shadowable: &std::collections::HashSet<String>,
@@ -101,19 +113,27 @@ pub(crate) type Env = HashMap<String, Binding>;
 /// The Env's IR-name accessors: the binding environment stays String-keyed
 /// (its `next_stage_scope` feeds come from the String-rendered output-name
 /// computation), so IR names — `SmallName`, ADR-0509 stage 3 — reach it
-/// through these three bridges. Reads are allocation-free (the inline arm
-/// decodes on the stack); the one insert bridge renders text per bound
-/// name, exactly the allocation the pre-SmallName clone paid.
-/// The three Env bridges, as a trait so the methods live beside the type
+/// through these four bridges. Reads are allocation-free (the inline arm
+/// decodes on the stack); the insert bridge renders text per bound name,
+/// exactly the allocation the pre-SmallName clone paid, and the one
+/// remove bridge is the comprehension body's shadowed path variable.
+/// The Env bridges, as a trait so the methods live beside the type
 /// alias they serve without a wrapper struct.
 pub(crate) trait EnvBridge {
     fn get_name(&self, name: &SmallName) -> Option<&Binding>;
     fn contains_name(&self, name: &SmallName) -> bool;
     /// Like [`HashMap::insert`]: the binding the name replaced, if any.
     fn insert_name(&mut self, name: SmallName, binding: Binding) -> Option<Binding>;
+    /// Like [`HashMap::remove`]: the binding the name held, if any. The
+    /// comprehension body's shadowed path variable is the one caller.
+    fn remove_name(&mut self, name: &SmallName) -> Option<Binding>;
 }
 
 impl EnvBridge for HashMap<String, Binding> {
+    fn remove_name(&mut self, name: &SmallName) -> Option<Binding> {
+        name.with_str(|text| self.remove(text))
+    }
+
     fn get_name(&self, name: &SmallName) -> Option<&Binding> {
         name.with_str(|text| self.get(text))
     }
@@ -147,6 +167,36 @@ pub(crate) fn next_stage_scope(
     (env, names)
 }
 
+/// The bindings a projection's non-`*` items re-bind, as one scope map —
+/// the projection's own scope-continuation rule, read by both projection
+/// checkers: a `WITH`'s post-clause scope and the `WITH`/`RETURN`
+/// order-key environment (the incoming scope extended with this map). A
+/// bare-variable item (aliased or not) keeps the variable's real
+/// incoming binding — the alias names that variable's value, so a key
+/// reading through either spelling sees the same kind — and every other
+/// item carries its static shape when it has one ([`Binding::of_static_expr`])
+/// and the unconstrained `Value` otherwise.
+pub(crate) fn projected_bindings(env: &Env, items: &[Projection]) -> Env {
+    let mut out = Env::new();
+    for (i, item) in items.iter().enumerate() {
+        if matches!(item.expr, Expr::Star) {
+            continue;
+        }
+        let binding = match &item.expr {
+            // Both projection checkers run `check_expr` over their items
+            // against `env` before deriving this map, so a bare-variable
+            // item is bound there.
+            Expr::Variable(v) => env
+                .get_name(v)
+                .copied()
+                .expect("projection items were validated in scope"),
+            other => Binding::of_static_expr(other).unwrap_or(Binding::Value),
+        };
+        out.insert(item.output_name(i), binding);
+    }
+    out
+}
+
 /// Bind one name. `shadowable` names the bindings a MATCH pattern may
 /// *shadow* instead of colliding with — a subquery-expression body's
 /// imported *non-entity* names, which the body's own pattern may rebind
@@ -156,12 +206,8 @@ pub(crate) fn bind(
     env: &mut Env,
     name: &SmallName,
     kind: Binding,
-    create: bool,
     shadowable: &std::collections::HashSet<String>,
 ) -> Result<()> {
-    if create && env.contains_name(name) {
-        return Err(name.with_str(Error::duplicate_variable));
-    }
     // A shadowable non-entity import is a fresh binding inside this scope
     // ([`effectively_bound`]'s answer): the pattern's own declaration
     // replaces it, whichever entity kind it is (a node, a relationship, or
@@ -170,25 +216,23 @@ pub(crate) fn bind(
         env.insert_name(name.clone(), kind);
         return Ok(());
     }
+    let prev = env
+        .get_name(name)
+        .copied()
+        .expect("effectively_bound is true only for a bound name");
     // A path may not rebind an existing name at all (a path is never the
     // reuse shape: its element variables were bound moments ago).
     if kind == Binding::Path {
         return Err(name.with_str(Error::duplicate_variable));
     }
-    match env.get_name(name).copied() {
-        None => {
-            env.insert_name(name.clone(), kind);
-            Ok(())
-        }
-        Some(prev) if prev == kind => Ok(()),
-        // A list of relationships may be reused as a var-length pattern.
-        Some(Binding::List) if kind == Binding::Rel => Ok(()),
+    match prev {
+        prev if prev == kind => Ok(()),
         // The unconstrained `Value` adopts any concrete kind.
-        Some(Binding::Value) => {
+        Binding::Value => {
             env.insert_name(name.clone(), kind);
             Ok(())
         }
-        Some(_) => Err(variable_type_conflict(name)),
+        _ => Err(variable_type_conflict(name)),
     }
 }
 
@@ -202,49 +246,17 @@ fn variable_type_conflict(name: &SmallName) -> Error {
 pub(crate) fn bind_path(
     env: &mut Env,
     p: &PathPattern,
-    create: bool,
     shadowable: &std::collections::HashSet<String>,
 ) -> Result<()> {
-    // openCypher TCK `clauses/match/Match3.feature` #29 (the language floor):
-    // a relationship variable reused in a pattern that closes back onto a
-    // repeated node variable is a compile-time RelationshipUniquenessViolation.
-    if !create
-        && p.nodes
-            .first()
-            .and_then(|node| node.variable.as_ref())
-            .zip(p.nodes.last().and_then(|node| node.variable.as_ref()))
-            .is_some_and(|(first, last)| first == last)
-    {
-        let mut rels = std::collections::HashSet::new();
-        if p.rels
-            .iter()
-            .filter_map(|rel| rel.variable.as_ref())
-            .any(|name| !rels.insert(name))
-        {
-            return Err(Error::syntax(
-                "RelationshipUniquenessViolation: a relationship variable cannot be reused in a closed legacy pattern",
-            ));
-        }
-    }
     for (name, binding) in pattern_local_bindings(p) {
-        // A non-var-length relationship variable reusing a name already
-        // bound to a list is a type clash (the var-length reuse is the
-        // legal shape; `bind` admits it below).
-        if binding == Binding::Rel
-            && effectively_bound(env, shadowable, name)
-            && env.get_name(name) == Some(&Binding::List)
-        {
-            return Err(variable_type_conflict(name));
-        }
-        bind(env, name, binding, create, shadowable)?;
+        bind(env, name, binding, shadowable)?;
     }
     Ok(())
 }
 
 /// The local variable bindings one pattern introduces, in declaration
 /// order — the single classification table behind [`bind_path`]
-/// (MATCH/CREATE patterns) and the expression checker's
-/// pattern-comprehension scope: a path name is a path, a node variable a
+/// (MATCH/CREATE patterns): a path name is a path, a node variable a
 /// node, and a relationship variable a relationship — or a list when it is
 /// var-length or inside a quantified path, whose subpath variable is a
 /// list too. GPM `elements` are classified only for the pure element form
@@ -358,17 +370,10 @@ pub(crate) fn bind_create_path(
     // A plain variable node in a rel-bearing path (`(a)-[:R]->(b)` where the
     // pattern reuses an earlier element variable) is a reuse, not a
     // redeclaration; adding a label or a property spec makes it a
-    // declaration again.
-    let node_may_reuse = !p.rels.is_empty();
+    // declaration again ([`PathPattern::node_reuses_binding`]).
     for n in &p.nodes {
         if let Some(v) = &n.variable {
-            declare(
-                env,
-                v,
-                Binding::Node,
-                shadowable,
-                node_may_reuse && n.labels.is_empty() && n.properties.is_none(),
-            )?;
+            declare(env, v, Binding::Node, shadowable, p.node_reuses_binding(n))?;
         }
     }
     for r in &p.rels {

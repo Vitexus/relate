@@ -13,6 +13,7 @@ use super::clock::now_value;
 use super::clock::{self, ClockKind};
 use super::exact::{exact_number, DurationTiers, ExactNumber};
 use super::field::DurationLane;
+use super::field::NANOS_PER_DAY;
 use super::field_rules::{
     self, DateForm, EpochField, Fields, Sources, DAY_OF_QUARTER_KEYS, DAY_OF_WEEK_KEYS,
     EPOCH_MILLIS_KEYS, EPOCH_SECONDS_KEYS, ORDINAL_DAY_KEYS,
@@ -20,7 +21,8 @@ use super::field_rules::{
 use super::parse::{parse_iso, parse_pattern};
 use super::zone::{add_offset, apply_timezone, offset_from_map, IanaAt, ResolvedZone};
 use super::{
-    checked_lane, weekday_from_i, DurationField, Temporal, MONTHS_PER_QUARTER, NANOS_PER_SECOND,
+    checked_lane, civil_from_days, weekday_from_i, CivilZonedFields, DurationField, Temporal,
+    MONTHS_PER_QUARTER, NANOS_PER_SECOND,
 };
 
 /// The integer a temporal component map holds under `k`, or `None` when the
@@ -76,6 +78,56 @@ fn epoch_from_map(m: &Fields, field: EpochField) -> Result<(i64, u32)> {
     Ok(field.split(value))
 }
 
+/// The far-epoch civil construction for `datetime({epochMillis|epochSeconds:
+/// ...})` (ADR-0683): `Some(Ok(value))` when the named instant is outside
+/// chrono's range and the map carries no component override — the wall
+/// clock is the UTC instant itself, `Z` zone; `Some(Err(..))` when it does
+/// (the civil forms carry no construction vocabulary); `None` when the
+/// instant is in chrono's range, the kind is not zoned, or the epoch field
+/// does not read — the chrono path answers those unchanged.
+fn far_epoch_zoned(kind: ClockKind, m: &Fields, field: EpochField) -> Option<Result<Temporal>> {
+    if kind != ClockKind::DateTime {
+        return None;
+    }
+    let (secs, nanos) = match epoch_from_map(m, field) {
+        Ok(pair) => pair,
+        // A non-integer epoch value: the chrono path raises its own
+        // typed rejection.
+        Err(_) => return None,
+    };
+    if chrono::DateTime::from_timestamp(secs, nanos).is_some() {
+        return None;
+    }
+    if m.iter()
+        .any(|(key, value)| !field_rules::is_epoch_field(key) && !value.is_null())
+    {
+        return Some(Err(Error::argument_error("epoch out of range")));
+    }
+    let total_nanos = i128::from(secs) * NANOS_PER_SECOND + i128::from(nanos);
+    let days = total_nanos.div_euclid(NANOS_PER_DAY);
+    let nanos_of_day = total_nanos.rem_euclid(NANOS_PER_DAY);
+    let (year, month, day) = civil_from_days(days);
+    // The civil family's own documented range (TCK ±999999999): an
+    // instant past it — reachable through `epochSeconds`, whose i64
+    // seconds span ~292 billion years — is the typed out-of-range
+    // rejection, not an unbounded civil value.
+    if !(-999_999_999..=999_999_999).contains(&year) {
+        return Some(Err(Error::argument_error("epoch out of range")));
+    }
+    let time = NaiveTime::from_num_seconds_from_midnight_opt(
+        u32::try_from(nanos_of_day / NANOS_PER_SECOND).ok()?,
+        u32::try_from(nanos_of_day % NANOS_PER_SECOND).ok()?,
+    )?;
+    Some(Ok(Temporal::CivilZoned(Box::new(CivilZonedFields {
+        year,
+        month,
+        day,
+        time,
+        offset: 0,
+        zone: Some("Z".into()),
+    }))))
+}
+
 /// The UTC naive datetime the selected epoch field names. Epoch fields are
 /// instants on the UTC timeline by definition, so the conversion itself
 /// needs no zone.
@@ -105,31 +157,90 @@ pub(super) fn date_from_week(year: i32, week: u32, dow: Weekday) -> Result<Naive
         .ok_or_else(|| Error::argument_error("invalid week date"))
 }
 
-/// Whether `name` is a temporal constructor spelling [`construct_named`]
-/// builds values from — a clock kind ([`ClockKind::from_name`], which reads
-/// the canonical kind table) or `duration`, the one non-clock constructor.
-/// The one predicate the front-end's dialect gate and literal folding and
-/// the executor's scan-predicate specialization consult, so none can
-/// recognize a name the shared policy would not construct. The alias
-/// spellings (`local_time`, …) canonicalize inside; the clock-access
-/// spellings are not constructors of arguments at all.
-pub fn is_constructor(name: &str) -> bool {
-    let canon = canonical(name);
-    canon == "duration" || ClockKind::from_name(&canon).is_some()
+/// The typed constructor vocabulary: a clock kind or `duration`, the one
+/// non-clock constructor. Every name reader ([`is_constructor`],
+/// [`clock_kind`], [`construct_named`], [`accepts_pattern`]) classifies a
+/// spelling through [`Constructor::from_name`], so none can disagree on a
+/// spelling and none allocates to compare one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Constructor {
+    Clock(ClockKind),
+    Duration,
 }
 
-/// The one name canonicalization both readers share: every spelling is
-/// case-folded and mapped to the base constructor it stands for.
-/// [`is_constructor`] recognizes only the base and alias spellings, so every name
-/// comparison goes through here first — [`accepts_pattern`] and
-/// [`construct_named`] cannot disagree on a spelling.
-fn canonical(name: &str) -> String {
-    match name.to_ascii_lowercase().as_str() {
-        "local_time" => "localtime".to_string(),
-        "local_datetime" | "local_date_time" => "localdatetime".to_string(),
-        "zoned_time" => "time".to_string(),
-        "zoned_datetime" | "zoned_date_time" => "datetime".to_string(),
-        other => other.to_string(),
+impl Constructor {
+    /// The alias spellings and the base constructor each stands for; the
+    /// base spellings are the kind table's own ([`ClockKind::from_name_ignore_case`])
+    /// plus `duration`.
+    const ALIASES: &'static [(&'static str, Constructor)] = &[
+        ("local_time", Constructor::Clock(ClockKind::LocalTime)),
+        (
+            "local_datetime",
+            Constructor::Clock(ClockKind::LocalDateTime),
+        ),
+        (
+            "local_date_time",
+            Constructor::Clock(ClockKind::LocalDateTime),
+        ),
+        ("zoned_time", Constructor::Clock(ClockKind::Time)),
+        ("zoned_datetime", Constructor::Clock(ClockKind::DateTime)),
+        ("zoned_date_time", Constructor::Clock(ClockKind::DateTime)),
+    ];
+
+    /// The constructor `name` spells, case-insensitively and without
+    /// allocating; `None` for every non-constructor.
+    fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("duration") {
+            return Some(Self::Duration);
+        }
+        ClockKind::from_name_ignore_case(name)
+            .map(Self::Clock)
+            .or_else(|| {
+                Self::ALIASES
+                    .iter()
+                    .find(|(spelling, _)| spelling.eq_ignore_ascii_case(name))
+                    .map(|(_, ctor)| *ctor)
+            })
+    }
+
+    /// The base constructor spelling (`localdatetime`, `duration`, …).
+    fn base_name(self) -> &'static str {
+        match self {
+            Self::Clock(kind) => kind.name(),
+            Self::Duration => "duration",
+        }
+    }
+}
+
+/// Whether `name` is a temporal constructor spelling [`construct_named`]
+/// builds values from — a clock kind or `duration`, the one non-clock
+/// constructor. The one predicate the front-end's dialect gate and literal
+/// folding and the executor's scan-predicate specialization consult, so
+/// none can recognize a name the shared policy would not construct. The
+/// alias spellings (`local_time`, …) are recognized; the clock-access
+/// spellings are not constructors of arguments at all.
+pub fn is_constructor(name: &str) -> bool {
+    Constructor::from_name(name).is_some()
+}
+
+/// The clock kind `name` constructs, spellings canonicalized (`zoned_datetime`
+/// is [`ClockKind::DateTime`]); `None` for `duration` and every non-constructor.
+/// The typed form of [`is_constructor`] for a caller that decides per kind;
+/// it allocates nothing, so it is safe on a per-row path.
+pub fn clock_kind(name: &str) -> Option<ClockKind> {
+    match Constructor::from_name(name)? {
+        Constructor::Clock(kind) => Some(kind),
+        Constructor::Duration => None,
+    }
+}
+
+/// The base spelling `construct_named` and the pattern parser key on. A
+/// non-constructor keeps its case-folded spelling, which both consumers
+/// reject by name.
+fn base_spelling(name: &str) -> std::borrow::Cow<'static, str> {
+    match Constructor::from_name(name) {
+        Some(ctor) => std::borrow::Cow::Borrowed(ctor.base_name()),
+        None => std::borrow::Cow::Owned(name.to_ascii_lowercase()),
     }
 }
 
@@ -207,6 +318,14 @@ fn construct_map(kind: ClockKind, m: &Fields) -> Result<Temporal> {
 /// `1970-01-01T02:05+02:00`).
 fn epoch_map(kind: ClockKind, m: &Fields) -> Result<Temporal> {
     let field = field_rules::validate_epoch(kind, m)?;
+    // A far epoch instant is outside chrono's range: the zoned
+    // construction takes the civil representation (ADR-0683's
+    // construction twin), with no component overrides — the civil forms
+    // carry no construction vocabulary, so a map carrying one keeps the
+    // chrono-bound rejection.
+    if let Some(result) = far_epoch_zoned(kind, m, field) {
+        return result;
+    }
     let utc = epoch_utc_dt(m, field)?;
     let resolved = offset_from_map(m, IanaAt::Utc(utc))?;
     // The instant's wall clock in the resolved zone is this map's source
@@ -264,20 +383,24 @@ fn field_map(
 /// The one constructor entry: the clock reading (`None`), the value
 /// construction (`Some`), or the map policy — the five kinds differ only in
 /// the vocabulary the kind supplies.
-fn construct(kind: ClockKind, arg: Option<&Value>) -> Result<Temporal> {
+pub(super) fn construct(kind: ClockKind, arg: Option<&Value>) -> Result<Temporal> {
     match arg {
         None => Ok(now_value(kind)),
         Some(Value::String(value)) => parse_iso(kind.name(), value),
         // A duration is not a temporal source any clock constructor accepts:
-        // Neo4j reports it as an invalid call signature (42001), not as a
+        // Neo4j reports it as the call's own failure — ProcedureCallFailed
+        // under 42001 (probed 2026-11-20 on 2026.10.1), not as a
         // value-conversion failure.
-        Some(Value::Temporal(Temporal::Duration { .. })) => Err(Error::syntax(format!(
+        Some(Value::Temporal(Temporal::Duration { .. })) => Err(Error::procedure_call(format!(
             "Invalid call signature: {}() does not accept a duration",
             kind.name()
         ))),
         Some(Value::Temporal(value)) => temporal_of(kind, value),
         Some(Value::Map(m)) => construct_map(kind, m),
-        Some(_) => Err(Error::syntax(format!(
+        // Live reports every non-temporal, non-map single argument the same
+        // way (probed 2026-11-20 on 2026.10.1: date(123) and
+        // localdatetime(123) are both 42001).
+        Some(_) => Err(Error::procedure_call(format!(
             "Invalid call signature: {}()",
             kind.name()
         ))),
@@ -295,6 +418,7 @@ fn temporal_of(kind: ClockKind, value: &Temporal) -> Result<Temporal> {
             let time = time_of(value).ok_or_else(|| Error::ty("cannot convert to time"))?;
             let offset = match value {
                 Temporal::Time { offset, .. } | Temporal::DateTime { offset, .. } => *offset,
+                Temporal::CivilZoned(fields) => fields.offset,
                 _ => 0,
             };
             Temporal::Time { time, offset }
@@ -311,7 +435,8 @@ fn temporal_of(kind: ClockKind, value: &Temporal) -> Result<Temporal> {
             _ => return Err(Error::ty("cannot convert to localdatetime")),
         },
         ClockKind::DateTime => match value {
-            Temporal::DateTime { .. } => value.clone(),
+            // A zoned source is kept verbatim, either representation.
+            Temporal::DateTime { .. } | Temporal::CivilZoned(_) => value.clone(),
             Temporal::LocalDateTime(_) | Temporal::CivilDateTime { .. } => {
                 clock::zoned(local_dt_of(value)?, ResolvedZone::utc())
             }
@@ -339,7 +464,7 @@ fn too_many_arguments(name: &str, got: usize) -> Error {
 /// what `date("…")` means. Callers passing zero arguments get the clock
 /// reading (`QueryClockGuard` pins it per statement).
 pub fn construct_named(name: &str, vals: &[Value]) -> Result<Value> {
-    let canon = canonical(name);
+    let canon = base_spelling(name);
     match vals {
         // The clock reading: the base constructor with no argument.
         [] => base_value(&canon, None),
@@ -352,7 +477,14 @@ pub fn construct_named(name: &str, vals: &[Value]) -> Result<Value> {
                 Ok(Value::Temporal(parse_pattern(&canon, value, pattern)?))
             }
             (Value::String(_), _) => Err(Error::invalid_argument_type("temporal pattern")),
-            _ => Err(Error::invalid_argument_type("temporal value")),
+            // Live splits the operand faults by side: a non-string value is
+            // the call's own failure (ProcedureCallFailed under 42001,
+            // probed 2026-11-20 on 2026.10.1), while a non-string pattern
+            // stays the runtime Type mismatch (`InvalidArgumentType`, 22G03)
+            // the row above reports.
+            _ => Err(Error::procedure_call(format!(
+                "Invalid call signature for {name}: the value must be a STRING when a pattern is given"
+            ))),
         },
         // Every other arity is the typed arity rejection, never a silent
         // construction from the first argument.
@@ -390,7 +522,9 @@ pub(super) fn date_of(t: &Temporal) -> Result<NaiveDate> {
                 .ok_or_else(|| Error::ty("civil date out of chrono range"))
         }
         Temporal::LocalDateTime(dt) => Ok(dt.date()),
-        Temporal::CivilDateTime { .. } => Err(field_rules::cannot_get_temporal("date", t)),
+        Temporal::CivilDateTime { .. } | Temporal::CivilZoned(_) => {
+            Err(field_rules::cannot_get_temporal("date", t))
+        }
         Temporal::DateTime { utc, offset, .. } => Ok(add_offset(*utc, *offset)?.date()),
         _ => Err(Error::ty("cannot convert to date")),
     }
@@ -583,6 +717,7 @@ pub(super) fn time_of(t: &Temporal) -> Option<NaiveTime> {
         Temporal::LocalTime(t) | Temporal::Time { time: t, .. } => Some(*t),
         Temporal::LocalDateTime(dt) => Some(dt.time()),
         Temporal::CivilDateTime { time, .. } => Some(*time),
+        Temporal::CivilZoned(fields) => Some(fields.time),
         Temporal::DateTime { utc, offset, .. } => utc
             .checked_add_signed(ChronoDur::seconds(i64::from(*offset)))
             .map(|local| local.time()),
@@ -631,7 +766,9 @@ pub fn construct_duration(arg: Option<&Value>) -> Result<Temporal> {
         Some(Value::String(s)) => parse_iso("duration", s),
         Some(Value::Temporal(t @ Temporal::Duration { .. })) => Ok(t.clone()),
         Some(Value::Map(m)) => duration_from_map(m),
-        _ => Err(Error::syntax("Invalid call signature: duration()")),
+        // Live reports the unconstructible argument as the call's own
+        // failure (duration(123) is 42001, probed 2026-11-20 on 2026.10.1).
+        _ => Err(Error::procedure_call("Invalid call signature: duration()")),
     }
 }
 
@@ -655,8 +792,14 @@ fn duration_from_map(m: &Fields) -> Result<Temporal> {
     if values.is_empty() {
         return Err(field_rules::at_least_one_unit());
     }
-    if values.values().all(ExactNumber::is_int) {
-        return integral_duration(&values);
+    // Integer-only maps take the lane arithmetic; the all-integral split is
+    // taken once, here, so the lane sum never re-checks it.
+    let integers: Option<std::collections::BTreeMap<DurationField, i128>> = values
+        .iter()
+        .map(|(field, number)| number.as_int().map(|n| (*field, n)))
+        .collect();
+    if let Some(integers) = integers {
+        return integral_duration(&integers);
     }
     let mut tiers = DurationTiers::default();
     for (field, number) in &values {
@@ -674,23 +817,17 @@ fn duration_from_map(m: &Fields) -> Result<Temporal> {
 /// the one representability seam every producer shares. Sub-second nanos fold
 /// into the seconds lane for that bound; the stored value keeps the exact i128
 /// nanosecond total.
-fn integral_duration(
-    values: &std::collections::BTreeMap<DurationField, ExactNumber>,
-) -> Result<Temporal> {
+fn integral_duration(values: &std::collections::BTreeMap<DurationField, i128>) -> Result<Temporal> {
     // Every lane is summed from the one field table
     // ([`DurationField::lane_and_unit`], walked in cascade order), so a
-    // field added to the vocabulary cannot be dropped from a lane. The
-    // all-integral guard makes every present field an Int; an absent field
-    // contributes zero. The nanosecond tier splits at whole seconds: its
+    // field added to the vocabulary cannot be dropped from a lane. An absent
+    // field contributes zero. The nanosecond tier splits at whole seconds: its
     // seconds lane counts in seconds, its sub-second lane in nanoseconds.
     let mut lanes = [0i128; DurationLane::COUNT];
     for field in DurationField::CASCADE {
-        let Some(number) = values.get(&field) else {
+        let Some(n) = values.get(&field) else {
             continue;
         };
-        let n = number
-            .as_int()
-            .expect("the all-integral guard makes every present field an Int");
         let (lane, unit) = field.lane_and_unit();
         lanes[lane as usize] += n * unit;
     }

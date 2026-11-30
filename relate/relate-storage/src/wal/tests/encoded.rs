@@ -6,6 +6,7 @@
 use super::*;
 use relate_core::tokens::WorkspaceCharge;
 use relate_core::{CapacityKind, Value};
+use relate_engine_api::CommitRecord;
 use serde::Serialize;
 use std::io::Write;
 
@@ -20,7 +21,7 @@ struct WalRecordRef<'a> {
 
 /// Encode with no workspace charge.
 fn encode(ops: &[RedoOp]) -> Result<EncodedOps> {
-    EncodedOps::encode_unmetered(ops)
+    EncodedOps::encode_unmetered(ops, Error::WAL_PAYLOAD_CAP_BYTES)
 }
 
 fn reference_payload(lsn: u64, commit_ts: u64, ops: &[RedoOp]) -> Vec<u8> {
@@ -186,6 +187,28 @@ fn reservation_is_the_buffer_and_covers_the_maximum_width_record() {
     }
 }
 
+/// The early-refusal tally must measure exactly what the encoder bounds:
+/// a tally that undercounts lets a transaction run on to the commit
+/// refusal it was meant to pre-empt, one that overcounts refuses a
+/// transaction that would have committed. Proven over the encoder
+/// reference tests' own corpus, so the tally and the encoder are measured
+/// on the same op shapes.
+#[test]
+fn payload_tally_matches_the_encoder() {
+    for (name, ops) in op_mixes() {
+        let encoded = encode(&ops).unwrap();
+        // `payload()` is the body; the cap bounds the frame, header slack
+        // included.
+        let frame = CommitRecord::HEADER_MAX as u64 + encoded.payload().len() as u64;
+        let mut tally = PayloadTally::default();
+        // Fed in batches, the way a transaction feeds its statements.
+        let mid = ops.len() / 2;
+        tally.add(&ops[..mid]).unwrap();
+        tally.add(&ops[mid..]).unwrap();
+        assert_eq!(tally.bytes(), frame, "{name}");
+    }
+}
+
 #[test]
 fn preflight_encoded_proof_matches_preflight_record_and_writes_the_same_frame() {
     for (name, ops) in op_mixes() {
@@ -298,7 +321,7 @@ fn the_charge_follows_the_buffer_and_is_released_with_it() {
     let _installed = relate_core::tokens::LedgerGuard::install(&mut ledger);
     let ops = [big_string_op(300_000)];
     let mut charge = WorkspaceCharge::empty();
-    let encoded = EncodedOps::encode(&ops, &mut charge).unwrap();
+    let encoded = EncodedOps::encode(&ops, &mut charge, Error::WAL_PAYLOAD_CAP_BYTES).unwrap();
     // Doubling from 64 KiB: 512 KiB holds the 300 kB record.
     assert_eq!(encoded.reservation_bytes(), 512 * 1024);
     assert_eq!(charge.bytes(), encoded.reservation_bytes());
@@ -313,7 +336,12 @@ fn a_refused_charge_aborts_the_encoding_and_releases_what_it_held() {
     let mut ledger = relate_core::tokens::TokenLedger::new(pool.capacity, 0, pool.clone());
     let _installed = relate_core::tokens::LedgerGuard::install(&mut ledger);
     let mut charge = WorkspaceCharge::empty();
-    let err = EncodedOps::encode(&[big_string_op(1 << 20)], &mut charge).unwrap_err();
+    let err = EncodedOps::encode(
+        &[big_string_op(1 << 20)],
+        &mut charge,
+        Error::WAL_PAYLOAD_CAP_BYTES,
+    )
+    .unwrap_err();
     assert!(
         matches!(
             err,
@@ -339,7 +367,7 @@ fn the_payload_cap_refuses_before_any_charge_for_the_crossing_growth() {
     let ops = [big_string_op((cap - base) as usize + 1)];
     let crossed = reference_count(u64::MAX, u64::MAX, &ops, cap).unwrap_err();
     let mut charge = WorkspaceCharge::empty();
-    let err = EncodedOps::encode(&ops, &mut charge).unwrap_err();
+    let err = EncodedOps::encode(&ops, &mut charge, Error::WAL_PAYLOAD_CAP_BYTES).unwrap_err();
     assert_eq!(
         err,
         Error::Capacity {

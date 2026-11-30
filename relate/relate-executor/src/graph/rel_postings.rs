@@ -9,6 +9,7 @@
 //! nobody probes costs nothing on the write path.
 
 use super::index::{dirty_mark_built, PropPairIndex};
+use super::index_postings::prop_pair_post;
 use super::*;
 
 impl Graph {
@@ -25,9 +26,7 @@ impl Graph {
         let Some((type_id, kid, gk)) = self.rel_equality_pair_key(rel_type, key, value) else {
             return Vec::new();
         };
-        self.rel_prop_postings(type_id, kid, key, gk)
-            .into_iter()
-            .collect()
+        self.with_rel_prop_pair(type_id, kid, key, |st| st.postings.ids(&gk).to_vec())
     }
 
     /// The committed bucket's length for `(rel_type, key) = value`, without
@@ -44,9 +43,7 @@ impl Graph {
         let Some((type_id, kid, gk)) = self.rel_equality_pair_key(rel_type, key, value) else {
             return 0;
         };
-        self.with_rel_prop_pair(type_id, kid, key, |st| {
-            st.postings.get(&gk).map_or(0, HashSet::len)
-        })
+        self.with_rel_prop_pair(type_id, kid, key, |st| st.postings.ids(&gk).len())
     }
 
     /// The guard preamble `rel_equality_postings` and
@@ -79,7 +76,7 @@ impl Graph {
     /// collects the candidate ids first, so no `rels` guard is held across
     /// the per-id version walk, and the write side (`install_rel`,
     /// `set_property_rel`) dirty-marks only after the installed version's
-    /// `rels` guard is released. `rel_prop_postings` and
+    /// `rels` guard is released. `rel_equality_postings` and
     /// `rel_equality_postings_len` both read through this, so a bucket's
     /// contents and its size cannot drift.
     fn with_rel_prop_pair<R>(
@@ -92,28 +89,19 @@ impl Graph {
         self.with_pair(
             &self.indexes.rel_prop_pairs,
             (type_id, kid),
-            |g: &Graph| g.rels.keys(),
-            |g: &Graph, id: i64, f: &mut dyn FnMut(&Value)| {
-                g.for_each_rel_pair_value(id, type_id, key, kid, f)
+            || self.rels.keys(),
+            // The relationship pairs carry no aggregate trust mark, so
+            // their feed posts alone — the recency classification stays
+            // on the node side.
+            |id, st| {
+                self.for_each_rel_pair_value(id, type_id, key, kid, |val| {
+                    prop_pair_post(st, id, GroupKey::for_property_index(val).as_ref());
+                });
             },
+            // Relationship keys have no statistics (ADR-0696).
+            || None,
             read,
         )
-    }
-
-    /// Postings for `(type_id, key_id)` at value `gk`, built and drained
-    /// through [`Self::with_rel_prop_pair`]. A superset (ADR-0063: every
-    /// version of every candidate), so callers re-verify every id; empty
-    /// when no indexed version carries `gk`.
-    pub(super) fn rel_prop_postings(
-        &self,
-        type_id: u32,
-        kid: u32,
-        key: &str,
-        gk: GroupKey,
-    ) -> HashSet<RelId> {
-        self.with_rel_prop_pair(type_id, kid, key, |st| {
-            st.postings.get(&gk).cloned().unwrap_or_default()
-        })
     }
 
     /// The value of `key` (interned as `kid`) on every version of `id` of
@@ -170,7 +158,7 @@ impl Graph {
     /// version carries the same `(type, key, value)`. The caller has
     /// already dropped its `rels` guard.
     pub(super) fn rel_index_drop_unused(&self, id: RelId, dead: &[LiveRel], remaining: &[LiveRel]) {
-        self.drop_unused_pairs(&self.indexes.rel_prop_pairs, id, dead, remaining, |r, f| {
+        Self::drop_unused_pairs(&self.indexes.rel_prop_pairs, id, dead, remaining, |r, f| {
             r.payload.for_each_key_value(&self.interner, |kid, val| {
                 if let Some(gk) = GroupKey::for_property_index(val) {
                     f(r.type_id, kid, gk);

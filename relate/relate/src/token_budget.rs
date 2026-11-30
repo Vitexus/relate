@@ -225,9 +225,26 @@ pub(crate) struct PlanHold {
 }
 
 impl PlanHold {
+    /// Grow this hold to `logical`'s rounded size when the pool can take it,
+    /// and skip when it cannot: `false` means the previous reservation stands
+    /// and the caller's optional memory is simply not retained — the plan
+    /// cache's raw-text bound.
+    pub(crate) fn grow_or_skip(&mut self, logical: u64) -> bool {
+        self.raise(logical)
+    }
+
+    /// Grow this hold to `logical`'s rounded size, best effort: a refusal
+    /// leaves the previous reservation, because the caller's growth must land
+    /// anyway — a re-plan serves the fresh plan whatever the pool says.
+    pub(crate) fn grow_best_effort(&mut self, logical: u64) {
+        let _ = self.raise(logical);
+    }
+
     /// Move this hold to the rounded size of `logical`. Growth uses the
-    /// admission ceiling. A refusal leaves the previous reservation.
-    pub(crate) fn try_raise(&mut self, logical: u64) -> bool {
+    /// admission ceiling. A refusal leaves the previous reservation. Private:
+    /// the two policies above are the call sites' vocabulary, so no future
+    /// mutator can drop the refusal answer by accident.
+    fn raise(&mut self, logical: u64) -> bool {
         let next = rounded_logical_bytes(logical);
         if next == self.bytes {
             return true;
@@ -547,11 +564,16 @@ fn mix_value(hash: &mut u64, value: &Value) {
         }
         Value::Temporal(temporal) => mix(hash, temporal.to_string().as_bytes()),
         Value::Point(point) => mix(hash, &format!("{point:?}").into_bytes()),
-        Value::Vector { coord, values } => {
+        Value::Vector { coord, coords } => {
             mix(hash, b"vector");
             mix(hash, &format!("{coord:?}").into_bytes());
-            for value in values.iter() {
-                mix_value(hash, value);
+            // The packed read (ADR-0706) mixes each coordinate exactly as
+            // the per-`Value` walk did — `Int` and `Float` share the
+            // little-endian byte mix, so the hash is unchanged.
+            for c in coords.iter() {
+                // `Int` and `Float` share the little-endian byte mix —
+                // the accessor spells the erase once.
+                mix(hash, &c.to_le_bytes());
             }
         }
     }

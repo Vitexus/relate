@@ -16,6 +16,9 @@ pub enum InterpPart {
 pub enum Expr {
     Literal(LiteralValue),
     List(Vec<Expr>),
+    /// `PATH [n1, r1, n2, ...]` path constructor (preview `path-construction`):
+    /// the element list, parsed but not yet checked for alternation.
+    PathConstruct(Vec<Expr>),
     Map(Vec<MapPair>),
     /// CIP-261 interpolated string literal: text segments interleaved with
     /// `{expression}` embeds, lowered to the internal `string.interp`
@@ -226,6 +229,39 @@ pub enum TypeExpr {
     },
 }
 
+impl Expr {
+    /// A plain (non-`DISTINCT`) function call node, the shape every
+    /// parser-lowered special form (`trim`, `normalize`, `vector`, ...) takes.
+    pub fn call(name: &str, args: Vec<Expr>) -> Expr {
+        Expr::FunctionCall(FunctionCallExpr {
+            name: SmallName::from_name(name),
+            args,
+            distinct: false,
+        })
+    }
+
+    /// The expression with any wrapping parentheses stripped (the lowering
+    /// unwraps them, so every classifier reads through them).
+    pub fn unparen(&self) -> &Expr {
+        match self {
+            Expr::Paren(inner) => inner.unparen(),
+            other => other,
+        }
+    }
+
+    /// The projected variable of a map projection over a variable
+    /// (`n {.p}`), paren-transparent at the outer wrapper and the base
+    /// alike -- the shape that carries its own variable's name.
+    pub fn map_projection_var(&self) -> Option<&SmallName> {
+        if let Expr::MapProjection(mp) = self.unparen() {
+            if let Expr::Variable(v) = mp.expr.unparen() {
+                return Some(v);
+            }
+        }
+        None
+    }
+}
+
 impl TypeExpr {
     /// The `NOT NULL` flag attached directly to this node's own grammar
     /// production. Used only to check that a closed union's components all
@@ -238,6 +274,33 @@ impl TypeExpr {
             TypeExpr::PropertyValue { not_null } => *not_null,
             TypeExpr::Vector { not_null, .. } => *not_null,
             TypeExpr::Union(_) => false,
+        }
+    }
+
+    /// The same type with `NOT NULL` applied. A closed union has no
+    /// `NOT NULL` of its own (nullability is per member), so each member
+    /// takes it.
+    pub fn with_not_null(self) -> TypeExpr {
+        match self {
+            TypeExpr::Predefined { kind, .. } => TypeExpr::Predefined {
+                kind,
+                not_null: true,
+            },
+            TypeExpr::List { element, .. } => TypeExpr::List {
+                element,
+                not_null: true,
+            },
+            TypeExpr::PropertyValue { .. } => TypeExpr::PropertyValue { not_null: true },
+            TypeExpr::Union(members) => {
+                TypeExpr::Union(members.into_iter().map(TypeExpr::with_not_null).collect())
+            }
+            TypeExpr::Vector {
+                coord, dimension, ..
+            } => TypeExpr::Vector {
+                coord,
+                dimension,
+                not_null: true,
+            },
         }
     }
 }

@@ -29,7 +29,11 @@ use crate::{write_error, write_report};
 /// variant, so [`classify`] never returns it; the reserved codes (3, 4, 8)
 /// are documented but never produced here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ErrorClass {
+pub(crate) enum ErrorClass {
+    /// Exit 2: a usage error — produced by commands whose own failures are
+    /// typed (`import`), never by a query run.
+    #[cfg(feature = "import")]
+    Usage,
     /// Exit 1: store open/IO, capacity, query execution, internal failures.
     Fatal,
     /// Exit 5: a write-write conflict, or a store locked by another opener.
@@ -41,8 +45,10 @@ enum ErrorClass {
 }
 
 impl ErrorClass {
-    fn exit_code(self) -> i32 {
+    pub(crate) fn exit_code(self) -> i32 {
         match self {
+            #[cfg(feature = "import")]
+            Self::Usage => 2,
             Self::Fatal => 1,
             Self::Conflict => 5,
             Self::Validation => 6,
@@ -52,6 +58,8 @@ impl ErrorClass {
 
     fn code(self) -> &'static str {
         match self {
+            #[cfg(feature = "import")]
+            Self::Usage => USAGE_ERROR_CODE,
             Self::Fatal => "fatal_error",
             Self::Conflict => "conflict",
             Self::Validation => "validation_error",
@@ -74,7 +82,7 @@ pub(crate) const EXIT_CODES: &[(i32, &str, &str)] = &[
     ),
     (
         2,
-        "usage_error",
+        USAGE_ERROR_CODE,
         "unknown flag, bad or missing value, extra positional",
     ),
     (
@@ -101,12 +109,33 @@ pub(crate) fn error_code_names() -> Vec<String> {
         .collect()
 }
 
+/// The classified code name of `e` — the agent-feedback hint's prefill
+/// fact, read by this module's process-stderr report and by the statement
+/// path's own error arm (whose injected-writer report never writes the
+/// hint; the outer process-stderr wrapper does).
+pub(crate) fn classified_code_name(e: &relate::Error) -> &'static str {
+    classify(e).class.code()
+}
+
+/// The timeout row's own code name — the statement path's timeout branch
+/// records it as the hint's prefill fact, derived from the one
+/// classification (never a second spelling of the table's string).
+pub(crate) fn timeout_code_name() -> &'static str {
+    Classified::timeout().class.code()
+}
+
+/// The usage-error row's own code name (exit 2) — the hint's prefill fact
+/// for a usage rejection. The `EXIT_CODES` row below names it through this
+/// constant, so the string has one home and no test is needed to keep a
+/// second spelling honest.
+pub(crate) const USAGE_ERROR_CODE: &str = "usage_error";
+
 /// The envelope's `kind`: the engine-error family, one variant per
 /// [`classify`] row. A type rather than a string so the open-site override
 /// can name the semantic family as the classification's own result instead
 /// of re-listing the engine variants that classify into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ErrorFamily {
+pub(crate) enum ErrorFamily {
     Syntax,
     Semantic,
     Argument,
@@ -200,8 +229,13 @@ fn classify(e: &relate::Error) -> Classified {
         | E::DatabaseNotFound { .. } => (Validation, ErrorFamily::Semantic),
         // ADR-0489: a DDL option/index-config argument rejection is a
         // statement rejection like the other validation classes; the
-        // run-time argument rejection carries the same class.
-        E::ArgumentError(_) | E::ArgumentValue { .. } => (Validation, ErrorFamily::Argument),
+        // run-time argument rejection carries the same class. A registered
+        // call failing its own signature (the temporal family's
+        // `Invalid call signature`) is the same runtime argument class,
+        // even though the engine reports it under the procedure class.
+        E::ArgumentError(_) | E::ArgumentValue { .. } | E::ProcedureCall(_) => {
+            (Validation, ErrorFamily::Argument)
+        }
         // The typed argument-type/type-error details classify as type
         // errors; the legacy spellings were `Error::ty("InvalidArgumentType:
         // …")` / `Error::ty("TypeError: …")` (a handful reached the CLI as
@@ -217,6 +251,8 @@ fn classify(e: &relate::Error) -> Classified {
         E::Execution(_) | E::Arithmetic(ArithmeticFailure::RoundingNecessary) | E::Cancelled => {
             (Fatal, ErrorFamily::Execution)
         }
+        // The statement deadline (ADR-0692) is the `--timeout` class, exit 7.
+        E::TimedOut { .. } => (ErrorClass::Timeout, ErrorFamily::Execution),
         E::Conflict => (Conflict, ErrorFamily::Conflict),
         // The capacity family — the graph cap, the expression cap and the
         // per-record WAL payload cap (ADR-0494) — is the one capacity
@@ -403,6 +439,24 @@ fn envelope_json(e: &relate::Error, progress: Option<Progress>) -> String {
     envelope_line(error)
 }
 
+/// The failure envelope of a command that is not a query run (`import`,
+/// ADR-0724): its typed failure classes ride the one [`error_map`] builder,
+/// so the (code, exit_code) pair and every envelope field come from the same
+/// place as a query-run failure. `message` is sanitized like the stderr line.
+#[cfg(feature = "import")]
+pub(crate) fn command_envelope(
+    class: ErrorClass,
+    family: ErrorFamily,
+    message: &str,
+) -> serde_json::Value {
+    let classified = Classified {
+        class,
+        kind: family,
+        retryable: false,
+    };
+    serde_json::json!({ "error": error_map(&classified, sanitize_error_text(message), None) })
+}
+
 /// The `{"error": ...}` root wrap as one compact JSON line (ADR-0194) — the
 /// one builder both the report path and the tests render through.
 fn envelope_line(error: serde_json::Map<String, serde_json::Value>) -> String {
@@ -507,14 +561,22 @@ pub(crate) fn report_query_error(
     mode: &Mode,
     ctx: ReportCtx,
 ) -> i32 {
-    report_query_error_to(
+    let code = report_query_error_to(
         prefix,
         e,
         mode,
         ctx,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
-    )
+    );
+    // LABS-1736: the process-stderr report path carries the agent feedback
+    // pointer exactly as `print_error` does — the injected-writer form
+    // below never does, so a test's captured sinks stay clean. The hint is
+    // the agent channel's own gate (`agent_feedback_cmd::error_hint`), and
+    // the prefill fact rides the call: this error's classified code name
+    // (the exit table's own, a closed-set value).
+    crate::agent_feedback_cmd::write_hint(&mut std::io::stderr(), Some(classified_code_name(e)));
+    code
 }
 
 /// [`report_query_error`] with its output and diagnostic writers passed in:
@@ -556,7 +618,12 @@ pub(crate) fn report_open_error(prefix: &str, e: &relate::Error, mode: &Mode) ->
     print_human(prefix, e, &mut diagnostics);
     let classified = classify_open(e);
     let error = envelope_map_for(&classified, e, None);
-    report_envelope(&classified, error, mode, None, &mut out, &mut diagnostics)
+    let code = report_envelope(&classified, error, mode, None, &mut out, &mut diagnostics);
+    // LABS-1736: the store-open path's process-stderr binding carries the
+    // same one pointer emission as every other path, with this path's own
+    // classified code as the prefill fact.
+    crate::agent_feedback_cmd::write_hint(&mut diagnostics, Some(classified.class.code()));
+    code
 }
 
 /// Report a `--timeout` expiry (ADR-0241, LABS-234) and return its exit

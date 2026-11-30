@@ -2,16 +2,24 @@
 //! `Expr`-shape recognizers beside it. The expression model itself
 //! ([`Expr`] and its two carried types) lives in [`expr`], the pattern
 //! model ([`PathPattern`] and its element, label and type vocabularies) in
-//! [`pattern`], and both are re-exported here, so the public path stays
-//! `ast::*`.
+//! [`pattern`], the shared body-descent classification fold
+//! ([`ConcludingVerdict`] and its two entries) in [`body_descent`], and
+//! all three are re-exported here, so the public path stays `ast::*`.
 
 use relate_names::SmallName;
 
 use crate::search::SearchSpec;
 
+mod body_descent;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod body_descent_fixtures;
+#[cfg(test)]
+mod body_descent_tests;
 mod call;
 mod expr;
 mod pattern;
+pub use body_descent::*;
 pub use call::*;
 pub use expr::*;
 pub use pattern::*;
@@ -39,39 +47,13 @@ impl Query {
         tail
     }
 
-    /// Whether this query projects columns: its true final stage (the end of
-    /// its `NEXT` chain, not merely its own part list) ends in a `RETURN`,
-    /// or in a `CONDITIONAL` / nested `CALL { … }` that projects. A body
-    /// that does not — an update clause, a bare procedure call — leaves a
-    /// `CALL { … }` a *unit* subquery.
-    ///
-    /// The one IR spelling of the fact: the planner's subquery-scope fold
-    /// and the redundant-`OPTIONAL` notification detector both read it.
-    pub fn projects_columns(&self) -> bool {
-        // A `Query` invariantly carries at least one part (the executor
-        // spells the same invariant at its `stage_export_columns` sites); an
-        // empty `parts` is a broken invariant to surface, never a "does not
-        // project" verdict.
-        let part = self
-            .final_stage()
-            .parts
-            .last()
-            .expect("a Query invariantly carries at least one part");
-        match part.clauses.last() {
-            Some(Clause::Return { .. }) => true,
-            // A `WHEN` clause invariantly carries at least one branch — the
-            // grammar pushes one before its loop can break — so the first
-            // branch stands in for the whole clause, as the front
-            // validator's twin spells it.
-            Some(Clause::Conditional { branches, .. }) => {
-                let (_, branch) = branches
-                    .first()
-                    .expect("a WHEN clause has at least one branch");
-                branch.projects_columns()
-            }
-            Some(Clause::CallSubquery { query, .. }) => query.projects_columns(),
-            _ => false,
-        }
+    /// Whether this query is one flat part with no `NEXT` stage — no
+    /// UNION arms, no stage chain. The one IR spelling of the fact, read
+    /// by the subquery fast paths that need a single clause list (the
+    /// import-invariant shared execution, the `IN TRANSACTIONS` batch
+    /// pass, ADR-0669), so none re-spells the two conjuncts.
+    pub fn is_single_flat_part(&self) -> bool {
+        self.next.is_none() && self.parts.len() == 1
     }
 }
 
@@ -116,21 +98,33 @@ impl SingleQuery {
         })
     }
 
-    /// The names this part's importing WITH pulls in from `outer`. The one
-    /// home for the import policy: a bare item imports its variable
-    /// ([`Projection::imported_name`]), a `*` imports the whole outer
-    /// scope, and anything else (the aliased forms 42I28 rejects) imports
-    /// nothing. Returns an empty set when the part has no importing WITH.
+    /// The names this part's importing WITH pulls in from `outer` — the
+    /// plain-`WITH` half of [`LeadingWith::imports`], `BTreeSet::new` when
+    /// the part has none. One import policy ([`LeadingWith::imports`]), one
+    /// spelling of "this part has an importing WITH at all".
     pub fn leading_imports(
         &self,
         outer: &std::collections::BTreeSet<String>,
     ) -> std::collections::BTreeSet<String> {
+        self.leading_importing_with()
+            .map_or_else(Default::default, |with| with.imports(outer))
+    }
+}
+
+impl LeadingWith<'_> {
+    /// The names this importing `WITH` pulls in from `outer` — the one home
+    /// for the import policy: a bare item imports its variable
+    /// ([`Projection::imported_name`]), a `*` imports the whole outer
+    /// scope, and anything else (the aliased forms 42I28 rejects) imports
+    /// nothing. A consumer already holding the payload ([`SingleQuery::leading_importing_with`])
+    /// reads the names off it instead of classifying the clause twice.
+    pub fn imports(
+        &self,
+        outer: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
         use std::collections::BTreeSet;
-        let Some(with) = self.leading_importing_with() else {
-            return BTreeSet::new();
-        };
         let mut imports = BTreeSet::new();
-        for item in with.items {
+        for item in self.items {
             if matches!(item.expr, Expr::Star) {
                 imports.extend(outer.iter().cloned());
             } else if let Some(name) = item.imported_name() {
@@ -356,14 +350,15 @@ pub struct SearchClause {
     /// `COMBINE` of two or more weighted sources fused with WRRF.
     pub spec: SearchSpec,
     pub score_var: Option<SmallName>,
-    /// The MATCH's pattern goes beyond the plain shape (the
-    /// `complex-search-patterns` family) -- classified once at lowering by
-    /// the same shape test the preview gate rejects. The executor's top-K
-    /// rule keys on it: a plain pattern's `LIMIT` is a hard candidate
-    /// window, with the MATCH's outer `WHERE`, label or score predicate
-    /// post-filtering, while a complex pattern's `LIMIT` counts the
-    /// candidates the whole MATCH keeps.
-    pub complex_pattern: bool,
+    /// The outer WHERE's score-referencing conjuncts, split from the
+    /// MATCH's `where_clause` at lowering (ADR-0678's window rule): the
+    /// entity-side conjuncts stay in the MATCH's `where_clause` — they
+    /// restrict the candidate set the SKIP/LIMIT window pages over —
+    /// while these post-filter the kept rows, because the score is a
+    /// product of the ranking itself and cannot join the index-side
+    /// filter. `None` whenever the clause carries no score variable, or
+    /// a WHERE that never reads it.
+    pub post_where: Option<Expr>,
 }
 
 /// `DROP INDEX name` or `DROP INDEX ON :Label(prop)` (ADR-0040).
@@ -374,6 +369,24 @@ pub enum DropIndexTarget {
         label: SmallName,
         property: SmallName,
     },
+}
+
+impl Clause {
+    /// The body of a `CALL { … } IN TRANSACTIONS` clause, `None` on every
+    /// other clause — the one reading of the batched form's body, so the
+    /// planner's in-transactions classifiers (`clause_is_in_transactions`)
+    /// and the plan tree's body-children rule both derive it here rather
+    /// than re-matching the variant.
+    pub fn in_transactions_body(&self) -> Option<&Query> {
+        match self {
+            Clause::CallSubquery {
+                query,
+                in_transactions: Some(_),
+                ..
+            } => Some(query),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -538,20 +551,41 @@ pub enum BinaryOp {
     Regex,
 }
 
+/// The comparison-operator vocabulary every predicate consumer shares —
+/// aggregate folds, the batch scan-filter chain, the contracted kernel
+/// programs, the scan-predicate specialization, and the flat node-predicate
+/// bytecode evaluator — one table, every consumer, never a second list.
+pub fn is_pred_op(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::Neq
+            | BinaryOp::Lt
+            | BinaryOp::Gt
+            | BinaryOp::Lte
+            | BinaryOp::Gte
+            | BinaryOp::In
+            | BinaryOp::StartsWith
+            | BinaryOp::EndsWith
+            | BinaryOp::Contains
+            | BinaryOp::Regex
+    )
+}
+
 impl Projection {
     /// Column name of this projection item.
     ///
     /// Resolution order (matches Neo4j):
     /// 1. explicit `AS alias`
-    /// 2. [`canonical_name`] — a bare variable (`RETURN n` → `n`), a
-    ///    `v.key` property access (`RETURN n.name` → `n.name`), or a map
-    ///    projection on a variable (`RETURN n {.name}` → `n`; the map is a
-    ///    view of that variable, and a CALL subquery exports it under the
-    ///    variable's name), the shapes Neo4j names regardless of source
+    /// 2. [`canonical_name`] — `*`, a bare variable (`RETURN n` → `n`), or
+    ///    a map projection on a variable (`RETURN n {.name}` → `n`; the map
+    ///    is a view of that variable, and a CALL subquery exports it under
+    ///    the variable's name), the shapes Neo4j names regardless of source
     ///    formatting
-    /// 3. the verbatim source text captured by the parser (`RETURN 1+2`
-    ///    → `1+2`, `RETURN count{()}` → `count{()}`); covers every other
-    ///    expression shape without a parser-synthesized name
+    /// 3. the verbatim source text captured by the parser — a property
+    ///    access (`RETURN n.name` → `n.name`) and every other expression
+    ///    shape (`RETURN 1+2` → `1+2`, `RETURN count{()}` → `count{()}`)
+    ///    without a parser-synthesized name
     /// 4. `column_<idx>` for synthetic post-parse projections that have
     ///    no `source_text`
     pub fn output_name(&self, idx: usize) -> String {
@@ -584,10 +618,27 @@ impl Projection {
 }
 
 /// The canonical names Neo4j spells identically regardless of source
-/// formatting: a bare variable (`n`), `*`, a `v.key` property access, and
-/// a map projection on a variable (`n {.name, .age}` → `n`). `None` for
-/// any other expression shape.
-fn canonical_name(expr: &Expr) -> Option<String> {
+/// formatting: a bare variable (`n`, and a parenthesized one — `(n)`
+/// names its column `n`), `*`, and a map projection on a variable
+/// (`n {.name, .age}` → `n`, parenthesized included). `None` for any
+/// other expression shape — a property access included: Neo4j (2026.10,
+/// probed live) names `n.name`, `n . name`, `n.` + backtick + `name` +
+/// backtick and `(n.name)` each by its verbatim source text, so every
+/// property spelling beyond the plain one is its own column name, and
+/// the verbatim `source_text` fallback owns it.
+///
+/// Doubles as the alias-gate vocabulary: an unaliased projection item
+/// whose expression is named here carries its own column name, so the
+/// planner's `WITH` and conditional-`RETURN` alias rules test it instead
+/// of re-spelling the shape list — an unaliased `WITH n {.*}` passes
+/// exactly like `WITH n` (Neo4j 2026.10 live-confirmed, REL8-1866). The
+/// parser-AST twin of this vocabulary is relate-front's
+/// `implicit_name` (the front's alias gates read that one); the drift
+/// test beside it in relate-front lowers the canonical shapes and pins
+/// the two spellings' agreement, so a shape admitted in one but not
+/// the other fails a test instead of silently splitting WITH acceptance
+/// from planner naming.
+pub fn canonical_name(expr: &Expr) -> Option<String> {
     // Rendering (a user-visible column name): the text arms resolve
     // through Display (ADR-0509 §2), once per name, not per lookup.
     match expr {
@@ -597,7 +648,7 @@ fn canonical_name(expr: &Expr) -> Option<String> {
             Expr::Variable(v) => Some(v.to_string()),
             _ => None,
         },
-        other => var_prop(other).map(|(v, key)| format!("{v}.{key}")),
+        _ => None,
     }
 }
 

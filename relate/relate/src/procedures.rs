@@ -51,27 +51,25 @@ pub(crate) fn validate_calls(
         }
     });
     if result.is_ok() {
-        validate_call_positions(graph, logical, &mut result);
+        result = validate_call_positions(graph, logical);
     }
     result
 }
 
-/// 42N25: a *non-void* procedure called from inside a query (a UNION arm
-/// with more than one clause, so the call cannot be the standalone
-/// `CALL proc()` form) must name its columns with `YIELD`. A void procedure
-/// (`db.awaitIndexes()`) is callable either way, which is why the process
-/// registry decides — never the call shape alone. Part-granular so the
-/// clause list's position is visible; nested `CALL { … }` bodies are not
-/// covered by the plan walk's part view.
-fn validate_call_positions(graph: &Graph, logical: &LogicalPlan, result: &mut Result<()>) {
+/// 42N25: a *non-void* procedure called from inside a query — anywhere but
+/// the standalone call shape (`LogicalPlan::is_standalone_call_shape`: a
+/// `UNION` arm or a `NEXT` part is in-query too) — must name its columns
+/// with `YIELD`. A void procedure (`db.awaitIndexes()`) is callable either
+/// way, which is why the process registry decides — never the call shape
+/// alone. Part-granular so the clause list's position is visible; nested
+/// `CALL { … }` bodies are not covered by the plan walk's part view.
+fn validate_call_positions(graph: &Graph, logical: &LogicalPlan) -> Result<()> {
+    if logical.is_standalone_call_shape() {
+        return Ok(());
+    }
+    let mut result = Ok(());
     relate_planner::walk_plan_parts(logical, &mut |part| {
-        // A leading `USE` is routing, not a query clause: `USE system CALL
-        // db.info()` is still the standalone-call form.
-        let query_clauses = part
-            .iter()
-            .filter(|clause| !matches!(clause, Clause::Use { .. }))
-            .count();
-        if result.is_err() || query_clauses < 2 {
+        if result.is_err() {
             return;
         }
         for clause in part {
@@ -91,7 +89,7 @@ fn validate_call_positions(graph: &Graph, logical: &LogicalPlan, result: &mut Re
                 let void =
                     name.with_str(|text| is_void_procedure(graph.procedure(text).as_ref(), text));
                 if !void {
-                    *result = Err(Error::syntax(
+                    result = Err(Error::syntax(
                         "MissingYield: 42N25 a procedure call inside a query must name its results with YIELD",
                     ));
                     return;
@@ -99,6 +97,50 @@ fn validate_call_positions(graph: &Graph, logical: &LogicalPlan, result: &mut Re
             }
         }
     });
+    result
+}
+
+/// One call's resolved contract: its declared parameters, how many of them
+/// are mandatory, and the columns it returns — whichever registry it came
+/// from.
+struct CallContract {
+    arg_names: Vec<String>,
+    arg_types: Vec<String>,
+    required_args: usize,
+    output_names: Vec<String>,
+}
+
+/// Resolve a call's contract out of the two registries, which have
+/// different shapes: the store's registered procedures first, then the
+/// executor's executable built-in signatures. A name in neither is the
+/// procedure-not-found error.
+fn resolve_call_contract(graph: &Graph, name: &relate_names::SmallName) -> Result<CallContract> {
+    // The procedure registry is &str-keyed (the executor's catalog
+    // domain); the IR call name reads through the text bridge.
+    if let Some(proc) = name.with_str(|text| graph.procedure(text)) {
+        let required_args = proc.arg_names.len();
+        return Ok(CallContract {
+            arg_names: proc.arg_names,
+            arg_types: proc.arg_types,
+            required_args,
+            output_names: proc.yield_names,
+        });
+    }
+    let signature = name
+        .with_str(relate_executor::builtin_procedure_signature)
+        .filter(|signature| signature.executable)
+        // Text render (the not-found error path, cold).
+        .ok_or_else(|| Error::procedure_not_found(name.to_string().as_str()))?;
+    let (arg_names, arg_types): (Vec<_>, Vec<_>) = signature
+        .parameters()
+        .map(|(name, type_str)| (name.to_string(), type_str.to_string()))
+        .unzip();
+    Ok(CallContract {
+        arg_names,
+        arg_types,
+        required_args: signature.required_args(),
+        output_names: signature.return_columns().map(str::to_string).collect(),
+    })
 }
 
 /// The per-clause validation body of [`validate_calls`]: a no-op for
@@ -122,41 +164,13 @@ fn validate_call_clause(
     // fact here — `is_explicit` and `args` are its two projections.
     let explicit = args.is_explicit();
     let args = args.args();
-    // The procedure registry is &str-keyed (the executor's catalog
-    // domain); the IR call name reads through the text bridge.
-    let registered = name.with_str(|text| graph.procedure(text));
-    let builtin = if registered.is_none() {
-        name.with_str(relate_executor::builtin_procedure_signature)
-            .filter(|signature| signature.executable)
-    } else {
-        None
-    };
-    let (arg_names, arg_types, required_args, output_names) = if let Some(proc) = registered {
-        let required_args = proc.arg_names.len();
-        (
-            proc.arg_names,
-            proc.arg_types,
-            required_args,
-            proc.yield_names,
-        )
-    } else if let Some(signature) = builtin {
-        let (arg_names, arg_types): (Vec<_>, Vec<_>) = signature
-            .parameters()
-            .map(|(name, type_str)| (name.to_string(), type_str.to_string()))
-            .unzip();
-        (
-            arg_names,
-            arg_types,
-            signature.required_args(),
-            signature
-                .return_columns()
-                .map(str::to_string)
-                .collect::<Vec<_>>(),
-        )
-    } else {
-        // Text render (the not-found error path, cold).
-        return Err(Error::procedure_not_found(name.to_string().as_str()));
-    };
+    let contract = resolve_call_contract(graph, name)?;
+    let CallContract {
+        arg_names,
+        arg_types,
+        required_args,
+        output_names,
+    } = contract;
     // A procedure whose parameters all carry defaults is callable
     // paren-less in-query too (LABS-389): only parameters without a
     // default are mandatory, so the implicit-pass guard keys on
@@ -287,13 +301,29 @@ mod tests {
             "{error}"
         );
 
-        let error = validate_calls(
-            &graph,
-            &plan_of("RETURN 1 AS x NEXT CALL db.createLabel"),
-            &no_params,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("MissingParameter"), "{error}");
+        // A NEXT part or a UNION arm is never the standalone call form: a
+        // lone non-void call there must name its columns (42N25).
+        for cypher in [
+            "RETURN 1 AS x NEXT CALL db.labels()",
+            "RETURN 1 AS x NEXT CALL db.labels() NEXT RETURN 1 AS y",
+            "CALL db.labels() NEXT RETURN 1 AS y",
+            "CALL db.labels() UNION CALL db.labels()",
+        ] {
+            let error = validate_calls(&graph, &plan_of(cypher), &no_params).unwrap_err();
+            assert!(
+                error.to_string().contains("MissingYield"),
+                "{cypher}: {error}"
+            );
+        }
+        // A void procedure is callable bare in a NEXT part, as anywhere, and
+        // a leading USE keeps the whole-statement call standalone.
+        for cypher in [
+            "RETURN 1 AS x NEXT CALL db.awaitIndexes()",
+            "USE neo4j CALL db.labels()",
+        ] {
+            validate_calls(&graph, &plan_of(cypher), &no_params)
+                .unwrap_or_else(|error| panic!("{cypher}: {error}"));
+        }
     }
 
     #[test]

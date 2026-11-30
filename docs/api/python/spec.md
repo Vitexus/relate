@@ -13,10 +13,41 @@ conn.execute("RETURN 1 AS n")
 `relate::Database`. Pass `read_only=True` (`connect`, `Connection`, and
 `Database`) to load once and refuse writes and checkpoints (ADR-0136) — a
 missing store is an error; the default stays writable and creates a missing
-store at open. `close`,
+store at open. Pass `preview="name[,name]"` (`connect`, `Connection`, and
+`Database`; keyword-only) for the typed preview opt-in (ADR-0719) — the
+same grammar as `RELATE_PREVIEW`, unioned once at the open with the
+variable and the store-committed `relate.yaml` `preview:` list (for a
+`.rl` bundle, its in-band copy: a writable open imports a `relate.yaml`
+beside the bundle and renames it `relate.loaded.yaml`; `read_only=True`
+ignores it); a bad name fails the construction with the engine's
+fail-closed error, and the opt-in survives `reset()`. `SHOW SETTINGS` reports the resolved
+rows (`relate.preview.<name>`, enabled features only).
+`close`,
 `reset`, `flush`, and dropping a read-only handle skip checkpoint.
 Empty directories honor `RELATE_SNAPSHOT_FORMAT`.
 See the user book [Python Library](../../reference/python-library.md).
+
+## Experimental storage preview (ADR-0703)
+
+The Vortex columnar property store (ADR-0665) is experimental: an
+alternative storage representation behind the engine's property-store
+seam — point reads and the equality and aggregate lookups route to it,
+writes publish through its delta overlay; answers, the Cypher dialect and
+the checkpoint format are unchanged. The binding has no per-open switch;
+set the environment spelling before the **first** open:
+
+```python
+import os
+os.environ["RELATE_PREVIEW"] = "vortex-store"
+```
+
+`RELATE_PREVIEW` is process-global and read once, so **every**
+`relate.connect` / `relate.Database` in that process attaches the store,
+not one open. It needs a build with the `vortex-store` cargo feature
+enabled (the default builds do not carry it); any opt-in on another build
+fails the open with `vortex property store is not compiled into this build
+(enable the "vortex-store" cargo feature)`, never silently ignored. A typed
+per-open opt-in is a recorded follow-up. See ADR-0703.
 
 ## Parameters (ADR-0219)
 
@@ -40,6 +71,8 @@ Points are explicit-only: a plain dict with `srid`/`x`/`y` (or
 `longitude`/`latitude`) keys is an ordinary `MAP`, never silently
 reinterpreted as a point. Build a point with `relate.Point(srid, x, y)`
 (the shape returned points already have) or in Cypher via `point($coords)`.
+Points compare by SRID and coordinates, and `hash()` agrees with `==` (`-0.0`
+and `0.0` hash alike), so a `Point` works as a dict key or set member.
 
 Returned maps keep the engine's key order: the converter walks the engine's
 ordered map and inserts into the Python `dict` in that order (dicts are
@@ -159,6 +192,29 @@ opt-in, connecting to it or switching to it fails with the same
   `Cannot change the namespace while a transaction is open.`
   (`OperationalError`).
 
+## Statement timeout (ADR-0692)
+
+- `Connection.statement_timeout` — the per-statement budget in seconds
+  (`float`, or `None`, the default: no bound — the embedded library applies
+  no default). Assigning `None` or `0` clears it; a negative or non-finite
+  value raises `ValueError`, a non-number `TypeError`.
+- A statement still running past its budget is cancelled and raises
+  `OperationalError` with the message `query timed out after <N>s`
+  (`<N>ms` when not a whole second); the exception's `kind` is
+  `StatementTimeout`. The connection stays usable. Inside
+  `CALL { … } IN TRANSACTIONS` the budget covers all batches: the in-flight
+  batch is rolled back, committed batches stay.
+
+```python
+conn = relate.connect(":memory:")
+conn.statement_timeout = 0.2
+try:
+    conn.cursor().execute("UNWIND range(1, 2000000000) AS x RETURN count(x)")
+except relate.OperationalError as e:
+    print(e)                       # query timed out after 200ms
+conn.statement_timeout = None      # clear; the connection is still usable
+```
+
 The parameter is named `namespace`, not `database`, because `database` already
 names the store path.
 
@@ -222,17 +278,27 @@ are stamped at the end of execution):
   `"relate.plan/v1"`, `profiled` says whether the tree carries runtime
   metrics, `statement` is the echoed statement text (the `EXPLAIN`/`PROFILE`
   preamble removed), and `root` is the operator tree — each node
-  `{operator, details, identifiers, estimated_rows, actual, children,
-  warnings}`. `actual` is `None` on an `EXPLAIN` tree and otherwise
+  `{operator, details, identifiers, estimated_rows, estimate_provenance,
+  actual, children, warnings}`. `actual` is `None` on an `EXPLAIN` tree and otherwise
   `{rows, time_ms, total_time_ms, db_hits, memory_bytes, expression_built_bytes,
   hops, neighbor_walks, node_reads, seek_ms, walk_ms, loops, batched,
-  zone_skips, start}`
+  zone_skips, start}` — plus `memo` only when a memo was probed on the
+  operator (ADR-0654; see below), and `in_tx` only when the operator is a
+  `CALL { … } IN TRANSACTIONS` whose arm ran batches (REL8-2047:
+  `{batches, committed, rolled_back, peak_input_rows_bytes,
+  peak_output_rows_bytes, peak_scratch_bytes, peak_wal_bytes}` — the batch
+  counters and per-batch peaks)
   (`batched` says whether the operator ran the ADR-0468 batch
   scan/filter/project chain — `False` on every operator the chain
   declined; `zone_skips` counts that chain's filter's zone skips —
   conjunct-batch evaluations the chunk's derived per-column min/max
   provably replaced with the correct empty survivor set, `0` when it
-  skipped nothing) where
+  skipped nothing; `memo` is `{probes, hits, inserts, refused, bytes,
+  disabled_count}` — the expression memos' counters summed over the
+  operator's memos, `bytes` their table allocation (never part of
+  `memory_bytes`), the key absent on an operator that used no memo, and
+  the root's `memo` adds `kinds`, the memo type names `node-label` /
+  `datetime`) where
   `start` is `{element, backward, reason}` (the walk's chosen
   start element index, its direction, and why: `bound-pivot`, `cheapest`,
   `seek-anchored` or `index-0`). `seek_ms`/`walk_ms` are the phase times
@@ -290,7 +356,7 @@ in the driver): same recursion, but every graph value keeps its structure.
 
 `dict(node)` and `dict(relationship)` (also `**node`) give just the property
 dict, as in the Neo4j driver: a `Node` and a `Relationship` expose `keys()`,
-`items()` and `[]` over their properties.
+`items()`, `[]` and `in` over their properties.
 
 `Node.to_dict()`, `Relationship.to_dict()` and `Path.to_dict()` return the
 same shapes on their own. Properties always sit under `"properties"`, so a
@@ -405,7 +471,8 @@ The refusal is not fatal: the owning thread keeps the connection usable.
 
 Dropping the last reference on a foreign thread is safe. `close()` refuses on a
 foreign thread with the same typed error, and the deferred cleanup — the native
-`Drop`-time checkpoint — then runs from that thread; no unraisable exception is
+`Drop`-time checkpoint, the ADR-0646 close shape (`checkpoint_if_pending`) —
+then runs from that thread; no unraisable exception is
 emitted.
 
 The GIL is released around the engine call (`execute` / `execute_arrow`), so

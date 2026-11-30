@@ -33,6 +33,7 @@ r.namespace      // .neo4j | .system | .systemOntologies, resolved (ADR-0117)
 r.stats          // QueryStats, the 11 counters
 r.notifications  // [] on a plain run; EXPLAIN / PROFILE populate it
 r.plan           // PlanDocument? (relate.plan/v1)
+                 // a seek-started MATCH nests display-only fused children (ADR-0622) — ordinary `children` entries; the wire plan marks them with `FusedInto`; this document adds `fused_into`/`fused_metrics` (null on a real operator)
 r.bookmark       // String?, the auto-commit write's bookmark (ADR-0502)
 r.elapsedMs      // engine time; r.parseMs / r.planMs / r.executeMs — its
                 // phase split (ADR-0491), sum never exceeding the total
@@ -149,6 +150,7 @@ try CypherValue.Vector(mlMultiArray)                  // a Core ML output, any s
 - **No polygon geometry support** — the engine's geospatial surface is the
   point: `point.distance` and `point.withinBBox` are native, and line/polygon
   work belongs in Swift (`MapKit`, `shapely`-style geometry) over properties.
+- **Statement timeout (ADR-0692):** `try conn.setStatementTimeout(.seconds(5))` bounds each statement on the connection (`nil` clears; the default is none). A statement past it throws `.engine` with code `…TransactionTimedOutClientConfiguration`; the connection stays usable.
 
 ## Spec
 

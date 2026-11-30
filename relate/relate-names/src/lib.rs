@@ -66,6 +66,17 @@ pub enum Token {
 /// relationship-type lists.
 pub type NamedToken = (SmallName, Token);
 
+/// `name` beside [`Token::Unresolved`]: the one spelling of a name planning
+/// has not resolved, read by text wherever it is consumed.
+pub fn unresolved(name: SmallName) -> NamedToken {
+    (name, Token::Unresolved)
+}
+
+/// [`unresolved`] over a list of names, in order.
+pub fn unresolved_all(names: impl IntoIterator<Item = SmallName>) -> Vec<NamedToken> {
+    names.into_iter().map(unresolved).collect()
+}
+
 impl Token {
     /// The store id when planning resolved one: `Absent` and `Unresolved`
     /// answer `None` without any lookup. One dispatch with

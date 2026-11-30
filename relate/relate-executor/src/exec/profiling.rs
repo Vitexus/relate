@@ -10,6 +10,8 @@
 
 use std::cell::Cell;
 
+use web_time::Instant;
+
 thread_local! {
     pub(crate) static HOP_EXPANDS: Cell<u64> = const { Cell::new(0) };
     pub(crate) static NEIGHBOR_WALKS: Cell<u64> = const { Cell::new(0) };
@@ -89,6 +91,8 @@ pub(crate) fn count_neighbor_walks(count: u64) {
 pub(crate) struct WalkTallies {
     hops: Cell<u64>,
     walks: Cell<u64>,
+    expand_into_probes: Cell<u64>,
+    expand_into_reversed: Cell<u64>,
 }
 
 impl WalkTallies {
@@ -118,6 +122,17 @@ impl WalkTallies {
         self.walks.set(self.walks.get() + 1);
     }
 
+    /// Tally one bound-both-ends ExpandInto probe, noting whether it was
+    /// reversed (scanned from the destination node because to_deg < from_deg).
+    pub(crate) fn expand_into(&self, reversed: bool) {
+        self.expand_into_probes
+            .set(self.expand_into_probes.get() + 1);
+        if reversed {
+            self.expand_into_reversed
+                .set(self.expand_into_reversed.get() + 1);
+        }
+    }
+
     /// Flush the run's totals into the thread-local counters, draining
     /// the cells: any number of flushes partition the run's total
     /// instead of multiplying it, so the flush's timing is the owner's
@@ -127,6 +142,10 @@ impl WalkTallies {
     fn flush(&self) {
         count_hop_expands(self.hops.replace(0));
         count_neighbor_walks(self.walks.replace(0));
+        count_expand_into(crate::metrics::ExpandIntoCounters {
+            probes: self.expand_into_probes.replace(0),
+            reversed: self.expand_into_reversed.replace(0),
+        });
     }
 }
 
@@ -216,6 +235,125 @@ pub(crate) fn frontier_counters() -> crate::metrics::FrontierCounters {
 }
 
 thread_local! {
+    /// The expression-memo counters (ADR-0654) of the memos that finished
+    /// inside a PROFILE arm, summed — written only while the arm is armed
+    /// ([`record_memos`]) and read per clause like the zone skips: the
+    /// delta across the arm is the clause's own memos.
+    static MEMO: Cell<crate::metrics::MemoCounters> = const {
+        Cell::new(crate::metrics::MemoCounters {
+            probes: 0,
+            hits: 0,
+            inserts: 0,
+            refused: 0,
+            bytes: 0,
+            disabled_count: 0,
+        })
+    };
+}
+
+/// Fold a finishing memo owner's counters into the PROFILE total
+/// (ADR-0654 §6). `read` is the stats reader and runs **only** while a
+/// PROFILE arm is armed: a non-PROFILEd statement pays this one flag read
+/// where the owner drops — never an increment, atomic or branch on the
+/// memo's probe path — and never reads a table.
+pub(crate) fn record_memos(read: impl FnOnce() -> crate::metrics::MemoCounters) {
+    if STORE_PROFILING.with(Cell::get) {
+        let run = read();
+        MEMO.with(|c| {
+            let mut total = c.get();
+            total += run;
+            c.set(total);
+        });
+    }
+}
+
+/// The memo counters right now, snapshotted at the clause tick the way
+/// [`zone_skips`] is.
+pub(crate) fn memo_counters() -> crate::metrics::MemoCounters {
+    MEMO.with(Cell::get)
+}
+
+thread_local! {
+    /// Bound-both-ends ExpandInto probes and reversed probes.
+    static EXPAND_INTO: Cell<crate::metrics::ExpandIntoCounters> = const {
+        Cell::new(crate::metrics::ExpandIntoCounters {
+            probes: 0,
+            reversed: 0,
+        })
+    };
+}
+
+/// Add one completed ExpandInto run's counters.
+pub(crate) fn count_expand_into(run: crate::metrics::ExpandIntoCounters) {
+    if STORE_PROFILING.with(Cell::get) && run.probes > 0 {
+        EXPAND_INTO.with(|c| {
+            let mut current = c.get();
+            current += run;
+            c.set(current);
+        });
+    }
+}
+
+thread_local! {
+    /// Vector scans by the path that served them (ADR-0705).
+    static VECTOR_SCAN: Cell<crate::metrics::VectorScanCounters> = const {
+        Cell::new(crate::metrics::VectorScanCounters {
+            matrix: 0,
+            value_scan: 0,
+        })
+    };
+}
+
+/// Add one completed vector-scan delta (ADR-0705): the one-field counts the
+/// scan site passes, merged like the sibling counter groups.
+pub(crate) fn count_vector_scan(run: crate::metrics::VectorScanCounters) {
+    if STORE_PROFILING.with(Cell::get) && run.ran() {
+        VECTOR_SCAN.with(|c| {
+            let mut current = c.get();
+            current += run;
+            c.set(current);
+        });
+    }
+}
+
+/// The vector-scan counters right now, snapshotted at the clause tick.
+pub(crate) fn vector_scan_counters() -> crate::metrics::VectorScanCounters {
+    VECTOR_SCAN.with(Cell::get)
+}
+
+/// The ExpandInto counters right now.
+pub(crate) fn expand_into_counters() -> crate::metrics::ExpandIntoCounters {
+    EXPAND_INTO.with(Cell::get)
+}
+
+thread_local! {
+    /// Composable HashJoin build rows, probe rows, and semi-mask rejects.
+    static HASH_JOIN: Cell<crate::metrics::HashJoinCounters> = const {
+        Cell::new(crate::metrics::HashJoinCounters {
+            build_rows: 0,
+            probe_rows: 0,
+            semi_mask_rejected: 0,
+        })
+    };
+}
+
+/// Add one completed HashJoin run's counters.
+pub(crate) fn count_hash_join(run: crate::metrics::HashJoinCounters) {
+    if STORE_PROFILING.with(Cell::get) && run.build_rows > 0 {
+        HASH_JOIN.with(|c| {
+            let mut current = c.get();
+            current += run;
+            c.set(current);
+        });
+    }
+}
+
+/// The HashJoin counters right now.
+pub(crate) fn hash_join_counters() -> crate::metrics::HashJoinCounters {
+    HASH_JOIN.with(Cell::get)
+}
+
+thread_local! {
     /// The start the current clause's walk chose (LABS-369), recorded once
     /// per walk by the selection site and taken at the clause's metric
     /// tick. `None` until a walk records one.
@@ -238,6 +376,31 @@ pub(crate) fn record_walk_start(start: crate::metrics::WalkStart) {
 /// once per clause, so a stale start never leaks into the next clause.
 pub(crate) fn take_walk_start() -> Option<crate::metrics::WalkStart> {
     WALK_START.with(|slot| slot.take())
+}
+
+/// Put a walk start back unconditionally — the swap guard's restore half.
+fn put_walk_start(start: Option<crate::metrics::WalkStart>) {
+    WALK_START.with(|slot| slot.set(start));
+}
+
+/// Take the producer's walk start out for the duration of one streamed
+/// stage's transform (`profile_chain.rs`): the first-wins slot is one per
+/// clause, so a stage's own first walk records into the empty slot, and
+/// the guard hands the producer's start back — on success and on every
+/// error path alike (`Drop`, the `WalkTallies` idiom). First-wins
+/// semantics stay per clause inside one streamed arm.
+pub(crate) struct WalkStartSwap(Option<crate::metrics::WalkStart>);
+
+impl WalkStartSwap {
+    pub(crate) fn take() -> Self {
+        Self(take_walk_start())
+    }
+}
+
+impl Drop for WalkStartSwap {
+    fn drop(&mut self) {
+        put_walk_start(self.0.take());
+    }
 }
 
 /// The node-read counter's test snapshot: it homes in `crate::ctx` beside
@@ -264,4 +427,174 @@ pub(crate) fn take_zone_skips() -> u64 {
 #[cfg(test)]
 pub(crate) fn take_frontier_counters() -> crate::metrics::FrontierCounters {
     FRONTIER.with(|c| c.replace(crate::metrics::FrontierCounters::default()))
+}
+
+// The PROFILE metric family's two typed meters beside the counter kinds:
+// the raw `u64` counters whose delta is not the checked subtraction the
+// `delta_counters!` family states. Each carries its own `since` — the
+// zone-skip counter's checked like its counter siblings, the expression
+// meter's saturating because the live figure falls when an arm releases
+// memory — and the merge the stage windows accumulate.
+
+/// The zone-skip counter's typed figure (LABS-645): checked delta, the
+/// monotone counters' shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ZoneSkips(u64);
+
+impl ZoneSkips {
+    pub(crate) fn now() -> Self {
+        Self(zone_skips())
+    }
+
+    pub(crate) fn since(self, start: Self) -> Self {
+        Self(
+            self.0
+                .checked_sub(start.0)
+                .expect("the counters only ever increase"),
+        )
+    }
+
+    /// The counter's figure, for the record.
+    pub(crate) fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::ops::AddAssign for ZoneSkips {
+    fn add_assign(&mut self, window: Self) {
+        self.0 = self
+            .0
+            .checked_add(window.0)
+            .expect("the counters only ever accumulate");
+    }
+}
+
+/// The expression-built meter's typed figure (ADR-0463): a live
+/// allocation total, not a counter — it falls when an arm releases
+/// expression memory, so the delta saturates and yields a bare byte
+/// count, never a counter type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExpressionBytes(u64);
+
+impl ExpressionBytes {
+    pub(crate) fn now(graph: &crate::overlay::ExecGraph<'_>) -> Self {
+        Self(graph.expression_built_bytes())
+    }
+
+    pub(crate) fn since(self, start: Self) -> Self {
+        Self(self.0.saturating_sub(start.0))
+    }
+
+    /// The meter's byte figure, for the record.
+    pub(crate) fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::ops::AddAssign for ExpressionBytes {
+    fn add_assign(&mut self, window: Self) {
+        self.0 = self.0.saturating_add(window.0);
+    }
+}
+
+/// The PROFILE metric family, one field list in two forms: the snapshot
+/// (each counter's base plus the clock) a clause arm or a stage window
+/// takes, and the delta (the elapsed time plus each counter's delta) a
+/// record reports. Every field's type states its own delta (`since`) and
+/// its own accumulation (`+=`), so the list is the only thing the two
+/// forms share — a new metric lands in it once and both forms carry it.
+/// `time_ns` is the delta's own derived field: the clock the snapshot
+/// holds becomes the elapsed figure the delta reports.
+macro_rules! profile_family {
+    (
+        $(#[$doc:meta])*
+        $snapshot:ident / $delta:ident { $($field:ident : $ty:ty,)+ }
+    ) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy)]
+        pub(crate) struct $snapshot {
+            t0: Instant,
+            $($field: $ty,)+
+        }
+
+        impl $snapshot {
+            /// The delta since `start`: the wall time elapsed from the
+            /// start snapshot's clock plus each field's own subtraction.
+            pub(crate) fn since(self, start: Self) -> $delta {
+                $delta {
+                    time_ns: start.t0.elapsed().as_nanos(),
+                    $($field: self.$field.since(start.$field),)+
+                }
+            }
+        }
+
+        /// The delta form: what one window or one clause arm moved its
+        /// metrics — the record's own figures, with the elapsed time the
+        /// snapshot's clock becomes.
+        #[derive(Clone, Copy, Default)]
+        pub(crate) struct $delta {
+            pub(super) time_ns: u128,
+            $(pub(super) $field: $ty,)+
+        }
+
+        impl $delta {
+            /// This unit's own facts: its totals minus the **immediate**
+            /// downstream unit's totals. The windows nest — each unit's
+            /// totals already contain everything the units after it did —
+            /// so the immediate downstream total is the whole subtrahend;
+            /// summing the tail would count every deeper unit twice.
+            pub(crate) fn minus(self, downstream: Self) -> Self {
+                Self {
+                    time_ns: self.time_ns.saturating_sub(downstream.time_ns),
+                    $($field: self.$field.since(downstream.$field),)+
+                }
+            }
+
+            /// Add one window's delta into the totals — the accumulation
+            /// half of the same field list.
+            pub(crate) fn accumulate(&mut self, window: Self) {
+                self.time_ns += window.time_ns;
+                $(self.$field += window.$field;)+
+            }
+        }
+    };
+}
+
+profile_family! {
+    /// The PROFILE snapshot — LABS-369's read kinds,
+    /// LABS-448's phase times, LABS-645's zone skips, ADR-0478's frontier
+    /// counters, ADR-0654's memo counters, ADR-0463's expression meter,
+    /// bound-both-ends ExpandInto counters, the HashJoin counters, the
+    /// vector-scan path counts (ADR-0705), and the clock — the one
+    /// snapshot family the clause tick (`profile_tick.rs`) and the
+    /// streamed stage windows (`profile_chain.rs`) both take.
+    DeltaSnapshot / StageDelta {
+        reads: crate::metrics::StoreReads,
+        phases: crate::metrics::PhaseTimes,
+        zone_skips: ZoneSkips,
+        frontier: crate::metrics::FrontierCounters,
+        memo: crate::metrics::MemoCounters,
+        expression_built: ExpressionBytes,
+        expand_into: crate::metrics::ExpandIntoCounters,
+        hash_join: crate::metrics::HashJoinCounters,
+        vector_scan: crate::metrics::VectorScanCounters,
+    }
+}
+
+impl DeltaSnapshot {
+    /// Take the family's snapshot: the clock plus each counter's base.
+    pub(crate) fn now(graph: &crate::overlay::ExecGraph<'_>) -> Self {
+        Self {
+            t0: Instant::now(),
+            reads: store_reads(),
+            phases: crate::ctx::phase_times(),
+            zone_skips: ZoneSkips::now(),
+            frontier: frontier_counters(),
+            memo: memo_counters(),
+            expression_built: ExpressionBytes::now(graph),
+            expand_into: expand_into_counters(),
+            hash_join: hash_join_counters(),
+            vector_scan: vector_scan_counters(),
+        }
+    }
 }

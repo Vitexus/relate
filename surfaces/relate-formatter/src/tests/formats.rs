@@ -197,8 +197,8 @@ fn envelope_has_columns_rows_and_truncated_on_one_line() {
     assert_eq!(
         out,
         concat!(
-            "{\"columnTypes\":[\"INTEGER\",\"LIST\"],\"columns\":[\"a\",\"l\"],",
-            "\"notifications\":[],\"rows\":[{\"a\":1,\"l\":[1,2]}],\"truncated\":false}\n"
+            "{\"columns\":[\"a\",\"l\"],\"columnTypes\":[\"INTEGER\",\"LIST\"],",
+            "\"rows\":[{\"a\":1,\"l\":[1,2]}],\"truncated\":false,\"notifications\":[]}\n"
         )
     );
 }
@@ -209,8 +209,8 @@ fn envelope_of_an_empty_result_still_lists_its_columns() {
     let out = render(Mode::Envelope, &cols, &[]);
     assert_eq!(
         out,
-        "{\"columnTypes\":[\"ANY\",\"ANY\"],\"columns\":[\"n\",\"p\"],\"notifications\":[],\
-         \"rows\":[],\"truncated\":false}\n"
+        "{\"columns\":[\"n\",\"p\"],\"columnTypes\":[\"ANY\",\"ANY\"],\
+         \"rows\":[],\"truncated\":false,\"notifications\":[]}\n"
     );
 }
 
@@ -219,7 +219,7 @@ fn envelope_of_a_columnless_result_is_empty_arrays() {
     let out = render(Mode::Envelope, &[], &[]);
     assert_eq!(
         out,
-        "{\"columnTypes\":[],\"columns\":[],\"notifications\":[],\"rows\":[],\"truncated\":false}\n"
+        "{\"columns\":[],\"columnTypes\":[],\"rows\":[],\"truncated\":false,\"notifications\":[]}\n"
     );
 }
 
@@ -429,14 +429,15 @@ fn table_mode_renders_profile_metric_columns() {
 /// swapped walk would panic on the decorated float estimate.
 #[test]
 fn the_wire_and_tree_roles_are_distinct() {
-    let mut node = relate::PlanNode::new(
+    let node = relate::PlanNode::new(
         "ProduceResults",
         "1 item(s)".to_string(),
         Vec::new(),
         Vec::new(),
     );
-    node.estimated_rows = Some(3);
-    let wire = relate::value_to_cypher(&node.to_neo4j_value("Query: RETURN 1\nPlan:"));
+    let node = node.with_estimate(3, relate_model::wire::EstimateProvenance::Measured);
+    let wire = relate::plan_value_to_cypher(&node.to_neo4j_value("Query: RETURN 1\nPlan:"))
+        .expect("the fixture's plan sits far under the budget");
     let tree = PlanFixture::of(&node);
     let header = vec!["Query: RETURN 1".to_string(), "Plan:".to_string()];
     let cols = vec!["plan".to_string()];
@@ -689,9 +690,9 @@ fn row_cap_records_ride_in_band_per_mode() {
     assert_eq!(
         render_cap(Mode::Envelope, &cols, &kept, cap),
         concat!(
-            "{\"columnTypes\":[\"INTEGER\"],\"columns\":[\"i\"],\"notifications\":[],",
-            "\"rowCap\":{\"kept\":2,\"total\":5},\"rows\":[{\"i\":1},{\"i\":2}],",
-            "\"truncated\":true}\n"
+            "{\"columns\":[\"i\"],\"columnTypes\":[\"INTEGER\"],",
+            "\"rows\":[{\"i\":1},{\"i\":2}],\"truncated\":true,",
+            "\"rowCap\":{\"kept\":2,\"total\":5},\"notifications\":[]}\n"
         )
     );
 
@@ -709,4 +710,18 @@ fn row_cap_records_ride_in_band_per_mode() {
     // csv: the strict format carries no record — the stream stays pure.
     let out = render_cap(Mode::Csv, &cols, &kept, cap);
     assert_eq!(out, "i\n1\n2\n");
+}
+
+/// The borderless text grid measures and pads in display columns, so a
+/// CJK or emoji cell lines up with ASCII rows in both alignments.
+#[test]
+fn text_grid_lines_align_wide_characters() {
+    let rows: Vec<Vec<String>> = [["name", "n"], ["漢字", "10"], ["🎉x", "2"], ["ab", "300"]]
+        .iter()
+        .map(|row| row.iter().map(|c| c.to_string()).collect())
+        .collect();
+    let lines = text_grid_lines(&rows, &[ColumnAlign::Left, ColumnAlign::Right]);
+    assert_eq!(lines, ["name    n", "漢字   10", "🎉x     2", "ab    300"]);
+    let widths: Vec<usize> = lines.iter().map(|l| line_width(l)).collect();
+    assert!(widths.iter().all(|&w| w == widths[0]), "{widths:?}");
 }

@@ -5,8 +5,19 @@
 //! graph-examples) consume it as a regular dependency because they are
 //! themselves test tooling. Nothing here ships in a released artifact.
 
+/// The A/B property-store attach hook (ADR-0665): a caller-supplied
+/// function that attaches an experimental property store to a freshly
+/// opened, quiescent database — run once before anything connects to it.
+/// `None` at a call site runs the default store. One definition for every
+/// harness that injects a store (the graph-examples sandbox suite and its
+/// A/B driver, the datasets loadtest runner), so the seam's signature
+/// cannot drift between them.
+#[cfg(feature = "attach")]
+pub type AttachHook = fn(&relate::Database) -> Result<(), String>;
+
 #[cfg(feature = "bolt")]
 pub mod bolt;
+pub mod deep_plan;
 #[cfg(feature = "durability")]
 pub mod durability;
 #[cfg(feature = "envelope")]
@@ -15,6 +26,7 @@ pub mod envelope;
 pub mod fetch;
 #[cfg(feature = "fold_shapes")]
 pub mod fold_shapes;
+pub mod fused_seek;
 pub mod git;
 #[cfg(feature = "graph")]
 pub mod graph;
@@ -28,9 +40,14 @@ pub mod plan_rung;
 pub mod pokec;
 pub mod preview;
 pub mod profiler;
+pub mod range_index;
+#[cfg(feature = "read_log")]
+pub mod read_log;
 pub mod recording_engine;
 pub mod rng;
 pub mod stacks;
+/// The merged-test-binary guard (`assert_every_file_is_declared`).
+pub mod test_binaries;
 
 /// Authored CE error texts more than one crate's tests pin, held once.
 pub mod ce_text;

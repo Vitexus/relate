@@ -1,5 +1,7 @@
 use relate_ir::BinaryOp;
 
+#[cfg(feature = "test-hooks")]
+use super::build_counter::BuildCounter;
 use super::*;
 
 /// Lazily materialized equality postings for one `(class, key)` pair
@@ -15,7 +17,14 @@ pub(super) struct PropPairIndex {
     /// True once the pair has been built from the label index at least once.
     pub(super) built: bool,
     /// Property value → ids that have carried it for this pair.
-    pub(super) postings: HashMap<GroupKey, HashSet<NodeId>>,
+    pub(super) postings: super::pair_postings::PairPostings,
+    /// Ids whose **current** version carries a value the pair cannot post
+    /// (a NaN, alone or inside a list or map). A walk of `postings` misses
+    /// them, so the aggregate reads decline while this is non-empty;
+    /// seeks are unaffected (a NaN equals nothing). Pruned on the
+    /// remove-then-post drain, so an overwrite with a postable value
+    /// stops declining.
+    pub(super) unposted: super::unposted::UnpostedMark,
     /// Ids written since `postings` was last brought current for this pair.
     pub(super) dirty: HashSet<NodeId>,
 }
@@ -54,10 +63,16 @@ pub(super) struct Indexes {
     /// snapshot at or after the horizon can see and requeues the rest
     /// while a pin still can. Bounded by one apply's removals.
     pub(super) label_suspects: CoreMap<u32, HashSet<NodeId>>,
+    /// Per-key value statistics, lazy per label (`graph/key_stats`).
+    pub(super) key_stats: super::key_stats::KeyStatsState,
     /// Committed [`crate::memory::IndexCharge`]. Rebuilt when `index_details`
     /// changes so each node write clones an `Arc` instead of rescanning the
     /// catalog.
     pub(super) charge_cache: Mutex<Arc<crate::memory::IndexCharge>>,
+    /// `(label_id, key_id)` → packed `f32` rows for vector SEARCH
+    /// (ADR-0705, `graph/vector_matrix`). Built by the first search over the
+    /// pair; node writes dirty-mark it.
+    pub(super) vector_matrices: CoreMap<(u32, u32), Arc<super::vector_matrix::VectorMatrixSlot>>,
 }
 
 /// One label-posting reclamation candidate's fate at a drain
@@ -85,7 +100,9 @@ impl Indexes {
             star_label_id: interner.intern("*"),
             empty_label_id: interner.intern(""),
             label_suspects: CoreMap::default(),
+            key_stats: super::key_stats::KeyStatsState::default(),
             charge_cache: Mutex::new(Arc::new(crate::memory::IndexCharge::default())),
+            vector_matrices: CoreMap::default(),
         }
     }
 
@@ -103,6 +120,8 @@ impl Indexes {
         self.gram_pairs.clear();
         self.range_pairs.clear();
         self.point_pairs.clear();
+        self.key_stats.clear();
+        self.vector_matrices.clear();
     }
 }
 
@@ -163,6 +182,8 @@ impl Graph {
     /// released inside this call; the caller takes it with no `nodes` or
     /// `label_index` guard held, and this call takes neither.
     pub(super) fn suspect_postings(&self, id: NodeId, dying: &[u32]) {
+        self.key_stats_note_write(dying);
+        self.vector_matrix_note_write(dying, id);
         for &lid in self.label_buckets(dying) {
             self.indexes
                 .label_suspects
@@ -267,11 +288,13 @@ impl Graph {
         let Some(vers) = self.nodes.get(&id) else {
             return;
         };
-        let Some(v) = vers.visible_at(ts) else {
+        let Some(v) = visible_version(&vers, ts) else {
             return;
         };
         let live = &v.live;
         self.label_index_insert(id, &live.labels);
+        self.key_stats_note_write(&live.labels);
+        self.vector_matrix_note_write(&live.labels, id);
         // Equality postings are lazy (ADR-0063 contract): dirty-mark only the
         // `(label, key)` pairs already materialized by a seek. A pair nobody
         // seeks costs nothing on the write path.
@@ -316,17 +339,17 @@ thread_local! {
     /// Whole-graph index rebuilds (`rebuild_indexes`) on this thread. Behind
     /// the off-by-default `test-hooks` feature, unlike the cfg(test)-only
     /// `ADJ_BUILDS` seam in `rebuild.rs`: the facade's reopen tests read it
-    /// across the
-    /// crate boundary to pin that a clean close's open skips the wholesale
-    /// rebuild (LABS-1112) — behavior with no other observable surface.
-    static INDEX_REBUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// across the crate boundary to pin that a clean close's open skips the
+    /// wholesale rebuild (LABS-1112) — behavior with no other observable
+    /// surface.
+    static INDEX_REBUILDS: BuildCounter = const { BuildCounter::new() };
 }
 
 /// Take this thread's whole-graph index-rebuild count, resetting it.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn take_index_rebuilds() -> u64 {
-    INDEX_REBUILDS.with(|n| n.replace(0))
+    INDEX_REBUILDS.with(BuildCounter::take)
 }
 
 impl Graph {
@@ -337,7 +360,7 @@ impl Graph {
     /// open, after the graph is final (snapshot plus replayed tail).
     pub fn rebuild_indexes(&self) {
         #[cfg(feature = "test-hooks")]
-        INDEX_REBUILDS.with(|n| n.set(n.get() + 1));
+        INDEX_REBUILDS.with(BuildCounter::bump);
         // Equality and string postings are both lazy (ADR-0063), and
         // relationship equality pairs are lazy the same way (ADR-0185):
         // drop them; the next seek rebuilds from the live graph on demand.
@@ -496,7 +519,7 @@ impl Graph {
         // resolver (`*` bucket included).
         let drop_props: Vec<(String, String, GroupKey)> = drop_props.into_iter().collect();
         let keep_props: Vec<(String, String, GroupKey)> = keep_props.into_iter().collect();
-        self.drop_unused_pairs(
+        Self::drop_unused_pairs(
             &self.indexes.prop_pairs,
             id,
             &drop_props,
@@ -598,8 +621,8 @@ impl Graph {
 
     /// [`Graph::pattern_equality_rows`] for already-resolved token ids.
     pub fn pattern_equality_rows_by_id(&self, lid: u32, kid: u32, value: &Value) -> Option<u64> {
-        let ids = self.range_equality_ids(lid, kid, value)?;
-        Some(ids.len() as u64)
+        let count = self.range_equality_count(lid, kid, value)?;
+        Some(count as u64)
     }
 
     /// Range-window hits for one comparison predicate on a RANGE index

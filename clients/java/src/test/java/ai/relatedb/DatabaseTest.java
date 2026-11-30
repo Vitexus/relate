@@ -47,6 +47,21 @@ public class DatabaseTest {
     }
 
     @Test
+    void statementTimeoutCancelsAndClears() {
+        Database db = Database.open(":memory:");
+        Database.Connection conn = db.connect();
+        conn.setStatementTimeout(java.time.Duration.ofMillis(200));
+        RelateException e = assertThrows(RelateException.class,
+                () -> conn.query("UNWIND range(1, 2000000000) AS x RETURN count(x) AS n"));
+        assertTrue(e.getMessage().contains("query timed out after 200ms"),
+                "unexpected message: " + e.getMessage());
+        conn.setStatementTimeout(java.time.Duration.ZERO);
+        assertEquals(1, ((Number) conn.query("RETURN 1 AS n").rows().get(0).get(0)).intValue());
+        assertThrows(IllegalArgumentException.class,
+                () -> conn.setStatementTimeout(java.time.Duration.ofSeconds(-1)));
+    }
+
+    @Test
     void setNamespaceCaseInsensitive() {
         Database db = Database.open(":memory:");
         Database.Connection conn = db.connect();
@@ -208,6 +223,8 @@ public class DatabaseTest {
                 + "\"memo_hits\":14,\"memo_misses\":15,\"representative_proofs\":16,"
                 + "\"search_proven\":17,\"search_disproven\":18,\"declined_exhausted\":19,"
                 + "\"budget_fraction\":0.5},\"frontier_decline\":\"table-budget\",\"start\":null,"
+                + "\"memo\":{\"probes\":20,\"hits\":18,\"inserts\":2,\"refused\":1,"
+                + "\"bytes\":4096,\"disabled_count\":1,\"kinds\":[\"datetime\"]},"
                 + "\"kernel\":{\"rung\":\"nfa\",\"hops\":2}}", PlanActual.class);
         assertEquals(2.5, a.totalTimeMs);
         assertEquals(0.25, a.walkMs);
@@ -221,6 +238,16 @@ public class DatabaseTest {
         assertEquals("table-budget", a.frontierDecline);
         assertEquals("nfa", a.kernel.rung);
         assertNull(a.start);
+        assertEquals(18, a.memo.hits);
+        assertEquals(4096, a.memo.bytes);
+        assertEquals(1, a.memo.disabledCount);
+        assertEquals(java.util.List.of("datetime"), a.memo.kinds);
+    }
+
+    @Test
+    void planActualMemoIsAbsentWhenNoMemoWasUsed() throws Exception {
+        PlanActual a = Json.PLAN.readValue("{\"rows\":1}", PlanActual.class);
+        assertNull(a.memo);
     }
 
     @Test
@@ -257,10 +284,8 @@ public class DatabaseTest {
         Exception e = assertThrows(Exception.class,
                 () -> Json.STRICT.readValue(json, Notification.class));
         RelateException refusal = refusalOf(e);
-        assertTrue(refusal.getMessage().contains("unknown severity"), refusal.getMessage());
+        WireSanitizeAssertions.assertSanitizedAndBounded(refusal.getMessage(), "unknown severity", 1000);
         assertTrue(refusal.getMessage().contains("\\u000d"), refusal.getMessage());
-        WireSanitizeAssertions.assertNoRawUnprintables(refusal.getMessage());
-        assertTrue(refusal.getMessage().length() < 1000, refusal.getMessage());
     }
 
     /** The {@link RelateException} in the throwable chain; fails the test when there is none. */

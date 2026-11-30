@@ -8,23 +8,21 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use web_time::Instant;
 
 use relate_executor::{
-    result_rows_bytes, ConstraintAdmission, ExecGraph, ExecRequest, Graph,
-    QueryResult as ExecResult, RedoOp, SlotPosition, SnapshotPin, WriteScratch,
+    result_rows_bytes, ExecGraph, ExecRequest, Graph, QueryResult as ExecResult, RedoOp,
+    SnapshotPin, WriteScratch,
 };
-use relate_storage::{EncodedOps, Wal, WalRecord};
+use relate_storage::{EncodedOps, Wal};
 
-use crate::checkpoint::{begin_publication, lock_wal_checked, Publication};
+use crate::checkpoint::{begin_commit_publication, lock_wal_checked, Publication};
 use crate::{CancelToken, DurabilityMode, Error, Result, Shared};
 use relate_core::tokens::WorkspaceCharge;
 
+mod admission;
 mod bulk_batch;
 
 use bulk_batch::{BulkBatchPlan, GroupBatchCommit};
 
-use crate::commit_timing::TimingSample;
-pub(crate) use crate::commit_timing::{
-    commit_timing_env, elapsed_nanos, format_commit_timing, CommitTimingBuf,
-};
+use crate::commit_timing::{elapsed_nanos, TimingSample};
 
 #[derive(Default)]
 pub(crate) struct GroupCommit {
@@ -67,7 +65,8 @@ impl CommitSlot {
         Self {
             snapshot_ts,
             txn_id,
-            encoded: EncodedOps::encode_unmetered(&ops).expect("test ops encode"),
+            encoded: EncodedOps::encode_unmetered(&ops, Error::WAL_PAYLOAD_CAP_BYTES)
+                .expect("test ops encode"),
             ops,
             parse_plan_ns: 0,
             execute_ns: 0,
@@ -376,7 +375,7 @@ pub(super) fn try_wal_commit(
     // admission instead of evicting a write that has already crossed the
     // WAL boundary.
     let mut wal_workspace = WorkspaceCharge::empty();
-    let encoded = EncodedOps::encode(&ops, &mut wal_workspace)?;
+    let encoded = EncodedOps::encode(&ops, &mut wal_workspace, shared.resolved.wal_payload_limit)?;
     let waiter = CommitWaiter::new();
     let slot = CommitSlot {
         snapshot_ts,
@@ -539,12 +538,23 @@ struct FlushOutcome {
 
 /// Apply one replicated record through the shared commit core — the replica
 /// write path's whole choreography, every step delegated to its named
-/// canonical helper (`ensure_writable`, `begin_publication`,
+/// canonical helper (`ensure_writable`, `begin_commit_publication`,
 /// `admit_redo_capacity`, `lock_wal_checked`) beside the group-commit
 /// leader, so the entry is self-fencing like `try_wal_commit`.
-pub(crate) fn commit_replicated(shared: &Arc<Shared>, record: &WalRecord) -> Result<u64> {
+pub(crate) fn commit_replicated(
+    shared: &Arc<Shared>,
+    commit_ts: u64,
+    ops: Vec<RedoOp>,
+) -> Result<u64> {
     crate::ensure_writable(shared)?;
-    let publication = begin_publication(shared)?;
+    // The record's one encoding, taken before the publication acquire: the
+    // group path encodes off its serial path too (`try_wal_commit`), so a
+    // replica applying batches does not hold every other committer behind
+    // one record's encode. Charged to this thread's workspace like an
+    // admitted commit's, and held until the record is appended.
+    let mut wal_workspace = WorkspaceCharge::empty();
+    let encoded = EncodedOps::encode(&ops, &mut wal_workspace, shared.resolved.wal_payload_limit)?;
+    let publication = begin_commit_publication(shared)?;
     // Authoritative admission. This path never joins the group-commit
     // queue, so `demote` cannot see it in `wait_for_drain`. The publication
     // write lock is the same one `demote` holds across releasing the writer
@@ -553,12 +563,7 @@ pub(crate) fn commit_replicated(shared: &Arc<Shared>, record: &WalRecord) -> Res
     crate::ensure_writable(shared)?;
     // The canonical capacity admission and durability-fenced WAL acquire:
     // this path spells neither policy itself.
-    shared.admit_redo_capacity(&record.ops, 0)?;
-    // The record's one encoding, before the WAL lock is taken.
-    // Charged to this thread's workspace like an admitted commit's, and held
-    // until the record is appended.
-    let mut wal_workspace = WorkspaceCharge::empty();
-    let encoded = EncodedOps::encode(&record.ops, &mut wal_workspace)?;
+    shared.admit_redo_capacity(&ops)?;
     let wal = lock_wal_checked(shared)?;
     // The replicated path records no group-commit timing: it does not ask
     // the core to measure (`measure: false`), so it pays for no samples it
@@ -566,80 +571,12 @@ pub(crate) fn commit_replicated(shared: &Arc<Shared>, record: &WalRecord) -> Res
     let committed = commit_preflighted(
         shared,
         wal,
-        vec![Admitted::replicated(
-            record.ops.clone(),
-            encoded,
-            record.commit_ts,
-        )],
+        vec![Admitted::replicated(ops, encoded, commit_ts)],
         publication,
         false,
     )?;
     shared.check_healthy()?;
     Ok(committed.last_lsn)
-}
-
-/// Run one slot through every admission stage — element-id conflict,
-/// commit-time uniqueness, capacity, timestamp — and merge its constraint
-/// delta on acceptance. The one per-slot policy: the caller owns the single
-/// rejection sink, and the checked-but-unmerged delta never escapes this
-/// call (it is merged only after the capacity and timestamp decisions both
-/// pass, so a slot rejected there leaves no holds or constraint-set changes
-/// behind).
-///
-/// ADR-0439: the uniqueness probe runs beside the element-id conflict check
-/// and before the capacity reservation; a slot that would introduce a
-/// constrained tuple already held by another live entity is rejected with
-/// the same retryable `Error::Conflict`, and the rest of the group still
-/// commits.
-fn admit_slot(
-    shared: &Shared,
-    slot: CommitSlot,
-    accepted: &[(usize, Admitted)],
-    reserved: &mut u64,
-    constraint_admission: &mut ConstraintAdmission<'_>,
-    position: SlotPosition,
-    batch_start: Instant,
-) -> Result<Admitted> {
-    let wal_lock_ns = batch_start
-        .saturating_duration_since(slot.enqueued)
-        .as_nanos() as u64;
-    // Previously accepted slots' ops stand in for the old `unapplied` shadow
-    // list (ADR-0063: no second deep clone of the redo ops).
-    let conflict = shared
-        .graph
-        .write_set_conflicts(slot.snapshot_ts, &slot.ops)
-        || accepted
-            .iter()
-            .any(|(_, a)| Graph::redo_conflicts_with_later(&slot.ops, &a.record.ops));
-    if conflict {
-        return Err(Error::conflict());
-    }
-    let mut earlier_ops = accepted.iter().map(|(_, a)| a.record.ops.as_slice());
-    let (pending, constraint_growth) =
-        constraint_admission.check_with_earlier(&slot.ops, &mut earlier_ops, position)?;
-    // Timestamp overflow rejects the slot like the conflict and capacity
-    // stages above — never deferred to a sentinel the group-wide preflight
-    // must remember to catch — and runs before the capacity reservation, so
-    // a slot rejected here leaves no reserved bytes behind.
-    let commit_ts = accepted
-        .last()
-        .map_or_else(|| shared.graph.commit_ts(), |(_, a)| a.record.commit_ts)
-        .checked_add(1)
-        .map(|next| next.max(slot.txn_id))
-        .ok_or_else(|| Error::storage("commit timestamp overflow"))?;
-    *reserved = shared.admit_redo_capacity_with(&slot.ops, *reserved, Some(constraint_growth))?;
-    constraint_admission.accept(pending);
-    Ok(Admitted {
-        record: Accepted {
-            ops: slot.ops,
-            commit_ts,
-            encode_write_ns: 0,
-            wal_lock_ns,
-            parse_plan_ns: slot.parse_plan_ns,
-            execute_ns: slot.execute_ns,
-        },
-        encoded: slot.encoded,
-    })
 }
 
 fn flush_group(shared: &Arc<Shared>, batch: Vec<CommitSlot>) -> Result<()> {
@@ -649,34 +586,12 @@ fn flush_group(shared: &Arc<Shared>, batch: Vec<CommitSlot>) -> Result<()> {
     // known; the single terminal `match` is the only place that completes or
     // fails every waiter.
     let result = (|| -> Result<FlushOutcome> {
-        let publication = begin_publication(shared)?;
+        // The commit path's one publication acquire: the closed-segment
+        // budget's back-pressure gate runs inside it, before any guard.
+        let publication = begin_commit_publication(shared)?;
         let wal = lock_wal_checked(shared)?;
         let batch_start = Instant::now();
-        // The batch index travels with the accepted record, so the
-        // completion list below derives from this one source instead of a
-        // parallel vector.
-        let mut accepted: Vec<(usize, Admitted)> = Vec::new();
-        let mut reserved = 0u64;
-        // ADR-0439: the group's constraint-key admission state — the
-        // committed map plus the delta earlier accepted slots establish.
-        let mut constraint_admission = shared.graph.begin_constraint_admission();
-        let batch_len = batch.len();
-
-        for (index, slot) in batch.into_iter().enumerate() {
-            let position = SlotPosition::of(index, batch_len);
-            match admit_slot(
-                shared,
-                slot,
-                &accepted,
-                &mut reserved,
-                &mut constraint_admission,
-                position,
-                batch_start,
-            ) {
-                Ok(slot) => accepted.push((index, slot)),
-                Err(e) => waiters.reject(index, e),
-            }
-        }
+        let accepted = admission::admit_group(shared, batch, &mut waiters, batch_start);
 
         // Strip the batch indices the records traveled with — the commit
         // core is shared with the replicated path, which never sees them —
@@ -775,6 +690,13 @@ pub(crate) fn commit_preflighted(
     // time, before the redo was pushed, so this cannot fail; the 16 MiB
     // envelope below is the WAL preflight's own `RedoOp` validation.
     let ontology = crate::ontology::prepare_committed(accepted.iter().map(|a| a.ops.as_slice()));
+    // ADR-0649's one set/drop gate: a store whose ontology document
+    // comes from the committed schema file accepts no procedure- or
+    // API-sourced swap — the file is the document's source. Checked
+    // where every ontology op funnels, before any append.
+    if ontology.is_some() {
+        crate::ontology::refuse_ontology_swap(shared)?;
+    }
 
     // Checkpoint admission was closed and any old worker fully drained before
     // the first frame. Keep the publication lock until every redo is applied.

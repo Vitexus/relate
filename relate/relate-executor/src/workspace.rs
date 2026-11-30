@@ -81,6 +81,13 @@ pub(crate) fn retained_rows_bytes(count: usize, slots_per_row: usize) -> u64 {
     )
 }
 
+/// The retained figure of a held row slice — the count's bytes at the
+/// first row's width — the one width derivation every batch charge reads:
+/// an empty slice is zero, never a fabricated width.
+pub(crate) fn retained_rows_of(rows: &[Row]) -> u64 {
+    retained_rows_bytes(rows.len(), rows.first().map_or(0, Row::len))
+}
+
 /// The bytes one row adds to a container that holds it in a row vector:
 /// [`row_landing_bytes`] plus the row's slot in that vector. The one
 /// spelling of the whole-row charge — the retained total's `add_row` and
@@ -133,7 +140,17 @@ pub(crate) fn owned_heap(value: &Value) -> u64 {
             }
         }
         Value::List(items) => unique_list(items),
-        Value::Vector { values, .. } => unique_list(values),
+        // The packed coordinates are one Arc'd slice (ADR-0706): the
+        // unique heap is the slice's own bytes, charged only when this
+        // value is the buffer's sole owner — the width and uniqueness
+        // tests are the model's own accessors.
+        Value::Vector { coords, .. } => {
+            if coords.is_unique() {
+                coords.byte_len()
+            } else {
+                0
+            }
+        }
         Value::Map(entries) => {
             if Arc::strong_count(entries) == 1 {
                 map_value_heap(entries)
@@ -250,12 +267,21 @@ pub(crate) fn row_buffer_bytes(rows: &[Row]) -> u64 {
     rows_accounted(rows.len(), rows.iter())
 }
 
+/// Reserve one whole row buffer's charge — the one spelling of "this table
+/// is held until its stage ends", read by the projection's held input, the
+/// distinct pre-pass and the in-place adoption.
+pub(crate) fn charge_row_buffer(
+    rows: &[Row],
+) -> relate_core::Result<relate_core::tokens::WorkspaceCharge> {
+    relate_core::tokens::WorkspaceCharge::retain_with(|| row_buffer_bytes(rows))
+}
+
 mod prepared;
 mod result;
 mod retained;
 
 pub(crate) use prepared::prepared_pattern_bytes;
-pub use result::result_rows_bytes;
+pub use result::{result_rows_bytes, ResultRowsMeter};
 pub(crate) use retained::row_retained_heap;
 #[cfg(test)]
 pub(crate) use retained::{note_ops, reset_note_ops};
@@ -353,12 +379,14 @@ pub(crate) fn binding_bytes(rows: &[(Row, UsedSet)]) -> u64 {
     bytes
 }
 
+#[cfg(test)]
 fn group_key_heap(key: &GroupKey) -> u64 {
     key.logical_bytes()
 }
 
 /// A set of `GroupKey`s under any hasher: its table plus each key's
 /// accounted heap.
+#[cfg(test)]
 pub(crate) fn group_key_set_bytes<S>(keys: &HashSet<GroupKey, S>) -> u64 {
     let mut bytes = buffer_bytes(keys.len(), size_of::<GroupKey>() as u64);
     for key in keys {
@@ -369,6 +397,7 @@ pub(crate) fn group_key_set_bytes<S>(keys: &HashSet<GroupKey, S>) -> u64 {
 
 /// The word tier of a distinct set holding `len` words of one tag: the
 /// stride-8 figure T1 and a T2 tag table share, so promotion is free.
+#[cfg(test)]
 pub(crate) fn word_set_bytes(len: usize) -> u64 {
     buffer_bytes(len, size_of::<u64>() as u64)
 }
@@ -376,6 +405,7 @@ pub(crate) fn word_set_bytes(len: usize) -> u64 {
 /// A distinct set's row-key table. The hot path adds
 /// [`distinct_row_insert_delta`]; this walk is the oracle and the figure a
 /// cloned set retains.
+#[cfg(test)]
 pub(crate) fn distinct_row_set_bytes<S>(keys: &HashSet<Vec<GroupKey>, S>) -> u64 {
     let mut bytes = buffer_bytes(keys.len(), size_of::<Vec<GroupKey>>() as u64);
     for key in keys {
@@ -541,15 +571,21 @@ pub(crate) fn distinct_row_insert_delta(old_len: usize, key: &[GroupKey]) -> u64
     buffer_growth(old_len, old_len + 1, size_of::<Vec<GroupKey>>() as u64) + key_account(key)
 }
 
-/// The one distinct-entry charge policy, applied by
-/// [`DistinctSet`](crate::distinct_set::DistinctSet) to each new key: the
-/// delta is computed only while a ledger is installed, so an admission-off
-/// run never walks a key for bytes (ADR-0507 §5); a zero delta charges
-/// nothing; otherwise grow the meter and hold the peak. `delta` comes from
-/// the representation that took the key ([`word_insert_delta`],
-/// [`group_key_insert_delta`] or [`distinct_row_insert_delta`]).
-pub(crate) fn charge_distinct_delta(
+/// The peak-hold family the distinct set's charges bill under; a raw-key
+/// consumer of the tiered word set names its own family instead.
+pub(crate) const DISTINCT_PEAK_FAMILY: &str = "distinct";
+
+/// The one set-entry charge policy, applied to each new key of a charged
+/// set ([`DistinctSet`](crate::distinct_set::DistinctSet), the tiered word
+/// set): the delta is computed only while a ledger is installed, so an
+/// admission-off run never walks a key for bytes (ADR-0507 §5); a zero
+/// delta charges nothing; otherwise grow the meter and hold the peak under
+/// `family`. `delta` comes from the representation that took the key
+/// ([`word_insert_delta`], [`group_key_insert_delta`] or
+/// [`distinct_row_insert_delta`]).
+pub(crate) fn charge_set_delta(
     charge: &mut relate_core::tokens::WorkspaceCharge,
+    family: &'static str,
     delta: impl FnOnce() -> u64,
 ) -> relate_core::Result<()> {
     if !relate_core::tokens::workspace_accounting() {
@@ -560,7 +596,7 @@ pub(crate) fn charge_distinct_delta(
         return Ok(());
     }
     charge.resize(charge.bytes().saturating_add(delta))?;
-    relate_core::tokens::peak_hold("distinct");
+    relate_core::tokens::peak_hold(family);
     Ok(())
 }
 

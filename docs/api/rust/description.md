@@ -8,7 +8,11 @@ with in-process store and WAL. `Database::open_vfs` runs that path on a caller-s
 (ADR-0074). Persistent URIs use the configured `OpenOptions.durability_mode`
 and checkpoint with
 the snapshot codec (Parquet by default when the `parquet` Cargo feature is
-compiled in, JSON GraphData otherwise; ADR-0050, ADR-0105). Concurrent connections share one database: reads are MVCC snapshots
+compiled in, JSON GraphData otherwise; ADR-0050, ADR-0105). Close paths —
+persist-on-drop and the surfaces' exit checkpoints — run
+`Database::checkpoint_if_pending()`, which writes nothing when the session
+has nothing pending over the published snapshot (ADR-0646); an explicit
+`Database::checkpoint()` always writes. Concurrent connections share one database: reads are MVCC snapshots
 (ADR-0013, ADR-0018); writes are optimistic and serialize at WAL append
 (ADR-0015, ADR-0016 overlay). `begin` / `commit` / `rollback` group statements
 into one WAL commit (ADR-0028); other connections do not see uncommitted
@@ -32,7 +36,18 @@ asserts its explicitly stacked connection threads
 bounded reads run on the connection's own thread without the worker
 handoff, and only the statements that can outlive a keep-alive interval
 — every write among them — escalate (ADR-0259's guarantees hold on both
-paths).
+paths). A caller that cannot hold a large answer — a transport writing rows
+to a socket as they arrive — runs the statement through
+`Connection::query_streaming` (ADR-0682): the consumer sees the result
+columns once, then each bounded batch of rows as the terminal `RETURN`
+produces it, with the pull itself as back-pressure (the next batch is
+pulled only after the consumer returns), and the call returns the
+statement's summary (stats, plan, notifications, timings) after the last
+batch. Statements whose shape cannot stream — a `UNION`, an aggregation or
+unlimited `ORDER BY`, a write, `EXPLAIN`, a catalog command — run
+materialized as ever and replay through the same consumer, so one consumer
+serves every statement; `query` itself is the streaming call with a
+collecting consumer.
 `Full` (the default) shares one WAL barrier among independent waiters
 and acknowledges after it. `EverySecond` acknowledges after apply and can lose
 the latest approximately one second of writes; `Snapshot` can lose everything
@@ -105,10 +120,10 @@ timestamps at the same boundary with `Error::Storage`. A valid commit at
 the [compiled example](examples/id_exhaustion.md) exercises these paths.
 
 Independent writable opens, including another process or a root sharing an
-overridden WAL directory, take a shared lock on `.cypherlite.lock` and an
-exclusive `.cypherlite.writer` lease before recovery (ADR-0097, ADR-0136).
+overridden WAL directory, take a shared lock on `.relate.lock` and an
+exclusive `.relate.writer` lease before recovery (ADR-0097, ADR-0136).
 A read-only open takes only the shared identity locks, so it can share a
-native directory with the writer. Native uses a stable `.cypherlite.lock` in
+native directory with the writer. Native uses a stable `.relate.lock` in
 the database root and another in its WAL directory, including an external
 override; `.rl` locks its single host file without a sidecar, and a
 read-only bundle cannot share that file with a writer. Contention promptly
@@ -120,6 +135,13 @@ cannot replay an old WAL. Newly created Native paths are private on Unix
 (directories `0700`, files `0600`); a newly created `.rl` bundle is one `0600`
 host file. Existing permissions are preserved; Windows inherits ACLs. See the
 [runnable exclusive-open example](examples/storage_lock.md).
+
+The executor memoises pure, repeated checks (node-label tests, `datetime(text)`
+parses) in per-statement tables bounded by one shared budget. A host with a tight
+memory ceiling, or a maintainer who wants a control run, sets
+`OpenOptions::expression_memo_budget` (whole MiB, default 16, `0` off) or
+`RELATE_EXPRESSION_MEMO_BUDGET` at open; results never depend on it. See the
+[runnable memo-budget example](examples/memo_budget.md).
 Persistent Native roots cannot contain nested Native databases or `.rl`
 bundles. Reset detects pre-existing nested identities in both the root and any
 disjoint external WAL tree and refuses to delete them, even if an independent
@@ -369,7 +391,10 @@ restriction applies to Arrow WKB's single-SRID field. See
 the [CI-run spatial doctest](../../../surfaces/relate-arrow/src/record_batch.rs)
 for the round-trip and rejected cases.
 
-Local `LOAD CSV` is a separate, default-denied file capability (ADR-0081).
+Local `LOAD CSV` is a separate, default-denied file capability (ADR-0081). Remote
+(`http`/`https`) sources are a second, independently default-denied capability the host
+supplies through `OpenOptions::load_csv_remote` (ADR-0723): the engine owns the hook and
+the error wording and takes no networking dependency.
 Pass `OpenOptions.load_csv_dir` for a pre-existing CSV directory or set
 `RELATE_LOAD_CSV_DIR`; the explicit option wins. `:memory:` and `.rl`
 databases can import files under that root without granting access to the
@@ -423,3 +448,5 @@ serialized forms, which are unchanged. See the
 
 Use this surface from Rust applications and from the CLI. The C ABI is
 `relate_*` (`relate-ffi`; ADR-0054).
+
+Plan trees from `EXPLAIN` and `PROFILE` describe a seek-started `MATCH` as a pipeline: the clause operator nests display-only fused children — the index seek step and one `Expand` per hop (ADR-0622). They are narration, not executed operators: execution is unchanged, and a child carries a number only where a real counter measured it (the seek step's seek time and node reads), never a share of the parent's rows, time or memory.

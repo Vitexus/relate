@@ -180,8 +180,11 @@ pub struct Labels {
 pub struct RelationshipType {
     /// The map key — the intra-document identifier.
     pub key: String,
-    /// The relationship type (`type` in the schema).
-    pub rel_type: String,
+    /// The relationship type (`type` in the schema). Optional at
+    /// validation: the published schema requires it, but the revised
+    /// gate accepts a type-less entry and the converter fails it at
+    /// `apply` naming the entry (ADR-0667).
+    pub rel_type: Option<String>,
     /// The start endpoint.
     pub from: RelationshipTarget,
     /// The end endpoint.
@@ -251,6 +254,19 @@ pub struct Property {
     pub description: Option<String>,
 }
 
+impl Property {
+    /// The property's resolved name — the display `name` when the entry
+    /// carries one, the id otherwise. The one resolution rule, consulted
+    /// by the canonical form's flag-derived constraint entries and the
+    /// graph-type converter alike: the generated constraint names are
+    /// what makes the canonical form a fixed point, so the two must
+    /// agree (ADR-0667).
+    #[must_use]
+    pub fn resolved_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id)
+    }
+}
+
 /// A constraint object (the nameable alternative to the shorthand flags),
 /// carried as an ordered id-keyed map entry.
 #[derive(Debug, Clone, PartialEq)]
@@ -310,6 +326,111 @@ pub(crate) const CONSTRAINTS: &[(&str, ConstraintType)] = &[
     ("PROPERTY_TYPE", ConstraintType::PropertyType),
     ("UNIQUE", ConstraintType::Unique),
 ];
+
+/// The one generated-constraint-name policy (ADR-0667): a property's
+/// `key`/`unique` flags compile into a named single-property constraint
+/// — `<name>_<element>_<kind>`, [`generated_constraint_name`]'s shape —
+/// with `key` winning over `unique` when both are set. The canonical
+/// form's flag-derived entries and the converter's flag-derived
+/// definitions both consult this home, so one document derives the same
+/// generated names whichever path reads it.
+pub(crate) fn flagged_constraint(
+    name: &str,
+    element_key: &str,
+    key: Option<bool>,
+    unique: Option<bool>,
+) -> Option<(ConstraintType, String)> {
+    if key == Some(true) {
+        Some((
+            ConstraintType::Key,
+            generated_constraint_name(name, element_key, "key"),
+        ))
+    } else if unique == Some(true) {
+        Some((
+            ConstraintType::Unique,
+            generated_constraint_name(name, element_key, "uniq"),
+        ))
+    } else {
+        None
+    }
+}
+
+/// The name of a flag-derived constraint entry —
+/// `<name>_<element>_<kind>` — the one spelling, read by
+/// [`flagged_constraint`] and by the canonical form's existence entry,
+/// which derives beside the key/unique ones with the same shape.
+pub(crate) fn generated_constraint_name(name: &str, element_key: &str, kind: &str) -> String {
+    format!("{name}_{element_key}_{kind}")
+}
+
+/// The constraint entries one property's asserted flags derive, in the
+/// canonical order: `key`/`unique` from the one naming-policy home
+/// ([`flagged_constraint`], key wins over unique, ADR-0667), then the
+/// existence flag with the same `<name>_<element>_<kind>` shape. The
+/// converter's flag-derived definitions read the same derivation and
+/// keep the entries that carry a graph-type verb.
+pub(crate) fn flag_derived_constraints(
+    property: &Property,
+    element_key: &str,
+) -> Vec<(ConstraintType, String)> {
+    let name = property.resolved_name();
+    let mut derived = Vec::new();
+    derived.extend(flagged_constraint(
+        name,
+        element_key,
+        property.key,
+        property.unique,
+    ));
+    if property.must_exist == Some(true) {
+        derived.push((
+            ConstraintType::Exists,
+            generated_constraint_name(name, element_key, "exists"),
+        ));
+    }
+    derived
+}
+
+/// The two element kinds a document carries — the one typed encoding of
+/// node-vs-relationship the shared element body reads, so the kind's
+/// word and its envelope key set cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ElementKind {
+    /// A node entry.
+    Node,
+    /// A relationship entry.
+    Relationship,
+}
+
+impl ElementKind {
+    /// Whether the kind compiles to an edge type spec — the fact a
+    /// compiled constraint definition carries.
+    pub(crate) fn is_edge(self) -> bool {
+        matches!(self, Self::Relationship)
+    }
+
+    /// The kind's word in element-level failures.
+    fn word(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Relationship => "relationship",
+        }
+    }
+
+    /// The one [`OntologyError::Mapping`] envelope for a failure about
+    /// the element `key` of this kind:
+    /// `Ontology <kind> '<key>' <detail>`.
+    pub(crate) fn mapping(self, key: &str, detail: impl std::fmt::Display) -> OntologyError {
+        OntologyError::Mapping(format!("Ontology {} '{key}' {detail}", self.word()))
+    }
+
+    /// The kind's closed extensions envelope key set.
+    pub(crate) fn envelope_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Node => crate::validate::NODE_ENVELOPE_KEYS,
+            Self::Relationship => crate::validate::RELATIONSHIP_ENVELOPE_KEYS,
+        }
+    }
+}
 
 /// A property `type` token from main's closed 39-token `Neo4jType` enum
 /// (ADR-0364 §2).

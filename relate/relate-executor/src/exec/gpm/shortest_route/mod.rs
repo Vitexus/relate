@@ -11,8 +11,6 @@
 
 use crate::UsedSet;
 use std::cell::Cell;
-#[cfg(test)]
-use std::thread::LocalKey;
 
 use relate_core::Result;
 use relate_ir::{MatchMode, PathPattern};
@@ -22,6 +20,8 @@ use crate::exec::pushdown::Residual;
 use crate::row::Row;
 
 mod anchor;
+mod end_filter;
+mod fan_drivers;
 mod far_set;
 mod filters;
 mod guard;
@@ -30,36 +30,30 @@ mod reach_cache;
 mod route;
 mod trail_walk;
 
-pub(crate) use reach_cache::ReachCache;
+use reach_cache::ReachCache;
 use route::Route;
 
 use super::sink::MatchedSink;
 use super::GpmFilters;
 use guard::{route_shape, Spelling};
 
-#[cfg(test)]
-/// Run `f` with the thread-local test override `slot` set to `value`,
-/// restoring the previous setting afterwards (also on unwind) — the one
-/// scoped-override helper the route's size limits share.
-pub(super) fn with_override<V: Copy + 'static, T>(
-    slot: &'static LocalKey<Cell<Option<V>>>,
-    value: V,
-    f: impl FnOnce() -> T,
-) -> T {
-    struct Restore<V: Copy + 'static>(&'static LocalKey<Cell<Option<V>>>, Option<V>);
-    impl<V: Copy + 'static> Drop for Restore<V> {
-        fn drop(&mut self) {
-            self.0.with(|c| c.set(self.1));
-        }
-    }
-    let _restore = Restore(slot, slot.with(|c| c.replace(Some(value))));
-    f()
+/// The pattern-tier state of the shortest-path route, shared by one
+/// clause's input rows (so it never spans a write): the last start's reach
+/// set and the filtered endpoint sides, each keeping its own meaning.
+#[derive(Default)]
+pub(crate) struct RouteCaches {
+    /// The last start's reach set (see [`ReachCache`]).
+    pub(super) reach: ReachCache,
+    /// The pattern's filtered endpoint sides (see [`end_filter`]).
+    pub(super) ends: end_filter::EndFilterCache,
 }
 
 #[cfg(test)]
 mod anchor_tests;
 #[cfg(test)]
 mod bounded_tests;
+#[cfg(test)]
+mod end_filter_tests;
 #[cfg(test)]
 mod expr_parity_tests;
 #[cfg(test)]
@@ -73,6 +67,8 @@ mod parity_tests;
 #[cfg(test)]
 mod postfilter_tests;
 #[cfg(test)]
+mod qpp_tests;
+#[cfg(test)]
 mod reach_tests;
 #[cfg(test)]
 mod reject_tests;
@@ -85,6 +81,19 @@ mod where_seek_tests;
 thread_local! {
     static FORCE_GPM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ROUTE_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static QPP_PLANS: std::cell::RefCell<Vec<guard::InnerPlanKind>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+#[inline(always)]
+pub(crate) fn note_qpp_plan(kind: guard::InnerPlanKind) {
+    QPP_PLANS.with(|c| c.borrow_mut().push(kind));
+}
+
+#[cfg(test)]
+pub(crate) fn take_qpp_plans() -> Vec<guard::InnerPlanKind> {
+    QPP_PLANS.with(|c| std::mem::take(&mut *c.borrow_mut()))
 }
 
 /// Count one (pattern, input row) evaluation the route accepted. The
@@ -137,7 +146,7 @@ pub(super) fn match_shortest_route<'a>(
     ctx: ExecCtx<'a>,
     path: &'a PathPattern,
     filters: &'a GpmFilters,
-    reach: &'a ReachCache,
+    caches: &'a RouteCaches,
     row: &'a Row,
     used: &UsedSet,
     match_mode: MatchMode,
@@ -147,7 +156,7 @@ pub(super) fn match_shortest_route<'a>(
         ctx,
         path,
         filters,
-        reach,
+        caches,
         row,
         used,
         match_mode,
@@ -173,7 +182,7 @@ pub(crate) fn fold_shortest_route(
     fold: &mut dyn FnMut(Row) -> Result<()>,
 ) -> Result<bool> {
     let filters = GpmFilters::resolve(ctx.graph, path);
-    let reach = ReachCache::default();
+    let caches = RouteCaches::default();
     let residual = Residual::empty();
     let halt = Cell::new(false);
     // The expression form is the function spelling: its lowered pattern
@@ -183,7 +192,7 @@ pub(crate) fn fold_shortest_route(
         ctx,
         path,
         &filters,
-        &reach,
+        &caches,
         row,
         &UsedSet::default(),
         MatchMode::DifferentRelationships,
@@ -201,7 +210,7 @@ fn run_route<'a>(
     ctx: ExecCtx<'a>,
     path: &'a PathPattern,
     filters: &'a GpmFilters,
-    reach: &'a ReachCache,
+    caches: &'a RouteCaches,
     row: &'a Row,
     used: &UsedSet,
     match_mode: MatchMode,
@@ -218,7 +227,7 @@ fn run_route<'a>(
     // The constructor declines (`None`) before the sink is touched, and
     // takes the sink itself — its halt cell and residual are the route's
     // by construction, not two arguments that must agree.
-    let Some(route) = Route::try_new(ctx, path, row, shape, &sink, reach) else {
+    let Some(route) = Route::try_new(ctx, path, row, shape, &sink, caches) else {
         return Ok(false);
     };
     let taken = route.run(&mut sink)?;

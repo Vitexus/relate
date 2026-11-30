@@ -2,13 +2,13 @@
   "schema_version": 1,
   "suite": "query-latency",
   "sf": "0.1",
-  "engine_version": "0.16.1",
+  "engine_version": "1.2.1",
   "environment": {
     "class": "relate-loadtest-baseline/v1",
     "arch": "x86_64",
     "os": "linux",
-    "build_image": "rust:1.88-bookworm@sha256:af306cfa71d987911a781c37b59d7d67d934f49684058f96cf72079c3626bfe0",
-    "run_image": "debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc",
+    "build_image": "rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c",
+    "run_image": "debian:bookworm-20261123-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
     "cpus": 2,
     "cpu_period_us": 10000,
     "cpu_quota_us": 20000,
@@ -19,223 +19,223 @@
     "runner": "github-actions:linux-4-core-x86"
   },
   "load_seconds": [
-    64.885343857,
-    67.985880678,
-    72.182848689,
-    63.958850167,
-    59.251819052
+    46.283920207,
+    47.013285072,
+    48.195296342,
+    47.942210515,
+    46.75338307
   ],
   "queries": [
     {
       "qid": 1,
       "index_profile": null,
-      "p50_ms": 0.093235,
-      "mean_ms": 0.096022,
+      "p50_ms": 0.042133,
+      "mean_ms": 0.043739,
       "rows": 1
     },
     {
       "qid": 2,
       "index_profile": null,
-      "p50_ms": 0.138459,
-      "mean_ms": 0.14959,
+      "p50_ms": 0.083045,
+      "mean_ms": 0.084451,
       "rows": 2
     },
     {
       "qid": 3,
       "index_profile": null,
-      "p50_ms": 0.068757,
-      "mean_ms": 0.072473,
+      "p50_ms": 0.030516,
+      "mean_ms": 0.030642,
       "rows": 1
     },
     {
       "qid": 4,
       "index_profile": null,
-      "p50_ms": 0.072018,
-      "mean_ms": 0.074755,
+      "p50_ms": 0.034192,
+      "mean_ms": 0.034324,
       "rows": 1
     },
     {
       "qid": 5,
       "index_profile": null,
-      "p50_ms": 0.651435,
-      "mean_ms": 0.661156,
+      "p50_ms": 0.453421,
+      "mean_ms": 0.46295,
       "rows": 1
     },
     {
       "qid": 6,
       "index_profile": null,
-      "p50_ms": 0.063736,
-      "mean_ms": 0.065879,
+      "p50_ms": 0.030035,
+      "mean_ms": 0.030078,
       "rows": 2
     },
     {
       "qid": 7,
       "index_profile": null,
-      "p50_ms": 0.065256,
-      "mean_ms": 0.067798,
+      "p50_ms": 0.022835,
+      "mean_ms": 0.022938,
       "rows": 0
     },
     {
       "qid": 8,
       "index_profile": null,
-      "p50_ms": 0.374615,
-      "mean_ms": 0.385995,
+      "p50_ms": 0.286941,
+      "mean_ms": 0.290851,
       "rows": 1
     },
     {
       "qid": 9,
       "index_profile": null,
-      "p50_ms": 0.099389,
-      "mean_ms": 0.101575,
+      "p50_ms": 0.044557,
+      "mean_ms": 0.04536,
       "rows": 1
     },
     {
       "qid": 10,
       "index_profile": null,
-      "p50_ms": 0.10519,
-      "mean_ms": 0.107404,
+      "p50_ms": 0.05985,
+      "mean_ms": 0.060753,
       "rows": 3
     },
     {
       "qid": 11,
       "index_profile": null,
-      "p50_ms": 4.585447,
-      "mean_ms": 4.595461,
+      "p50_ms": 3.336774,
+      "mean_ms": 3.38519,
       "rows": 1
     },
     {
       "qid": 12,
       "index_profile": null,
-      "p50_ms": 0.42853,
-      "mean_ms": 0.43025,
+      "p50_ms": 0.30624,
+      "mean_ms": 0.309582,
       "rows": 1
     },
     {
       "qid": 13,
       "index_profile": null,
-      "p50_ms": 0.513886,
-      "mean_ms": 0.516047,
+      "p50_ms": 0.374473,
+      "mean_ms": 0.378293,
       "rows": 1
     },
     {
       "qid": 14,
       "index_profile": null,
-      "p50_ms": 0.051919,
-      "mean_ms": 0.054862,
+      "p50_ms": 0.021392,
+      "mean_ms": 0.021414,
       "rows": 1
     },
     {
       "qid": 15,
       "index_profile": null,
-      "p50_ms": 0.060859,
-      "mean_ms": 0.064302,
+      "p50_ms": 0.025498,
+      "mean_ms": 0.025974,
       "rows": 1
     },
     {
       "qid": 16,
       "index_profile": null,
-      "p50_ms": 0.093119,
-      "mean_ms": 0.096919,
+      "p50_ms": 0.041242,
+      "mean_ms": 0.044617,
       "rows": 1
     },
     {
       "qid": 17,
       "index_profile": null,
-      "p50_ms": 0.992971,
-      "mean_ms": 1.005048,
+      "p50_ms": 0.719932,
+      "mean_ms": 0.718394,
       "rows": 1
     },
     {
       "qid": 18,
       "index_profile": null,
-      "p50_ms": 0.266999,
-      "mean_ms": 0.270708,
+      "p50_ms": 0.187582,
+      "mean_ms": 0.189826,
       "rows": 1
     },
     {
       "qid": 19,
       "index_profile": null,
-      "p50_ms": 5.53146,
-      "mean_ms": 5.518146,
+      "p50_ms": 4.140552,
+      "mean_ms": 4.183775,
       "rows": 1
     },
     {
       "qid": 20,
       "index_profile": null,
-      "p50_ms": 0.911636,
-      "mean_ms": 0.912691,
+      "p50_ms": 0.597519,
+      "mean_ms": 0.595892,
       "rows": 1
     },
     {
       "qid": 21,
       "index_profile": null,
-      "p50_ms": 0.097002,
-      "mean_ms": 0.098977,
+      "p50_ms": 0.044107,
+      "mean_ms": 0.044793,
       "rows": 1
     },
     {
       "qid": 22,
       "index_profile": null,
-      "p50_ms": 0.075542,
-      "mean_ms": 0.077859,
+      "p50_ms": 0.028854,
+      "mean_ms": 0.029084,
       "rows": 1
     },
     {
       "qid": 23,
       "index_profile": null,
-      "p50_ms": 0.069687,
-      "mean_ms": 0.072211,
+      "p50_ms": 0.022314,
+      "mean_ms": 0.022479,
       "rows": 1
     },
     {
       "qid": 24,
       "index_profile": null,
-      "p50_ms": 0.067928,
-      "mean_ms": 0.069865,
+      "p50_ms": 0.023025,
+      "mean_ms": 0.023394,
       "rows": 1
     },
     {
       "qid": 25,
       "index_profile": null,
-      "p50_ms": 0.068658,
-      "mean_ms": 0.070754,
+      "p50_ms": 0.022283,
+      "mean_ms": 0.022337,
       "rows": 1
     },
     {
       "qid": 26,
       "index_profile": null,
-      "p50_ms": 0.064399,
-      "mean_ms": 0.066715,
+      "p50_ms": 0.019319,
+      "mean_ms": 0.019717,
       "rows": 1
     },
     {
       "qid": 27,
       "index_profile": null,
-      "p50_ms": 3.091871,
-      "mean_ms": 3.096613,
+      "p50_ms": 2.371223,
+      "mean_ms": 2.383902,
       "rows": 1
     },
     {
       "qid": 28,
       "index_profile": null,
-      "p50_ms": 0.107885,
-      "mean_ms": 0.111164,
+      "p50_ms": 0.049875,
+      "mean_ms": 0.051158,
       "rows": 1
     },
     {
       "qid": 29,
       "index_profile": null,
-      "p50_ms": 0.069597,
-      "mean_ms": 0.072288,
+      "p50_ms": 0.029675,
+      "mean_ms": 0.030784,
       "rows": 1
     },
     {
       "qid": 30,
       "index_profile": null,
-      "p50_ms": 0.20192,
-      "mean_ms": 0.206874,
+      "p50_ms": 0.102494,
+      "mean_ms": 0.104873,
       "rows": 1
     }
   ],
-  "peak_rss_bytes": 883048448
+  "peak_rss_bytes": 844095488
 }

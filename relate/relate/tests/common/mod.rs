@@ -1,72 +1,71 @@
 //! Helpers shared across the `relate` integration-test crates (each
-//! file directly under `tests/` is its own crate; this module is the
-//! single source for the helpers they share): general-purpose helpers,
-//! plus the pinned Neo4j CE error texts for the fixed-namespace tests
-//! (testdata/ce-errors/neo4j-ce.json), the constraint-violation error
-//! texts, the error-text extractor, the `db.ontology.*` document helpers
-//! (`set_doc`/`get_doc`), the WAL segment-magic readers, the WAL frame
-//! encoder, the crash-seeded store fixtures
-//! (`store_vfs`/`active_segment`/`seed_store`), the deterministic
-//! test-store open policy (`opts`), and the ADR-0120 checkpoint
-//! format-marker assertion (`assert_checkpoint_format` plus its
-//! `ExpectedOntology`), the `ontology` preview opt-in (`preview_ontology`,
-//! ADR-0378), and the shared closed-side preview assertion
-//! (`assert_preview_closed`).
+//! file directly under `tests/` is its own crate; this module holds the
+//! general-purpose helpers they share, and one submodule per family):
+//! `ce_errors` (the pinned CE error texts), `ontology` (the `ontology`
+//! preview opt-in and the `db.ontology.*` document helpers), `store` (WAL
+//! segment readers, the frame encoder, the crash-seeded store fixtures,
+//! the test-store open policy), `checkpoint` (the ADR-0120 format-marker
+//! assertion), `env_seam` (the reentrant lock every env pin and test
+//! store open runs under), `show_variants` (the CIP-275 display-variant
+//! fixtures) and `fulltext` (the fulltext family's scaffolding). Callers
+//! name the submodule (`common::store::opts`); nothing is re-exported
+//! here.
 //!
 //! Each including test crate uses a different subset of these helpers, so
 //! the ones it does not use would warn as dead code — allow it module-wide.
 #![allow(dead_code)]
 
+pub mod ce_errors;
+pub mod checkpoint;
+pub mod env_seam;
+pub mod fulltext;
+pub mod ontology;
+pub mod show_variants;
+pub mod store;
+pub mod vault;
+
 use std::collections::BTreeMap;
 
-/// CE 42N17 suffix (ADR-0116 §4; testdata/ce-errors/neo4j-ce.json
-/// `system_data_clause`).
-pub const SYSTEM_CLAUSES_SUFFIX: &str = "The system database supports a restricted set of Cypher clauses. The supported clause structure for procedure calls is: CALL, YIELD, RETURN. YIELD and RETURN clauses are optional. The order of the clauses is fixed and each can only occur once.";
-/// CE 42N18 text (ADR-0116 §4/§9; CE appends "on this Neo4j instance." to
-/// the ADR wording — testdata/ce-errors/neo4j-ce.json `read_only_write`).
-/// Still the recorded CE text for read-only databases; the
-/// `system_ontologies` gate no longer uses it (ADR-0229 §2).
-pub const READ_ONLY_SUFFIX: &str =
-    "No write operations are allowed on this database. The database is in read-only mode on this Neo4j instance.";
-/// The authored 42N17 text every non-administration statement routed to
-/// `system_ontologies` fails with (ADR-0229 §2: reads included,
-/// EXPLAIN-wrapped included). Not CE-pinned — live CE allows reads on the
-/// namespace, so the fixture carries no case for it.
-pub const NOT_QUERYABLE_SUFFIX: &str =
-    "This database is not queryable. Use the db.ontology.* procedures on the user database 'neo4j' instead.";
-/// CE 2026.09's composability text for a `WITH` around a
-/// database-administration command on the `system` namespace, live-pinned
-/// 2026-11-04 (ADR-0116 §4 completion; testdata/ce-errors/neo4j-ce.json
-/// `use_system_show_databases_with`; wire 42001 /
-/// Neo.ClientError.Statement.SemanticError, cause chain 42N17 → 42NA9).
-pub const WITH_ON_SYSTEM_SUFFIX: &str =
-    "The following clauses are not allowed on a system database: WITH.";
-/// CE 2026.09's 42N79 auto-routing text, live-pinned 2026-11-04 (ADR-0116
-/// §2 amendment; testdata/ce-errors/neo4j-ce.json
-/// `use_neo4j_show_databases`; Neo.ClientError.Statement.SyntaxError).
-pub const USE_WITH_ADMIN_SUFFIX: &str =
-    "The `USE` clause is not required for administration commands. \
-     Retry your query without the `USE` clause, and it will be routed automatically.";
-/// CE's off-system 51N28 text, live-verified 2026-10 (ADR-0590;
-/// Neo.ClientError.Statement.NotSystemDatabaseError). The refused command
-/// is appended by the caller.
-pub const NEEDS_SYSTEM_DATABASE_SUFFIX: &str =
-    "This is an administration command and it should be executed against the system database: ";
+/// The ADR-0209 bulk-batch env seam for tests: forces (or disables)
+/// batching on small graphs by setting `RELATE_BULK_BATCH_THRESHOLD` /
+/// `RELATE_BULK_BATCH_BUDGET`, which the store reads once at open — hold
+/// the guard across the open (labs263_bulk_writes, rel8_2023_correctness).
+/// The limits are process-global env vars, so every BatchEnv user holds
+/// the env-seam window for its span, and the window's own drop restores
+/// the prior values, not a hard removal, while the seam is still held.
+pub struct BatchEnv {
+    _window: env_seam::EnvSeamWindow,
+}
+
+impl BatchEnv {
+    /// Force batching: threshold 50 estimated touched entities, budget
+    /// 100 per batch.
+    pub fn forced() -> Self {
+        Self::pinned("50", "100")
+    }
+
+    /// Effectively disable batching: both knobs pinned far past any
+    /// fixture's size.
+    pub fn disabled() -> Self {
+        Self::pinned("100000000", "100000000")
+    }
+
+    /// The one constructor — the seam window pinning both knobs; the
+    /// public pair differs only in its literals.
+    fn pinned(threshold: &str, budget: &str) -> Self {
+        Self {
+            _window: env_seam::EnvSeamWindow::pin(&[
+                ("RELATE_BULK_BATCH_THRESHOLD", threshold),
+                ("RELATE_BULK_BATCH_BUDGET", budget),
+            ]),
+        }
+    }
+}
 
 pub fn err_text<T>(result: relate::Result<T>) -> String {
     // `err().expect` over `unwrap_err`: no `T: Debug` bound, so callers
     // never force-fit their Ok type.
     result.err().expect("expected an error").to_string()
-}
-
-/// Opt this test process into the `ontology` preview feature (ADR-0378,
-/// ADR-0593): the `db.ontology.*` procedures are gated behind
-/// `RELATE_PREVIEW=ontology`, and the same row gates the
-/// `system_ontologies` namespace's visibility; `Database::open` reads the
-/// variable once per open. Every test in the enabled-gate ontology crates
-/// and the visible-namespace suites calls this before its first open.
-pub fn preview_ontology() {
-    relate_test_support::preview::preview_ontology();
 }
 
 /// The shared opt-in of the gated-connection fixtures, delegating to the
@@ -97,10 +96,10 @@ pub fn assert_preview_closed(feature: relate_core::PreviewFeature, query: &str) 
 
 /// A fresh connection on a fresh in-memory store, its session namespace set
 /// to `namespace` — the shared starting point of the fixed-namespace
-/// integration tests.
+/// integration tests. The open goes through [`env_seam::open`], the one
+/// seam-held open path.
 pub fn connection_in(namespace: &str) -> relate::Connection {
-    relate::Database::open(":memory:")
-        .unwrap()
+    env_seam::open(":memory:", relate::OpenOptions::default())
         .connect_namespace(namespace)
         .unwrap()
 }
@@ -111,30 +110,189 @@ pub fn connection() -> relate::Connection {
     connection_in(relate::Namespace::Neo4j.as_str())
 }
 
-/// The first column of every result row as a `String` — the shape the
-/// title/name/note assertions of the SEARCH and procedure test crates all
-/// spelled inline.
-pub fn first_column_strings(result: &relate::QueryResult) -> Vec<String> {
+/// A fresh connection on a fresh in-memory store opened with `options`,
+/// through [`env_seam::open`] like every other connection constructor here,
+/// so the one documented test-store open path stays the only one.
+pub fn connection_with(options: relate::OpenOptions) -> relate::Connection {
+    env_seam::open(":memory:", options).connect().unwrap()
+}
+
+/// A fresh `Database` handle on a fresh in-memory store, for the tests
+/// that need the handle itself (procedure registration, ADR-0116 §10) —
+/// opened through `env_seam::open` like every connection constructor
+/// here, so the one documented test-store open path stays the only one
+/// and no test bypasses the seam for want of a fixture.
+pub fn database() -> relate::Database {
+    env_seam::open(":memory:", relate::OpenOptions::default())
+}
+
+/// A fresh connection on a workspace-capped in-memory store — the one
+/// construction the pool-pin test files share, each filling only its own
+/// limit.
+pub fn workspace_capped(limit: u64) -> relate::Connection {
+    connection_with(relate::OpenOptions {
+        concurrent_logical_workspace_limit: Some(limit),
+        ..Default::default()
+    })
+}
+
+/// The per-allocation cap the streaming suites share: generous for a small
+/// answer, impossible for the two-million-row input they generate.
+pub const EXPRESSION_CAP: u64 = 1 << 20;
+
+/// The large generated input those suites answer under the same cap — an
+/// order of magnitude past the cap's answer.
+pub const LARGE_INPUT: i64 = 2_000_000;
+
+/// A fresh connection on an expression-budget-capped in-memory store —
+/// the expression-cap twin of [`workspace_capped`], the one construction
+/// the per-allocation memory-shape tests share, each filling only its own
+/// limit.
+pub fn expression_capped(limit: u64) -> relate::Connection {
+    connection_with(relate::OpenOptions {
+        expression_memory_limit: Some(limit),
+        ..Default::default()
+    })
+}
+
+/// The one typed decode of "the refusal is the expression allocation
+/// cap": the statement must fail with the expression-capacity variant,
+/// never matched off the rendered text.
+pub fn refused_expression_cap(conn: &mut relate::Connection, statement: &str) -> relate::Error {
+    let error = refused_literal(conn, statement);
+    assert!(
+        matches!(
+            &error,
+            relate::Error::Capacity {
+                kind: relate::CapacityKind::Expression,
+                ..
+            }
+        ),
+        "the statement must be refused on the expression cap: {error}"
+    );
+    error
+}
+
+/// The one typed decode of "the refusal is the workspace pool": the
+/// statement must fail with the concurrent-logical-workspace limit, named
+/// by its constant — never matched off the rendered text.
+pub fn refused_workspace_limit(conn: &mut relate::Connection, statement: &str) -> relate::Error {
+    let error = refused_literal(conn, statement);
+    assert!(
+        matches!(
+            &error,
+            relate::Error::ResourceLimit { name, .. }
+                if *name == relate::Error::CONCURRENT_LOGICAL_WORKSPACE_LIMIT
+        ),
+        "the statement must be refused on the workspace pool: {error}"
+    );
+    error
+}
+
+/// Build `statements` into a fresh store unlimited, then reopen it under
+/// `pool` bytes of concurrent logical workspace. The memory-shape tests' one
+/// fixture: the write batch holds its rows too, and that hold is not their
+/// subject. The options-general form is [`reopened_with`].
+pub fn reopened_under(pool: u64, statements: &[&str]) -> (tempfile::TempDir, relate::Connection) {
+    reopened_with(
+        relate::OpenOptions {
+            concurrent_logical_workspace_limit: Some(pool),
+            ..Default::default()
+        },
+        statements,
+    )
+}
+
+/// Build `statements` into a fresh store unlimited, then reopen it under
+/// `limit` bytes of per-allocation expression budget —
+/// [`expression_capped`]'s reopen sibling, the one fixture for the
+/// memory-shape tests whose capped meter is the expression budget on a
+/// store the fixture itself builds.
+pub fn reopened_expression_capped(
+    limit: u64,
+    statements: &[&str],
+) -> (tempfile::TempDir, relate::Connection) {
+    reopened_with(
+        relate::OpenOptions {
+            expression_memory_limit: Some(limit),
+            ..Default::default()
+        },
+        statements,
+    )
+}
+
+/// Build `statements` into a fresh store unlimited, then reopen it with
+/// `options` — [`reopened_under`]'s general form, for the memory-shape
+/// tests whose capped meter is not the workspace pool (the per-allocation
+/// expression budget).
+pub fn reopened_with(
+    options: relate::OpenOptions,
+    statements: &[&str],
+) -> (tempfile::TempDir, relate::Connection) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let uri = relate_test_support::uri(&path);
+    {
+        let build = env_seam::open(uri, relate::OpenOptions::default());
+        let mut connection = build.connect().unwrap();
+        for statement in statements {
+            run(&mut connection, statement);
+        }
+    }
+    let db = env_seam::open(uri, options);
+    (dir, db.connect().unwrap())
+}
+
+/// The first column of every row, decoded by `decode`; a wrong kind panics
+/// with the value. The one body behind the typed extractors below.
+fn first_column_as<T>(
+    result: &relate::QueryResult,
+    what: &str,
+    decode: impl Fn(&relate::Value) -> Option<T>,
+) -> Vec<T> {
     result
         .rows
         .iter()
-        .map(|row| match &row[0] {
-            relate::Value::String(value) => value.to_string(),
-            other => panic!("expected a string column, got {other:?}"),
+        .map(|row| {
+            decode(&row[0]).unwrap_or_else(|| panic!("expected a {what} column, got {:?}", row[0]))
         })
         .collect()
 }
 
+/// The first column of every result row as a `String` — the shape the
+/// title/name/note assertions of the SEARCH and procedure test crates all
+/// spelled inline.
+pub fn first_column_strings(result: &relate::QueryResult) -> Vec<String> {
+    first_column_as(result, "string", |value| match value {
+        relate::Value::String(text) => Some(text.to_string()),
+        _ => None,
+    })
+}
+
 /// The first column of every result row as a `bool`.
 pub fn first_column_bools(result: &relate::QueryResult) -> Vec<bool> {
-    result
-        .rows
-        .iter()
-        .map(|row| match &row[0] {
-            relate::Value::Bool(value) => *value,
-            other => panic!("expected a boolean column, got {other:?}"),
-        })
-        .collect()
+    first_column_as(result, "boolean", |value| match value {
+        relate::Value::Bool(flag) => Some(*flag),
+        _ => None,
+    })
+}
+
+/// The first column of every result row as an `i64`.
+pub fn first_column_ints(result: &relate::QueryResult) -> Vec<i64> {
+    first_column_as(result, "integer", |value| match value {
+        relate::Value::Int(number) => Some(*number),
+        _ => None,
+    })
+}
+
+/// [`run`] `query`, then its first column as `i64`s ([`first_column_ints`]).
+pub fn column_ints(connection: &mut relate::Connection, query: &str) -> Vec<i64> {
+    first_column_ints(&run(connection, query))
+}
+
+/// [`run`] `query`, then its first column as `String`s ([`first_column_strings`]).
+pub fn column_strings(connection: &mut relate::Connection, query: &str) -> Vec<String> {
+    first_column_strings(&run(connection, query))
 }
 
 /// The first column of every result row as a `Value` — the Value twin of
@@ -152,7 +310,7 @@ pub fn wire_arg(node: &relate::PlanNode, key: &str) -> Option<relate::Value> {
     let relate::Value::Map(map) = node.to_value() else {
         panic!("to_value is a map");
     };
-    let Some(relate::Value::Map(args)) = map.get("args") else {
+    let Some(relate::Value::Map(args)) = map.get(relate_model::wire::plan_keys::ARGS) else {
         panic!("args is a map");
     };
     args.get(key).cloned()
@@ -160,27 +318,13 @@ pub fn wire_arg(node: &relate::PlanNode, key: &str) -> Option<relate::Value> {
 
 /// Opens a fresh in-memory store with `RELATE_PATTERN_ENGINE` forced to
 /// `engine` (ADR-0519). The switch is read once at open and the variable
-/// is process-global, so the lock keeps the `set_var` + open pair atomic
-/// against sibling tests: a sibling's open must never read this leg's
-/// value.
+/// is process-global, so the pin window keeps the set_var + open pair
+/// atomic against sibling tests: a sibling's open must never read this
+/// leg's value, and the open (through [`env_seam::open`], nested under
+/// the pin) never reads a sibling's half-set pin.
 pub fn open_with_engine(engine: &str) -> relate::Connection {
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::env::set_var("RELATE_PATTERN_ENGINE", engine);
-    // Restores the process-global variable on the way out — unset, the
-    // state every other test in the process assumes — even if the open
-    // panics, still under the lock.
-    struct Unset;
-    impl Drop for Unset {
-        fn drop(&mut self) {
-            std::env::remove_var("RELATE_PATTERN_ENGINE");
-        }
-    }
-    let _unset = Unset;
-    relate::Database::open(":memory:")
-        .unwrap()
+    let _env = env_seam::EnvSeamWindow::pin(&[("RELATE_PATTERN_ENGINE", engine)]);
+    env_seam::open(":memory:", relate::OpenOptions::default())
         .connect()
         .unwrap()
 }
@@ -257,6 +401,25 @@ pub fn has_notification(
     !notifications_of_kind(result, kind).is_empty()
 }
 
+/// The result's one notification of `kind` — the guarded accessor for the
+/// "exactly one notice, and it says X" shape. A count other than one panics
+/// listing the whole notification list, so the failure names what the engine
+/// raised instead of an index-out-of-bounds.
+pub fn only_notification(
+    result: &relate::QueryResult,
+    kind: relate_model::wire::NotificationKind,
+) -> &relate::Notification {
+    let matches = notifications_of_kind(result, kind);
+    match matches.as_slice() {
+        [only] => only,
+        _ => panic!(
+            "expected exactly one {kind:?} notification, got {}: {:?}",
+            matches.len(),
+            result.notifications()
+        ),
+    }
+}
+
 /// The first node with the given operator name, pre-order — the shared
 /// fixture for pinning an affected operator in a plan tree (ADR-0359:
 /// the engine emits the tree only, so assertions target operators, not
@@ -274,6 +437,19 @@ pub fn find_nodes<'a>(node: &'a relate::PlanNode, operator: &str) -> Vec<&'a rel
     let mut collected = Vec::new();
     collect_nodes(node, operator, &mut collected);
     collected
+}
+
+/// One plan-tree metric, folded: `of` over every node's stamped
+/// metrics, summed — a whole statement's store work, for shapes too
+/// small to pin per operator. An unstamped node (a never-executed arm)
+/// contributes zero: it did no work.
+pub fn tree_metric(node: &relate::PlanNode, of: fn(&relate::ClauseMetrics) -> u64) -> u64 {
+    node.metrics.as_ref().map_or(0, of)
+        + node
+            .children
+            .iter()
+            .map(|child| tree_metric(child, of))
+            .sum::<u64>()
 }
 
 fn collect_nodes<'a>(
@@ -306,6 +482,15 @@ pub fn params(entries: &[(&str, relate::Value)]) -> BTreeMap<String, relate::Val
         .collect()
 }
 
+/// The `file://` URL of a local path, as the `LOAD CSV` local-file policy
+/// expects it. `tempfile` gives an absolute path (`/tmp/...` or `C:\...`):
+/// the URL is `file:///tmp/...` or `file:///C:/...`, with no authority and
+/// no backslashes — the policy rejects a drive path that keeps one.
+pub fn local_file_url(path: &std::path::Path) -> String {
+    let path = path.to_str().unwrap().replace('\\', "/");
+    format!("file:///{}", path.trim_start_matches('/'))
+}
+
 /// A Cypher MAP `Value` from `(key, value)` pairs — the value-side twin of
 /// [`params`], shared by the DDL and value-operator tests that assert on
 /// map results or pass maps as parameters.
@@ -324,25 +509,33 @@ pub fn empty_map() -> relate::Value {
     map(&[])
 }
 
+/// The one runner that requires `statement` to fail: `params` is always
+/// passed through `query_with_params` (an empty map *is* the parameterless
+/// call — `Connection::query` is exactly `query_with_params(cypher,
+/// BTreeMap::new())`), so the class tables and the rejection assertions share
+/// one run instead of each forking on an empty map.
+pub fn refused(
+    conn: &mut relate::Connection,
+    statement: &str,
+    params: BTreeMap<String, relate::Value>,
+) -> relate::Error {
+    // Statement-labelled, so a class table that iterates statements names
+    // the one that unexpectedly succeeded.
+    conn.query_with_params(statement, params)
+        .err()
+        .unwrap_or_else(|| panic!("`{statement}` unexpectedly succeeded"))
+}
+
 /// The openCypher TCK error *class* the language bindings expose for
 /// `statement`'s failure (the `tck_class` slot of
 /// [`relate::binding_error_metadata`]; the finer `kind` is not
-/// returned). The one spelling the DDL class tables read, so a class
-/// assertion never re-implements the empty-params/with-params fork.
+/// returned). The one spelling the DDL class tables read.
 pub fn error_class(
     conn: &mut relate::Connection,
     statement: &str,
     params: BTreeMap<String, relate::Value>,
 ) -> &'static str {
-    let result = if params.is_empty() {
-        conn.query(statement)
-    } else {
-        conn.query_with_params(statement, params)
-    };
-    let error = result
-        .err()
-        .unwrap_or_else(|| panic!("`{statement}` unexpectedly succeeded"));
-    binding_class_of(&error)
+    binding_class_of(&refused(conn, statement, params))
 }
 
 /// The openCypher binding class of a raised error — the one
@@ -356,7 +549,15 @@ fn binding_class_of(error: &relate::Error) -> &'static str {
 /// spellings) — the no-params half of [`error_class`], so the class-table
 /// files share one default instead of each wrapping it again.
 pub fn error_class_literal(conn: &mut relate::Connection, statement: &str) -> &'static str {
-    error_class(conn, statement, BTreeMap::new())
+    binding_class_of(&refused_literal(conn, statement))
+}
+
+/// The refusal [`refused`] raises for a statement with no parameters: the
+/// no-params half of the pair, so a caller that only needs the error (a
+/// message assertion) names the statement on the unexpected-success path
+/// exactly like the class tables do.
+pub fn refused_literal(conn: &mut relate::Connection, statement: &str) -> relate::Error {
+    refused(conn, statement, BTreeMap::new())
 }
 
 /// The one assertion for a statement a CE rule must refuse: the error text
@@ -370,11 +571,32 @@ pub fn assert_ce_rejection(
     expected_suffix: &str,
     expected_class: &str,
 ) {
+    assert_ce_rejection_with_params(
+        conn,
+        statement,
+        BTreeMap::new(),
+        expected_suffix,
+        expected_class,
+    )
+}
+
+/// [`assert_ce_rejection`] with a parameter map: the one body both spellings
+/// share, so a parameterized rejection is still one
+/// `(statement, params, suffix, class)` row (an empty map is the
+/// parameterless call — `Connection::query` is exactly
+/// `query_with_params(cypher, BTreeMap::new())`).
+pub fn assert_ce_rejection_with_params(
+    conn: &mut relate::Connection,
+    statement: &str,
+    params: BTreeMap<String, relate::Value>,
+    expected_suffix: &str,
+    expected_class: &str,
+) {
     // One execution, both facets: the error the statement produced, not a
     // second run of the same statement for its class. The class facet is
     // [`assert_error_class`]'s, so this module reads the class slot in one
     // place.
-    let error = conn.query(statement).expect_err("expected an error");
+    let error = refused(conn, statement, params);
     let text = error.to_string();
     assert!(
         text.ends_with(expected_suffix),
@@ -409,11 +631,50 @@ pub fn string(value: &str) -> relate::Value {
     relate::Value::String(value.into())
 }
 
+/// Builds an integer value for row assertions — the one canonical spelling;
+/// the per-crate `int` copies it replaced are gone.
+pub fn int(value: i64) -> relate::Value {
+    relate::Value::Int(value)
+}
+
 /// A `Value::List` of `Value::String` — the one canonical spelling of a
 /// list-of-strings expectation (the hoisted twin of `uuid_label_predicates`'
 /// `labels` and `schema_procedures`' `strings`; F-1-53).
 pub fn strings(values: &[&str]) -> relate::Value {
     list(values.iter().map(|value| string(value)).collect())
+}
+
+/// A `Value::List` of `Value::Int` — the list-of-integers twin of
+/// [`strings`].
+pub fn ints(values: &[i64]) -> relate::Value {
+    list(
+        values
+            .iter()
+            .map(|value| relate::Value::Int(*value))
+            .collect(),
+    )
+}
+
+/// A `Value::List` of `Value::Float` — the float twin of [`strings`] and
+/// [`ints`], the canonical spelling of an embedding-list expectation
+/// (the compat-callables suite's `db.create.set*VectorProperty` rows).
+pub fn floats(values: &[f64]) -> relate::Value {
+    list(
+        values
+            .iter()
+            .map(|value| relate::Value::Float(*value))
+            .collect(),
+    )
+}
+
+/// The A/B/C `p1`-valued store the comprehension pipe suites share —
+/// one node per label, so label filters and disjunctions have distinct
+/// rows to answer with.
+pub fn abc_store() -> relate::Connection {
+    let mut c = connection();
+    c.query("CREATE (:A {p1: 'a'}), (:B {p1: 'b'}), (:C {p1: 'c'})")
+        .unwrap();
+    c
 }
 
 /// The first cell of a one-row query, as the STRING it must be — the
@@ -432,6 +693,19 @@ pub fn run(connection: &mut relate::Connection, query: &str) -> relate::QueryRes
         .unwrap_or_else(|e| panic!("query failed: {e}\n{query}"))
 }
 
+/// [`run`] with a parameter map — the `query_with_params` twin, so the
+/// parameterized suites share one runner instead of each carrying a
+/// bespoke unwrap closure.
+pub fn run_with_params(
+    connection: &mut relate::Connection,
+    query: &str,
+    params: BTreeMap<String, relate::Value>,
+) -> relate::QueryResult {
+    connection
+        .query_with_params(query, params)
+        .unwrap_or_else(|e| panic!("query failed: {e}\n{query}"))
+}
+
 /// The rows of `query`, which must succeed.
 pub fn rows(connection: &mut relate::Connection, query: &str) -> Vec<Vec<relate::Value>> {
     run(connection, query).rows
@@ -447,6 +721,13 @@ pub fn scalar_one(connection: &mut relate::Connection, query: &str) -> relate::V
     let mut rs = rows(connection, query);
     assert_eq!(rs.len(), 1, "{query}: expected a single row");
     rs.remove(0).remove(0)
+}
+
+/// The single-row integer `count(…)` of `query`, which must succeed.
+pub fn count(connection: &mut relate::Connection, query: &str) -> i64 {
+    scalar_one(connection, query)
+        .as_int()
+        .unwrap_or_else(|| panic!("{query}: expected an integer scalar"))
 }
 
 /// Every column of the exactly-one row (the all-columns twin of
@@ -527,270 +808,4 @@ pub fn assert_unknown_output_fails(query: &str, unknown_column: &str) {
         error.to_string().contains(unknown_column),
         "error should name the unknown column `{unknown_column}`, got: {error}"
     );
-}
-
-/// The Relate-authored Ontology Graph Spec 1.1.0 example
-/// (`relate-ontology/schema/example.json`, the published shape
-/// ADR-0487 §1 pins) — the shared valid document the `db.ontology.*`
-/// fixtures pass as `$ontology`. `set` validates it; `apply` refuses the
-/// constructs the derived graph cannot express, which the fixtures that
-/// need `apply` assert on rather than rely on.
-pub const ONTOLOGY_DOC: &str = include_str!("../../../relate-ontology/schema/example.json");
-
-/// `CALL db.ontology.set($ontology)` with `doc` — Result-returning, so a
-/// test can assert on the error text of a refused document as well as on
-/// a successful set.
-pub fn set_doc(conn: &mut relate::Connection, doc: &str) -> relate::Result<relate::QueryResult> {
-    conn.query_with_params(
-        "CALL db.ontology.set($ontology)",
-        std::collections::BTreeMap::from([(
-            "ontology".to_string(),
-            relate::Value::String(doc.into()),
-        )]),
-    )
-}
-
-/// The single `ontology` cell of a `db.ontology.get` query, which must
-/// succeed with exactly one row.
-pub fn get_doc(conn: &mut relate::Connection, cypher: &str) -> relate::Value {
-    let result = conn.query(cypher).unwrap();
-    assert_eq!(result.header.columns, ["ontology"]);
-    assert_eq!(result.rows.len(), 1);
-    result.rows[0][0].clone()
-}
-
-/// `(segment name, magic)` of every WAL segment under `dir`, sorted by
-/// name — the last entry is the active segment. The per-codec WAL
-/// directory comes from [`relate_storage::SnapshotCodecKind::wal_dir`]
-/// (ADR-0406 §3 for the markdown store).
-pub fn segment_magics(
-    dir: &std::path::Path,
-    codec: relate_storage::SnapshotCodecKind,
-) -> Vec<(String, [u8; 8])> {
-    let mut segments: Vec<(String, [u8; 8])> = std::fs::read_dir(dir.join(codec.wal_dir()))
-        .unwrap()
-        .filter_map(|entry| {
-            let path = entry.unwrap().path();
-            (path.extension().and_then(|e| e.to_str()) == Some("log")).then(|| {
-                let bytes = std::fs::read(&path).unwrap();
-                (
-                    path.file_name().unwrap().to_string_lossy().into_owned(),
-                    bytes[..8].try_into().unwrap(),
-                )
-            })
-        })
-        .collect();
-    segments.sort();
-    segments
-}
-
-/// Just the magics of [`segment_magics`], in segment-name order.
-pub fn magics(dir: &std::path::Path, codec: relate_storage::SnapshotCodecKind) -> Vec<[u8; 8]> {
-    segment_magics(dir, codec)
-        .into_iter()
-        .map(|(_, magic)| magic)
-        .collect()
-}
-
-/// Open a store's VFS by the storage crate's own path rule: the bundle VFS
-/// for a `.rl` file, the Native VFS for a directory. A `BundleVfs` holds
-/// the host file's exclusive flock, so the handle must be dropped before
-/// `Database::open` on the same store.
-pub fn store_vfs(root: &std::path::Path) -> Box<dyn relate_storage::Vfs> {
-    if relate_storage::is_bundle_path(root) {
-        Box::new(relate_storage::BundleVfs::open_or_create(root).unwrap())
-    } else {
-        Box::new(relate_storage::NativeVfs::new(root))
-    }
-}
-
-/// The store-relative name of the active (highest-numbered) WAL segment,
-/// e.g. `wal/00000001.log`.
-pub fn active_segment(vfs: &dyn relate_storage::Vfs) -> String {
-    let mut segments: Vec<String> = vfs
-        .list_dir("wal")
-        .unwrap()
-        .into_iter()
-        .filter(|name| name.ends_with(".log"))
-        .collect();
-    segments.sort();
-    format!("wal/{}", segments.last().expect("a WAL segment must exist"))
-}
-
-/// The deterministic-test-store open policy: zero checkpoint interval
-/// (every durability boundary is an explicit `db.checkpoint()`, the timer
-/// never fires on its own) plus the chosen snapshot codec — the shared
-/// fixture the integration tests open stores with, so no test re-spells
-/// the `OpenOptions` record.
-pub fn opts(codec: relate_storage::SnapshotCodecKind) -> relate::OpenOptions {
-    relate::OpenOptions {
-        checkpoint_interval: Some(std::time::Duration::ZERO),
-        snapshot_codec: Some(codec),
-        ..relate::OpenOptions::default()
-    }
-}
-
-/// Create a store through the public `Database` API under `codec`, commit
-/// once, checkpoint, commit again, then close with
-/// `leak_without_checkpoint` (a crash after the WAL fsync) so the last
-/// commit lives only in the active WAL segment.
-pub fn seed_store(root: &std::path::Path, codec: relate_storage::SnapshotCodecKind) {
-    seed_store_with(root, codec, &[]);
-}
-
-/// [`seed_store`] plus `pre_checkpoint` statements applied before the
-/// checkpoint — the parametrized fixture the constraint-replay seeding
-/// shares, where the DDL must live in the checkpoint and the appended WAL
-/// tail carries only the duplicate writes.
-pub fn seed_store_with(
-    root: &std::path::Path,
-    codec: relate_storage::SnapshotCodecKind,
-    pre_checkpoint: &[&str],
-) {
-    let db = relate::Database::open_with(root.to_str().unwrap(), opts(codec)).unwrap();
-    let mut conn = db.connect().unwrap();
-    conn.query("CREATE (:T {name: 'checkpointed'})").unwrap();
-    for statement in pre_checkpoint {
-        run(&mut conn, statement);
-    }
-    db.checkpoint().unwrap();
-    conn.query("CREATE (:T {name: 'tailed'})").unwrap();
-    drop(conn);
-    db.leak_without_checkpoint();
-}
-
-/// The one WAL frame encoder the crash-planting fixtures share: CRC-32 of
-/// the payload, then the payload length as a little-endian `u32`, then the
-/// payload verbatim (ADR-0120 §3). Each fixture builds its own payload.
-pub fn wal_frame(payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::new();
-    frame.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
-    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    frame.extend_from_slice(payload);
-    frame
-}
-
-/// A complete, CRC-valid WAL frame carrying one `OntologySet` op with `spec`
-/// verbatim (ADR-0120 §3/§4) — the raw path a pre-bump binary's store carries
-/// a document the public `set` would now refuse. `spec` is JSON-escaped by
-/// the serializer, so any document syntax can be planted. The receiving
-/// segment must carry the `MDBWAL02` ontology magic (ADR-0120 §4): the
-/// scanner rejects an ontology op in an `MDBWAL01` segment.
-pub fn ontology_set_frame(lsn: u64, commit_ts: u64, spec: &str) -> Vec<u8> {
-    let payload = serde_json::json!({
-        "lsn": lsn,
-        "commit_ts": commit_ts,
-        "ops": [{"op": "OntologySet", "database": "neo4j", "spec": spec}],
-    })
-    .to_string();
-    wal_frame(payload.as_bytes())
-}
-
-/// What a checkpoint's ontology publication must look like — the one
-/// typed expectation [`assert_checkpoint_format`] asserts on, so every
-/// shape asserts something (no held-but-unchecked hole).
-pub enum ExpectedOntology {
-    /// The plain format: the codec's ontology field is absent.
-    Absent,
-    /// The ontology is held: the codec's ontology field is present (a
-    /// Parquet manifest publishes by reference — `ontology_path`,
-    /// ADR-0120 §5 — so presence is the most it can assert).
-    Held,
-    /// The ontology is held and published verbatim: the field's value is
-    /// exactly `document`.
-    Document(&'static str),
-}
-
-/// Assert the ADR-0120 §4/§8 checkpoint format markers of a Native store
-/// directory, per snapshot codec, against one typed ontology expectation.
-/// The ontology state is the format-marker state: the plain format
-/// ([`ExpectedOntology::Absent`]) is a Parquet `format_version` 5 (the
-/// wide pair, ADR-0553) / a JSON `value_encoding` 2 with no ontology
-/// published anywhere, and a held ontology is `format_version` 6 /
-/// `value_encoding` 3; the experimental codec writes the legacy pair
-/// (ADR-0537), 3/4. Each codec arm
-/// asserts on one typed read of its own checkpoint image
-/// (`SnapshotCodecKind::checkpoint_image`): the Parquet manifest's
-/// `ontology_path` (by reference, ADR-0120 §5), the JSON `graph.json`'s
-/// inline `ontology` field, and the markdown sidecar manifest
-/// (ADR-0406 §3), whose envelope names the codec and whose inline
-/// ontology follows the JSON codec's rules.
-pub fn assert_checkpoint_format(
-    dir: &std::path::Path,
-    codec: relate_storage::SnapshotCodecKind,
-    expected: ExpectedOntology,
-) {
-    // One typed read of the checkpoint image, shared by every arm below.
-    let image: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join(codec.checkpoint_image())).unwrap())
-            .unwrap();
-    // The ontology state is the format-marker state (ADR-0120 §4/§8).
-    let held = !matches!(expected, ExpectedOntology::Absent);
-    match codec {
-        relate_storage::SnapshotCodecKind::Parquet => {
-            assert_eq!(image["format_version"], if held { 6 } else { 5 });
-            // A Parquet manifest publishes the ontology by reference
-            // (`ontology_path`) — the referenced object's bytes are the
-            // document, asserted verbatim, never just presence.
-            let published = image.get("ontology_path").map(|value| {
-                let path = value.as_str().expect("ontology_path is a path");
-                relate_storage::read_to_vec(&*store_vfs(dir), path)
-                    .unwrap_or_else(|e| panic!("ontology object {path} of {dir:?} reads: {e}"))
-            });
-            assert_ontology(published, expected);
-        }
-        relate_storage::SnapshotCodecKind::Json => {
-            assert_eq!(image["value_encoding"], if held { 3 } else { 2 });
-            assert_ontology(inline_ontology(&image), expected);
-        }
-        relate_storage::SnapshotCodecKind::Markdown => {
-            assert_eq!(image["codec"], "markdown");
-            assert_ontology(inline_ontology(&image), expected);
-        }
-        // The experimental codec's image is the plain codec manifest: the
-        // format marker (classifying against the manifest's own ontology
-        // flag, ADR-0120 §8) plus the checkpoint theater. The ontology
-        // document rides the codec payload, so the image never carries it.
-        relate_storage::SnapshotCodecKind::Rkyv => {
-            assert_eq!(image["format_version"], if held { 4 } else { 3 });
-            assert_eq!(image["has_ontology"], held);
-            assert_ontology(None, ExpectedOntology::Absent);
-        }
-    }
-}
-
-/// The inline ontology text of a checkpoint image (`graph.json` or the
-/// markdown sidecar manifest), as published-document bytes.
-fn inline_ontology(image: &serde_json::Value) -> Option<Vec<u8>> {
-    image
-        .get("ontology")
-        .and_then(|value| value.as_str())
-        .map(str::as_bytes)
-        .map(<[u8]>::to_vec)
-}
-
-/// The ontology-publication rule every codec arm of
-/// [`assert_checkpoint_format`] shares, over the codec's own
-/// published-document accessor — the inline field's text, or the
-/// referenced object's bytes for a Parquet manifest: absent, present,
-/// or the published document verbatim.
-fn assert_ontology(published: Option<Vec<u8>>, expected: ExpectedOntology) {
-    match expected {
-        ExpectedOntology::Absent => {
-            assert!(
-                published.is_none(),
-                "the checkpoint image publishes no ontology: {published:?}"
-            );
-        }
-        ExpectedOntology::Held => {
-            assert!(published.is_some(), "the checkpoint publishes its ontology");
-        }
-        ExpectedOntology::Document(document) => {
-            assert_eq!(
-                published.as_deref(),
-                Some(document.as_bytes()),
-                "the published ontology is the document"
-            );
-        }
-    }
 }

@@ -12,22 +12,27 @@
 //! formatter crate (ADR-0359); [`serialize`] is the machine-native wire
 //! form (ADR-0345).
 
+mod clause;
+mod estimate;
 #[cfg(test)]
 mod fixtures;
+mod fused;
+mod metric_args;
 mod notifications;
 mod seek;
 mod serialize;
 mod subject;
+mod tree;
 mod warning;
 
+pub use estimate::PlanEstimate;
+pub use fused::{FusedChild, FusedChildMetrics};
 pub use warning::PlanWarning;
 
 pub(crate) use notifications::{pattern_has_unbounded_expansion, tree_notifications};
-pub(crate) use warning::patterns_share_an_anchor;
 
 use std::collections::BTreeMap;
 
-use relate_ir::Clause;
 use relate_model::wire::Notification;
 use relate_planner::LogicalPlan;
 
@@ -49,11 +54,11 @@ pub struct PlanNode {
     pub identifiers: Vec<String>,
     /// Child operators feeding this one, rendered beneath it.
     pub children: Vec<PlanNode>,
-    /// Cardinality estimate from ADR-0218 `PatternStats`, read from the
-    /// store at tree construction: what the stats offer honestly (a
-    /// scan's label count, a single typed relationship's count), `None`
-    /// where no signal covers the operator.
-    pub estimated_rows: Option<u64>,
+    /// The planner ladder's estimate for this operator and the level that
+    /// produced it (ADR-0708), `None` where the ladder offers no count.
+    /// One fact, never two fields: [`PlanNode::estimated_rows`] reads the
+    /// rows.
+    pub estimate: Option<PlanEstimate>,
     /// Pre-order id (parent before children), the one numbering fact both
     /// the text `Id` column and the wire form's `args.Id` read. Stamped
     /// when the engine builds the tree (`plan_tree`); a hand-built tree
@@ -91,6 +96,58 @@ pub struct PlanNode {
     /// (chain/hub-star/frontier/walker) is a runtime fact and lives on
     /// [`ClauseMetrics::kernel`].
     pub pattern_engine: Option<relate_executor::PatternEngine>,
+    /// The node's child role, when it is not the pipeline's data-flow
+    /// child: `None` on every real operator, `Some` on a child the walks
+    /// must tell apart from the clause it feeds — the one owner of that
+    /// fact, so a second role can never arrive as a second parallel field.
+    /// The two roles are mutually exclusive by construction (a node is
+    /// attached as one or the other), so the field is one `Option`.
+    pub role: Option<ChildRole>,
+}
+
+/// Why a node is not its parent's data-flow child — the one child-role
+/// fact [`PlanNode::is_executed_child`] reads.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChildRole {
+    /// A display-only fused virtual step of its parent operator
+    /// (ADR-0622): the seek step of an index-seek-started MATCH or one
+    /// hop's `Expand` step. The parent link and the step's measured pair
+    /// travel together inside [`FusedChild`], so the half-states are
+    /// unrepresentable.
+    Fused(FusedChild),
+    /// The root of a batched `CALL { … } IN TRANSACTIONS` body subtree the
+    /// `CallSubquery` operator renders as its children (REL8-2047), its
+    /// parent's operator id: the body runs inside the operator's batch, so
+    /// its work is that operator's record, never a per-body-operator one.
+    Body { parent: usize },
+}
+
+/// The typed plan tree drops **iteratively** (ADR-0628's security-round
+/// closure): the tree is built on the engine's big-stack worker but
+/// dropped wherever the caller's `QueryResult` drops — an FFI host
+/// thread (~1 MiB) — and a derived recursive drop overflows on a deep
+/// chain (~10k+ clauses). The drain below takes each node's children
+/// into a heap worklist and lets every other field drop naturally in
+/// place — all of them shallow: `FusedChild` carries the parent id and
+/// the seek metrics, never a nested node; the warnings, identifiers and
+/// metrics hold scalars — so dropping an arbitrary-depth plan tree
+/// costs constant stack. `children` is the struct's only PlanNode-bearing
+/// field; a future one must join the worklist here.
+impl Drop for PlanNode {
+    fn drop(&mut self) {
+        // A leaf needs no drain: its remaining fields are shallow, and
+        // the derived field drops after this body return suffice.
+        if self.children.is_empty() {
+            return;
+        }
+        // Each popped node surrenders its children to the worklist before
+        // it goes out of scope, so its own drop sees an empty children
+        // vector and stays one frame deep.
+        let mut work = std::mem::take(&mut self.children);
+        while let Some(mut node) = work.pop() {
+            work.append(&mut node.children);
+        }
+    }
 }
 
 /// The PROFILE metrics collected per `(stage, part, clause)` — one
@@ -144,6 +201,23 @@ impl PlanTree {
         self
     }
 
+    /// Attach the statement's constructor-memo facts at the plan root
+    /// (ADR-0654 §3): they serve any expression, so no operator owns them.
+    /// The root's own guarded-state sums keep their place and the
+    /// constructor sums add to them; `memo_kinds` then names every memo
+    /// type behind the total (empty when none was probed). A root that recorded no metrics
+    /// (nothing ran there to measure) has nowhere to carry them.
+    pub(crate) fn with_statement_memos(
+        mut self,
+        record: relate_executor::StatementMemoRecord,
+    ) -> Self {
+        if let Some(metrics) = self.root.metrics.as_mut() {
+            metrics.memo_kinds = record.kinds.union(metrics.memo.operator_kinds());
+            metrics.memo += record.counters;
+        }
+        self
+    }
+
     /// The operator-scoped notifications staged on `operator_id` — empty
     /// when the node derived none.
     pub(crate) fn staged(&self, operator_id: usize) -> &[Notification] {
@@ -165,7 +239,7 @@ impl PlanTree {
 /// rows produced, store accesses, row-materialization bytes, and elapsed
 /// time, collected by the executor's dispatch loop and stamped onto the
 /// node the plan tree builds from the same clause.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ClauseMetrics {
     /// Rows the operator produced (the rows flowing out of the clause).
     pub rows: u64,
@@ -242,6 +316,31 @@ pub struct ClauseMetrics {
     /// `Details` cell marks it (`[frontier-declined …]`) and the wire
     /// emits `FrontierDeclineReason` with the metric set when present.
     pub frontier_decline: Option<relate_executor::FrontierDeclineReason>,
+    /// The expression-memo counters (ADR-0654): the guarded-state memos
+    /// the clause's stage ran, summed — and, on the plan root only, the
+    /// statement's constructor memos added ([`ClauseMetrics::memo_kinds`]
+    /// naming the memo types behind the sums). Zero when no memo was
+    /// probed; the wire emits the `Memo*` group only when `probes > 0`,
+    /// and the plan table's `Memo` column renders `hits/probes`.
+    pub memo: relate_executor::MemoCounters,
+    /// The memo types behind the root's [`ClauseMetrics::memo`] (ADR-0654
+    /// §3): empty on every operator but the root.
+    pub memo_kinds: relate_model::wire::MemoKindsWire,
+    /// The `CALL { … } IN TRANSACTIONS` batch facts (REL8-2047): batches
+    /// run, committed, rolled back, and the per-batch maxima — the input
+    /// batch's and the installed output's retained row bytes, the scratch
+    /// the batch created, and the redo log's reserved bytes at commit (the
+    /// WAL payload it wrote). All-zero on every other operator; carried by
+    /// the `CallSubquery` operator the batched call's record reports at.
+    /// Re-exported by this crate beside the other metric types.
+    pub intx: relate_executor::InTxBatches,
+    /// Bound-both-ends ExpandInto probe counters.
+    pub expand_into: relate_executor::ExpandIntoCounters,
+    /// Composable HashJoin and SemiMasker SIP counters.
+    pub hash_join: relate_executor::HashJoinCounters,
+    /// Vector scans by the path that served them (the matrix or the
+    /// `Value` sweep), ADR-0705.
+    pub vector_scan: relate_executor::VectorScanCounters,
 }
 
 /// The one record→metric conversion: destructured, so a new
@@ -262,10 +361,14 @@ impl From<relate_executor::ClauseMetricsRecord> for ClauseMetrics {
             phases,
             start,
             kernel,
-            batched,
-            zone_skips,
+            batch,
             frontier,
             frontier_decline,
+            memo,
+            intx,
+            expand_into,
+            hash_join,
+            vector_scan,
         } = record;
         ClauseMetrics {
             rows,
@@ -277,10 +380,16 @@ impl From<relate_executor::ClauseMetricsRecord> for ClauseMetrics {
             start,
             kernel,
             phases,
-            batched,
-            zone_skips,
+            batched: batch.ran,
+            zone_skips: batch.zone_skips,
             frontier,
             frontier_decline,
+            memo,
+            memo_kinds: Default::default(),
+            intx,
+            expand_into,
+            hash_join,
+            vector_scan,
         }
     }
 }
@@ -301,13 +410,14 @@ impl PlanNode {
             details,
             identifiers,
             children,
-            estimated_rows: None,
+            estimate: None,
             id: 0,
             metrics: None,
             warnings: Vec::new(),
             statement_echo: String::new(),
             token_estimate: None,
             pattern_engine: None,
+            role: None,
         }
     }
 
@@ -318,11 +428,21 @@ impl PlanNode {
         self
     }
 
-    /// Stamp the cardinality estimate (ADR-0344 phase 3) — the only way a
-    /// node gains one; `None` is the constructor's value everywhere else.
-    pub fn with_estimated_rows(mut self, estimated_rows: Option<u64>) -> PlanNode {
-        self.estimated_rows = estimated_rows;
+    /// Stamp an estimate with its ladder level (ADR-0344 phase 3,
+    /// ADR-0708) — rows and provenance together, the only way a node
+    /// gains one; `None` is the constructor's value everywhere else.
+    pub fn with_estimate(
+        mut self,
+        rows: u64,
+        provenance: relate_model::wire::EstimateProvenance,
+    ) -> PlanNode {
+        self.estimate = Some(PlanEstimate { rows, provenance });
         self
+    }
+
+    /// The estimated rows, when the ladder priced the operator.
+    pub fn estimated_rows(&self) -> Option<u64> {
+        self.estimate.map(|estimate| estimate.rows)
     }
 
     /// Stamp the typed warnings (typed node warnings) — the one way a
@@ -347,6 +467,67 @@ impl PlanNode {
     pub fn with_token_estimate(mut self, estimate: Option<TokenEstimate>) -> PlanNode {
         self.token_estimate = estimate;
         self
+    }
+
+    /// Mark the node a fused virtual child of `parent` (virtual plan
+    /// operators) — the breakdown builder's one stamp: the parent link
+    /// and the step's measured pair (the seek step's own; `None` on a
+    /// hop step and on EXPLAIN trees) are set together, so the
+    /// half-state is unrepresentable.
+    pub fn with_fused(mut self, parent: usize, metrics: Option<FusedChildMetrics>) -> PlanNode {
+        self.role = Some(ChildRole::Fused(FusedChild { parent, metrics }));
+        self
+    }
+
+    /// Mark the node the root of a batched `CALL { … } IN TRANSACTIONS`
+    /// body subtree (REL8-2047), naming its `CallSubquery` parent — the
+    /// body arm's one stamp, the [`Self::with_fused`] idiom, so no caller
+    /// writes the `role` field directly.
+    pub fn with_body(mut self, parent: usize) -> PlanNode {
+        self.role = Some(ChildRole::Body { parent });
+        self
+    }
+
+    /// The node's fused-child fact, when it is a display-only fused step
+    /// (ADR-0622) — the `role`'s fused arm, read by the walkers and the
+    /// wire emitter. The match is exhaustive over [`ChildRole`], so a
+    /// third role cannot compile without deciding this narrowing.
+    pub fn fused(&self) -> Option<FusedChild> {
+        match &self.role {
+            Some(ChildRole::Fused(fused)) => Some(*fused),
+            Some(ChildRole::Body { .. }) | None => None,
+        }
+    }
+
+    /// The `CallSubquery` parent operator's id, when this node is a
+    /// batched body subtree's root (REL8-2047) — the `role`'s body arm,
+    /// exhaustive for the same reason as [`Self::fused`].
+    pub fn body_of(&self) -> Option<usize> {
+        match self.role {
+            Some(ChildRole::Body { parent }) => Some(parent),
+            Some(ChildRole::Fused(_)) | None => None,
+        }
+    }
+
+    /// Whether this node is an executed child of its parent — the one
+    /// child-role rule both walks read. Two child roles are skipped: a
+    /// display-only fused breakdown step (ADR-0622), whose measured pair
+    /// is a phase of the fused parent's clause totals, and a batched
+    /// `CALL { … } IN TRANSACTIONS` body's operator root (REL8-2047),
+    /// whose work is the `CallSubquery` operator's batch record. The wire
+    /// twin is `PlanNodeWire::is_executed_child`.
+    fn is_executed_child(&self) -> bool {
+        self.role.is_none()
+    }
+
+    /// The node's executed children: every child
+    /// [`Self::is_executed_child`] admits — the one skip policy for a
+    /// walk that reads executed operators or their metrics; the wire twin
+    /// is `PlanNodeWire::executed_children`.
+    pub fn executed_children(&self) -> impl Iterator<Item = &PlanNode> {
+        self.children
+            .iter()
+            .filter(|child| child.is_executed_child())
     }
 
     /// The echoed statement — the formatter's header input (external
@@ -378,7 +559,10 @@ impl PlanNode {
     /// Stamp the pre-order ids (parent before children) the text `Id`
     /// column and the wire form's `args.Id` both read. The engine's
     /// construction walk stamps its own tree as it builds it; a hand-built
-    /// tree calls this before rendering or serializing.
+    /// tree calls this before rendering or serializing. This pass is also
+    /// the role links' maintainer: a child's `role` carries the parent id
+    /// it nests under (a fused step's and a batched body root's alike), so
+    /// a renumbered tree cannot carry a stale link.
     pub fn assign_ids(&mut self) {
         let mut next = 0usize;
         self.assign_ids_at(&mut next);
@@ -388,7 +572,13 @@ impl PlanNode {
     fn assign_ids_at(&mut self, next: &mut usize) {
         self.id = *next;
         *next += 1;
+        let parent = self.id;
         for child in &mut self.children {
+            match &mut child.role {
+                Some(ChildRole::Fused(fused)) => fused.parent = parent,
+                Some(ChildRole::Body { parent: body }) => *body = parent,
+                None => {}
+            }
             child.assign_ids_at(next);
         }
     }
@@ -414,7 +604,7 @@ pub(crate) fn profiled_tree(
     stats: &dyn PlanStats,
 ) -> PlanTree {
     let mut cursor = BuildCursor::default();
-    let root = plan_tree_at(plan, 1, metrics, stats, &mut cursor);
+    let root = stage_tree(plan, StagePos::stage(1), metrics, stats, &mut cursor);
     PlanTree {
         root,
         staged: cursor.staged,
@@ -455,138 +645,4 @@ impl BuildCursor {
     }
 }
 
-/// The recursive stage builder: `stage` is this plan's number in the
-/// `NEXT` chain — the root of the chain is stage 1 and every `Next` child
-/// introduces the stage one later, named in its details.
-fn plan_tree_at(
-    plan: &LogicalPlan,
-    stage: usize,
-    metrics: Option<&ClauseMetricsMap>,
-    stats: &dyn PlanStats,
-    cursor: &mut BuildCursor,
-) -> PlanNode {
-    let mut node = stage_node(plan, stage, metrics, stats, cursor);
-    if let Some(next) = plan.next.as_deref() {
-        let mut next_node = PlanNode::new(
-            "Next",
-            format!("stage {}", stage + 1),
-            Vec::new(),
-            Vec::new(),
-        );
-        next_node.id = cursor.take_id();
-        next_node
-            .children
-            .push(plan_tree_at(next, stage + 1, metrics, stats, cursor));
-        node.children.push(next_node);
-    }
-    node
-}
-
-/// The node for one stage: the parts' pipelines under a `Union` node when
-/// the plan is multi-part, else the single part's pipeline.
-fn stage_node(
-    plan: &LogicalPlan,
-    stage: usize,
-    metrics: Option<&ClauseMetricsMap>,
-    stats: &dyn PlanStats,
-    cursor: &mut BuildCursor,
-) -> PlanNode {
-    if let [part] = plan.parts.as_slice() {
-        return part_tree(part, 0, stage, metrics, stats, cursor);
-    }
-    // The joiner is uniform across boundaries (mixing UNION and UNION ALL
-    // is a parse error), so the operator name carries it without loss;
-    // children are the parts' pipelines in statement order.
-    let union_all = plan
-        .union_all
-        .first()
-        .copied()
-        .expect("multi-part plan carries a joiner flag per boundary");
-    let mut node = PlanNode::new(
-        if union_all { "UnionAll" } else { "Union" },
-        format!("{} parts", plan.parts.len()),
-        Vec::new(),
-        Vec::new(),
-    );
-    node.id = cursor.take_id();
-    for (part_index, part) in plan.parts.iter().enumerate() {
-        node.children
-            .push(part_tree(part, part_index, stage, metrics, stats, cursor));
-    }
-    node
-}
-
-/// The pipeline of one plan part: one node per clause, the projection
-/// outermost, each earlier clause as the child of the one after it. A part
-/// is a strict single-child chain, so clause `i` of `n` is the chain's
-/// `n - 1 - i`-th node and takes the pre-order id `base + (n - 1 - i)`.
-/// That id and the clause's operator-scoped notifications are stamped here,
-/// in the one build pass — never through a positional list zipped by a later
-/// walk.
-fn part_tree(
-    part: &[Clause],
-    part_index: usize,
-    stage: usize,
-    metrics: Option<&ClauseMetricsMap>,
-    stats: &dyn PlanStats,
-    cursor: &mut BuildCursor,
-) -> PlanNode {
-    // One node per clause, the PROFILE metrics (ADR-0344 phase 2) stamped
-    // by the dispatch loop's `(stage, part, clause)` key — the same
-    // positions this walk reads.
-    let clauses = part.len();
-    let base = cursor.reserve(clauses);
-    let mut chain: Option<PlanNode> = None;
-    for (clause_index, clause) in part.iter().enumerate() {
-        let mut facts = clause_node(clause, stats);
-        let mut node = PlanNode::new(
-            facts.operator.name(),
-            facts.details,
-            facts.identifiers,
-            Vec::new(),
-        )
-        .with_estimated_rows(facts.estimated_rows)
-        .with_warnings(facts.warnings)
-        .with_metrics(
-            metrics
-                .and_then(|m| m.get(&(stage, part_index, clause_index)))
-                .copied(),
-        );
-        node.id = base + (clauses - 1 - clause_index);
-        // LABS-1117: the store's static pattern-engine rung, stamped on a
-        // MATCH operator so every EXPLAIN/PROFILE tree carries it.
-        node.pattern_engine = facts.pattern_engine;
-        // `EstimationMiss` (typed node warnings): derived beside the
-        // metrics through the one derivation helper — the same 10x
-        // policy the ratio cell's warning marker reads.
-        if let Some(miss) =
-            warning::estimation_miss_warning(node.estimated_rows, node.metrics.map(|m| m.rows))
-        {
-            node.warnings.push(miss);
-        }
-        // Each earlier clause becomes the child of its successor, so data
-        // flows bottom-up like Neo4j's plan (scans deepest,
-        // `ProduceResults` on top).
-        if let Some(child) = chain.take() {
-            node.children.push(child);
-        }
-        // The typed aggregation fact and the input child's estimate are
-        // both in hand here, so the eager-buffer notification is staged
-        // with the node instead of being re-derived by a tree walk.
-        if matches!(facts.operator, ClauseOperator::EagerAggregation) {
-            if let Some(notification) = notifications::eager_aggregation_notification(
-                node.children.first().and_then(|child| child.estimated_rows),
-                node.id,
-            ) {
-                facts.notifications.push(notification);
-            }
-        }
-        cursor.stage(node.id, facts.notifications);
-        chain = Some(node);
-    }
-    chain.expect("part has a clause")
-}
-
-mod clause;
-
-use clause::{clause_node, ClauseOperator};
+use tree::{stage_tree, StagePos};

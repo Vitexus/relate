@@ -13,7 +13,7 @@
 //!
 //! ## Load
 //!
-//! Read `.cypherlite/manifest.json` (or bootstrap when absent), recover
+//! Read `.relate/manifest.json` (or bootstrap when absent), recover
 //! a journaled checkpoint if one is pending, walk the vault
 //! (`<Label>/<key>.md`; reserved view files skipped), infer or consult
 //! the learned schema (per-label key properties, the rel-type
@@ -27,7 +27,7 @@
 //! Render every node file plus the derived `index.md`/`log.md` views,
 //! guard against external writes (stat-first: length + crc), copy each
 //! to-be-overwritten file's current content into
-//! `.cypherlite/checkpoint-journal/` with an intent manifest, then write
+//! `.relate/checkpoint-journal/` with an intent manifest, then write
 //! only changed files atomically, delete files whose node is gone,
 //! prune empty label directories, publish the sidecar manifest last,
 //! and remove the journal. The pipeline is phased — the learned schema,
@@ -48,16 +48,46 @@ use relate_markdown as md;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
+use super::ReplayWindow;
 use crate::snapshot::DeferredOpenAction;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::SnapshotCodecKind;
 use crate::StoreTarget;
+
+/// ADR-0623's adoption subsystem: the shape-verdict classification,
+/// the adoption refusals and rename error, and the
+/// caller-supplied-VFS adapter — the one home for the knowledge both
+/// adoptions share.
+mod adoption;
+/// The sidecar family's layout vocabulary — the module below both
+/// `adoption` and `manifest`: the engine-directory spellings, the
+/// paths derived from them, and the probe-context and legacy-repair
+/// constructors (F-11-1).
+mod layout;
 
 pub(crate) use checkpoint::checkpoint_at;
 pub(crate) use load::load_with_checkpoint_lsn;
-pub(crate) use manifest::{
-    engine_dir, read_manifest, VaultManifest, ENGINE_DIR, MANIFEST, WAL_DIR,
-};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use manifest::{probe_path, refuse_reset};
+pub(crate) use manifest::probe_manifest_at;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use manifest::refuse_reset;
+#[cfg(not(target_arch = "wasm32"))]
+use manifest::sidecar_at_either;
+pub(crate) use ontology::carry_committed_ontology;
+// The adoption family (`adoption_refusal`, the legacy spellings) rides
+// ungated: the caller-supplied-VFS adoption compiles on wasm32 and
+// speaks the same refusals the native adoption does.
+pub(crate) use adoption::{
+    adoption_refusal, adoption_rename_error, prepare_legacy_engine_dir_vfs, AdoptionVerdict,
+    EngineEntry,
+};
+pub(crate) use layout::{
+    engine_dir, engine_dir_probe_error, legacy_sidecar_error, LegacySidecarRepair, SidecarSpelling,
+    ENGINE_DIR, LEGACY_ENGINE_DIR, MANIFEST, WAL_DIR,
+};
+pub(crate) use manifest::{
+    has_store_files, read_manifest, read_manifest_cold, ManifestProbe, VaultManifest,
+};
 use vault::*;
 
 /// The markdown vault's body-property configuration (ADR-0460): an
@@ -276,6 +306,17 @@ pub(super) fn resolve_bodies(
 /// (ADR-0406 §2). The engine never writes a node to the vault root.
 const VAULT_LABEL: &str = "Vault";
 
+/// The reserved implicit root label under the vault's one identity
+/// relation (ADR-0406 §2, ADR-0647) — the one home of the question
+/// every codec consumer asks: the load's collision refusal, the
+/// checkpoint's root round-trip decision, and the view render's
+/// label-directory check. Never a second, exact-`==` spelling beside
+/// it: a user-created `:vault`/`:VAULT` node would slip past an exact
+/// comparison into `vault/<key>.md` and the next open's refusal.
+fn is_root_label(label: &str) -> bool {
+    md::fold_case(label) == md::fold_case(VAULT_LABEL)
+}
+
 /// The fallback key property when nothing else identifies a node
 /// (ADR-0406 §2): the checkpoint-side inference's floor. The load-side
 /// inference and the stub materializer consult the same fact.
@@ -374,14 +415,12 @@ fn rel_identity(
     target_key: &str,
     properties: &BTreeMap<String, Json>,
 ) -> String {
-    let props = serde_json::to_string(properties).expect("serializing a JSON value is infallible");
+    // The properties' canonical JSON through the one policy spelling
+    // (`canonical_props_json`): stable whatever produced the value — a
+    // parsed file's spelling dies at the parse boundary, and a value
+    // built in code sorts there (ADR-0406 §2, ADR-0634).
+    let props = md::canonical_props_json(properties);
     format!("{source_key}\u{1}{rel_type}\u{1}{target_key}\u{1}{props}")
-}
-
-fn codec_error(message: impl Into<String>) -> Error {
-    // The grammar crate owns the `markdown vault: ` prefix policy; this
-    // codec reports through it instead of re-spelling the prefix.
-    md::vault_error(message)
 }
 
 /// Whether the vault changed on disk since the last checkpoint — the
@@ -398,9 +437,9 @@ fn vault_changed_since_checkpoint(target: &StoreTarget) -> Result<bool> {
 /// records past the checkpoint LSN, replaying deltas over a vault that
 /// changed underneath is refused instead of corrupting the base. The
 /// codec owns the policy; `open` dispatches per codec.
-fn check_open_guard(target: &StoreTarget, wal_lsn: u64, checkpoint_lsn: u64) -> Result<()> {
-    if wal_lsn > checkpoint_lsn && vault_changed_since_checkpoint(target)? {
-        return Err(codec_error(
+fn check_open_guard(target: &StoreTarget, window: ReplayWindow) -> Result<()> {
+    if window.wal_lsn > window.checkpoint_lsn && vault_changed_since_checkpoint(target)? {
+        return Err(md::vault_error(
             "the markdown vault changed on disk while uncheckpointed writes were pending; \
              reopen without the edits or recover from a checkpointed state",
         ));
@@ -416,11 +455,10 @@ fn check_open_guard(target: &StoreTarget, wal_lsn: u64, checkpoint_lsn: u64) -> 
 /// codec owns the policy; `open` dispatches per codec.
 pub(crate) fn finish_open(
     target: &StoreTarget,
-    wal_lsn: u64,
-    checkpoint_lsn: u64,
+    window: ReplayWindow,
     deferred: Option<DeferredOpenAction>,
 ) -> Result<()> {
-    check_open_guard(target, wal_lsn, checkpoint_lsn)?;
+    check_open_guard(target, window)?;
     match deferred {
         Some(action) => action.run(target),
         None => Ok(()),
@@ -445,8 +483,41 @@ mod checkpoint;
 mod journal;
 mod load;
 mod manifest;
+mod ontology;
 mod vault;
 mod views;
+
+/// The markdown codec's one pre-lease entry point (ADR-0406 §3,
+/// ADR-0623): it decides "is this open markdown" once, here at the
+/// composition site — an explicit request, or an engine-written sidecar
+/// at **either** spelling, so no pre-lease check depends on the
+/// store-layer adoption having happened (the adoption runs last,
+/// immediately before the lease) — and the steps below work from that
+/// one fact, never re-deriving. The explicit-request guard fires only
+/// for a request over a directory carrying a classic codec's
+/// root-level store evidence (`graph.json`, a Parquet object family):
+/// routing the default WAL into `.relate/` and leasing it would write
+/// engine state into another codec's store before `resolve_codec`
+/// could refuse the mismatched request. The fact then becomes the
+/// pre-lease WAL hint — `Some(`[`SnapshotCodecKind::Markdown`]`)` or
+/// `None`, no evidence (the classic codecs share one `wal/` layout; a
+/// folder of markdown files alone is not a store until it is opened as
+/// one).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prepare_lease(
+    path: &std::path::Path,
+    requested: Option<SnapshotCodecKind>,
+) -> Result<Option<SnapshotCodecKind>> {
+    let requested_markdown = requested == Some(SnapshotCodecKind::Markdown);
+    let markdown = requested_markdown || sidecar_at_either(path);
+    if requested_markdown && crate::codec::has_classic_store_evidence_at(path) {
+        return Err(Error::storage(
+            "mixed snapshot codecs: the directory carries snapshot-file evidence; an \
+             explicit markdown open would create WAL engine state inside it",
+        ));
+    }
+    Ok(markdown.then_some(SnapshotCodecKind::Markdown))
+}
 
 #[cfg(test)]
 mod tests;

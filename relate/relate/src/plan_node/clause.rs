@@ -8,8 +8,12 @@
 
 use std::borrow::Cow;
 
-use relate_ir::{is_agg_expr, Clause, Expr, Projection, WithOrigin};
+use relate_ir::{
+    is_agg_expr, Clause, Expr, InTransactions, OnError, Projection, Query, RetryFallback,
+    WithOrigin,
+};
 use relate_model::wire::Notification;
+use relate_planner::MatchStrategy;
 
 use crate::plan_node::warning::PlanWarning;
 use crate::stats::PlanStats;
@@ -23,12 +27,17 @@ pub(super) struct ClauseNode {
     pub(super) operator: ClauseOperator,
     pub(super) details: String,
     pub(super) identifiers: Vec<String>,
-    pub(super) estimated_rows: Option<u64>,
+    /// The MATCH estimate and its ladder level (ADR-0708).
+    pub(super) estimate: Option<super::estimate::PlanEstimate>,
     pub(super) warnings: Vec<PlanWarning>,
     pub(super) notifications: Vec<Notification>,
     /// The store's active pattern-engine rung (LABS-1117), set on a
     /// `MATCH` clause and `None` on every other.
     pub(super) pattern_engine: Option<relate_executor::PatternEngine>,
+    /// The fused MATCH's breakdown (virtual plan operators): the seek
+    /// step and one `Expand` step per hop, set on an index-seek-started
+    /// `MATCH` with at least one hop and `None` on every other clause.
+    pub(super) fused: Option<super::fused::FusedBreakdown>,
 }
 
 impl ClauseNode {
@@ -39,10 +48,11 @@ impl ClauseNode {
             operator: operator.into(),
             details,
             identifiers,
-            estimated_rows: None,
+            estimate: None,
             warnings: Vec::new(),
             notifications: Vec::new(),
             pattern_engine: None,
+            fused: None,
         }
     }
 }
@@ -90,7 +100,11 @@ const EAGER_AGGREGATION_OPERATOR: &str = "EagerAggregation";
 /// elsewhere — each naming its subject: patterns carry their text, a scan
 /// names its labels, an aggregation names its grouping keys, an estimate
 /// where ADR-0218 `PatternStats` offers one).
-pub(super) fn clause_node(clause: &Clause, stats: &dyn PlanStats) -> ClauseNode {
+pub(super) fn clause_node(
+    clause: &Clause,
+    match_strategy: Option<MatchStrategy>,
+    stats: &dyn PlanStats,
+) -> ClauseNode {
     match clause {
         Clause::Match {
             optional,
@@ -104,6 +118,16 @@ pub(super) fn clause_node(clause: &Clause, stats: &dyn PlanStats) -> ClauseNode 
             // read, so the narration and the estimate gate together on
             // the same `Option`.
             let seek = super::seek::index_seek(patterns, where_clause.as_ref(), stats);
+            // Virtual plan operators: the breakdown gates on the same
+            // `Option` as the narration — the plan never claims a seek
+            // the funnel would decline, so the steps exist exactly where
+            // the narrated seek does.
+            let fused = match (seek.as_ref(), patterns.as_slice()) {
+                (Some(seek), [pattern]) => super::fused::breakdown(pattern, seek, stats),
+                // A wider pattern list has no single seek-anchored chain to
+                // break down (the seek itself is derived from the one).
+                _ => None,
+            };
             let (subject_operator, mut details) =
                 super::subject::match_subject(patterns, *optional, seek.as_ref());
             if *optional {
@@ -115,12 +139,13 @@ pub(super) fn clause_node(clause: &Clause, stats: &dyn PlanStats) -> ClauseNode 
             if where_clause.is_some() {
                 details += ", WHERE filter";
             }
+            if let Some(strategy) = match_strategy {
+                details += ", strategy: ";
+                details += strategy.as_str();
+            }
             ClauseNode {
-                estimated_rows: super::subject::match_estimate(
-                    patterns,
-                    stats,
-                    seek.as_ref().and_then(|seek| seek.rows),
-                ),
+                fused,
+                estimate: super::estimate::match_estimate(patterns, where_clause.as_ref(), stats),
                 warnings: super::warning::match_warnings(
                     patterns,
                     where_clause.as_ref(),
@@ -261,15 +286,21 @@ pub(super) fn clause_node(clause: &Clause, stats: &dyn PlanStats) -> ClauseNode 
         ),
         Clause::CallSubquery {
             optional,
+            query,
             in_transactions,
             ..
         } => {
-            let mut details = Vec::new();
+            let mut details: Vec<String> = Vec::new();
             if *optional {
-                details.push("optional");
+                details.push("optional".into());
             }
-            if in_transactions.is_some() {
-                details.push("IN TRANSACTIONS");
+            // ADR-0669: the details carry the batch fact (the size
+            // when authored), the failure policy, and the execution
+            // strategy the executor chose — plan-time, so EXPLAIN shows
+            // them before any row runs. The block is
+            // [`in_transactions_details`]'s.
+            if let Some(tx) = in_transactions {
+                details.extend(in_transactions_details(tx, query));
             }
             ClauseNode::new("CallSubquery", details.join(", "), Vec::new())
         }
@@ -295,6 +326,46 @@ pub(super) fn clause_node(clause: &Clause, stats: &dyn PlanStats) -> ClauseNode 
             Vec::new(),
         ),
     }
+}
+
+/// The `IN TRANSACTIONS` facts of a batched `CALL { … }`'s details
+/// (ADR-0669): the batch size when authored, the failure policy in
+/// Neo4j's spelling, and the execution strategy — all plan-time, so
+/// EXPLAIN shows them before any row runs. The rendering lives here
+/// with the rest of the plan text (relate-ir stays a pure data model);
+/// the policy's mode comes through the vocabulary's one projection
+/// (`OnError::outcome`) and its word through one exhaustive
+/// `RetryFallback` table, so a new variant is a compile error, never a
+/// silent drift. RETRY is not implemented (the LABS-712 follow-up), so
+/// its fallback mode is what shows.
+fn in_transactions_details(tx: &InTransactions, query: &Query) -> Vec<String> {
+    let mut details = vec![match &tx.batch_size {
+        Some(size) => format!(
+            "IN TRANSACTIONS OF {} ROWS",
+            relate_planner::expr_text(size)
+        ),
+        None => "IN TRANSACTIONS".into(),
+    }];
+    let word = match tx.on_error.outcome() {
+        RetryFallback::Fail => "FAIL",
+        RetryFallback::Continue => "CONTINUE",
+        RetryFallback::Break => "BREAK",
+    };
+    let policy = if matches!(tx.on_error, OnError::Retry { .. }) {
+        format!("RETRY THEN {word}")
+    } else {
+        word.to_string()
+    };
+    details.push(format!("ON ERROR {policy}"));
+    details.push(
+        if relate_executor::batch_pass_admission(query) {
+            "batch pass"
+        } else {
+            "per-row"
+        }
+        .into(),
+    );
+    details
 }
 
 /// The paging-and-filter tail a `WITH`/`RETURN` clause can carry — one

@@ -20,9 +20,7 @@ use relate_core::Error;
 #[cfg(not(target_arch = "wasm32"))]
 use relate_storage::take_writer_lease;
 
-use crate::checkpoint::{
-    begin_publication, checkpoint_now, spawn_checkpoint_timer, spawn_durability_timer,
-};
+use crate::checkpoint::{begin_publication, spawn_checkpoint_timer, spawn_durability_timer};
 use crate::follow;
 use crate::shared::stop_and_join;
 use crate::{Database, DurabilityMode, Result, Shared, ThreadStop};
@@ -211,8 +209,11 @@ fn adopt_writer(shared: &Shared) -> Result<()> {
     // A promote trims a torn tail exactly as a bootstrap open does, so it
     // reports it the same way (LABS-1535) — one helper, both writable opens,
     // each tail the moment it is trimmed so a failure below cannot swallow it.
-    let mut wal =
-        relate_storage::open_writer_wal_notifying(&shared.store, &mut crate::report_trimmed_tail)?;
+    let mut wal = relate_storage::open_writer_wal_notifying(
+        &shared.store,
+        shared.resolved.wal_payload_limit,
+        &mut crate::report_trimmed_tail,
+    )?;
     if wal.lsn != applied {
         return Err(Error::storage(format!(
             "promote WAL LSN {} does not match the applied LSN {applied}",
@@ -235,7 +236,7 @@ fn demote_inner(shared: &Arc<Shared>) -> Result<()> {
             "demote timed out waiting for in-flight commits to finish",
         ));
     }
-    checkpoint_now(shared)?;
+    crate::checkpoint::checkpoint_with(shared, crate::checkpoint::Trigger::Explicit)?;
     stop_and_join(&shared.timer);
     stop_and_join(&shared.durability_timer);
     // Hold the publication write lock across the WAL swap and the lease
@@ -272,7 +273,7 @@ fn demote_inner(shared: &Arc<Shared>) -> Result<()> {
 /// Replace the append WAL with a read-only one positioned at the published
 /// checkpoint. The loaded graph stays.
 fn adopt_follower_wal(shared: &Shared) -> Result<()> {
-    let wal = relate_storage::open_follower_wal(&shared.store)?;
+    let wal = relate_storage::open_follower_wal(&shared.store, shared.resolved.wal_payload_limit)?;
     let mut slot = shared.wal.lock()?;
     *slot = wal;
     Ok(())
@@ -341,6 +342,13 @@ impl Database {
     /// the release is best-effort: a spawn failure is logged and does not
     /// report the demotion as failed. `draining` clears whether this
     /// succeeds or fails.
+    ///
+    /// A writer detaches its database by calling this and then dropping
+    /// the handle (ADR-0684): one full checkpoint covers every
+    /// acknowledged commit, including under `EverySecond` durability, and
+    /// it is published before the lease is released. The drop that
+    /// follows writes no second checkpoint. A follower detaches by the
+    /// drop alone.
     pub fn demote(&self) -> Result<()> {
         let shared = &self.inner;
         let _role = shared.role.lock()?;

@@ -249,28 +249,66 @@ impl<'a> Parser<'a> {
         // never sets it.
         let mut saw_legacy_pipe_colon = false;
         while self.peek_type() == TokenType::Pipe {
-            if self.comprehension_where_ambiguous_pipe && self.label_or_pipe_is_ambiguous() {
-                break;
-            }
+            // The delimiter's own symbol bookkeeping: the note marks the
+            // `|` at its consumption site, deliberately BEFORE the
+            // mechanism's snapshot — it records that a pipe was seen in
+            // this label expression (the plain disjunction grammar, where
+            // every seen `|` is a real GQL symbol, always notes it) into
+            // both trackers (the within-expression flag and the
+            // clause/read accumulators), not that a continuation
+            // committed, so it survives a rollback together with the
+            // post-note state the snapshot was taken over. Pinned by
+            // `a_rolled_back_pipe_keeps_its_gql_symbol_note`: the
+            // surviving note can 42I10 a rolled-back pipe beside a legal
+            // legacy colon-chain in the same clause — a pre-existing
+            // (origin/main) edge kept here as a decision and deferred
+            // for its own compat round.
             if !pipe_is_legacy {
                 self.note_gql_label_symbol();
             }
-            self.next_token();
-            if pipe_is_legacy && self.peek_type() == TokenType::Colon {
-                // Legacy relationship type list allows an optional repeated
-                // colon after `|`, e.g. `[:T|:T]` / `[:A|:B]`. The form is
-                // only legal without a variable, inline properties or a
-                // variable length; `parse_rel_pattern` enforces that once it
-                // has seen the whole element.
-                saw_legacy_pipe_colon = true;
-                self.next_token();
-            }
-            parts.push(self.parse_label_and()?);
+            // The comprehension-WHERE `|` ambiguity runs through the one
+            // shared commit-on-success mechanism: the would-be
+            // continuation is the label-`and` chain with the legacy
+            // repeated-colon tail riding inside it, and the tail
+            // classification is the label side's own
+            // `chain_tail_ends_where` below — see
+            // [`Parser::ambiguous_pipe_continuation`] for the contract.
+            // The closure's only output is the committed value (the chain
+            // plus its own `|:` fact): a rollback discards both with the
+            // tokens, so the revertible region owns nothing outside the
+            // mechanism's snapshot — the fact folds in below, only once
+            // the continuation has committed.
+            let chain = self.ambiguous_pipe_continuation(
+                |parser| {
+                    let mut legacy_pipe_colon = false;
+                    if pipe_is_legacy && parser.peek_type() == TokenType::Colon {
+                        // Legacy relationship type list allows an optional repeated
+                        // colon after `|`, e.g. `[:T|:T]` / `[:A|:B]`. The form is
+                        // only legal without a variable, inline properties or a
+                        // variable length; `parse_rel_pattern` enforces that once it
+                        // has seen the whole element.
+                        legacy_pipe_colon = true;
+                        parser.next_token();
+                    }
+                    parser
+                        .parse_label_and()
+                        .map(|expr| (expr, legacy_pipe_colon))
+                },
+                Self::chain_tail_ends_where,
+                // The legacy `|:` spelling is this grammar's fact: the
+                // pipe's continuation and the separator confirmation both
+                // skip the same optional colon.
+                pipe_is_legacy.then_some(TokenType::Colon),
+            )?;
+            let Some((chain, legacy_pipe_colon)) = chain else {
+                break; // the `|` is the comprehension's map separator
+            };
+            saw_legacy_pipe_colon |= legacy_pipe_colon;
+            parts.push(chain);
         }
-        let expr = if parts.len() == 1 {
-            parts.pop().unwrap()
-        } else {
-            LabelExpr::Or(parts)
+        let expr = match <[LabelExpr; 1]>::try_from(parts) {
+            Ok([only]) => only,
+            Err(parts) => LabelExpr::Or(parts),
         };
         Ok(LabelSpec {
             expr,
@@ -278,135 +316,28 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Speculatively checks whether the `|` at the current position, inside
-    /// a list/pattern comprehension's `WHERE`-part, should be treated as the
-    /// comprehension's map-expression separator rather than a
-    /// label-expression disjunction continuation. Only called when
-    /// `comprehension_where_ambiguous_pipe` is set. Pure token-level
-    /// lookahead (no speculative parse): scans one label-`and` chain past
-    /// the `|`; if there isn't one, or there is but a `.` (property access,
-    /// which can never validly follow a label expression) immediately
-    /// follows it, the `|` is ambiguous and is left for the comprehension
-    /// grammar instead. A pattern comprehension additionally treats a `]`
-    /// right after the chain as ambiguous (it must still emit `| <map>`;
-    /// `comprehension_where_map_required`). Consumes no input and sets no
-    /// flags.
-    pub(super) fn label_or_pipe_is_ambiguous(&mut self) -> bool {
-        debug_assert_eq!(self.peek_type(), TokenType::Pipe);
-        match self.scan_label_and_extent(self.pos + 1, self.expr_depth) {
-            // `]` only disambiguates where the comprehension must still
-            // produce a map expression (a pattern comprehension); a list
-            // comprehension may end right after its label disjunction.
-            Some(end) => {
-                self.token_type_at(end) == TokenType::Dot
-                    || (self.comprehension_where_map_required
-                        && self.token_type_at(end) == TokenType::RightBracket)
-            }
-            None => true,
-        }
-    }
-
-    /// Type of the token at absolute index `pos` (`EOF` past the end) --
-    /// the absolute-index counterpart of `peek_at` for token-level scans,
-    /// in the idiom of `scan_dot_chain_for_call`.
-    fn token_type_at(&self, pos: usize) -> TokenType {
-        match self.tokens.get(pos) {
-            Some(t) => t.ty,
-            None => TokenType::EOF,
-        }
-    }
-
-    /// Token-level extent scan of one label-`and` chain (`unary (&
-    /// unary)*`, the scan counterpart of `parse_label_and`) starting at
-    /// absolute token index `pos`: returns the index one past the chain's
-    /// end, or `None` when the tokens there do not form one. `depth`
-    /// mirrors the `with_expr_depth` budget (ADR-0257): entering a `!`
-    /// step or a group consumes one nesting level, and exhausting the
-    /// budget fails the scan exactly as the depth guard fails the parse,
-    /// so the scan itself never recurses past [`MAX_NESTING_DEPTH`].
-    fn scan_label_and_extent(&mut self, pos: usize, depth: u32) -> Option<usize> {
-        let mut pos = self.scan_label_unary_extent(pos, depth)?;
-        while self.token_type_at(pos) == TokenType::Ampersand {
-            pos = self.scan_label_unary_extent(pos + 1, depth)?;
-        }
-        Some(pos)
-    }
-
-    /// [`Parser::scan_label_and_extent`] for one `unary` term: a `!` chain
-    /// bottoming out in a primary.
-    fn scan_label_unary_extent(&mut self, mut pos: usize, mut depth: u32) -> Option<usize> {
-        while self.token_type_at(pos) == TokenType::Bang {
-            if depth >= MAX_NESTING_DEPTH {
-                return None;
-            }
-            depth += 1;
-            pos += 1;
-        }
-        self.scan_label_primary_extent(pos, depth)
-    }
-
-    /// [`Parser::scan_label_and_extent`] for one primary: the `%`
-    /// wildcard, a `(`/`[` group (whose label-`or` body is scanned
-    /// recursively, pipe-ambiguity rule included, mirroring
-    /// `parse_label_primary`'s recursion into `parse_label_or`), or a
-    /// label atom (a schema-name token, or a `$(...)`/`$all(...)`/
-    /// `$any(...)` dynamic atom whose balanced `(...)` group is skipped
-    /// without validating the inner expression -- a malformed one still
-    /// fails the real parse that a not-ambiguous verdict lets run).
-    fn scan_label_primary_extent(&mut self, pos: usize, depth: u32) -> Option<usize> {
-        match self.token_type_at(pos) {
-            TokenType::Percent => Some(pos + 1),
-            opener @ (TokenType::LeftParen | TokenType::LeftBracket) => {
-                if depth >= MAX_NESTING_DEPTH {
-                    return None;
-                }
-                if let Some(&extent) = self.label_group_extent_memo.get(&(pos, depth)) {
-                    return extent;
-                }
-                let closer = if opener == TokenType::LeftParen {
-                    TokenType::RightParen
-                } else {
-                    TokenType::RightBracket
-                };
-                let extent = match self.scan_label_or_extent(pos + 1, depth + 1) {
-                    Some(inner_end) if self.token_type_at(inner_end) == closer => {
-                        Some(inner_end + 1)
-                    }
-                    _ => None,
-                };
-                self.label_group_extent_memo.insert((pos, depth), extent);
-                extent
-            }
-            ty if ty.is_schema_name() => Some(pos + 1),
-            // Scan positions always stay at or past `self.pos`, so the
-            // relative-offset quantifier check applies.
-            _ if self.dynamic_label_quantifier_at(pos - self.pos).is_some() => {
-                // The `(` follows the `$` parameter token.
-                self.skip_balanced_parens(pos + 1)
-            }
-            _ => None,
-        }
-    }
-
-    /// [`Parser::scan_label_and_extent`] for a group's label-`or` body
-    /// (`label_and (| label_and)*`, `parse_label_or`'s scan counterpart).
-    /// Each `|` joins the disjunction only when a full label-`and` chain
-    /// follows it that does not end in front of a `.` -- the same
-    /// ambiguity rule `label_or_pipe_is_ambiguous` applies at the top
-    /// level, which `parse_label_or` also applies to nested groups while
-    /// `comprehension_where_ambiguous_pipe` is set.
-    fn scan_label_or_extent(&mut self, pos: usize, depth: u32) -> Option<usize> {
-        let mut pos = self.scan_label_and_extent(pos, depth)?;
-        while self.token_type_at(pos) == TokenType::Pipe {
-            let Some(end) = self.scan_label_and_extent(pos + 1, depth) else {
-                break;
-            };
-            if self.token_type_at(end) == TokenType::Dot {
-                break;
-            }
-            pos = end;
-        }
-        Some(pos)
+    /// The label side's tail classification for the shared pipe
+    /// mechanism: whether the would-be disjunction continuation ends —
+    /// yielding the `|` to the comprehension's map separator. The whole
+    /// decision is the one shared context fact both grammars read
+    /// ([`Parser::comprehension_where_yields_the_pipe`]: live Neo4j's
+    /// separator preference — `x:A|B]` and `x:A|B AND y]` yield the pipe
+    /// to the map, whose expression then names `B` and fails on the
+    /// undefined name; a later pipe in the same comprehension keeps the
+    /// disjunction alive); the label grammar adds one rule of its own —
+    /// a span the one-pass scan could not answer (past its walk cap, or
+    /// never closed) falls back to the pre-branch map-base postfix
+    /// dead-end set (`.`/`(`), keeping the wide-fanout pin's trailing
+    /// separator working on spans too large to scan — and inside a
+    /// pattern element's own label/type chain
+    /// (`(x:A|B {p: 1})`, `[:S|T]`) the shared fact is gated off and the
+    /// pipe is a real disjunction. Outside a comprehension-WHERE context
+    /// the fact never fires (the mechanism's context gate), so the
+    /// strict grammar is preserved exactly.
+    fn chain_tail_ends_where(&self) -> bool {
+        self.comprehension_where_yields_the_pipe()
+            || (self.comprehension_scan_unanswered()
+                && matches!(self.peek_type(), TokenType::Dot | TokenType::LeftParen))
     }
 
     /// Skips the balanced `(...)` group opening at absolute index `open`
@@ -455,11 +386,10 @@ impl<'a> Parser<'a> {
             }
             parts.push(self.parse_label_unary()?);
         }
-        if parts.len() == 1 {
-            Ok(parts.pop().unwrap())
-        } else {
-            Ok(LabelExpr::And(parts))
-        }
+        Ok(match <[LabelExpr; 1]>::try_from(parts) {
+            Ok([only]) => only,
+            Err(parts) => LabelExpr::And(parts),
+        })
     }
 
     pub(super) fn parse_label_unary(&mut self) -> ParseResult<LabelExpr> {

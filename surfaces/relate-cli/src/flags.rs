@@ -97,6 +97,17 @@ pub(crate) struct Flags {
     /// given — the ladder (flag, then `RELATE_SAFE_MODE`, then off)
     /// resolves after the no-side-effect exits.
     pub safe: Option<bool>,
+    /// `--vortex-store` (ADR-0703): the experimental columnar property
+    /// store's opt-in — `false` unless the flag was given. The arm that
+    /// parses it exists only in `vortex-store` feature builds, so the
+    /// flag is an unknown flag everywhere else.
+    pub vortex_store: bool,
+    /// `--preview NAME[,NAME]` (ADR-0719): the typed preview opt-in —
+    /// the same grammar as `RELATE_PREVIEW`, resolved once at argv-parse
+    /// time with the flag named as the source; the open unions it with
+    /// the variable and the store's `relate.yaml` declaration. A repeat
+    /// accumulates; empty opts into nothing.
+    pub preview: relate::PreviewFeatures,
     /// `--max-rows`; `None` when absent (the default policy is resolved in
     /// `row_cap`, after help/version/lifecycle exits).
     pub max_rows: Option<usize>,
@@ -114,6 +125,10 @@ pub(crate) struct Flags {
     /// absent or `0` (no bound).
     pub timeout: Option<std::time::Duration>,
     pub load_csv_dir: Option<std::path::PathBuf>,
+    /// `--load-csv-remote` (ADR-0723): allow http(s) `LOAD CSV` sources
+    /// through the CLI's fetcher. Parses in every build (ADR-0270); a build
+    /// without the `load-csv-remote` feature fails closed when it is set.
+    pub load_csv_remote: bool,
     /// The `--read-only` sighting's open mode (ADR-0480): `None` is the
     /// no-flag `OpenMode::Writable` default, `Some(mode)` the witnessed
     /// freshness's mode — one fact, parked once-only through
@@ -149,6 +164,7 @@ impl Default for Flags {
             assignments: IndexMap::new(),
             snapshot_format: None,
             markdown_body_properties: None,
+            preview: relate::PreviewFeatures::none(),
             wal_dir: None,
             checkpoint_interval_secs: None,
             durability_mode: None,
@@ -157,11 +173,13 @@ impl Default for Flags {
             concurrent_logical_workspace_limit: None,
             max_traversal_depth: None,
             safe: None,
+            vortex_store: false,
             max_rows: None,
             agent: None,
             width: None,
             timeout: None,
             load_csv_dir: None,
+            load_csv_remote: false,
             access: None,
             namespace: None,
             load: None,
@@ -481,6 +499,11 @@ fn apply_session_flag(
             )));
             true
         }
+        // Every build parses it (ADR-0270): only the fetch is feature-gated.
+        "--load-csv-remote" => {
+            state.load_csv_remote = true;
+            true
+        }
         "--checkpoint-interval-secs" => {
             let value = take_value(args, i, arg, scope, "a number");
             state.checkpoint_interval_secs = Some(parse_value(arg, value, |v| {
@@ -573,6 +596,17 @@ fn apply_session_flag(
             state.safe = Some(arg == "--safe");
             true
         }
+        #[cfg(feature = "vortex-store")]
+        "--vortex-store" => {
+            // ADR-0703: the experimental Vortex columnar property store —
+            // value-less, no negation (the store off IS the default; the
+            // open fails closed on a feature-less build). The arm exists
+            // only in feature builds: without it the flag falls through to
+            // the unknown-flag error, so `--help` never advertises what
+            // the build cannot serve.
+            state.vortex_store = true;
+            true
+        }
         "--namespace" => {
             // ADR-0118: an unknown name fails here, before the store is
             // opened, with the caller's usage scope.
@@ -647,6 +681,17 @@ fn apply_session_flag(
             state.markdown_body_properties = Some(parse_value(arg, value, |v| {
                 relate::MarkdownBodyProperties::parse(v)
             }));
+            true
+        }
+        "--preview" => {
+            let value = take_value(args, i, arg, scope, crate::parse_error::PREVIEW_HINT);
+            // Resolved here, once, at argv-parse time, with the flag
+            // named as the source (ADR-0719) — a bad name is the usage
+            // error every other bad flag value is (exit 2), never a
+            // failed open. The flag is a set, additive like the other
+            // preview sources, so a repeat accumulates (`serve` agrees).
+            let named = parse_value(arg, value, |v| relate::PreviewFeatures::parse_named(arg, v));
+            state.preview = state.preview.union(named);
             true
         }
         // ADR-0239: `--format` is the documented alias of `--mode` (the

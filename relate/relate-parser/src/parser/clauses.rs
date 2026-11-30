@@ -40,6 +40,9 @@ impl<'a> Parser<'a> {
     /// regardless of nesting (quantifier-mixing.feature scenario 17's
     /// COUNT-subquery exception), so it always resets here.
     pub(super) fn parse_clause(&mut self) -> ParseResult<Clause> {
+        // CIP-281: annotations precede the clause they annotate and are
+        // discarded (`annotations.rs`); a no-op with the gate closed.
+        self.skip_clause_annotations()?;
         // ADR-0257: nested FOREACH bodies recurse `parse_clause` ->
         // `parse_clause_inner` -> `parse_foreach` -> `parse_clause`,
         // bypassing `parse_statement`, so the `statement_depth` cap never
@@ -184,12 +187,7 @@ impl<'a> Parser<'a> {
             // CIP-168: standalone `<order by and page statement>` -- a new
             // clause starting directly with ORDER BY / SKIP / OFFSET /
             // LIMIT rather than attached to WITH/RETURN/YIELD.
-            TokenType::ORDER | TokenType::SKIP | TokenType::LIMIT => {
-                self.parse_standalone_order_by_page()
-            }
-            TokenType::Identifier if Self::token_is_ident(&tok, "offset") => {
-                self.parse_standalone_order_by_page()
-            }
+            _ if self.peek_page_stage_start().is_some() => self.parse_standalone_order_by_page(),
             _ => Err(self.error_at_token(&tok, format!("unexpected token {:?}", tok.literal))),
         }
     }
@@ -517,7 +515,9 @@ impl<'a> Parser<'a> {
     }
 
     /// The `ORDER BY` / `SKIP` (or `OFFSET`) / `LIMIT` tail the RETURN and
-    /// WITH clauses share, in that order.
+    /// WITH clauses share, in that order -- a fixed-position tail that reads
+    /// each introducer where its slot is, unlike the free-order
+    /// `parse_page_stages` loop that [`Self::peek_page_stage_start`] drives.
     fn parse_order_page(&mut self) -> ParseResult<(Vec<OrderByItem>, Option<Expr>, Option<Expr>)> {
         let order_by = if self.peek_type() == TokenType::ORDER {
             self.next_token();
@@ -527,19 +527,8 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
 
-        let skip = if self.peek_type() == TokenType::SKIP || self.peek_is_offset() {
-            self.next_token();
-            Some(self.parse_expression()?)
-        } else {
-            None
-        };
-
-        let limit = if self.peek_type() == TokenType::LIMIT {
-            self.next_token();
-            Some(self.parse_expression()?)
-        } else {
-            None
-        };
+        let skip = self.parse_optional_keyword_expr(self.peek_is_skip_or_offset())?;
+        let limit = self.parse_optional_keyword_expr(self.peek_type() == TokenType::LIMIT)?;
 
         Ok((order_by, skip, limit))
     }

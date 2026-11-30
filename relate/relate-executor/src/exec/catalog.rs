@@ -1,7 +1,7 @@
 //! Catalog command execution: row shaping for `SHOW ...` and dispatch into
 //! `catalog_show` / `catalog_schema` / `graph_type_schema`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use std::str::FromStr;
 
@@ -9,12 +9,16 @@ use relate_core::{Error, Result, Value};
 use relate_model::identifier::quote_identifier_always;
 use relate_model::EntityKind;
 
-use crate::eval::filter_rows_where;
+use crate::eval::{eval, filter_rows_where};
 use crate::graph::QueryStats;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
 use super::ddl_options::KEY_INDEX_CONFIG;
+use super::order::{
+    page, park_order_keys, resolve_page_bound, sort_rows_by_parked_keys, unpark_order_keys,
+    OrderKeys, PageBounds,
+};
 use super::scope::visible_keys;
 use super::{catalog_schema, catalog_show, graph_type_schema, QueryResult};
 use crate::ctx::QueryCtx;
@@ -201,7 +205,7 @@ fn compose_catalog_rows(
     // `RETURN *` never observes them. The two marker keys carry what the
     // restore needs; no Cypher identifier can spell them.
     //
-    // Coupling invariant, with the `Some(pairs)` write site below as its
+    // Coupling invariant, with `project_columns_shadowing_sources` as its
     // only producer: `SOURCE_CELLS` and `SOURCE_PREVIOUS` are inserted
     // together, each always a map, and only when there is something to
     // restore. The restore therefore reads an absent `SOURCE_CELLS` as
@@ -218,42 +222,140 @@ fn compose_catalog_rows(
                         row.entry(k.clone()).or_insert_with(|| v.clone());
                     }
                 }
-                Some(pairs) => {
-                    // A renamed YIELD keeps both names in scope, but a
-                    // projected (output) column always wins: in
-                    // `YIELD name AS options, options AS name` the
-                    // clause's own `size(options)` reads the *renamed*
-                    // string column, not the raw map.
-                    let outputs: std::collections::HashSet<&str> =
-                        pairs.iter().map(|(out, _)| out.as_str()).collect();
-                    let mut sources = BTreeMap::new();
-                    for (out, src) in pairs {
-                        let value = raw.get(src).cloned().unwrap_or(Value::Null);
-                        // The shadow keeps its own copy; the projected cell
-                        // takes the original, so the clone happens only when
-                        // this column is actually shadowed.
-                        if src != out && !outputs.contains(src.as_str()) {
-                            sources.insert(src.clone(), value.clone());
-                        }
-                        row.insert(out.clone(), value);
-                    }
-                    if !sources.is_empty() {
-                        let mut previous = BTreeMap::new();
-                        for (key, value) in &sources {
-                            if let Some(old) = row.get(key) {
-                                previous.insert(key.clone(), old.clone());
-                            }
-                            row.insert(key.clone(), value.clone());
-                        }
-                        row.insert(SOURCE_CELLS.into(), Value::Map(sources.into()));
-                        row.insert(SOURCE_PREVIOUS.into(), Value::Map(previous.into()));
-                    }
-                }
+                Some(pairs) => project_columns_shadowing_sources(&mut row, raw, pairs),
             }
             output.push(row);
         }
     }
     output
+}
+
+/// The write half of the source-name shadowing protocol (its read half is
+/// [`restore_source_names`], directly below): compose one projected
+/// catalog row — each `(output, source)` column from `raw` — and, for a
+/// renamed YIELD, shadow the source names at the row's top level while
+/// parking what the restore needs under [`SOURCE_CELLS`] and
+/// [`SOURCE_PREVIOUS`]. A renamed YIELD keeps both names in scope, but a
+/// projected (output) column always wins: in
+/// `YIELD name AS options, options AS name` the clause's own
+/// `size(options)` reads the *renamed* string column, not the raw map.
+fn project_columns_shadowing_sources(row: &mut Row, raw: &Row, pairs: &[(String, String)]) {
+    let outputs: std::collections::HashSet<&str> =
+        pairs.iter().map(|(out, _)| out.as_str()).collect();
+    let mut sources = BTreeMap::new();
+    for (out, src) in pairs {
+        let value = raw.get(src).cloned().unwrap_or(Value::Null);
+        // The shadow keeps its own copy; the projected cell takes the
+        // original, so the clone happens only when this column is actually
+        // shadowed.
+        if src != out && !outputs.contains(src.as_str()) {
+            sources.insert(src.clone(), value.clone());
+        }
+        row.insert(out.clone(), value);
+    }
+    if !sources.is_empty() {
+        let mut previous = BTreeMap::new();
+        for (key, value) in &sources {
+            if let Some(old) = row.get(key) {
+                previous.insert(key.clone(), old.clone());
+            }
+            row.insert(key.clone(), value.clone());
+        }
+        row.insert(SOURCE_CELLS.into(), Value::Map(sources.into()));
+        row.insert(SOURCE_PREVIOUS.into(), Value::Map(previous.into()));
+    }
+}
+
+/// Undo the source-name shadowing (see the marker coupling invariant
+/// above) on one output row: restore an outer variable the SHOW column
+/// shadowed, remove a source name it introduced. Only a genuinely absent
+/// marker means "nothing to restore"; skipping a present-but-wrong-shape
+/// row would silently drop the restore and leak the internal marker key
+/// into the output, so a broken write-site invariant fails loud for both
+/// markers alike.
+fn restore_source_names(row: &mut Row) -> Result<()> {
+    let marker_invariant_broken = |marker: &str, found: Option<&Value>| {
+        Error::internal(format!(
+            "SHOW source-name restore: {marker} did not hold the map the write \
+             site inserts (found {found:?}); {SOURCE_CELLS} and {SOURCE_PREVIOUS} \
+             are always written together"
+        ))
+    };
+    let sources = match row.shift_remove(SOURCE_CELLS) {
+        None => return Ok(()),
+        Some(Value::Map(sources)) => sources,
+        Some(other) => return Err(marker_invariant_broken(SOURCE_CELLS, Some(&other))),
+    };
+    // `SOURCE_PREVIOUS` is written by the same site, so an absent or
+    // non-map value here is the same broken invariant.
+    let previous = match row.shift_remove(SOURCE_PREVIOUS) {
+        Some(Value::Map(previous)) => previous,
+        other => return Err(marker_invariant_broken(SOURCE_PREVIOUS, other.as_ref())),
+    };
+    for key in sources.keys() {
+        match previous.get(key) {
+            Some(value) => {
+                row.insert(key.clone(), value.clone());
+            }
+            None => {
+                row.shift_remove(key);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply a catalog clause's own `YIELD` paging stages (`ORDER BY`/`SKIP`/
+/// `LIMIT`), in written order, to the composed rows — the composition this
+/// module owns, beside the WHERE lowering that follows the stages. The
+/// generic paging primitives (parking, the parked sort, the page cut) stay
+/// in `order.rs`; this is the one catalog-side application that reads the
+/// composed rows' own column vocabulary.
+fn apply_yield_page_stages(
+    graph: &ExecGraph<'_>,
+    params: &BTreeMap<String, Value>,
+    stages: &[relate_parser::PageStage],
+    output: &mut Vec<Row>,
+) -> Result<()> {
+    for stage in stages {
+        match stage {
+            relate_parser::PageStage::OrderBy(items) => {
+                // The front end's own order-by lowering — the one
+                // parser-to-IR contract for an order item, published beside
+                // `lower_expr` — never a second spelling here.
+                let order = relate_front::lower_order(items)?;
+                // The catalog rows are their own scope: a `YIELD` key names
+                // an output column, so parking reads the row itself, and
+                // the key plan resolves its parked-prefix collision guard
+                // and null-on-failure policy from the column vocabulary
+                // the composed rows actually carry — every column any row
+                // of the cross join holds — never from a projection item
+                // list this path does not have.
+                let columns: Vec<String> = {
+                    let mut columns = HashSet::new();
+                    for row in output.iter() {
+                        columns.extend(row.keys().cloned());
+                    }
+                    columns.into_iter().collect()
+                };
+                let keys = OrderKeys::over_columns(graph, &order, &columns);
+                for row in output.iter_mut() {
+                    park_order_keys(&keys, row, |expr, scope| eval(graph, scope, expr, params))?;
+                }
+                sort_rows_by_parked_keys(&keys, output, None)?;
+                unpark_order_keys(&keys, output);
+            }
+            relate_parser::PageStage::Skip(expr) => {
+                let count = resolve_page_bound(graph, params, &relate_front::lower_expr(expr)?)?;
+                *output = page(std::mem::take(output), PageBounds::skip(count));
+            }
+            relate_parser::PageStage::Limit(expr) => {
+                let count = resolve_page_bound(graph, params, &relate_front::lower_expr(expr)?)?;
+                *output = page(std::mem::take(output), PageBounds::limit(count));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The stage half of the catalog projection, applied once over the composed
@@ -271,51 +373,15 @@ fn finish_catalog_rows(
     // The predicate lowers before the paging stages run, so an invalid WHERE
     // expression reports ahead of any paging-expression error (ADR-0335).
     let predicate = info.where_expr.map(relate_front::lower_expr).transpose()?;
-    super::order::apply_yield_page_stages(graph, params, info.stages, &mut output)?;
+    apply_yield_page_stages(graph, params, info.stages, &mut output)?;
     if let Some(predicate) = predicate.as_ref() {
         // ADR-0335: the predicate lowers at run time, so an undefined
         // variable surfaces its typed error here instead of silently
         // filtering every row; a null value still filters.
         output = filter_rows_where(graph, params, predicate, output)?;
     }
-    // Undo the source-name shadowing (see the marker coupling invariant
-    // above): restore an outer variable the SHOW column shadowed, remove a
-    // source name it introduced. Only a genuinely absent marker means
-    // "nothing to restore"; skipping a present-but-wrong-shape row would
-    // silently drop the restore and leak the internal marker key into the
-    // output, so a broken write-site invariant fails loud for both markers
-    // alike.
-    let marker_invariant_broken = |marker: &str, found: Option<&Value>| {
-        Error::internal(format!(
-            "SHOW source-name restore: {marker} did not hold the map the write \
-             site inserts (found {found:?}); {SOURCE_CELLS} and {SOURCE_PREVIOUS} \
-             are always written together"
-        ))
-    };
     for row in &mut output {
-        let sources = match row.shift_remove(SOURCE_CELLS) {
-            None => continue,
-            Some(Value::Map(sources)) => sources,
-            Some(other) => {
-                return Err(marker_invariant_broken(SOURCE_CELLS, Some(&other)));
-            }
-        };
-        // `SOURCE_PREVIOUS` is written by the same site, so an absent or
-        // non-map value here is the same broken invariant.
-        let previous = match row.shift_remove(SOURCE_PREVIOUS) {
-            Some(Value::Map(previous)) => previous,
-            other => return Err(marker_invariant_broken(SOURCE_PREVIOUS, other.as_ref())),
-        };
-        for key in sources.keys() {
-            match previous.get(key) {
-                Some(value) => {
-                    row.insert(key.clone(), value.clone());
-                }
-                None => {
-                    row.shift_remove(key);
-                }
-            }
-        }
+        restore_source_names(row)?;
     }
     Ok(output)
 }
@@ -367,7 +433,11 @@ where
 /// Neo4j's `CREATE CONSTRAINT` expectation. The row-producing
 /// classification is the canonical `relate-front` predicate, so this
 /// module never re-enumerates the command set.
-pub(crate) fn catalog_result(rows: &[Row], clause: &relate_parser::Clause) -> Option<QueryResult> {
+pub(crate) fn catalog_result(
+    graph: &ExecGraph<'_>,
+    rows: &[Row],
+    clause: &relate_parser::Clause,
+) -> Option<QueryResult> {
     let info = relate_front::show_columns::catalog_info(clause)?;
     // The projection: `YIELD *` keeps the first row's key order when a row
     // exists (falling back to the command's full column table for a
@@ -376,7 +446,7 @@ pub(crate) fn catalog_result(rows: &[Row], clause: &relate_parser::Clause) -> Op
     let columns = match info.projection() {
         relate_front::show_columns::CatalogProjection::Star => rows
             .first()
-            .map(visible_keys)
+            .map(|row| visible_keys(graph, row))
             .unwrap_or_else(|| info.full_columns.clone()),
         relate_front::show_columns::CatalogProjection::Columns(pairs) => {
             pairs.into_iter().map(|(output, _)| output).collect()
@@ -398,6 +468,13 @@ pub(crate) fn catalog_result(rows: &[Row], clause: &relate_parser::Clause) -> Op
 
 pub(crate) fn catalog_row(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Row {
     pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+}
+
+/// The display cell for a connection's authenticated principal: its name, or
+/// the caller's command-specific `placeholder` when the surface set none.
+/// The one spelling every principal reader renders through.
+pub(crate) fn principal_cell(principal: Option<&str>, placeholder: &str) -> Value {
+    Value::String(principal.unwrap_or(placeholder).into())
 }
 
 pub(crate) fn string_list(values: impl IntoIterator<Item = String>) -> Value {

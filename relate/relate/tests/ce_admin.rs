@@ -7,7 +7,7 @@
 //! 5|25`: every other integer fails with the authored
 //! unsupported-version error), and `SHOW DATABASES` reports the
 //! three fixed namespaces — this suite opts into the `ontology`
-//! preview feature (`common::preview_ontology`) so `system_ontologies`
+//! preview feature (`common::ontology::preview_ontology`) so `system_ontologies`
 //! stays visible; ADR-0593 hides it while the opt-in is off. Amended 2026-11-04: a `USE` clause targeting a
 //! non-system namespace on an administration-command statement is
 //! rejected with CE's 42N79 auto-routing text, and a `WITH` composing an
@@ -19,9 +19,13 @@ use relate::{Database, Namespace, Value};
 
 mod common;
 
-use common::{
-    assert_ce_rejection, connection, connection_in, err_text, preview_ontology, scalar_one,
+use common::ce_errors::{
     NEEDS_SYSTEM_DATABASE_SUFFIX, USE_WITH_ADMIN_SUFFIX, WITH_ON_SYSTEM_SUFFIX,
+};
+use common::ontology::preview_ontology;
+use common::{
+    assert_ce_rejection, assert_ce_rejection_with_params, connection, connection_in, err_text,
+    list, params, scalar_one, string,
 };
 
 /// The statement is echoed verbatim; a leading `CYPHER n` preamble is
@@ -118,14 +122,19 @@ fn alter_database_rejects_every_language_but_25_with_the_authored_error() {
 #[test]
 fn alter_database_unknown_name_fails_unless_if_exists() {
     let mut conn = connection();
-    let err = conn
-        .query("ALTER DATABASE movies SET DEFAULT LANGUAGE CYPHER 25")
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.ends_with("Failed to alter the specified database 'movies': Database does not exist."),
-        "wrong error: {err}"
-    );
+    // An unknown name fails with the authored DatabaseNotFound error —
+    // the NULL keyword included (LABS-1614: the admin-name readers share
+    // one token set), which parses and fails at execution like any
+    // unknown name, not as a parse error.
+    for name in ["movies", "null"] {
+        let err = err_text(conn.query(&format!(
+            "ALTER DATABASE {name} SET DEFAULT LANGUAGE CYPHER 25"
+        )));
+        assert!(
+            err.ends_with(&relate_test_support::ce_text::alter_unknown_database(name)),
+            "wrong error for {name}: {err}"
+        );
+    }
     // `IF EXISTS` makes the same command a no-op.
     conn.query("ALTER DATABASE movies IF EXISTS SET DEFAULT LANGUAGE CYPHER 25")
         .unwrap();
@@ -281,10 +290,15 @@ fn show_database_matches_case_insensitively_and_unknown_names_return_no_rows() {
         let result = conn.query(src).unwrap();
         assert_eq!(result.rows.len(), 1, "{src}");
     }
-    let result = conn
-        .query("SHOW DATABASE movies YIELD name RETURN name")
-        .unwrap();
-    assert!(result.rows.is_empty());
+    // An unknown name returns no rows — the NULL keyword included
+    // (LABS-1614's shared admin-name token set): a keyword name is an
+    // unknown name like any other, zero rows, not a parse error.
+    for name in ["movies", "null"] {
+        let result = conn
+            .query(&format!("SHOW DATABASE {name} YIELD name RETURN name"))
+            .unwrap();
+        assert!(result.rows.is_empty(), "{name}");
+    }
 }
 
 #[test]
@@ -434,10 +448,8 @@ fn use_system_with_administration_command_stays_accepted() {
 /// `SHOW DATABASES` is the whole scope: `ALTER DATABASE`, the other §2
 /// command, cannot be composed at all — every composed form of it is
 /// rejected before this gate (the front end's stand-alone rule, or 51N27).
-/// The user- and role-management commands (`SHOW USERS`/`ROLES`/`SERVERS`,
-/// `TERMINATE TRANSACTIONS`) are a follow-up: the §2 vocabulary also decides
-/// which commands run from any namespace (ADR-0116 §2, ADR-0229 §1), so
-/// extending it is its own decision.
+/// `SHOW CURRENT USER` joins the rule below; `SHOW USERS`/`ROLES`/`SERVERS`
+/// and `TERMINATE TRANSACTIONS` are not covered (not shown to compose on live).
 #[test]
 fn composed_show_databases_is_rejected_off_system() {
     let mut conn = connection();
@@ -462,6 +474,35 @@ fn composed_show_databases_is_rejected_off_system() {
             &format!("SystemDatabaseRequired: {NEEDS_SYSTEM_DATABASE_SUFFIX}SHOW DATABASES"),
             "SemanticError", // 51N28 rides the nested SystemDatabaseRequired token
         );
+    }
+}
+
+/// The composed `SHOW CURRENT USER` form is the same 51N28 off `system`
+/// (live 2026.10.1 verified), while the standalone command keeps running on
+/// the user namespace. Composition-only: the §2 vocabulary is untouched.
+#[test]
+fn composed_show_current_user_is_rejected_off_system() {
+    let mut conn = connection();
+    for src in [
+        "SHOW CURRENT USER YIELD user MATCH (n) RETURN n",
+        "SHOW CURRENT USER YIELD user WITH 1 AS n RETURN n",
+        "EXPLAIN SHOW CURRENT USER YIELD user MATCH (n) RETURN n",
+    ] {
+        assert_ce_rejection(
+            &mut conn,
+            src,
+            &format!("SystemDatabaseRequired: {NEEDS_SYSTEM_DATABASE_SUFFIX}SHOW CURRENT USER"),
+            "SemanticError",
+        );
+    }
+    for src in [
+        "SHOW CURRENT USER",
+        "SHOW CURRENT USER YIELD user RETURN user",
+    ] {
+        let result = conn
+            .query(src)
+            .unwrap_or_else(|e| panic!("{src} should still run: {e}"));
+        assert_eq!(result.rows.len(), 1, "{src}");
     }
 }
 
@@ -542,17 +583,10 @@ fn a_non_string_transaction_id_is_an_argument_type_error() {
 fn show_transactions_self_row_carries_the_default_columns() {
     let mut conn = connection();
     let result = conn.query("SHOW TRANSACTIONS").unwrap();
+    // Against the canonical table, so the rendered set is stated once.
     assert_eq!(
         result.header.columns,
-        [
-            "transactionId",
-            "currentQuery",
-            "database",
-            "username",
-            "status",
-            "connectionId",
-            "clientAddress",
-        ]
+        relate_front::show_columns::DEFAULT_TRANSACTION_COLUMNS
     );
     assert_eq!(
         result.rows,
@@ -580,6 +614,86 @@ fn show_transactions_self_row_reports_the_session_namespace() {
         ),
         Value::String("system".into())
     );
+}
+
+/// `SHOW TRANSACTIONS` rejects a YIELD name it does not accept: live CE
+/// 2026.10.1 answers `YIELD nope` with a SyntaxError ("Trying to YIELD
+/// non-existing column: `nope`", 42001), never a silently null column.
+#[test]
+fn show_transactions_rejects_an_unknown_yield_column() {
+    let mut conn = connection();
+    assert_ce_rejection(
+        &mut conn,
+        "SHOW TRANSACTIONS YIELD nope",
+        "is not a valid SHOW TRANSACTIONS column",
+        "SyntaxError",
+    );
+}
+
+/// The columns the self row has engine state for; every other live column is
+/// a typed Null (documented in the Rust spec).
+const FILLED_TRANSACTION_COLUMNS: &[&str] = &[
+    "connectionId",
+    "currentQuery",
+    "database",
+    "status",
+    "transactionId",
+    "username",
+    "currentQueryStatus",
+    "metaData",
+    "parameters",
+];
+
+/// `YIELD *` carries every live column, alphabetical, matched or not, and a
+/// named `YIELD` of a column beyond the seven defaults yields its value.
+#[test]
+fn show_transactions_yield_star_carries_every_live_column() {
+    let mut conn = connection();
+    let full = relate_front::show_columns::full_transaction_columns();
+    assert_eq!(full.len(), 40);
+    for src in [
+        "SHOW TRANSACTIONS YIELD *",
+        "SHOW TRANSACTIONS 'none-transaction-9' YIELD *",
+    ] {
+        let result = conn.query(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert_eq!(result.header.columns, full, "{src}");
+    }
+    let result = conn.query("SHOW TRANSACTIONS YIELD *").unwrap();
+    assert_eq!(result.rows.len(), 1);
+    for (column, cell) in full.iter().zip(&result.rows[0]) {
+        let filled = FILLED_TRANSACTION_COLUMNS.contains(&column.as_str());
+        assert_eq!(
+            *cell == Value::Null,
+            !filled,
+            "{column}: filled iff the engine has state for it"
+        );
+    }
+    // A named YIELD of a non-default column: a typed Null where the engine
+    // has no state, a real value where it has.
+    assert_eq!(
+        scalar_one(
+            &mut conn,
+            "SHOW TRANSACTIONS YIELD elapsedTime RETURN elapsedTime"
+        ),
+        Value::Null
+    );
+    assert_eq!(
+        scalar_one(
+            &mut conn,
+            "SHOW TRANSACTIONS YIELD currentQueryStatus RETURN currentQueryStatus"
+        ),
+        Value::String("running".into())
+    );
+    // Live: `YIELD * RETURN elapsedTime` and `YIELD * WHERE elapsedTime IS
+    // NULL` bring every column into scope.
+    assert_eq!(
+        scalar_one(&mut conn, "SHOW TRANSACTIONS YIELD * RETURN elapsedTime"),
+        Value::Null
+    );
+    let matched = conn
+        .query("SHOW TRANSACTIONS YIELD * WHERE elapsedTime IS NULL")
+        .unwrap();
+    assert_eq!(matched.rows.len(), 1);
 }
 
 /// `TERMINATE TRANSACTIONS` projects over each input row independently: a
@@ -638,4 +752,60 @@ fn terminate_transactions_projects_per_input_row() {
             .collect();
         assert_eq!(got, expected, "{src}");
     }
+}
+
+/// The reported id is live's canonical form: the database name of a
+/// `<database>-transaction-<id>` id is lowercased, so the corpus's
+/// `'noDB-transaction-123'` reports `'nodb-transaction-123'` (verified
+/// against live 2026.10.1 enterprise, which also lowercases a mixed-case
+/// `'NoDB-transaction-123'`).
+#[test]
+fn terminate_transactions_reports_the_lowercased_database_name() {
+    let mut conn = connection();
+    for (src, expected) in [
+        (
+            "TERMINATE TRANSACTIONS 'noDB-transaction-123' YIELD transactionId RETURN transactionId",
+            "nodb-transaction-123",
+        ),
+        (
+            "TERMINATE TRANSACTIONS 'SYSTEM-transaction-7' YIELD * RETURN transactionId",
+            "system-transaction-7",
+        ),
+    ] {
+        assert_eq!(scalar_one(&mut conn, src), string(expected), "{src}");
+    }
+}
+
+/// An id argument that names no transaction at all — the empty list, literal
+/// or parameter — is live's 22N06 missing-required-input rejection (the
+/// `SemanticError` class), not an empty successful result. A NULL id stays
+/// one absent id and gets its own row.
+#[test]
+fn an_empty_transaction_id_list_is_a_missing_id() {
+    let mut conn = connection();
+    let message = "Missing transaction id to terminate, the transaction id can be \
+                   found using `SHOW TRANSACTIONS`.";
+    for (src, params) in [
+        ("TERMINATE TRANSACTIONS []", params(&[])),
+        (
+            "TERMINATE TRANSACTIONS $id",
+            params(&[("id", list(Vec::new()))]),
+        ),
+    ] {
+        assert_ce_rejection_with_params(&mut conn, src, params, message, "SemanticError");
+    }
+}
+
+/// An explicitly YIELD'd column the command does not report is live's
+/// invalid-column rejection — the `SyntaxError` class, like every other SHOW
+/// command's YIELD check.
+#[test]
+fn terminate_transactions_rejects_an_unknown_yield_column() {
+    let mut conn = connection();
+    assert_ce_rejection(
+        &mut conn,
+        "TERMINATE TRANSACTION 'neo4j-transaction-1' YIELD nope",
+        "'nope' is not a valid TERMINATE TRANSACTIONS column",
+        "SyntaxError",
+    );
 }

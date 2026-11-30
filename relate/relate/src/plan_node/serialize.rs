@@ -9,15 +9,9 @@ use std::collections::BTreeMap;
 use relate_model::wire;
 use relate_model::wire::plan_keys;
 
-use super::{ClauseMetrics, PlanNode, PlanWarning};
+use super::metric_args::{put_estimate, put_metric, put_metrics, put_optional_metric};
+use super::{PlanNode, PlanWarning};
 use crate::Value;
-
-/// One metric arg, through the wire's one width policy (`metric_i64`):
-/// saturate at the i64 boundary, never an unchecked cast — the insert
-/// idiom every metric field shares.
-fn put_metric(args: &mut BTreeMap<String, Value>, key: &str, value: u128) {
-    args.insert(key.to_string(), Value::Int(wire::metric_i64(value)));
-}
 
 impl PlanNode {
     /// The Neo4j-facing plan value (ADR-0357) — the one boundary every
@@ -58,7 +52,7 @@ impl PlanNode {
         // Neo4j's `EstimatedRows` is a float; the engine's own form keeps
         // the integer — the mirror converts it so float-parsing tooling
         // (cypher-shell's summary) reads it.
-        if let Some(estimate) = self.estimated_rows {
+        if let Some(estimate) = self.estimated_rows() {
             args.insert(
                 plan_keys::ESTIMATED_ROWS.to_string(),
                 Value::Float(estimate as f64),
@@ -70,7 +64,7 @@ impl PlanNode {
         if let Some(metrics) = self.metrics {
             args.insert(
                 plan_keys::MEMORY.to_string(),
-                Value::Int(wire::metric_i64(metrics.memory_bytes as u128)),
+                Value::Int(wire::metric_i64(u128::from(metrics.memory_bytes))),
             );
         }
         let planner = wire::NEO4J_PLANNER_IMPL;
@@ -108,9 +102,56 @@ impl PlanNode {
     /// and tooling consumers that already read Neo4j plans read this
     /// engine's plans unmodified, and the later `PROFILE` phases add their
     /// metrics as further `args` entries. Surfaces convert to their wire
-    /// value type (`value_to_cypher`) at their own boundary.
+    /// value type (`plan_value_to_cypher`, the plan-wire crossing under
+    /// its walk-sized budget, ADR-0628) at their own boundary — gated by
+    /// [`Self::ensure_plan_wire_budget`] first, so this recursive build
+    /// never runs on a past-budget tree.
     pub fn to_value(&self) -> Value {
         Value::Map(std::sync::Arc::new(self.node_map(self.base_args())))
+    }
+
+    /// The tree's container depth in the plan-wire crossing's accounting
+    /// (ADR-0628's probe): each node contributes its map (one level) and,
+    /// when it carries children, the list around them (one more), so the
+    /// deepest chain of a real plan is the children chain; every other
+    /// branch (the `args` map, `identifiers`, the warnings) holds scalars
+    /// and never dominates a tree at the budget's scale. **Iterative** —
+    /// an explicit worklist over the children slices, no recursion, no
+    /// building, no allocation beyond the worklist — so probing a
+    /// past-budget tree costs nothing on the caller's stack. Every
+    /// plan-crossing boundary runs this before any recursive build (see
+    /// [`Self::ensure_plan_wire_budget`]).
+    pub fn plan_wire_depth(&self) -> u32 {
+        let mut max = 0u32;
+        // (node, its own level): the root's map is level 1.
+        let mut work: Vec<(&PlanNode, u32)> = vec![(self, 1)];
+        while let Some((node, level)) = work.pop() {
+            max = max.max(level);
+            // The children's list is one level deeper than this node's
+            // map, each child's map one deeper still.
+            work.extend(node.children.iter().map(|child| (child, level + 2)));
+        }
+        max
+    }
+
+    /// The plan-wire budget check (ADR-0628): `Ok` when this tree's
+    /// [`Self::plan_wire_depth`] sits within `MAX_PLAN_WIRE_DEPTH`, else
+    /// the typed capacity refusal every plan-crossing boundary raises
+    /// **before** any recursive build (`to_value`/`to_neo4j_value`) or
+    /// crossing runs — the abort class the security round closed: those
+    /// builds recurse per plan operator on the caller's thread, so a
+    /// past-budget plan must refuse here, from the typed tree, without
+    /// ever being built.
+    pub fn ensure_plan_wire_budget(&self) -> crate::Result<()> {
+        let depth = self.plan_wire_depth();
+        if depth > crate::MAX_PLAN_WIRE_DEPTH {
+            Err(crate::Error::capacity_plan_wire(
+                u64::from(depth),
+                u64::from(crate::MAX_PLAN_WIRE_DEPTH),
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     /// The node's base args (ADR-0345): `Id` (the pre-order number), the
@@ -119,33 +160,23 @@ impl PlanNode {
     /// construction the undecorated and the Neo4j-facing forms both build
     /// from, so they cannot drift.
     fn base_args(&self) -> BTreeMap<String, Value> {
-        let mut args: BTreeMap<String, Value> = [
-            // One width policy for every plan integer (wire's
-            // `metric_i64`): saturate at the i64 boundary, never an
-            // unchecked cast.
-            (
-                plan_keys::ID.to_string(),
-                Value::Int(wire::metric_i64(self.id as u128)),
-            ),
-            (
-                plan_keys::DETAILS.to_string(),
-                Value::String(self.details.as_str().into()),
-            ),
-        ]
+        let mut args: BTreeMap<String, Value> = [(
+            plan_keys::DETAILS.to_string(),
+            Value::String(self.details.as_str().into()),
+        )]
         .into_iter()
         .collect();
-        if let Some(estimate) = self.estimated_rows {
-            args.insert(
-                plan_keys::ESTIMATED_ROWS.to_string(),
-                Value::Int(wire::metric_i64(estimate as u128)),
-            );
-        }
-        if let Some(peak) = self.token_estimate {
-            args.insert(
-                "PeakLogicalBytes".to_string(),
-                Value::Int(wire::metric_i64(peak.peak_logical_bytes as u128)),
-            );
-        }
+        // Every plan integer goes through the one width policy
+        // (`put_metric`'s `metric_i64`: saturate at the i64 boundary,
+        // never an unchecked cast).
+        put_metric(&mut args, plan_keys::ID, self.id as u128);
+        put_estimate(&mut args, self.estimate);
+        put_optional_metric(
+            &mut args,
+            plan_keys::PEAK_LOGICAL_BYTES,
+            self.token_estimate
+                .map(|peak| u128::from(peak.peak_logical_bytes)),
+        );
         // LABS-1117: the store's static pattern-engine rung on a MATCH
         // operator — the one engagement fact EXPLAIN can state.
         if let Some(engine) = self.pattern_engine {
@@ -154,155 +185,51 @@ impl PlanNode {
                 Value::String(engine.as_str().into()),
             );
         }
+        // Virtual plan operators: a fused child names its parent (the
+        // `FusedInto` key's presence IS the fused fact — no separate
+        // flag) and carries only the metrics a real counter measured
+        // for its step (the seek pair) — never the PROFILE metric
+        // block, which stays the fused parent's clause totals. The
+        // never-blocks half is enforced here, at the production
+        // boundary: a node the engine cannot write is one its own
+        // parser can never reject.
+        if let Some(fused) = self.fused() {
+            assert!(
+                self.metrics.is_none(),
+                "a fused virtual child never carries the operator metric block"
+            );
+            put_metric(&mut args, plan_keys::FUSED_INTO, fused.parent as u128);
+            if let Some(metrics) = fused.metrics {
+                put_metric(&mut args, plan_keys::SEEK_TIME_NS, metrics.seek_ns);
+                put_metric(
+                    &mut args,
+                    plan_keys::NODE_READS,
+                    u128::from(metrics.node_reads),
+                );
+            }
+        }
+        // REL8-2047: a batched body subtree's root names its
+        // `CallSubquery` parent — the presence of `BodyOf` IS the body
+        // role, so a walk tells it from the data-flow child.
+        if let Some(parent) = self.body_of() {
+            // ADR-0681: a batched body's operators run inside the
+            // `CallSubquery` operator's batch, so their work is that
+            // operator's record — the body role carries no metric block
+            // of its own, the fused role's rule, enforced here at the
+            // production boundary.
+            assert!(
+                self.metrics.is_none(),
+                "a batched body operator never carries the operator metric block"
+            );
+            put_metric(&mut args, plan_keys::BODY_OF, parent as u128);
+        }
         // PROFILE metrics (ADR-0344 phase 2 + metric fields): present
         // only on PROFILE trees, emitted together — through the one
         // emission helper every metrics feature extends.
         if let Some(metrics) = self.metrics {
-            Self::put_metrics(&mut args, &metrics);
+            put_metrics(&mut args, &metrics);
         }
         args
-    }
-
-    /// The frontier family's integer counters by wire key, one table for
-    /// the cluster (the budget fraction, the one float, rides beside it).
-    fn frontier_counters(
-        frontier: &relate_executor::FrontierCounters,
-    ) -> [(&'static str, u128); 10] {
-        [
-            (plan_keys::FRONTIER_EDGES, frontier.edge_visits as u128),
-            (plan_keys::FRONTIER_LEVELS, frontier.levels as u128),
-            (plan_keys::FRONTIER_ENDPOINTS, frontier.endpoints as u128),
-            (plan_keys::FRONTIER_CELLS, frontier.cells as u128),
-            (plan_keys::FRONTIER_MEMO_HITS, frontier.memo_hits as u128),
-            (
-                plan_keys::FRONTIER_MEMO_MISSES,
-                frontier.memo_misses as u128,
-            ),
-            (
-                plan_keys::FRONTIER_REPRESENTATIVE_PROOFS,
-                frontier.representative_proofs as u128,
-            ),
-            (
-                plan_keys::FRONTIER_SEARCH_PROVEN,
-                frontier.search_proven as u128,
-            ),
-            (
-                plan_keys::FRONTIER_SEARCH_DISPROVEN,
-                frontier.search_disproven as u128,
-            ),
-            (
-                plan_keys::FRONTIER_DECLINED_EXHAUSTED,
-                frontier.declined_exhausted as u128,
-            ),
-        ]
-    }
-
-    /// The PROFILE metrics' arg emission (ADR-0344 phase 2 + metric
-    /// fields, LABS-369's kinds and start, LABS-448's phase times): one
-    /// helper every metrics feature extends, so base_args reads as base
-    /// fields + row estimate + peak workspace + metrics.
-    fn put_metrics(args: &mut BTreeMap<String, Value>, metrics: &ClauseMetrics) {
-        // One width policy for every metric field (wire's
-        // `metric_i64`): saturate, never an unchecked cast on one
-        // field and a clamp on the other.
-        put_metric(args, plan_keys::ROWS, metrics.rows as u128);
-        put_metric(args, plan_keys::TIME_NS, metrics.time_ns);
-        put_metric(args, plan_keys::DB_HITS, metrics.db_hits as u128);
-        // LABS-369: the read-kind mix behind the one `DbHits` total,
-        // and the walk's chosen start (element, direction, reason) —
-        // the facts an opaque `Expand` hid. Emitted together with the
-        // metric block, so a PROFILE tree carries them or none.
-        args.insert(
-            plan_keys::HOPS.to_string(),
-            Value::Int(wire::metric_i64(metrics.reads.hops as u128)),
-        );
-        args.insert(
-            plan_keys::NEIGHBOR_WALKS.to_string(),
-            Value::Int(wire::metric_i64(metrics.reads.neighbor_walks as u128)),
-        );
-        args.insert(
-            plan_keys::NODE_READS.to_string(),
-            Value::Int(wire::metric_i64(metrics.reads.node_reads as u128)),
-        );
-        // LABS-448: the phase times the read kinds' store work spent —
-        // the seek (candidate resolution and admission) and the walk
-        // (relationship traversal), inclusive of a multi-element
-        // pattern's nested phases. Emitted with the metric block like
-        // the kinds.
-        put_metric(args, plan_keys::SEEK_TIME_NS, metrics.phases.seek_ns);
-        put_metric(args, plan_keys::WALK_TIME_NS, metrics.phases.walk_ns);
-        if let Some(start) = metrics.start {
-            put_metric(args, plan_keys::START_ELEMENT, start.element as u128);
-            args.insert(
-                plan_keys::START_BACKWARD.to_string(),
-                Value::Bool(start.backward),
-            );
-            args.insert(
-                plan_keys::START_REASON.to_string(),
-                Value::String(start.reason.as_str().into()),
-            );
-        }
-        // LABS-1117: which rung served the clause's MATCH walk — the
-        // chain, the hub-star, the frontier-NFA rung, or the per-row
-        // walker. Emitted only when a rung served the clause, with the
-        // metric set; the chain's hop count rides beside it.
-        if let Some(kernel) = metrics.kernel {
-            args.insert(
-                plan_keys::KERNEL_RUNG.to_string(),
-                Value::String(kernel.as_str().into()),
-            );
-            if let relate_executor::KernelRung::Chain { hops } = kernel {
-                put_metric(args, plan_keys::KERNEL_HOPS, hops as u128);
-            }
-        }
-        // ADR-0468 (LABS-359): the batch scan/filter/project chain ran
-        // this clause — emitted only when true, never a `false` beside
-        // the absent fact, like the start trio's presence-only shape.
-        if metrics.batched {
-            args.insert(plan_keys::BATCHED.to_string(), Value::Bool(true));
-        }
-        // LABS-645: the batch filter's zone skips — emitted only when
-        // nonzero (a count's presence-only shape, `Batched`'s when-true
-        // rule), with the metric set.
-        if metrics.zone_skips > 0 {
-            put_metric(args, plan_keys::ZONE_SKIPS, metrics.zone_skips as u128);
-        }
-        // ADR-0478: the frontier family's run counters — the operator
-        // marker (the plan table's `[frontier …]`) and its own set —
-        // emitted only when the family ran the clause (`levels > 0`: a
-        // run always completes its level 0, a declined clause is all
-        // zeros), the integers together like the start trio. The NFA
-        // rung's own facts ride the same presence (ADR-0516): the cells,
-        // the rule memo's hits and misses, the admission asks by
-        // verdict, and the budget fraction — the one float metric, the
-        // counter's own derivation, never a re-spelled division.
-        if metrics.frontier.levels > 0 {
-            let frontier = &metrics.frontier;
-            for (key, count) in Self::frontier_counters(frontier) {
-                put_metric(args, key, count);
-            }
-            args.insert(
-                plan_keys::FRONTIER_BUDGET_FRACTION.to_string(),
-                Value::Float(frontier.budget_fraction()),
-            );
-        }
-        // ADR-0516: the frontier rung's run-time decline — the typed
-        // reason's stable wire name, emitted only when the rung fell
-        // through, like the start trio's presence-only shape.
-        if let Some(reason) = metrics.frontier_decline {
-            args.insert(
-                plan_keys::FRONTIER_DECLINE_REASON.to_string(),
-                Value::String(reason.as_str().into()),
-            );
-        }
-        put_metric(args, plan_keys::MEMORY_BYTES, metrics.memory_bytes as u128);
-        // ADR-0463: the expression allocation charged by the operator's
-        // clause, beside the row-materialization bytes it already reports.
-        put_metric(
-            args,
-            plan_keys::EXPRESSION_BUILT_BYTES,
-            metrics.expression_built_bytes as u128,
-        );
     }
 
     /// The node's map (ADR-0345) around `args`: `operatorType`, `args`,
@@ -388,7 +315,7 @@ fn warning_value(warning: &PlanWarning) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::super::PlanWarning;
+    use super::super::{ClauseMetrics, PlanWarning};
     use super::*;
 
     /// The wire warnings on a node carrying one: the typed vocabulary's
@@ -397,43 +324,25 @@ mod tests {
     fn to_value_serializes_warnings_by_name() {
         let node = PlanNode::new("AllNodesScan", "()".to_string(), Vec::new(), Vec::new())
             .with_warnings(vec![PlanWarning::AllNodesScan]);
-        let Value::Map(node) = node.to_value() else {
-            panic!("the wire node is a map");
-        };
-        let warnings = match node.get(plan_keys::WARNINGS) {
-            Some(Value::List(warnings)) => warnings,
-            other => panic!("warnings serialize as a list, got {other:?}"),
-        };
-        // The warning map carries the name and the payload — the
-        // suggested index — so the wire consumer renders the engine's
-        // own message text.
-        let all_nodes_scan = warnings
-            .iter()
-            .map(|w| match w {
-                Value::Map(fields) => (
-                    match fields.get(plan_keys::WARNING_NAME) {
-                        Some(Value::String(name)) => name.to_string(),
-                        other => panic!(
-                            "a warning's {} is a string, got {other:?}",
-                            plan_keys::WARNING_NAME
-                        ),
-                    },
-                    match fields.get(plan_keys::WARNING_INDEX) {
-                        Some(Value::String(index)) => Some(index.to_string()),
-                        None => None,
-                        other => panic!(
-                            "a warning's {} is a string when present, got {other:?}",
-                            plan_keys::WARNING_INDEX
-                        ),
-                    },
-                ),
-                other => panic!("a warning serializes as a map, got {other:?}"),
-            })
-            .collect::<Vec<_>>();
+        // Round-trip through the wire accessor's one validating parse
+        // (`from_wire_parts`): the name is the wire spelling and the
+        // warning carries no payload.
+        let wire_value = relate_core::value_to_cypher(&node.to_value());
         assert_eq!(
-            all_nodes_scan,
-            vec![("AllNodesScan".to_string(), None)],
-            "the name is the wire spelling and the warning carries no payload"
+            wire::plan_node_wire(&wire_value).warnings,
+            vec![PlanWarning::AllNodesScan]
+        );
+        let with_payload =
+            PlanNode::new("NodeByLabelScan", "()".to_string(), Vec::new(), Vec::new())
+                .with_warnings(vec![PlanWarning::LabelDisjunctionScan {
+                    indexes: ":A(x), :B(x)".to_string(),
+                }]);
+        assert_eq!(
+            wire::plan_node_wire(&relate_core::value_to_cypher(&with_payload.to_value())).warnings,
+            vec![PlanWarning::LabelDisjunctionScan {
+                indexes: ":A(x), :B(x)".to_string()
+            }],
+            "the payload survives the round trip"
         );
         // A node with no warnings carries no `warnings` key — never an
         // empty list fabricated beside the absent ones.
@@ -449,20 +358,141 @@ mod tests {
         assert!(clean.get(plan_keys::WARNINGS).is_none());
     }
 
+    /// REL8-2047: the batched body role survives the wire round trip —
+    /// `BodyOf` carries the `CallSubquery` parent's id, and the node is
+    /// not an executed child on either side of the crossing.
+    #[test]
+    fn to_value_round_trips_the_batched_body_role() {
+        let call = PlanNode::new("CallSubquery", String::new(), Vec::new(), Vec::new());
+        let body = PlanNode::new("Create", "(:BC)".to_string(), Vec::new(), Vec::new());
+        let mut root = call;
+        root.children.push(body.with_body(root.id));
+        let wire_value = relate_core::value_to_cypher(&root.to_value());
+        let parsed = wire::plan_node_wire(&wire_value);
+        let body = wire::plan_node_wire(&parsed.children[0]);
+        assert_eq!(
+            body.body_of,
+            Some(parsed.id),
+            "the body role survives the round trip"
+        );
+        assert!(
+            parsed.executed_children().next().is_none(),
+            "a batched body's operators are not executed children"
+        );
+    }
+
+    /// REL8-2047: the `IN TRANSACTIONS` batch facts survive the wire round
+    /// trip — the seven integers emitted together, present only when the
+    /// arm ran batches (a zeroed-facts operator emits no key).
+    #[test]
+    fn to_value_round_trips_the_in_tx_batch_facts() {
+        let intx = relate_executor::InTxBatches {
+            batches: 4,
+            committed: 3,
+            rolled_back: 1,
+            peak_input_rows_bytes: 900,
+            peak_output_rows_bytes: 800,
+            peak_scratch_bytes: 700,
+            peak_wal_bytes: 600,
+        };
+        let base = zeroed_metrics();
+        let mut node = PlanNode::new("CallSubquery", String::new(), Vec::new(), Vec::new());
+        node.metrics = Some(ClauseMetrics { intx, ..base });
+        let wire_value = relate_core::value_to_cypher(&node.to_value());
+        let parsed = wire::plan_node_wire(&wire_value);
+        assert_eq!(
+            parsed.metrics.expect("the node carries metrics").intx,
+            wire::PlanInTxWire {
+                batches: 4,
+                committed: 3,
+                rolled_back: 1,
+                peak_input_rows_bytes: 900,
+                peak_output_rows_bytes: 800,
+                peak_scratch_bytes: 700,
+                peak_wal_bytes: 600,
+            },
+            "the batch facts survive the round trip"
+        );
+        // An arm that ran no batch emits no key: the zeroed facts never
+        // appear as a group of zeros on the wire.
+        node.metrics = Some(base);
+        let args = match node.to_value() {
+            Value::Map(node) => match node.get(plan_keys::ARGS) {
+                Some(Value::Map(args)) => args.as_ref().clone(),
+                other => panic!("the node carries args: {other:?}"),
+            },
+            other => panic!("the wire node is a map: {other:?}"),
+        };
+        for key in plan_keys::IN_TX_GROUP_KEYS {
+            assert!(
+                !args.contains_key(key),
+                "no {key} without a batch: {args:?}"
+            );
+        }
+    }
+
+    /// The metrics fixture the batch-facts round trip's two arms share.
+    fn zeroed_metrics() -> ClauseMetrics {
+        ClauseMetrics {
+            rows: 9,
+            time_ns: 1,
+            ..Default::default()
+        }
+    }
+
+    /// ADR-0708: the provenance key rides with the estimate, decodes
+    /// through the wire accessor, and is absent without an estimate; the
+    /// name table matches the typed vocabulary.
+    #[test]
+    fn to_value_emits_the_estimate_provenance_with_the_estimate() {
+        use relate_model::wire::{plan_node_wire, EstimateProvenance};
+        let estimated = PlanNode::new("AllNodesScan", "(n)".to_string(), Vec::new(), Vec::new())
+            .with_estimate(7, EstimateProvenance::Defaulted);
+        let wire = estimated.to_value();
+        let cypher = relate_core::value_to_cypher(&wire);
+        let node = plan_node_wire(&cypher);
+        assert_eq!(node.estimated_rows, Some(7));
+        assert_eq!(
+            node.estimate_provenance,
+            Some(EstimateProvenance::Defaulted)
+        );
+        let bare = PlanNode::new("AllNodesScan", "(n)".to_string(), Vec::new(), Vec::new());
+        let bare_cypher = relate_core::value_to_cypher(&bare.to_value());
+        assert_eq!(plan_node_wire(&bare_cypher).estimate_provenance, None);
+        // The spellings are pinned literally, through an exhaustive match: a
+        // renamed wire name, or a new variant without a pinned name, fails here.
+        for provenance in [
+            EstimateProvenance::Measured,
+            EstimateProvenance::Sampled,
+            EstimateProvenance::Statistic,
+            EstimateProvenance::Defaulted,
+        ] {
+            let pinned = match provenance {
+                EstimateProvenance::Measured => "measured",
+                EstimateProvenance::Sampled => "sampled",
+                EstimateProvenance::Statistic => "statistic",
+                EstimateProvenance::Defaulted => "defaulted",
+            };
+            assert_eq!(provenance.as_str(), pinned);
+            assert_eq!(EstimateProvenance::from_name(pinned), Some(provenance));
+            assert!(EstimateProvenance::NAMES.contains(&pinned));
+        }
+    }
+
     /// The Neo4j-facing entry is root-shaped (ADR-0357): the root carries
     /// the Neo4j-facing args while its children keep the engine's own form —
     /// `EstimatedRows` an integer on the child, a float only on the root.
     #[test]
     fn to_neo4j_value_decorates_the_root_and_keeps_children_undecorated() {
         let mut child = PlanNode::new("AllNodesScan", "(n)".to_string(), Vec::new(), Vec::new());
-        child.estimated_rows = Some(7);
+        child.estimate = Some(crate::PlanEstimate::measured(7));
         let mut root = PlanNode::new(
             "ProduceResults",
             "1 item(s)".to_string(),
             Vec::new(),
             vec![child],
         );
-        root.estimated_rows = Some(3);
+        root.estimate = Some(crate::PlanEstimate::measured(3));
 
         let Value::Map(root_map) = root.to_neo4j_value("Query: RETURN 1\nPlan:") else {
             panic!("a root decorates to a map");
@@ -514,7 +544,9 @@ mod tests {
         // Exhaustive matches tie the iterated lists below to the enums:
         // a new variant fails to compile here until it is listed.
         let _ = |reason: FrontierRunDecline| match reason {
-            FrontierRunDecline::RearrivalBudget | FrontierRunDecline::TableBudget => (),
+            FrontierRunDecline::RearrivalBudget
+            | FrontierRunDecline::TableBudget
+            | FrontierRunDecline::ShortCap => (),
         };
         let _ = |reason: FrontierDecline| match reason {
             FrontierDecline::MultiplePatterns
@@ -539,10 +571,7 @@ mod tests {
             | StartReason::IndexZero => (),
         };
         let _ = |rung: KernelRung| match rung {
-            KernelRung::Chain { .. }
-            | KernelRung::HubStar
-            | KernelRung::FrontierNfa
-            | KernelRung::Walker => (),
+            KernelRung::Chain { .. } | KernelRung::FrontierNfa | KernelRung::Walker => (),
         };
         let declines: Vec<&str> = FrontierRunDecline::ALL
             .iter()
@@ -562,7 +591,6 @@ mod tests {
         assert_eq!(starts, plan_keys::REASONS);
         let rungs: Vec<&str> = [
             KernelRung::Chain { hops: 3 },
-            KernelRung::HubStar,
             KernelRung::FrontierNfa,
             KernelRung::Walker,
         ]
@@ -570,5 +598,67 @@ mod tests {
         .map(|rung| rung.as_str())
         .collect();
         assert_eq!(rungs, plan_keys::KERNEL_RUNGS);
+    }
+
+    /// ADR-0628's probe: the children-chain depth the plan-wire crossing
+    /// counts — each node its map, the children list around the next —
+    /// returned by an iterative DFS whose worklist is its only
+    /// allocation. The 50 000-node chain pins the no-recursion shape
+    /// twice over: a recursive probe over it would overflow a test
+    /// thread's stack, and — dropped here on the ordinary test thread —
+    /// it is the iterative `PlanNode` drop's regression proof (the
+    /// derived recursive drop overflows at this depth).
+    #[test]
+    fn plan_wire_depth_counts_the_children_chain_iteratively() {
+        let chain = |nodes: usize| {
+            let mut root = PlanNode::new("ProduceResults", String::new(), Vec::new(), Vec::new());
+            for _ in 1..nodes {
+                root = PlanNode::new("Create", String::new(), Vec::new(), vec![root]);
+            }
+            root
+        };
+        assert_eq!(chain(1).plan_wire_depth(), 1, "a lone node is its own map");
+        assert_eq!(
+            chain(3).plan_wire_depth(),
+            5,
+            "a map and a children list per link"
+        );
+        // The deep chain, dropped at the end of this scope on the ordinary
+        // test thread: with the iterative `Drop` that is a constant-stack
+        // drain — the derived recursive drop overflows a test thread at
+        // this depth, so this drop is the drain's regression proof as
+        // much as the probe's own iterativity is.
+        let deep = chain(50_000);
+        assert_eq!(
+            deep.plan_wire_depth(),
+            2 * 50_000 - 1,
+            "the deep chain, probed iteratively"
+        );
+        drop(deep);
+        // The budget check over the same facts: a chain within the budget
+        // passes, one past it takes the typed refusal.
+        assert!(
+            chain(2).ensure_plan_wire_budget().is_ok(),
+            "a three-level chain sits far under the budget"
+        );
+        let past = chain(crate::MAX_PLAN_WIRE_DEPTH as usize / 2 + 2);
+        assert_eq!(
+            past.plan_wire_depth(),
+            2 * (crate::MAX_PLAN_WIRE_DEPTH / 2 + 2) - 1
+        );
+        match past.ensure_plan_wire_budget() {
+            Err(crate::Error::Capacity {
+                kind: crate::CapacityKind::PlanWire,
+                limit,
+                ..
+            }) => {
+                assert_eq!(
+                    limit,
+                    u64::from(crate::MAX_PLAN_WIRE_DEPTH),
+                    "the refusal names the budget"
+                );
+            }
+            other => panic!("a past-budget tree takes the typed refusal: {other:?}"),
+        }
     }
 }

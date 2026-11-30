@@ -280,8 +280,11 @@ JVMs with `RELATE_LIB`, `java.library.path`, `DYLD_LIBRARY_PATH` and
 `LD_LIBRARY_PATH` removed, and runs
 [`examples/BundledNative.java`](examples/BundledNative.java) and the
 end-to-end example
-[`examples/RelateE2E.java`](examples/RelateE2E.java). No workflow
-publishes the jars to Maven Central yet.
+[`examples/RelateE2E.java`](examples/RelateE2E.java). The jars reach
+Maven Central through the `maven-central` job of `publish-registries.yml`
+(on by default for manual dispatches, and chained from a release
+dispatched with `registries=true`, ADR-0630); each deployment publishes
+itself once Central validates it.
 
 **Measured jar sizes** (0.1.0, release natives): one native is ~24 MB
 uncompressed and DEFLATE brings a jar to ~8.4 MB (darwin-arm64) / ~9.2 MB
@@ -311,7 +314,7 @@ against linux-arm64, Temurin 17):
 ```sh
 # 1. the engine library for the container's platform
 docker run --rm -v "$PWD":/workspace -w /workspace \
-  rust:1.88-bookworm cargo build --release -p relate-ffi
+  rust:1.99-bookworm cargo build --release -p relate-ffi
 # 2. the jar, installed into a container-local Maven repository
 docker run --rm -v "$PWD":/workspace -v "$HOME/.m2-docker":/root/.m2 \
   -w /workspace/clients/java \
@@ -377,7 +380,10 @@ tolerated, LABS-836); `PlanActual` models every key of the wire `actual` object:
 (`PlanFrontier`: `edgeVisits`, `levels`, `endpoints`, `cells`, `memoHits`,
 `memoMisses`, `representativeProofs`, `searchProven`, `searchDisproven`,
 `declinedExhausted`, `budgetFraction`), `frontierDecline` (nullable
-`String`), `start` and `kernel` (`PlanKernel`: `rung`, `hops` — a `Long`, present for the chain
+`String`), `memo` (nullable `PlanMemo`, ADR-0654: `probes`, `hits`,
+`inserts`, `refused`, `bytes` — the memo tables' allocation, never part of
+`memoryBytes` — `disabledCount`, and `kinds`, a `List<String>` on the root
+only; null when no memo was probed on the operator), `start` and `kernel` (`PlanKernel`: `rung`, `hops` — a `Long`, present for the chain
 rung only and null otherwise; nullable).
 
 ## Query notifications (ADR-0363)
@@ -439,5 +445,12 @@ conn.setNamespace("NEO4J");             // names match case-insensitively
   `Connection.setNamespace(String)` → `relate_conn_set_namespace`.
 - An unknown name throws `RelateException` with a message ending
   `Graph not found: <name>` (ADR-0146).
+- `Connection.setStatementTimeout(Duration)` → `relate_conn_set_statement_timeout`
+  (ADR-0692): bounds each following statement; a statement past it is
+  cancelled and `query` throws `RelateException` with the message
+  `query timed out after <N>s|<N>ms` (code
+  `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration`); the
+  connection stays usable. `Duration.ZERO` clears the bound (the default:
+  none); a negative duration throws `IllegalArgumentException`.
 - `setNamespace` is refused while an explicit transaction is open, with a
   message ending `Cannot change the namespace while a transaction is open.`

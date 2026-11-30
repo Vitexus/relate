@@ -31,14 +31,15 @@ use relate_names::SmallName;
 
 use relate_error::{EngineError, ErrorKind};
 use relate_parser::{
-    CallScope, CallSubqueryClause, Clause, ConditionalClause, Expr, PatternPath, ReturnClause,
+    CallScope, CallSubqueryClause, Clause, ConditionalClause, PatternPath, ReturnClause,
     ReturnItem, Statement, WithClause,
 };
 
 use crate::ast::collect::{
-    check_expr_vars_defined, check_names_allowed, clause_introduced_names, effective_name,
-    pattern_vars, projected_names, search_score_var, union_chain,
+    check_expr_vars_defined, check_names_allowed, clause_introduced_names, pattern_vars,
+    projected_names, search_score_var, union_chain,
 };
+use crate::ast::naming::{effective_name, item_needs_alias, item_variable};
 // The lenient naked-CALL fallback consults the output-vars family at
 // the crate root (its other consumer is `validate::scope`, importing
 // downward) — no upward edge into `validate` remains.
@@ -329,6 +330,17 @@ fn walk_branch_seeded(
 /// branch reports the same exported names (enforced on the
 /// lowered IR by the planner's `validate_conditional_returns`),
 /// so the resulting union-of-exports is exactly that one shared set.
+/// The one "every branch body, then the ELSE body" enumeration the
+/// conditional walks share — the check_return recursion, the scope walk
+/// and the nested-call walk all read it instead of re-spelling the
+/// branches-then-else chain.
+fn conditional_bodies(cc: &ConditionalClause) -> impl Iterator<Item = &Statement> {
+    cc.branches
+        .iter()
+        .map(|b| &b.body)
+        .chain(cc.else_body.iter())
+}
+
 fn walk_conditional_bodies(
     cc: &ConditionalClause,
     imported: &IdentHashSet<SmallName>,
@@ -342,13 +354,9 @@ fn walk_conditional_bodies(
             check_expr_vars_defined(&branch.predicate, &seed)?;
         }
     }
-    // Every branch body, plus the ELSE body, each with its own UNION chain.
-    let bodies = cc
-        .branches
-        .iter()
-        .map(|b| &b.body)
-        .chain(cc.else_body.iter());
-    for body in bodies {
+    // Every branch body, plus the ELSE body, each with its own UNION
+    // chain — the one enumeration.
+    for body in conditional_bodies(cc) {
         for s in union_chain(body) {
             walk_branch_seeded(&s.clauses, imported, carry, strict, &mut *sink)?;
         }
@@ -370,11 +378,13 @@ enum AliasPolicy {
 
 /// One WITH item's pass-through variable under `policy`: the item's
 /// variable under its own output name when the item is a pass-through
-/// the policy accepts, `None` otherwise.
+/// the policy accepts, `None` otherwise. The variable test reads
+/// [`item_variable`] — paren-transparent (LABS-1615/1616): a `WITH (a)`
+/// item is the bare variable `a`, exactly like its unparenthesized
+/// spelling, so the redeclaration gate below and the scope driver's own
+/// name rule hold one answer for the same item.
 fn pass_through_var(item: &ReturnItem, policy: AliasPolicy) -> Option<&SmallName> {
-    let Expr::Variable(v) = &item.expr else {
-        return None;
-    };
+    let v = item_variable(item)?;
     match item.alias.as_ref() {
         None => Some(v),
         Some(a) if policy == AliasPolicy::AllowSelfAlias && a == v => Some(v),
@@ -648,17 +658,22 @@ fn check_brace_return_items_aliased(stmt: &Statement) -> Result<(), EngineError>
 }
 
 /// The one item rule behind both 42N21 wordings: every RETURN item must
-/// carry a name — an alias, a bare variable, or a map projection over one.
+/// carry a name — one that needs no `AS` ([`item_needs_alias`]: an
+/// alias, or an implicit name — a bare variable or a map projection
+/// over one — paren-transparent, LABS-1615/1616, so `RETURN (n)` and
+/// `RETURN (n {.p})` carry their names exactly like the unparenthesized
+/// spellings, matching the top-level alias rule instead of diverging
+/// from it). A `v.key` property access is deliberately not a member of
+/// that vocabulary: it names a column top-level yet stays an expression
+/// here — `CALL { MATCH (n) RETURN (n.p1) }` is the rejection its
+/// unparenthesized twin gets.
 fn check_return_items_aliased(stmt: &Statement, message: &str) -> Result<(), EngineError> {
     fn check_return(rc: &ReturnClause, message: &str) -> Result<(), EngineError> {
         for item in &rc.items {
             if item.all {
                 continue;
             }
-            let named = item.alias.is_some()
-                || matches!(item.expr, Expr::Variable(_))
-                || matches!(&item.expr, Expr::MapProjection(mp) if matches!(mp.expr, Expr::Variable(_)));
-            if !named {
+            if item_needs_alias(item) {
                 return Err(EngineError::semantic(
                     ErrorKind::NoExpressionAlias,
                     message.to_string(),
@@ -672,11 +687,8 @@ fn check_return_items_aliased(stmt: &Statement, message: &str) -> Result<(), Eng
             match clause {
                 Clause::Return(rc) => check_return(rc, message)?,
                 Clause::Conditional(cc) => {
-                    for branch in &cc.branches {
-                        check_return_items_aliased(&branch.body, message)?;
-                    }
-                    if let Some(else_body) = &cc.else_body {
-                        check_return_items_aliased(else_body, message)?;
+                    for body in conditional_bodies(cc) {
+                        check_return_items_aliased(body, message)?;
                     }
                 }
                 _ => {}
@@ -741,6 +753,29 @@ fn walk_union_chain(
     Ok(())
 }
 
+/// The naked `CALL { … }` arm of the top-level walk: recurse into the body
+/// (to catch a nested scope-clause CALL; a naked call adds no whole-row
+/// visibility restriction, the body still sees the outer row), then reject an
+/// *export* that collides with the outer scope, and return the exports for
+/// the caller to make visible to later clauses.
+///
+/// 3.3(f): a naked `CALL { ... }` whose terminal projection exports a name
+/// already bound in the outer scope collides when its row is joined back
+/// into the outer row -- a compile-time error, verbatim from live Neo4j
+/// Cypher 25: `WITH 5 AS x CALL { RETURN 1 AS x }` raises "Variable `x`
+/// already declared in outer scope" (SyntaxError / VariableAlreadyBound).
+/// Lenient exports by design: the strict walk above already reported any
+/// scope error of this body.
+fn walk_naked_call(
+    csq: &CallSubqueryClause,
+    scope: &IdentHashSet<SmallName>,
+) -> Result<IdentHashSet<SmallName>, EngineError> {
+    walk_union_chain(&csq.statement, scope.clone())?;
+    let exports = call_subquery_exports(csq, scope);
+    reject_export_collision(&exports, scope, true)?;
+    Ok(exports)
+}
+
 /// Walk one statement's own clauses (no `UNION` chain — [`walk_union_chain`]
 /// owns the cursor over the chain, so no statement is walked twice).
 fn walk_top_level(
@@ -754,37 +789,11 @@ fn walk_top_level(
             Clause::CallSubquery(csq) => {
                 check_call_return_items_aliased(&csq.statement)?;
                 reject_naked_call_shape(csq)?;
-                match &csq.scope {
-                    CallScope::None => {
-                        // Naked call: no new *whole-row visibility* restrictions
-                        // from this module (the body still sees the outer row),
-                        // but still recurse to catch a nested scope-clause CALL
-                        // inside its body.
-                        walk_union_chain(&csq.statement, scope.clone())?;
-                        // 3.3(f): a naked `CALL { ... }` whose terminal
-                        // projection *exports* a name already bound in the outer
-                        // scope collides when its row is joined back into the
-                        // outer row -- a compile-time error, verbatim from live
-                        // Neo4j Cypher 25: `WITH 5 AS x CALL { RETURN 1 AS x }`
-                        // raises "Variable `x` already declared in outer scope"
-                        // (SyntaxError / VariableAlreadyBound). Only the output
-                        // collision is rejected; whole-row visibility of the
-                        // outer scope inside the body is unchanged.
-                        let exports = call_subquery_exports(csq, &scope);
-                        if let Some(name) = smallest_collision(&exports, &scope) {
-                            return Err(name.with_str(duplicate_outer_variable));
-                        }
-                        // Also make its exported variables visible to
-                        // later clauses (e.g. a subsequent scope-clause
-                        // `CALL (x) { ... }` importing a name this naked
-                        // call produced), matching the scoped arm below.
-                        scope.extend(exports);
-                    }
-                    _ => {
-                        let exports = resolve_nested_call(csq, &scope, true)?;
-                        scope.extend(exports);
-                    }
-                }
+                let exports = match &csq.scope {
+                    CallScope::None => walk_naked_call(csq, &scope)?,
+                    _ => resolve_nested_call(csq, &scope, true)?,
+                };
+                scope.extend(exports);
             }
             // CIP-135: recurse into every branch/ELSE body (and their own
             // UNION chains) so a nested scope-clause `CALL (...) { ... }`
@@ -793,26 +802,16 @@ fn walk_top_level(
             // whatever list it's in, so there is no "after" scope to
             // thread back out from it.
             Clause::Conditional(cc) => {
-                for branch in &cc.branches {
-                    walk_union_chain(&branch.body, scope.clone())?;
-                }
-                if let Some(else_body) = &cc.else_body {
-                    walk_union_chain(else_body, scope.clone())?;
+                for body in conditional_bodies(cc) {
+                    walk_union_chain(body, scope.clone())?;
                 }
             }
-            // A WITH replaces the scope (a projection), so it cannot ride
-            // the introduction-only fold: names it drops must stop being
-            // referenceable by a later clause (and importable by a later
-            // scope-clause CALL).
-            Clause::With(wc) => {
-                scope = projected_names(&wc.items, &scope);
-            }
-            // Every other clause's introduced names come from the one
-            // accumulation policy (`validate::clause_introduced_names`):
-            // MATCH/MERGE/CREATE patterns, UNWIND and LOAD CSV aliases,
-            // CALL … YIELD columns and the catalog commands' output
-            // columns — no second clause-by-clause vocabulary here.
-            other => scope.extend(clause_introduced_names(other)),
+            // Every other clause (WITH's projection included) rides the one
+            // scope-lifecycle fold [`advance_scope`]: introduced names come
+            // from the one accumulation policy
+            // (`validate::clause_introduced_names`), a WITH replaces the
+            // scope — no second clause-by-clause vocabulary here.
+            other => advance_scope(&mut scope, other),
         }
     }
     Ok(())
@@ -820,7 +819,10 @@ fn walk_top_level(
 
 /// Lenient (never errors) computation of the variable names a `CALL
 /// (...) { ... }` clause exports into the outer row, given the outer scope
-/// at that point. Used by scope-accumulation passes elsewhere in
+/// at that point. The `unwrap_or_default` on the strict resolution's error is
+/// intentional, not a swallowed failure: every caller runs after
+/// [`validate_call_scope_clauses`]'s strict pass, which already reported that
+/// error, so an `Err` here can only mean "nothing to export". Used by scope-accumulation passes elsewhere in
 /// `validate.rs` that need to know what a CALL clause makes available
 /// afterward; any Rule violation is caught separately by
 /// `validate_call_scope_clauses`, which always runs first.
@@ -828,19 +830,28 @@ pub(crate) fn call_subquery_exports(
     csq: &CallSubqueryClause,
     outer_scope: &IdentHashSet<SmallName>,
 ) -> IdentHashSet<SmallName> {
-    match &csq.scope {
-        // CIP-213: `compute_subquery_output_vars` already walks
-        // MATCH/WITH/UNWIND/RETURN/FINISH/CREATE/MERGE/CallSubquery/
-        // Conditional *and* recurses through a `.next` chain to its true
-        // final stage, so it subsumes the old direct "scan for a
-        // Return-or-Conditional clause" loop this used to do -- which
-        // never looked past a naked CALL body's *first* stage, silently
-        // reporting nothing exported by `CALL { RETURN 1 AS x NEXT RETURN
-        // x + 1 AS y }` (it would have found no top-level `Return`/
-        // `Conditional` clause at all, since the real one is one NEXT
-        // stage deeper).
-        CallScope::None => compute_subquery_output_vars(&csq.statement).unwrap_or_default(),
-        _ => resolve_nested_call(csq, outer_scope, false).unwrap_or_default(),
+    // The one dispatch (naked call -> `compute_subquery_output_vars`, which
+    // walks a `.next` chain to its true final stage; scoped call -> the
+    // import-set resolution) is `resolve_nested_call`'s; lenient here.
+    resolve_nested_call(csq, outer_scope, false).unwrap_or_default()
+}
+
+/// Advances a linear body's visible-variable `scope` past one clause: a
+/// WITH replaces the scope (a projection — names it drops stop being
+/// referenceable), a `CALL { }` extends it by its body's exports (which
+/// depend on the scope so far), and every other clause extends it by its
+/// introduced names. The one scope-lifecycle fold the validators that walk
+/// clauses in order share.
+pub(crate) fn advance_scope(scope: &mut IdentHashSet<SmallName>, clause: &Clause) {
+    match clause {
+        Clause::With(wc) => *scope = projected_names(&wc.items, scope),
+        Clause::CallSubquery(csq) => {
+            // Lenient by design (see `call_subquery_exports`): the strict
+            // scope pass runs first.
+            let exports = call_subquery_exports(csq, scope);
+            scope.extend(exports);
+        }
+        other => scope.extend(clause_introduced_names(other)),
     }
 }
 

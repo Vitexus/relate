@@ -7,7 +7,7 @@ use relate_ir::{
     Direction, DynamicLabelQuantifier, Expr, LabelExpr, NodePattern, PathPattern, PatternElement,
     RelPattern,
 };
-use relate_names::{NamedToken, SmallName, Token};
+use relate_names::{NamedToken, SmallName};
 
 use crate::eval::{dynamic_label_names, eval};
 use crate::overlay::ExecGraph;
@@ -24,17 +24,15 @@ pub(crate) fn create_patterns(
     params: &BTreeMap<String, Value>,
 ) -> Result<()> {
     for p in patterns {
-        // A standalone node pattern (`CREATE (n)`, no relationships) is a
-        // declaration, never a reference: a name it reuses from an enclosing
-        // scope is *shadowed* — the new node takes the name — which is what
-        // the `FOREACH` body's fresh scope licenses (Neo4j `ForeachAcceptance`
-        // "Shadow outer variable in CREATE/MERGE"). A node that appears in a
-        // relationship pattern is instead a reference to the existing binding
-        // (the same suite's `(n)-[:R]->(n)` rows), so only the standalone form
-        // is forced fresh.
-        let fresh = p.rels.is_empty();
         let mut node_ids: Vec<NodeId> = Vec::new();
         for np in &p.nodes {
+            // A declaration (standalone, or a node that adds labels or
+            // properties) takes the name fresh, shadowing an enclosing
+            // binding — the `FOREACH` body's fresh scope (Neo4j
+            // `ForeachAcceptance` "Shadow outer variable in CREATE/MERGE");
+            // only a bare node beside a relationship references the existing
+            // binding. The planner's binder reads the same predicate.
+            let fresh = !p.node_reuses_binding(np);
             let id = create_or_bind_node(graph, row, np, fresh, params)?;
             node_ids.push(id);
         }
@@ -116,10 +114,7 @@ fn resolve_element_names(
         .map(|name| SmallName::from_name(name.as_str()))
         .collect();
     let rebuilt = LabelExpr::And(names.iter().cloned().map(LabelExpr::Label).collect());
-    let names = names
-        .into_iter()
-        .map(|name| (name, Token::Unresolved))
-        .collect();
+    let names = names.into_iter().map(relate_names::unresolved).collect();
     Ok(Some((names, rebuilt)))
 }
 
@@ -136,22 +131,10 @@ pub(crate) fn patterns_have_graph_sensitive_expr(patterns: &[PathPattern]) -> bo
 }
 
 pub(crate) fn expr_graph_sensitive(expr: &Expr) -> bool {
-    let mut stack = vec![expr];
-    while let Some(expr) = stack.pop() {
-        if matches!(
-            expr,
-            Expr::ExistsSubquery { .. }
-                | Expr::CountSubquery { .. }
-                | Expr::CollectSubquery { .. }
-                | Expr::PatternComp { .. }
-                | Expr::PatternPred { .. }
-                | Expr::ShortestPath { .. }
-        ) {
-            return true;
-        }
-        stack.extend(expr.children());
-    }
-    false
+    // `is_scope_bearing` owns the vocabulary (pattern-carrying and
+    // subquery forms); consulting it keeps this walk from re-listing the
+    // variants a future `Expr` addition would silently miss.
+    expr.any(&mut |e| e.is_scope_bearing())
 }
 
 pub(crate) fn resolve_creation_labels(
@@ -340,7 +323,7 @@ pub(crate) fn create_or_bind_node(
     let name = np
         .variable
         .clone()
-        .unwrap_or_else(|| SmallName::from_name(&anon_name()));
+        .unwrap_or_else(|| SmallName::from_name(&anon_name(graph)));
     row.insert(name.to_string(), graph.node_value(id));
     Ok(id)
 }

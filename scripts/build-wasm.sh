@@ -38,16 +38,18 @@ wbg_version_from_lock() {
 }
 
 MODE="release"
+AUDITABLE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) MODE="$2"; shift 2 ;;
     --mode=*) MODE="${1#*=}"; shift ;;
+    --auditable) AUDITABLE=1; shift ;;
     --print-bindgen-version)
       wbg_version_from_lock
       exit 0
       ;;
     -h|--help)
-      echo "usage: $0 [--mode dev|release] | $0 --print-bindgen-version" >&2
+      echo "usage: $0 [--mode dev|release] [--auditable] | $0 --print-bindgen-version" >&2
       exit 0
       ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
@@ -115,8 +117,21 @@ else
   echo "warning: could not read the binaryen version from 'wasm-opt --version'; need $MIN_BINARYEN or newer" >&2
 fi
 
-echo "[build-wasm] mode=$MODE  cargo build (--profile $PROFILE)"
-cargo build \
+# --auditable: build through `cargo auditable` so the shipped bundle embeds
+# its dependency list in the .dep-v0 custom section — verified to survive
+# the wasm-bindgen and wasm-opt stages below on both the -O2 (dev) and -Oz
+# (release) paths; read it back with `cargo audit bin <bundle>_bg.wasm`.
+# Opt-in for the release lane (.github/workflows/release.yml, npm-wasm);
+# the other callers (make build-wasm, background-cadences.yml) keep the
+# plain build and need no extra tool.
+CARGO_BUILD=(cargo build)
+if [[ "$AUDITABLE" = 1 ]]; then
+  need cargo-auditable "Install: bash scripts/install-cargo-auditable.sh DIR, then add DIR to PATH"
+  CARGO_BUILD=(cargo auditable build)
+fi
+
+echo "[build-wasm] mode=$MODE  ${CARGO_BUILD[*]} (--profile $PROFILE)"
+"${CARGO_BUILD[@]}" \
   --manifest-path "$CRATE_DIR/Cargo.toml" \
   --lib \
   --profile "$PROFILE" \
@@ -147,12 +162,16 @@ wasm-opt "$WASM_OPT_LEVEL" \
   "$BG" -o "$BG.opt"
 mv "$BG.opt" "$BG"
 
-# The trap classifier every host shares (isWasmTrap) and the OPFS helper
-# (ADR-0145) ship with the bundle. wasm-bindgen also copies opfs.js into
+# The hand-maintained JS the bundle ships (the trap classifier every host
+# shares, the OPFS helper — ADR-0145) is the whole js/ directory, not a
+# per-file list here: js/ is the one inventory, npm/package.json.template's
+# `files` array mirrors it, and `cargo xtask check-boundaries` (the
+# wasm-package guard, REL8-1234) fails the build when the two drift — so
+# a helper added to js/ ships without a second list to edit, and a
+# template entry nothing produces is caught instead of publishing an
+# unresolvable subpath export. wasm-bindgen also copies opfs.js into
 # snippets/ because the glue imports it.
-cp "$CRATE_DIR/js/trap.js" "$CRATE_DIR/js/trap.d.ts" \
-   "$CRATE_DIR/js/opfs.js" "$CRATE_DIR/js/opfs.d.ts" \
-   "$OUT_DIR/"
+cp -R "$CRATE_DIR/js/." "$OUT_DIR/"
 
 # Stamp the npm package manifest from the template with the workspace
 # version and ship the package README, so pkg/ is publishable as

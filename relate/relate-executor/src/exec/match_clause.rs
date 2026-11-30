@@ -12,6 +12,7 @@
 
 use relate_core::Result;
 use relate_ir::{Clause, Expr, MatchMode, PathPattern};
+use relate_planner::MatchStrategy;
 
 use crate::ctx::ExecCtx;
 use crate::eval::candidate_passes;
@@ -22,14 +23,21 @@ use crate::row::{Row, RowRung};
 use crate::UsedSet;
 
 use super::batch::try_scan_filter_batch;
-use super::hub_join::try_hub_join;
+use super::expr_safety::is_bare_node_scan_of;
+use super::frontier::frontier_run::{try_frontier_rows, FrontierRows};
+use super::hash_join::hash_join_answer;
 use super::kernels;
-use super::kernels::frontier_run::FrontierRows;
 use super::one_path::{match_one_path, ResolvedPatterns};
-use super::pattern_policies::{reduce_row, MatchReduce, MatchTail, ReduceSink, RowFold};
+use super::pattern_policies::binds_a_null_in_any;
+use super::pattern_policies::{MatchReduce, MatchTail, ReduceSink, RowFold};
 use super::pushdown::{flatten_and_owned, match_scope, MatchCap, Residual};
 use super::rider::Rider;
 use super::sink::{finish_match_row, SinkProjection};
+
+/// The pattern-0→pattern-1 boundary: the second pattern's turn in the loop
+/// is where the hub join is tried, with the loop's own pattern-0 rows as
+/// side A.
+const HUB_JOIN_BOUNDARY: usize = 1;
 
 /// Which operator took one `MATCH` clause down the ladder — the one
 /// operator-state vocabulary (LABS-1117). The two facts the dispatcher
@@ -102,9 +110,7 @@ impl MatchOperator {
     /// inheriting a silent default.
     pub(crate) fn hands_dispatch_a_finished_container(&self) -> bool {
         match self {
-            MatchOperator::BatchChain
-            | MatchOperator::Rung(KernelRung::Chain { .. })
-            | MatchOperator::Rung(KernelRung::HubStar) => true,
+            MatchOperator::BatchChain | MatchOperator::Rung(KernelRung::Chain { .. }) => true,
             // The self-charging rungs: their emission points charge
             // every row before it lands, so their containers arrive
             // already charged.
@@ -135,14 +141,16 @@ impl MatchOperator {
 /// it as its rows-mode halt (LABS-990, ADR-0524) — the want rides, the
 /// kernel's final collection stops at it, and a shape the kernel
 /// declines keeps the cap at the walker, whose sink applies it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_match_operator_ladder(
     ctx: ExecCtx<'_>,
-    rows: Vec<Row>,
+    mut rows: Vec<Row>,
     clause: MatchClauseInputs<'_>,
     mut cap: Option<MatchCap<'_>>,
     projection: Option<&SinkProjection<'_>>,
     suffix: &[Clause],
     fold: Option<&dyn RowFold>,
+    planned_strategy: Option<MatchStrategy>,
 ) -> Result<LadderRun> {
     let MatchClauseInputs {
         optional,
@@ -150,12 +158,55 @@ pub(crate) fn run_match_operator_ladder(
         patterns,
         where_clause,
     } = clause;
+    // A name an earlier clause bound to null matches nothing in any pattern
+    // of this clause (REL8-2023 issue 34; `pattern_policies::binds_a_null`),
+    // so a plain `MATCH` loses such a row here, before any rung — the
+    // frontier rung runs ahead of the per-row walker, and its own `optional`
+    // gate keeps the optional form out of every specialized rung, where the
+    // walker's per-row pad emits the null-extended row.
+    if !optional {
+        rows.retain(|row| !binds_a_null_in_any(patterns, row));
+    }
+
+    // ADR-0737: partition hash-join candidates once from the planner's strategy
+    // into pre-frontier (when cost-based selection chose a join ahead of
+    // FrontierNfa/kernels) and post-kernel fallback.
+    let (pre_joins, post_joins) = hash_join_schedule(planned_strategy);
+    if !pre_joins.is_empty() {
+        let reduce = build_match_reduce(
+            ctx.params,
+            patterns,
+            where_clause,
+            rows.len(),
+            cap.as_ref(),
+            projection,
+            fold,
+        );
+        if let Some(rows) = try_hash_join_ladder(
+            pre_joins,
+            ctx,
+            &rows,
+            clause,
+            cap.as_mut(),
+            projection,
+            reduce.as_ref(),
+            planned_strategy,
+        )? {
+            return Ok(LadderRun {
+                rows,
+                facts: LadderFacts {
+                    operator: MatchOperator::Rung(KernelRung::Walker),
+                    frontier_decline: None,
+                },
+            });
+        }
+    }
     // The frontier family's rung (ADR-0478): the quantified-path shapes
     // with a pair-shaped answer contract — the capped emission, the
     // distinct-endpoint answer — over the BFS that collapses the trail
     // enumeration. Every decline falls through to the ladder below with
     // the cap and projection untouched.
-    let frontier_decline = match kernels::frontier_run::try_frontier_rows(
+    let frontier_decline = match try_frontier_rows(
         ctx,
         &rows,
         optional,
@@ -183,7 +234,13 @@ pub(crate) fn run_match_operator_ladder(
     // read, so the two ends cannot drift (the ordered and distinct caps
     // answer `None` and keep the walker with their semantics intact).
     let plain_want = cap.as_ref().and_then(MatchCap::plain_want);
-    let chain_eligible = (cap.is_none() || plain_want.is_some()) && projection.is_none();
+    // A bare node scan under an id-ordered window belongs to the walker: its
+    // start-node loop stops once the window is full, where a finished-
+    // container rung would build a row for every candidate first.
+    let id_ordered_scan = fold
+        .is_some_and(|fold| is_id_ordered_node_scan(&rows, optional, patterns, where_clause, fold));
+    let chain_eligible =
+        (cap.is_none() || plain_want.is_some()) && projection.is_none() && !id_ordered_scan;
     // The two finished-container rungs share the gate, and the kernel is
     // tried only once the chain declined — one decision, so the second
     // rung cannot drift from the first. A plain cap's want rides as the
@@ -235,6 +292,33 @@ pub(crate) fn run_match_operator_ladder(
             },
         });
     }
+    let reduce = build_match_reduce(
+        ctx.params,
+        patterns,
+        where_clause,
+        rows.len(),
+        cap.as_ref(),
+        projection,
+        fold,
+    );
+    if let Some(rows) = try_hash_join_ladder(
+        post_joins,
+        ctx,
+        &rows,
+        clause,
+        cap.as_mut(),
+        projection,
+        reduce.as_ref(),
+        planned_strategy,
+    )? {
+        return Ok(LadderRun {
+            rows,
+            facts: LadderFacts {
+                operator: MatchOperator::Rung(KernelRung::Walker),
+                frontier_decline,
+            },
+        });
+    }
     // Every rung above declined: the walker is this clause's rung, and
     // the ladder's return value carries it (LABS-1117).
     Ok(LadderRun {
@@ -256,6 +340,110 @@ pub(crate) fn run_match_operator_ladder(
     })
 }
 
+#[derive(Clone, Copy)]
+enum HashJoinCandidate {
+    CrossClause,
+    JunctionSplit,
+}
+
+fn hash_join_schedule(
+    planned: Option<MatchStrategy>,
+) -> (&'static [HashJoinCandidate], &'static [HashJoinCandidate]) {
+    const CROSS: &[HashJoinCandidate] = &[HashJoinCandidate::CrossClause];
+    const JUNCTION: &[HashJoinCandidate] = &[HashJoinCandidate::JunctionSplit];
+    const BOTH: &[HashJoinCandidate] = &[
+        HashJoinCandidate::CrossClause,
+        HashJoinCandidate::JunctionSplit,
+    ];
+    match planned {
+        Some(MatchStrategy::HashJoinJunctionSplit) => (JUNCTION, CROSS),
+        Some(MatchStrategy::HashJoinCrossClause) => (CROSS, JUNCTION),
+        _ => (&[], BOTH),
+    }
+}
+
+fn build_match_reduce<'a>(
+    params: &'a std::collections::BTreeMap<String, relate_core::Value>,
+    patterns: &'a [PathPattern],
+    where_clause: Option<&'a Expr>,
+    input_rows: usize,
+    cap: Option<&MatchCap<'_>>,
+    projection: Option<&'a SinkProjection<'a>>,
+    fold: Option<&'a dyn RowFold>,
+) -> Option<MatchReduce<'a>> {
+    let sink_filters = super::match_cap::sink_filters_clause(projection, cap, where_clause);
+    (sink_filters || fold.is_some()).then_some(MatchReduce {
+        sink: ReduceSink::select(projection, fold),
+        patterns,
+        where_clause,
+        params,
+        single_input: input_rows == 1,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_hash_join_ladder(
+    candidates: &[HashJoinCandidate],
+    ctx: ExecCtx<'_>,
+    rows: &[Row],
+    clause: MatchClauseInputs<'_>,
+    mut cap: Option<&mut MatchCap<'_>>,
+    projection: Option<&SinkProjection<'_>>,
+    reduce: Option<&MatchReduce<'_>>,
+    planned_strategy: Option<MatchStrategy>,
+) -> Result<Option<Vec<Row>>> {
+    for &candidate in candidates {
+        let hit = match candidate {
+            HashJoinCandidate::CrossClause => super::hash_join_cross::try_cross_clause_hash_join(
+                ctx,
+                rows,
+                clause,
+                cap.as_deref_mut(),
+                projection,
+                reduce,
+                planned_strategy,
+            )?,
+            HashJoinCandidate::JunctionSplit => {
+                super::hash_join_varlen::try_junction_split_hash_join(
+                    ctx,
+                    rows,
+                    clause,
+                    cap.as_deref_mut(),
+                    projection,
+                    reduce,
+                    planned_strategy,
+                )?
+            }
+        };
+        if let Some(out) = hit {
+            return Ok(Some(out));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the clause is one node scan over one input row that `fold`
+/// consumes as a top-k window ordered ascending by that node's id: the shape
+/// whose answer is the first `keep` rows of an id-ascending scan
+/// ([`is_bare_node_scan_of`] owns what a scan the walker may stop is).
+fn is_id_ordered_node_scan(
+    rows: &[Row],
+    optional: bool,
+    patterns: &[PathPattern],
+    where_clause: Option<&Expr>,
+    fold: &dyn RowFold,
+) -> bool {
+    let ([_], false, [path]) = (rows, optional, patterns) else {
+        return false;
+    };
+    path.nodes
+        .first()
+        .and_then(|node| node.variable.as_ref())
+        .is_some_and(|var| {
+            is_bare_node_scan_of(patterns, where_clause, var) && fold.is_id_ordered_window(var)
+        })
+}
+
 /// The dispatch layer's finished-container charge (ADR-0463, LABS-781):
 /// the one bulk spelling every site that lands a finished container reads
 /// — the SEARCH arm (its walker runs are per-candidate, so the
@@ -272,6 +460,20 @@ pub(crate) fn charge_finished_container(graph: &ExecGraph<'_>, rows: &[Row]) -> 
         retained.add_row(graph, row.values())?;
     }
     Ok(())
+}
+
+/// The one charge-then-fold for a fold that asks for a rung container's
+/// retention: the container is held whole while it is folded, so the cap
+/// sees it first. Every such fold spells its `offer_container` through this
+/// helper (the stage chain and both bounded sinks), and a fold that does
+/// not ask — the aggregation — keeps the default row-by-row fold.
+pub(crate) fn charge_and_fold(
+    fold: &dyn RowFold,
+    graph: &ExecGraph<'_>,
+    rows: Vec<Row>,
+) -> Result<()> {
+    charge_finished_container(graph, &rows)?;
+    rows.into_iter().try_for_each(|row| fold.offer(graph, row))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -311,31 +513,46 @@ pub(crate) fn match_clause(
         patterns,
         where_clause,
         params,
+        single_input: rows.len() == 1,
     });
     // LABS-801: the patterns' resolved filters, built once per clause
     // evaluation, not per row — each pattern carries its tier state too,
     // which the shortest-path route shares between rows (its reach cache).
     // The graph is read-only for the whole loop.
     let resolved = ResolvedPatterns::resolve(graph, patterns, match_mode);
+
     for row in rows {
         graph.cancel_tick()?;
         if cap.as_ref().is_some_and(|c| c.full()) {
             break;
         }
-        let scope = match_scope(&row, patterns);
+        let scope = match_scope(graph, &row, patterns);
         let residual = Residual {
             conjuncts: &conjuncts,
             scope: &scope,
         };
-        let mut matched = match_paths(
-            ctx,
-            &resolved,
-            match_mode,
-            row.clone(),
-            &residual,
-            cap.as_deref_mut(),
-            reduce.as_ref(),
-        )?;
+        // A name an earlier clause bound to null matches nothing
+        // (REL8-2023 issue 34; `pattern_policies::binds_a_null`): the row is
+        // answered with no match here, at the walker's own per-row entry —
+        // where a clause-produced row is the only thing in hand — so the
+        // `OPTIONAL` pad below emits its null-extended row and a plain
+        // clause drops it. Deliberately not in the per-path fork: an
+        // enclosing quantification's predicate hands that fork a row that
+        // already carries its own element names as null placeholders
+        // (ADR-0335 §5), which are not clause bindings.
+        let mut matched = if binds_a_null_in_any(patterns, &row) {
+            Vec::new()
+        } else {
+            match_paths(
+                ctx,
+                &resolved,
+                match_mode,
+                row.clone(),
+                &residual,
+                cap.as_deref_mut(),
+                reduce.as_ref(),
+            )?
+        };
         // A reduce already applied the inline predicates, the WHERE, and
         // any projection in the sink.
         if reduce.is_none() {
@@ -433,22 +650,17 @@ pub(crate) fn match_paths(
         // construction. `base` is Some exactly when `hub_join` holds
         // (the guard above), the same fact the join's own first check
         // reads.
-        if let (1, Some(base)) = (pi, base.as_ref()) {
-            if let Some(rows) = try_hub_join(
+        if let (HUB_JOIN_BOUNDARY, Some(base)) = (pi, base.as_ref()) {
+            if let Some(out) = hash_join_answer(
                 ctx,
                 patterns,
                 match_mode,
                 base,
                 &current,
                 residual,
-                // A fold-only reduce rides the join: its rows take the same
-                // reduce below that the nested loop's rows take in the sink.
-                cap.is_none() && reduce.is_none_or(|r| matches!(r.sink, ReduceSink::Fold(_))),
+                reduce,
+                cap.as_deref_mut(),
             )? {
-                let mut out = Vec::with_capacity(rows.len());
-                for row in rows {
-                    out.extend(reduce_row(ctx.graph, row, reduce)?);
-                }
                 return Ok(out);
             }
         }
@@ -466,17 +678,19 @@ pub(crate) fn match_paths(
         // pattern carries its used-set forward.
         let tail = if last_pat {
             MatchTail::Finish { reduce }
+        } else if p.is_shortest_path_function {
+            MatchTail::Restore
         } else {
             MatchTail::Carry
         };
         // The shortest-path function's used-set restore is pattern-level,
         // like the tail (F-1-11): only patterns before the last restore
         // the entering row's set, so the predicate is decided once per
-        // pattern and the common case clones nothing per row. The carry
-        // half reads the tail (F-1-14) — the one spelling of the
-        // carry-or-drop decision ([`MatchTail::store_row`]'s), never a
-        // second `!last_pat` encoding that must stay hand-in-sync with it.
-        let keep_used = p.is_shortest_path_function && matches!(tail, MatchTail::Carry);
+        // pattern and the common case clones nothing per row. The tail
+        // carries it too (`MatchTail::Restore`), the one spelling of the
+        // carry-restore-or-drop decision ([`MatchTail::store_row`]'s),
+        // never a second `!last_pat` encoding kept in hand-in-sync.
+        let keep_used = matches!(tail, MatchTail::Restore);
         // LABS-801: the pattern's rel-type filters arrive resolved with
         // it, from the caller's widest loop.
         for (r, used) in current {
@@ -524,7 +738,7 @@ pub(crate) fn match_paths(
                     next_meter.push(row, used.len());
                 }
                 next_charge.resize(next_meter.bytes)?;
-                relate_core::tokens::peak_hold("expand");
+                relate_core::tokens::peak_hold(relate_core::tokens::peak_families::EXPAND);
             }
             next.extend(matched);
         }
@@ -534,7 +748,7 @@ pub(crate) fn match_paths(
             }
             if account {
                 next_charge.resize_with(|| crate::workspace::binding_bytes(&next))?;
-                relate_core::tokens::peak_hold("expand");
+                relate_core::tokens::peak_hold(relate_core::tokens::peak_families::EXPAND);
             }
         }
         current = next;

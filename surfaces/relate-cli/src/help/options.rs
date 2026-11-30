@@ -164,6 +164,14 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         flags: &["--markdown-body-properties"],
     },
     OptionEntry {
+        headline: "  --preview NAME[,NAME]  Preview feature opt-in (same grammar as",
+        continuation: &[
+            "                       RELATE_PREVIEW; additive with it and the store's",
+            "                       relate.yaml preview list; see SHOW SETTINGS)",
+        ],
+        flags: &["--preview"],
+    },
+    OptionEntry {
         headline: "  --wal-dir DIR        WAL directory (default <DATABASE>/wal)",
         continuation: &[],
         flags: &["--wal-dir"],
@@ -226,6 +234,19 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         ],
         flags: &["--safe", "--no-safe"],
     },
+    #[cfg(feature = "vortex-store")]
+    OptionEntry {
+        headline: "  --vortex-store      Attach the experimental Vortex columnar property store",
+        continuation: &[
+            "                       (ADR-0665/0703) at open: point reads and the equality and",
+            "                       aggregate lookups route to it, writes publish through",
+            "                       its delta overlay; answers and the Cypher dialect are",
+            "                       unchanged. Needs the vortex-store build feature; the",
+            "                       same opt-in is RELATE_PREVIEW=vortex-store (then on for",
+            "                       every open in the process).",
+        ],
+        flags: &["--vortex-store"],
+    },
     OptionEntry {
         headline: "  --agent-mode         Force agent ergonomics on (the row cap's default and the",
         continuation: &[
@@ -284,12 +305,20 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         continuation: &[],
         flags: &["--load-csv-dir"],
     },
+    #[cfg(feature = "load-csv-remote")]
+    OptionEntry {
+        headline: "  --load-csv-remote    Allow LOAD CSV to fetch http(s) URLs (default denied; redirects followed, an https URL never downgrades; read under the 8 MiB source limit)",
+        continuation: &[],
+        flags: &["--load-csv-remote"],
+    },
     OptionEntry {
         headline: "  --namespace NAME     Session namespace (neo4j|system|system_ontologies; default neo4j)",
         continuation: &[
-            "                       system_ontologies is visible only under",
-            "                       RELATE_PREVIEW=ontology: without it the store",
-            "                       opens but the session connect fails with",
+            "                       system_ontologies is visible only under the",
+            "                       ontology preview opt-in (RELATE_PREVIEW,",
+            "                       --preview, or the store's relate.yaml):",
+            "                       without it the store opens but the session",
+            "                       connect fails with",
             "                       'Graph not found: system_ontologies' (exit 6) and",
             "                       SHOW DATABASES lists the two Community Edition",
             "                       rows; with it the namespace is visible but not",

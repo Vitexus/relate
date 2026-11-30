@@ -67,16 +67,24 @@ pub(crate) fn refusing_ledger() -> TokenLedger {
     TokenLedger::new(0, 0, pool)
 }
 
+/// A ledger whose pool admits exactly `cap` bytes: the capped-pool pins'
+/// one construction, so the pool's size and the ledger's capacity are one
+/// fact — a pool wider than its ledger would admit rows the ledger
+/// refuses, and vice versa.
+pub(crate) fn capped_ledger(cap: u64) -> TokenLedger {
+    TokenLedger::new(cap, 0, Arc::new(PeakPoolDouble::new(cap)))
+}
+
 /// The layering guard of the charge-owning set modules: `source` (a module's
 /// own text) reaches neither the exec tree nor the pattern walker. Scans the
 /// code lines for the module names as path segments, so a grouped import
 /// (`use crate::{exec::…}`) cannot evade a qualified-path match, and a
 /// `crate::{` group at all is refused: these modules name each import in full.
 pub(crate) fn assert_never_imports_exec_tree(file: &str, source: &str) {
-    for line in source
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-    {
+    for line in source.lines() {
+        // Code only: a trailing comment naming a forbidden path is prose,
+        // not an import.
+        let line = line.split_once("//").map_or(line, |(code, _)| code);
         for forbidden in ["crate::exec", "exec::", "pattern_walk", "crate::{"] {
             assert!(
                 !line.contains(forbidden),

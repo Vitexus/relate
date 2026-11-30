@@ -32,6 +32,22 @@ const CONFIG_RESULT_RETURNS: &[ProcArgMeta] = &[
 const VECTOR_QUERY_SCORE: ProcArgMeta =
     ProcArgMeta::described("score", "The similarity score.", "FLOAT");
 
+/// The argument list both fulltext-index query procedures share: the index
+/// name, the Lucene-style query, and the optional `options` map. Its
+/// `skip`/`limit` keys page the ranking and its `analyzer` key selects the
+/// query-side analyzer, exactly as `SEARCH ... WITH ANALYZER` does
+/// (ADR-0672 §4); an unknown key is an argument error.
+const FULLTEXT_QUERY_ARGS: &[ProcArgMeta] = &[
+    ProcArgMeta::new("indexName", "STRING"),
+    ProcArgMeta::new("query", "STRING"),
+    ProcArgMeta::with_default(
+        "options",
+        "The options map: `skip`, `limit` and `analyzer`.",
+        "MAP",
+        "{}",
+    ),
+];
+
 /// The argument list both vector-index query procedures share.
 const VECTOR_QUERY_ARGS: &[ProcArgMeta] = &[
     ProcArgMeta::described("indexName", "The name of the vector index.", "STRING"),
@@ -62,6 +78,40 @@ const AWAIT_INDEX_TIMEOUT: ProcArgMeta = ProcArgMeta::with_default(
 /// `catalog-only` entries below are inventory rows the corpus lists but
 /// never calls — listed, with no engine operation behind them.
 pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
+    // The compat-callables rows (ADR-0699): foreign procedure names
+    // re-implemented as Cypher bodies by the query front-end (`relate_front::
+    // compat_callables`) — the CALL is rewritten away before lowering, so
+    // `rows` stays `None` and the dispatch answers a bypassed rewrite with an
+    // authored error. Pinned to the front-end table (parameters with their
+    // default positions, yield columns, descriptions) by the drift-guard
+    // test in `procedure_registry`'s tests; engine classification
+    // (`writes`, `executable`, `listed`) lives in these rows alone. The
+    // seed set answers neo4j-graphrag's writer (relatedb/relate#862).
+    ProcSignature::write("apoc.create.addLabels")
+        .described("Compatibility (ADR-0699): adds the labels through Cypher's dynamic labels — `SET nodes:$(labels)`.")
+        .writes()
+        .args(&[
+            ProcArgMeta::described("nodes", "The node to add the labels to.", "NODE"),
+            ProcArgMeta::described("labels", "The labels to add.", "LIST<STRING>"),
+        ])
+        .returns(&[ProcArgMeta::described("node", "The node with the labels added.", "NODE")]),
+    ProcSignature::write("apoc.merge.relationship")
+        .described("Compatibility (ADR-0699): merges through Cypher's dynamic relationship types — `MERGE (start)-[r:$(relType)]->(end) ON CREATE SET r += … ON MATCH SET r += …`. `identProps` is accepted and ignored (callers pass `{}`).")
+        .writes()
+        .args(&[
+            ProcArgMeta::described("start", "The start node of the relationship.", "NODE"),
+            ProcArgMeta::described("relType", "The type of the relationship.", "STRING"),
+            ProcArgMeta::described("identProps", "Properties that identify the relationship. Accepted and ignored.", "MAP"),
+            ProcArgMeta::described("onCreateProps", "Properties merged when the relationship is created.", "MAP"),
+            ProcArgMeta::described("end", "The end node of the relationship.", "NODE"),
+            ProcArgMeta::with_default(
+                "onMatchProps",
+                "Properties merged when the relationship is matched.",
+                "MAP",
+                "{}",
+            ),
+        ])
+        .returns(&[ProcArgMeta::described("rel", "The merged relationship.", "RELATIONSHIP")]),
     // Neo4j 2026.05 still lists the older singular
     // `db.awaitIndex` alongside the current plural
     // `db.awaitIndexes` (see the worked "Combining all
@@ -93,6 +143,26 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
         .works_on_system()
         .described("Clears all query caches.")
         .executable(false),
+    ProcSignature::write("db.create.setNodeVectorProperty")
+        .described("Compatibility (ADR-0699): stores the embedding as a list property — the Cypher `SET node[key] = vector` the dynamic property key expresses.")
+        .writes()
+        .args(&[
+            ProcArgMeta::described("node", "The node on which the new property will be stored.", "NODE"),
+            ProcArgMeta::described("key", "The name of the new property.", "STRING"),
+            ProcArgMeta::described("vector", "The embedding to store.", "LIST<FLOAT>"),
+        ]),
+    ProcSignature::write("db.create.setRelationshipVectorProperty")
+        .described("Compatibility (ADR-0699): stores the embedding as a list property — the Cypher `SET relationship[key] = vector` the dynamic property key expresses.")
+        .writes()
+        .args(&[
+            ProcArgMeta::described(
+                "relationship",
+                "The relationship on which the new property will be stored.",
+                "RELATIONSHIP",
+            ),
+            ProcArgMeta::described("key", "The name of the new property.", "STRING"),
+            ProcArgMeta::described("vector", "The embedding to store.", "LIST<FLOAT>"),
+        ]),
     ProcSignature::write("db.createLabel")
         .described("Create a label")
         .writes()
@@ -106,10 +176,13 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
     // No input
     // parameters, no return columns -- the reachable `::VOID`-
     // replacement (no suffix at all) case.
+    // The Cypher-25 fulltext acceptance suite calls it in its background
+    // (ADR-0680): the engine applies committed index updates
+    // synchronously at the apply point, so the wait is trivially
+    // complete — an executable void no-op, exactly like `db.awaitIndexes`.
     ProcSignature::read("db.index.fulltext.awaitEventuallyConsistentIndexRefresh")
         .works_on_system()
-        .described("Wait for the updates from recently committed transactions to be applied to any eventually-consistent full-text indexes.")
-        .executable(false),
+        .described("Wait for the updates from recently committed transactions to be applied to any eventually-consistent full-text indexes."),
     // A `LIST<STRING>` return
     // column (the old `LIST? OF STRING` -> `LIST<STRING>` rename).
     ProcSignature::read("db.index.fulltext.listAvailableAnalyzers")
@@ -136,10 +209,7 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
              The `options` map and any of the keys are optional.\n\
              An example of the `options` map: `{skip: 30, limit: 10, analyzer: 'whitespace'}`\n",
         )
-        .args(&[
-            ProcArgMeta::new("indexName", "STRING"),
-            ProcArgMeta::new("query", "STRING"),
-        ])
+        .args(FULLTEXT_QUERY_ARGS)
         .returns(&[
             ProcArgMeta::new("node", "NODE"),
             ProcArgMeta::new("score", "FLOAT"),
@@ -158,10 +228,7 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
              The `options` map and any of the keys are optional.\n\
              An example of the `options` map: `{skip: 30, limit: 10, analyzer: 'whitespace'}`\n",
         )
-        .args(&[
-            ProcArgMeta::new("indexName", "STRING"),
-            ProcArgMeta::new("query", "STRING"),
-        ])
+        .args(FULLTEXT_QUERY_ARGS)
         .returns(&[
             ProcArgMeta::new("relationship", "RELATIONSHIP"),
             ProcArgMeta::new("score", "FLOAT"),
@@ -209,33 +276,61 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
         .works_on_system()
         .described("List all locks at this database.")
         .executable(false),
-    // ADR-0121 as amended by ADR-0227 (CIP-287): the ontology procedures.
-    // No database argument — each acts on the session/USE-target database,
-    // which must be `neo4j`. `set`/`drop` are store-level ops (facade
-    // gates them to implicit transactions and forbids mixed writes, ADR-0121
-    // §3) whose redo the executor pushes; `apply` is an ordinary in-overlay
-    // write; `get` is a read. `writes: true` on set/drop/apply routes their
-    // statements to the write path (the facade's `write_route`, ADR-0121);
+    // ADR-0121 as amended by ADR-0227, revised by ADR-0667: the ontology
+    // procedures. No database
+    // argument — each acts on the session/USE-target database, which must
+    // be `neo4j`. `set`/`drop` are store-level ops whose redo the executor
+    // pushes; `apply` is an ordinary in-overlay write; `get` is a read.
+    // `writes: true` on set/drop/apply routes their statements to the
+    // write path (the facade's `write_route`, ADR-0121);
     // `store_level: true` on set/drop alone is the store-op classification
-    // the implicit-only / no-mixed-writes gates read (ADR-0120 §3);
-    // statements routed to `system_ontologies` fail ADR-0229 §1's gate
-    // before `writes` could matter there.
-    ProcSignature::write("db.ontology.apply")
-        .described("Convert the stored ontology to a graph type and apply it to the database with ALTER CURRENT GRAPH TYPE SET semantics, failing when existing data violates it.")
-        .writes(),
-    ProcSignature::write("db.ontology.drop")
-        .described("Drop the stored ontology document. Succeeds when none is set.")
+    // the facade's statement-level gates read (ADR-0120 §3); statements
+    // routed to `system_ontologies` fail ADR-0229 §1's gate before
+    // `writes` could matter there.
+    ProcSignature::schema("db.ontology.apply")
+        .described(
+            "Apply the stored ontology of the current database to its graph type, replacing the existing \
+             graph type: properties become property types, must_exist becomes NOT NULL, key/unique become \
+             constraints, implied labels and relationship endpoints become label constraints. Ontology parts \
+             without a graph type equivalent are reported in `skipped`.",
+        )
+        .writes()
+        .returns(&[
+            ProcArgMeta::described("ontology", "Name or id of the applied ontology model.", "STRING"),
+            ProcArgMeta::described("constraintsCreated", "Number of constraints created.", "INTEGER"),
+            ProcArgMeta::described("constraintsDropped", "Number of constraints dropped.", "INTEGER"),
+            ProcArgMeta::described(
+                "skipped",
+                "Ontology parts without a graph type equivalent, not applied.",
+                "LIST<STRING>",
+            ),
+        ]),
+    ProcSignature::schema("db.ontology.drop")
+        .described("Remove the ontology document of the current database.")
         .writes()
         .store_level(),
     ProcSignature::read("db.ontology.get")
-        .described("Return the stored ontology document in the requested format, or null when none is set.")
-        .args(&[ProcArgMeta::with_default("format", "The format to return the ontology in: 'yaml' (default) or 'json'.", "STRING", "\"yaml\"")])
-        .returns(&[ProcArgMeta::described("ontology", "The stored ontology document in the requested format.", "STRING")]),
-    ProcSignature::write("db.ontology.set")
-        .described("Validate and store the ontology document (JSON or YAML) of the database, replacing any current one.")
+        .described("Get the ontology document of the current database.")
+        .args(&[ProcArgMeta::with_default(
+            "format",
+            "The format of the returned document.",
+            "STRING",
+            "\"yaml\"",
+        )])
+        .returns(&[ProcArgMeta::described(
+            "ontology",
+            "The ontology document of the database, or `null` if no ontology is set.",
+            "STRING",
+        )]),
+    ProcSignature::schema("db.ontology.set")
+        .described("Set the ontology document of the current database, replacing any existing ontology.")
         .writes()
         .store_level()
-        .args(&[ProcArgMeta::described("ontology", "The ontology document, in JSON or YAML.", "STRING")]),
+        .args(&[ProcArgMeta::described(
+            "ontology",
+            "The ontology document to set. `null` or empty removes it.",
+            "STRING",
+        )]),
     ProcSignature::read("db.ping")
         .works_on_system()
         .described("This procedure can be used by client side tooling to test whether they are correctly connected to a database. The procedure is available in all databases and always returns true. A faulty connection can be detected by not being able to call this procedure.")

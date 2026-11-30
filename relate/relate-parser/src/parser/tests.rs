@@ -1,7 +1,9 @@
 use super::*;
 
 mod admin;
+mod annotations;
 mod braces;
+mod comprehension_where;
 mod conditionals;
 mod cypher_prefix;
 mod expressions;
@@ -15,6 +17,7 @@ mod keyword_variables;
 mod label_expressions;
 mod let_filter;
 mod literals;
+mod match_mode;
 mod next;
 mod patterns;
 mod qpp;
@@ -196,7 +199,12 @@ fn probe_accepted_rows_parse(group: &str) {
 
 /// Parses `q`, which must succeed, naming the query text when it does not.
 fn parse_ok(q: &str) -> Statement {
-    parse(q).unwrap_or_else(|e| panic!("{q:?} must parse: {e}"))
+    parse_ok_with(q, crate::lexer::ParseOptions::default())
+}
+
+/// [`parse_ok`] under explicit parse options (a preview gate open).
+fn parse_ok_with(q: &str, options: crate::lexer::ParseOptions) -> Statement {
+    parse_with_options(q, options).unwrap_or_else(|e| panic!("{q:?} must parse: {e}"))
 }
 
 /// The leading MATCH clause of `s`, which must be a MATCH.
@@ -213,6 +221,21 @@ fn return_expr(s: &Statement) -> &Expr {
         Some(Clause::Return(rc)) => &rc.items[0].expr,
         other => panic!("expected RETURN, got {other:?}"),
     }
+}
+
+/// Whether a comprehension WHERE is a plain `HasLabel` on a single label —
+/// the shape the pipe-ambiguity tests assert stays the label predicate.
+fn is_plain_label(e: &Option<Expr>) -> bool {
+    matches!(
+        e.as_ref(),
+        Some(Expr::HasLabel(h)) if matches!(&h.label_expr, LabelExpr::Label(_))
+    )
+}
+
+/// Whether a comprehension's map expression is a map projection — the
+/// one spelling every comprehension-split test asserts with.
+fn is_map_projection(e: &Expr) -> bool {
+    matches!(e, Expr::MapProjection(_))
 }
 
 /// ADR-0191's probe fixture covers all four name groups and every row id

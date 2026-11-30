@@ -63,8 +63,11 @@ runs several and returns one envelope per statement.
   (`FileSystemSyncAccessHandle`); on the page thread it throws.
   `new RelateDb()` (`:memory:`) may run on the page thread.
 - **`isWasmTrap` for poisoned instances** — a Rust panic traps the module
-  (JS sees a `WebAssembly.RuntimeError`) and the instance is dead: replace
-  it (new worker or page reload). Classify with `isWasmTrap` from
+  (JS sees a `WebAssembly.RuntimeError`), and so does stack exhaustion
+  (`Maximum call stack size exceeded` in Chromium/WebKit, `too much
+  recursion` in Firefox; an overflowed instance then throws `recursive
+  use of an object detected…` on the next call). The instance is dead:
+  replace it (new worker or page reload). Classify with `isWasmTrap` from
   `@relate/relate-wasm/trap.js`; false means the instance is still
   usable.
 - **No byte arrays** — the engine's byte array (ADR-0327) is Bolt-only and
@@ -75,3 +78,4 @@ runs several and returns one envelope per statement.
   checkpointing on wasm32; `:memory:` and OPFS both use the JSON codec.
 
 Full contract: `docs/api/wasm/spec.md` (API, build pipeline, wire envelope).
+- **No statement timeout (ADR-0692):** the browser build has no timer thread, so the engine's statement deadline never fires; run the engine in a Web Worker and terminate it to bound a statement.

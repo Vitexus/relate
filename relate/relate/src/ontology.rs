@@ -49,6 +49,33 @@ impl OntologySlot {
     }
 }
 
+/// The committed-source flag (ADR-0649 as re-cut by ADR-0719): the
+/// set/drop refusal follows the committed source's **presence** — the
+/// file is the schema's source even while its document state is not
+/// installed, so no procedure or facade path swaps a document in beside
+/// it. Set when the store the handle serves carries a committed schema,
+/// cleared when a follow reload reads none. The document slot itself is
+/// never written here: it installs together with the WAL's segment-magic
+/// flag ([`install_ontology_state`] on a reload, `Shared::new` on open),
+/// from [`crate::committed::installed_document`].
+pub(crate) fn set_committed_source(shared: &Shared, present: bool) {
+    shared.committed_ontology.store(present, Ordering::Release);
+}
+
+/// The set/drop refusal the commit preflight consults: a store whose
+/// ontology document comes from a committed file does not accept
+/// procedure- or API-sourced document swaps. The flag's whole
+/// protocol lives in this module — the Acquire load here pairs the
+/// Release store in [`set_committed_source`].
+pub(crate) fn refuse_ontology_swap(shared: &Shared) -> Result<()> {
+    if shared.committed_ontology.load(Ordering::Acquire) {
+        // A statement-level semantic rejection (the authored class, the
+        // write-policy twin of read-only's) — never a storage failure.
+        return Err(relate_core::ce_messages::committed_ontology_immutable());
+    }
+    Ok(())
+}
+
 impl Database {
     /// The store's current ontology document, verbatim as it was committed
     /// (ADR-0120 §1, ADR-0227). `None` when the store holds no ontology.
@@ -66,10 +93,12 @@ impl Database {
     /// [`RedoOp::OntologySet`] into the statement's write overlay and the
     /// group-commit pipeline converges both paths in
     /// [`prepare_committed`]/[`install_committed`] (the procedure's
-    /// implicit-only and no-mixed-writes rules are compile-time gates in
-    /// `Connection::ontology_gate_error`). After the commit is durable and
-    /// applied, the stored document and the WAL's `MDBWAL02` segment-magic
-    /// state are updated atomically with the commit (ADR-0120 §2/§4).
+    /// no-mixed-writes statement rule is a compile-time gate and its
+    /// transaction mixing rule an admission gate in
+    /// `Connection::gates_classify_under_guard`, ADR-0667). After the
+    /// commit is durable and applied, the stored document and the WAL's
+    /// `MDBWAL02` segment-magic state are updated atomically with the
+    /// commit (ADR-0120 §2/§4).
     ///
     /// The document is validated before any WAL write; an invalid
     /// document is a semantic error naming the violated rule.

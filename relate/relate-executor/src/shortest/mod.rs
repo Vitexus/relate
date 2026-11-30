@@ -7,6 +7,8 @@
 //! - [`Search::dag`]: a layered single-source BFS that keeps shortest-path
 //!   predecessors, with [`layered::Dag::trails`] enumerating them, and
 //!   [`Search::closed`] for the shortest closed trails through one node.
+//! - [`Search::sweep_levels`]: a multi-source bit-parallel level sweep that
+//!   answers distance only, for a fan with a listed far side.
 //! - [`class_walk::ClassWalk`]: the trails of one exact length between two
 //!   nodes, the class enumeration of `SHORTEST k` and `SHORTEST k GROUPS`
 //!   (ADR-0607).
@@ -16,19 +18,23 @@
 //!
 //! Searches take the graph and the pattern's direction, types and hop
 //! bounds, and return relationship-id trails; callers build paths with
-//! [`path_from_trail`]. Every followed relationship is one cancellation
-//! tick (ADR-0111) and one counted expansion.
+//! [`path_from_trail`]. Every node entry is one cancellation check
+//! (ADR-0111) and every followed relationship one counted expansion.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use relate_core::{Error, NodeId, Path, RelId, Result};
 use relate_ir::{Direction, NodePattern, PathPattern, RelPattern};
 
+use crate::graph::{HopBuf, PeerHop};
 use crate::overlay::ExecGraph;
 use crate::store::RelTypes;
 
 pub(crate) mod class_walk;
 pub(crate) mod layered;
+pub(crate) mod multi_source;
 mod pair;
 mod reach;
 
@@ -89,6 +95,8 @@ pub(crate) fn reject_static_common_end_nodes(path: &PathPattern) -> Result<()> {
 #[cfg(test)]
 mod all_pair_tests;
 #[cfg(test)]
+mod hop_reader_tests;
+#[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
@@ -98,13 +106,15 @@ thread_local! {
     static EXPANDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Count one relationship a shortest-path search followed. The counter
+/// Count `n` relationships a shortest-path search followed. The counter
 /// exists only in tests, for the bounded-expansion regression tests.
-#[inline(always)]
-fn note_expand() {
-    #[cfg(test)]
-    EXPANDS.with(|c| c.set(c.get() + 1));
+#[cfg(test)]
+fn note_expands(n: usize) {
+    EXPANDS.with(|c| c.set(c.get() + n as u64));
 }
+
+#[cfg(not(test))]
+fn note_expands(_: usize) {}
 
 /// Take and reset this thread's count of followed relationships.
 #[cfg(test)]
@@ -133,9 +143,36 @@ pub(crate) struct Search<'a, 'g> {
     /// A relationship the layered search never follows: the first hop of a
     /// closed trail, which the way back must not reuse.
     pub skip: Option<RelId>,
+    /// The batched hop reader's reusable buffers, held for the search's
+    /// life instead of allocated per node entered.
+    pub scratch: RefCell<HopBuf>,
+    /// Optional admission predicate for interior nodes (used by 1-hop
+    /// quantified path patterns carrying inner node labels or predicates).
+    /// `None` admits every interior node without overhead.
+    pub interior: Option<Rc<dyn Fn(NodeId) -> Result<bool> + 'a>>,
 }
 
 impl Search<'_, '_> {
+    /// Whether this search filters interior nodes through an admission predicate.
+    pub(super) fn filters_interior(&self) -> bool {
+        self.interior.is_some()
+    }
+
+    /// Whether `node` may appear as an interior node on a searched path.
+    pub(super) fn admits_interior(&self, node: NodeId) -> Result<bool> {
+        match &self.interior {
+            None => Ok(true),
+            Some(pred) => pred(node),
+        }
+    }
+
+    /// Degree of `node` along this search's direction and types — the
+    /// O(1) edge-count heuristic used by bidirectional searches to expand
+    /// the cheaper frontier side first.
+    #[inline]
+    pub(crate) fn node_degree(&self, node: NodeId) -> usize {
+        self.graph.base().typed_adj_len(node, self.dir, &self.types)
+    }
     /// The same search along the reversed direction.
     pub(crate) fn reversed(&self) -> Self {
         Self {
@@ -146,27 +183,35 @@ impl Search<'_, '_> {
 
     /// Call `f` with each relationship followed out of `node` and the node
     /// it reaches.
-    fn each_hop(&self, node: NodeId, f: impl FnMut(NodeId, RelId) -> Result<()>) -> Result<()> {
-        self.each_hop_along(self.dir, node, f)
+    fn each_hop(&self, node: NodeId, mut f: impl FnMut(NodeId, RelId) -> Result<()>) -> Result<()> {
+        self.each_hop_batch_along(self.dir, node, |hops| {
+            hops.iter().try_for_each(|hop| f(hop.peer, hop.rid))
+        })
     }
 
-    /// [`Self::each_hop`] along `dir` instead of the search's own direction:
-    /// one search value serves a walk and the balls grown against it.
-    fn each_hop_along(
+    /// Call `f` once per batch of at most `HOP_BATCH` relationships
+    /// followed out of `node` along `dir`, each with the node it reaches,
+    /// resolved at the snapshot. This is the one place a node entry is
+    /// polled for cancellation: the sampled tick runs once per entry, never
+    /// per relationship, so callers do not tick again before calling it.
+    fn each_hop_batch_along(
         &self,
         dir: Direction,
         node: NodeId,
-        mut f: impl FnMut(NodeId, RelId) -> Result<()>,
+        mut f: impl FnMut(&[PeerHop]) -> Result<()>,
     ) -> Result<()> {
-        let graph = self.graph;
-        // The hop spelling: the walk yields the peer from the one
-        // version-chain read it already makes, instead of a rel walk plus
-        // a `hop` lookup per followed relationship.
-        graph.try_for_each_hop_resolved(node, dir, &self.types, |rid, next| {
-            graph.cancel_tick()?;
-            note_expand();
-            f(next, rid)
-        })
+        self.graph.cancel_tick()?;
+        // Taken out of the cell so a re-entrant walk from `f` gets its own
+        // buffers instead of a double borrow.
+        let mut buf = std::mem::take(&mut *self.scratch.borrow_mut());
+        let result = self
+            .graph
+            .try_for_each_hop_batch(node, dir, &self.types, &mut buf, |hops| {
+                note_expands(hops.len());
+                f(hops)
+            });
+        *self.scratch.borrow_mut() = buf;
+        result
     }
 
     /// Every relationship followed out of `node`, with the node it reaches.
@@ -177,8 +222,8 @@ impl Search<'_, '_> {
     /// [`Self::hops`] along `dir`.
     fn hops_along(&self, dir: Direction, node: NodeId) -> Result<Vec<(NodeId, RelId)>> {
         let mut out = Vec::new();
-        self.each_hop_along(dir, node, |next, rid| {
-            out.push((next, rid));
+        self.each_hop_batch_along(dir, node, |hops| {
+            out.extend(hops.iter().map(|hop| (hop.peer, hop.rid)));
             Ok(())
         })?;
         Ok(out)
@@ -190,15 +235,10 @@ impl Search<'_, '_> {
 /// relationship property map (the searches check types only), and endpoint
 /// labels absent or a static conjunction.
 pub(crate) fn followable(start: &NodePattern, rel: &RelPattern, end: &NodePattern) -> bool {
-    let static_labels = |np: &NodePattern| {
-        np.label_expr
-            .as_ref()
-            .is_none_or(|e| e.is_static_conjunction())
-    };
     rel.types_are_complete_filter()
         && rel.properties.is_none()
-        && static_labels(start)
-        && static_labels(end)
+        && start.has_static_labels()
+        && end.has_static_labels()
 }
 
 /// Whether no relationship occurs twice in `trail`.

@@ -14,13 +14,15 @@ pub use ast::*;
 // above: they are pure `Expr`-shape recognizers and live in `ast`
 // beside the type they recognize (one-way dependency, `recognize` ->
 // `ast`).
-pub use recognize::{key_of, orient, orient_side, var_key_side};
+pub use recognize::{flip_cmp, key_of, orient, orient_side, var_key_side};
 pub use search::*;
 pub use walk::{
-    expr_vars, label_expr_vars, path_pattern_vars, references_any, walk_scope_children, ChildScope,
+    all_vars_satisfy, correlated_reads, exists_outer_vars, expr_row_vars, expr_vars,
+    label_expr_vars, map_projection_shorthand_names, path_pattern_vars, references_any,
+    root_variable, single_var_of, walk_scope_children, ChildScope,
 };
 pub use walk_query::{
-    any_pattern_payload, path_pattern_mentions, pattern_anchor_variables,
-    pattern_node_anchor_variables, walk_clauses, walk_clauses_with_roles, walk_pattern_payloads,
-    walk_query, ExprRole, PatternPayload,
+    any_pattern_payload, clause_read_vars, path_pattern_mentions, pattern_anchor_variables,
+    pattern_node_anchor_variables, patterns_share_an_anchor, walk_clauses, walk_clauses_with_roles,
+    walk_pattern_elements, walk_pattern_payloads, walk_query, ExprRole, PatternPayload,
 };

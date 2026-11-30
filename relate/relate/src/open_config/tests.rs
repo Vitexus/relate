@@ -424,3 +424,130 @@ fn pattern_engine_setting_parses_unset_and_fails_open() {
         "{utf8}"
     );
 }
+
+#[test]
+fn wal_payload_limit_resolves_option_zero_and_default() {
+    // The option wins, in the shared SIZE grammar's plain-bytes form.
+    let opts = OpenOptions {
+        wal_payload_limit: Some(512 << 20),
+        ..OpenOptions::default()
+    };
+    assert_eq!(resolve_wal_payload_limit(&opts).unwrap(), 512 << 20);
+    // A zero option is refused naming the field, never silently defaulted.
+    let opts = OpenOptions {
+        wal_payload_limit: Some(0),
+        ..OpenOptions::default()
+    };
+    let err = resolve_wal_payload_limit(&opts).unwrap_err();
+    assert!(err.to_string().contains("wal_payload_limit"), "{err}");
+    // The pure seam: unset/blank is `None` (the default follows), a SIZE
+    // parses, a bad value fails naming the variable — no environment
+    // branch, the crate's convention for every *_from_setting helper.
+    assert_eq!(
+        wal_payload_limit_from_setting(Err(std::env::VarError::NotPresent)).unwrap(),
+        None
+    );
+    // The SIZE grammar's binary form (`mib`); the decimal `mb` is 10^6.
+    assert_eq!(
+        wal_payload_limit_from_setting(Ok("512mib".to_string())).unwrap(),
+        Some(512 << 20)
+    );
+    let err = wal_payload_limit_from_setting(Ok("0".to_string())).unwrap_err();
+    assert!(
+        err.to_string().contains("RELATE_WAL_PAYLOAD_LIMIT"),
+        "{err}"
+    );
+    // The frame bound (ADR-0650): each source's over-bound value is
+    // refused naming that source, and unset-everywhere keeps the default.
+    let err =
+        resolved_wal_payload_limit(Some((1u64 << 32) + 1), Err(std::env::VarError::NotPresent))
+            .unwrap_err();
+    assert!(err.to_string().contains("wal_payload_limit"), "{err}");
+    assert!(err.to_string().contains("32 bits"), "{err}");
+    let err = resolved_wal_payload_limit(None, Ok("5gib".to_string())).unwrap_err();
+    assert!(
+        err.to_string().contains("RELATE_WAL_PAYLOAD_LIMIT"),
+        "{err}"
+    );
+    assert_eq!(
+        resolved_wal_payload_limit(None, Err(std::env::VarError::NotPresent)).unwrap(),
+        relate_core::Error::WAL_PAYLOAD_CAP_BYTES
+    );
+}
+
+#[test]
+fn load_threads_resolve_option_and_reject_zero() {
+    let resolve = |load_threads| {
+        resolve_load_threads(&OpenOptions {
+            load_threads,
+            ..OpenOptions::default()
+        })
+    };
+    assert_eq!(resolve(Some(3)).unwrap().get(), 3);
+    let err = resolve(Some(0)).unwrap_err();
+    assert!(matches!(err, Error::Semantic(_)), "{err}");
+}
+
+#[test]
+fn load_threads_zero_fails_open_before_the_store_is_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let err = crate::Database::open_with(
+        path.to_str().unwrap(),
+        OpenOptions {
+            load_threads: Some(0),
+            ..OpenOptions::default()
+        },
+    )
+    .map(|_| ())
+    .unwrap_err();
+    assert!(matches!(err, Error::Semantic(_)), "{err}");
+    assert!(!path.exists(), "a failed open left the store behind");
+}
+
+#[test]
+fn expression_memo_budget_resolution_defaults_and_fails_loud() {
+    let unset = || Err(std::env::VarError::NotPresent);
+    assert_eq!(expression_memo_budget_from_setting(unset()).unwrap(), 16);
+    assert_eq!(
+        expression_memo_budget_from_setting(Ok("  ".into())).unwrap(),
+        16
+    );
+    assert_eq!(
+        expression_memo_budget_from_setting(Ok("0".into())).unwrap(),
+        0
+    );
+    assert_eq!(
+        expression_memo_budget_from_setting(Ok("32".into())).unwrap(),
+        32
+    );
+    // Negative, unit-suffixed, fractional, empty-after-sign and oversized
+    // values fail naming the variable; none falls back to the default.
+    for bad in ["-1", "8mb", "1.5", "+", "abc", "99999999999999999999999"] {
+        let err = expression_memo_budget_from_setting(Ok(bad.into())).unwrap_err();
+        assert!(
+            err.to_string().contains("RELATE_EXPRESSION_MEMO_BUDGET"),
+            "{bad}: {err}"
+        );
+    }
+    let too_big = (u64::MAX >> 20) + 1;
+    assert!(expression_memo_budget_from_setting(Ok(too_big.to_string())).is_err());
+    assert!(
+        expression_memo_budget_from_setting(Err(std::env::VarError::NotUnicode(
+            std::ffi::OsString::from("x")
+        )))
+        .is_err()
+    );
+    // The option wins over the environment and is range-checked by name.
+    let opts = OpenOptions {
+        expression_memo_budget: Some(3),
+        ..Default::default()
+    };
+    assert_eq!(resolve_expression_memo_budget(&opts).unwrap(), 3);
+    let opts = OpenOptions {
+        expression_memo_budget: Some(u64::MAX),
+        ..Default::default()
+    };
+    let err = resolve_expression_memo_budget(&opts).unwrap_err();
+    assert!(err.to_string().contains("expression_memo_budget"), "{err}");
+}

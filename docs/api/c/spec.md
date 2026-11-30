@@ -66,7 +66,7 @@ object — no C structs cross the ABI:
 The classification — `code`, `gql_status`, `stage`, `retryable` — comes from
 the engine's single table (`relate::error_info`); Bolt, HTTP, the CLI,
 Python and this ABI all derive from it, so a client never classifies an
-error itself. Internal-class messages are genericized (ADR-0260): a
+error itself. A `point()` argument rejection carries its site's `gql_status` (`22N20` dimension, `22N21` unknown srid/crs, `22N23` latitude, `22N24` non-finite, `22G03` wrong type) under `Neo.ClientError.Statement.ArgumentError`, not `42000`. Internal-class messages are genericized (ADR-0260): a
 storage failure's file path or a panic payload never crosses the ABI —
 `message` is the fixed `internal error` text, the same policy as Bolt's
 and HTTP's boundaries. The redacted original is logged to the host's
@@ -82,7 +82,7 @@ Where a failure comes back:
 | --- | --- | --- |
 | a statement fails (syntax, type, arithmetic, constraint, conflict, missing parameter, …) | `relate_query_params` returns **`RELATE_OK`**, `*out` is an **error result** | `relate_result_is_error(r) == 1` and `relate_result_error_json(r)` — result-owned, **do not free**; destroy the result as usual |
 | `relate_query_params` itself fails (NULL/poisoned connection, caught panic, an argument that failed to decode such as invalid UTF-8, a list builder passed as params) | `RELATE_ERROR`, `*out` is NULL | the trailing `char **error_json` out-param — caller-owned, free with `relate_free_string` |
-| any other fallible status call: `database_open`, `database_open_read_only`, `connect_namespace`, `conn_set_namespace`, `conn_begin`, `conn_commit`, `conn_rollback`, `checkpoint`, every params putter | `RELATE_ERROR` | the trailing `error_json` out-param — caller-owned |
+| any other fallible status call: `database_open`, `database_open_read_only`, `connect_namespace`, `conn_set_namespace`, `conn_set_statement_timeout`, `conn_begin`, `conn_commit`, `conn_rollback`, `checkpoint`, every params putter | `RELATE_ERROR` | the trailing `error_json` out-param — caller-owned |
 | a walker accessor refuses | NULL / -1 / `RELATE_ERROR` | none — the return value is the whole report (see the walker) |
 | `relate_database_close(NULL)` / `relate_disconnect(NULL)` | `RELATE_ERROR` | none — these two calls have no `error_json` out-param |
 
@@ -146,6 +146,7 @@ Every function the header declares. `relate_status` is
 | `relate_database_close(relate_database db)` | status | frees the handle (also when poisoned); `RELATE_ERROR` on NULL |
 | `relate_connect_namespace(relate_database db, const char *name, relate_connection *out, char **error_json)` | status | the one connect entry point, with a session namespace (ADR-0117, ADR-0220); NULL name selects `neo4j` |
 | `relate_conn_set_namespace(relate_connection conn, const char *name, char **error_json)` | status | changes the session namespace between transactions; a NULL name is a refused argument, never dereferenced |
+| `relate_conn_set_statement_timeout(relate_connection conn, uint64_t timeout_ms, char **error_json)` | status | bounds each following statement on the connection to `timeout_ms` milliseconds (ADR-0692); `0` clears the bound (the default — the embedded library applies no default timeout). A statement past its budget is cancelled and answers an **error result** (a statement failure, not a failed call) with the code `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration` and the message `query timed out after <N>s\|<N>ms`; the connection stays usable |
 | `relate_disconnect(relate_connection conn)` | status | frees the connection (also when poisoned); `RELATE_ERROR` on NULL |
 | `relate_checkpoint(relate_database db, char **error_json)` | status | Parquet snapshot + WAL recycle; not the commit durability boundary (autocommit fsyncs its WAL record before the call returns) |
 
@@ -251,8 +252,8 @@ stays usable:
 | `relate_value_point(v, int32_t *srid, int32_t *dim, double *x, *y, *z)` | POINT | dim 2 or 3; x/y = longitude/latitude for a geographic srid; `z` written only when `*dim` is 3; every out-param must be non-NULL |
 | `relate_value_vector_dtype(v)` | VECTOR | the engine's canonical coordinate-type name — `INTEGER8`, `INTEGER16`, `INTEGER32`, `INTEGER`, `FLOAT16`, `BFLOAT16`, `FLOAT32` or `FLOAT`; result-owned |
 | `relate_value_vector_dim(v)` | VECTOR | the dimension |
-| `relate_value_vector_float(v, i, double *out)` | VECTOR | the four `FLOAT*` dtypes; the int family or an out-of-range index refuses |
-| `relate_value_vector_int(v, i, int64_t *out)` | VECTOR | the four `INTEGER*` dtypes; the float family or an out-of-range index refuses |
+| `relate_value_vector_float(v, i, double *out)` | VECTOR | the four `FLOAT*` dtypes; an integer-kind vector or an out-of-range index refuses (a float-kind vector widens an `Int`-family coordinate — ADR-0706) |
+| `relate_value_vector_int(v, i, int64_t *out)` | VECTOR | an `Int`-family coordinate; a float coordinate or an out-of-range index refuses |
 
 The rest of an entity reads through the generic accessors: a NODE's labels
 are its list (each item a STRING) and its properties its map; a
@@ -402,6 +403,23 @@ An unknown name on either call fails with a message ending
 See [`examples/namespace.c`](examples/namespace.c) and
 [`examples/result_metadata.c`](examples/result_metadata.c).
 
+### Statement timeout (ADR-0692)
+
+`relate_conn_set_statement_timeout(conn, timeout_ms, &err)` bounds each
+following statement on one connection. A statement still running past its
+budget is cancelled through the engine's cancellation flag (ADR-0111); the
+call that ran it returns `RELATE_OK` with an error result whose
+`relate_result_error_json` carries the code
+`Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration` and the
+message `query timed out after <N>s` (`<N>ms` when not a whole second), and
+the connection stays usable. `0` clears the bound. The clock covers the whole
+statement; inside an explicit transaction each statement has its own, and
+inside `CALL { … } IN TRANSACTIONS` the budget covers all batches (the
+in-flight batch is rolled back, committed batches stay). The embedded
+library applies no default; the network surfaces default to 30 s.
+
+See [`examples/statement_timeout.c`](examples/statement_timeout.c).
+
 ## Threading
 
 A `relate_database` may be shared across threads; a
@@ -471,6 +489,7 @@ plan.
     "details": "name",
     "identifiers": ["name"],
     "estimated_rows": null,
+    "estimate_provenance": null,
     "actual": {
       "rows": 3, "time_ms": 0.004, "total_time_ms": 0.046, "db_hits": 3,
       "memory_bytes": 66, "expression_built_bytes": 0,
@@ -490,10 +509,10 @@ plan.
   `false` on `EXPLAIN` (`actual` is `null`).
 - `statement` — the planned statement as echoed, or `null`.
 - Each node: `operator`, `details`, `identifiers`, `estimated_rows`
-  (or `null`), `actual` (or `null`), `children`, and `warnings` — the
+  (or `null`), `estimate_provenance` (`measured`, `sampled`, `statistic` or `defaulted`: the planner ladder level behind the estimate; `null` exactly when `estimated_rows` is, ADR-0708), `actual` (or `null`), `children`, and `warnings` — the
   remedy-bearing notifications raised for that operator, matched by
   operator id, each `{code, gql_status, severity, category, title,
-  description, remedy}`; `[]` when the operator raised none. `actual` carries `rows`, `time_ms` (a float), `total_time_ms` (a
+  description, remedy}`; `[]` when the operator raised none. `body_of` is the `CallSubquery` parent operator's id on the root of a batched `CALL { … } IN TRANSACTIONS` body subtree (REL8-2047), `null` on every node of the statement's own pipeline. `fused_into` is the fused parent operator's id on a display-only fused child (an index-seek MATCH's seek and hop steps), `null` on a real operator; `fused_metrics` is `{seek_ms, node_reads}` on a PROFILE seek step, else `null`. `actual` carries `rows`, `time_ms` (a float), `total_time_ms` (a
   float, the operator's own time plus every descendant's — the cumulative
   form of `time_ms`), `seek_ms`/`walk_ms` (floats, the phase times: the
   candidate resolution and the relationship traversal each spent,
@@ -508,7 +527,8 @@ plan.
   constant), zeros when the clause walks no frontier), `frontier_decline`
   (why the frontier rung did not serve the clause (ADR-0582), as a stable name —
   `null` when it served it or never considered it; a run-time decline,
-  `rearrival-budget` (ADR-0516) or `table-budget` (ADR-0521), or the
+  `rearrival-budget` (ADR-0516), `table-budget` (ADR-0521), or
+  `short-cap` (a capped run that ended before its cap filled), or the
   plan-time gate that kept the clause off the rung: `conjunct`,
   `nfa-shape`, `cost`, `full-enumeration`, `path-count`, `ordered-cap`,
   `path-consumer`, `mode`, `carrying-row`, `pinned-binding`,
@@ -520,8 +540,17 @@ plan.
   operator the chain declined), `zone_skips` (that chain's filter's zone
   skips — conjunct-batch evaluations the chunk's derived per-column min/max
   provably replaced with the correct empty survivor set, `0` when it
-  skipped nothing), and `start` (`{element, backward, reason}`) when the
-  operator walked a pattern.
+  skipped nothing), `memo` (ADR-0654 — present only on an operator whose
+  expression memos were probed, absent otherwise: `{probes, hits, inserts,
+  refused, bytes, disabled_count}`, the memos' counters summed, `bytes` the
+  memo tables' allocation and never part of `memory_bytes`; the plan root's
+  `memo` also carries `kinds`, the memo type names `node-label` and
+  `datetime`, since the datetime constructor memo serves any expression and
+  reports there), and `start` (`{element, backward, reason}`) when the
+  operator walked a pattern; `in_tx` (`{batches, committed, rolled_back,
+  peak_input_rows_bytes, peak_output_rows_bytes, peak_scratch_bytes,
+  peak_wal_bytes}`) when the operator is a `CALL { … } IN TRANSACTIONS`
+  whose arm ran batches (REL8-2047), absent otherwise.
 - Field names are `snake_case` and numbers are numbers; there is no nested
   `args` map and no rendered text to parse. A breaking change bumps the
   `schema` version and ships its own ADR.

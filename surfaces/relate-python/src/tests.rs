@@ -1,7 +1,6 @@
 use super::*;
 use crate::convert::{
-    cypher_value_to_py, date_to_py, duration_to_py, py_params_to_cypher, py_to_cypher_value,
-    py_type_name,
+    cypher_value_to_py, duration_to_py, py_params_to_cypher, py_to_cypher_value, py_type_name,
 };
 use crate::walk::PY_VALUE_DEPTH_CAP;
 use indexmap::IndexMap;
@@ -17,8 +16,8 @@ fn with_py<F, R>(f: F) -> R
 where
     F: for<'py> FnOnce(Python<'py>) -> R,
 {
-    pyo3::prepare_freethreaded_python();
-    Python::with_gil(f)
+    Python::initialize();
+    Python::attach(f)
 }
 
 fn new_database(path: &str) -> Database {
@@ -32,17 +31,24 @@ fn new_database_ns(path: &str, namespace: &str) -> Database {
 /// Fallible twin of [`new_database_ns`] for tests that assert on a failed
 /// connect.
 fn try_new_database_ns(path: &str, namespace: &str) -> PyResult<Database> {
-    with_py(|py| Database::new(py, path.to_string(), namespace.to_string(), false))
+    try_new_database_mode(path, namespace, false)
+}
+
+/// The crate's one test-open policy, with the mode: every test database
+/// is constructed here (no preview opt-in).
+fn try_new_database_mode(path: &str, namespace: &str, read_only: bool) -> PyResult<Database> {
+    with_py(|py| Database::new(py, path.to_string(), namespace.to_string(), read_only, None))
 }
 
 /// The `match cv { Variant(x) => x, other => panic!(…) }` extraction,
-/// written once per variant used in this suite (F-1-15): the panic keeps
-/// the `{other:?}` payload, `#[track_caller]` keeps the call-site location.
+/// written once per variant used in this suite (F-1-15): the panic names
+/// the expected variant and the payload's type — never the payload — and
+/// `#[track_caller]` keeps the call-site location.
 #[track_caller]
 fn expect_list(v: CypherValue) -> Vec<CypherValue> {
     match v {
         CypherValue::List(items) => items,
-        other => panic!("expected List, got {other:?}"),
+        other => panic!("expected List, got {}", other.type_name()),
     }
 }
 
@@ -51,7 +57,7 @@ fn expect_list(v: CypherValue) -> Vec<CypherValue> {
 fn expect_str(v: CypherValue) -> String {
     match v {
         CypherValue::Str(s) => s,
-        other => panic!("expected Str, got {other:?}"),
+        other => panic!("expected Str, got {}", other.type_name()),
     }
 }
 
@@ -60,7 +66,7 @@ fn expect_str(v: CypherValue) -> String {
 fn expect_map(v: CypherValue) -> IndexMap<String, CypherValue> {
     match v {
         CypherValue::Map(map) => map,
-        other => panic!("expected Map, got {other:?}"),
+        other => panic!("expected Map, got {}", other.type_name()),
     }
 }
 
@@ -69,7 +75,7 @@ fn expect_map(v: CypherValue) -> IndexMap<String, CypherValue> {
 fn expect_date(v: CypherValue) -> chrono::NaiveDate {
     match v {
         CypherValue::Date(d) => d,
-        _ => panic!("expected a Date value"),
+        other => panic!("expected Date, got {}", other.type_name()),
     }
 }
 
@@ -78,7 +84,7 @@ fn expect_date(v: CypherValue) -> chrono::NaiveDate {
 fn expect_point(v: CypherValue) -> relate_model::value::PointValue {
     match v {
         CypherValue::Point(p) => p,
-        _ => panic!("expected a Point value"),
+        other => panic!("expected Point, got {}", other.type_name()),
     }
 }
 
@@ -132,12 +138,13 @@ fn temporal_result<'py>(py: Python<'py>, expr: &str) -> (Bound<'py, PyAny>, Stri
 /// duration_tests).
 fn temporal_attr<T>(value: &Bound<'_, PyAny>, name: &str) -> T
 where
-    T: for<'py> FromPyObject<'py>,
+    T: for<'py> FromPyObjectOwned<'py>,
 {
     value
         .getattr(name)
         .unwrap_or_else(|e| panic!("Temporal.{name} missing: {e}"))
-        .extract()
+        .extract::<T>()
+        .map_err(Into::<PyErr>::into)
         .unwrap_or_else(|e| panic!("Temporal.{name} has an unexpected type: {e}"))
 }
 
@@ -147,3 +154,4 @@ mod namespace_tests;
 mod params_tests;
 mod result_tests;
 mod temporal_tests;
+mod timeout_tests;

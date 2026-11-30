@@ -20,7 +20,12 @@ on:
         default: false
         type: boolean
       registries:
-        description: "Chain the registry publish (npm/PyPI/crates.io via publish-registries.yml) after the GitHub release — off by default: the chained run's OIDC identity is release.yml's, which the registries' trusted publishers do not accept, so publishes run by direct dispatch of publish-registries.yml against the tag (docs/PUBLISHING.md)"
+        description: "Publish to the package registries after the GitHub release — off by default. npm, crates.io and Chocolatey ride the publish-registries.yml call (npm and crates.io are registered for this workflow's chained OIDC identity); PyPI publishes through the inline publish-pypi job below, because PyPI's Trusted Publishing does not support reusable workflows — no registration can make the chained call's token acceptable (ADR-0710, docs/PUBLISHING.md). The Maven Central jars publish with every non-offline release through their own call below (ADR-0704), not through this input"
+        required: false
+        default: false
+        type: boolean
+      winget_dry_run:
+        description: "Generate and validate the winget manifests, then stop before submitting the version bump to microsoft/winget-pkgs"
         required: false
         default: false
         type: boolean
@@ -72,7 +77,7 @@ jobs:
           echo "Official Relate tags and releases are owned by relatedb/relate; refusing ${GITHUB_REPOSITORY}." >&2
           exit 1
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
   # LABS-1690: the license gate for the shipped dependency closure. Early and
   # parallel with the version bump, report-only for now (violations and
@@ -120,7 +125,7 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # release-next-version.sh needs full tag history
 
@@ -131,11 +136,11 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
 
-      # Keep @rev in sync with rust-toolchain.toml (channel = "1.88.0"):
+      # Keep @rev in sync with rust-toolchain.toml (channel = "1.99.1"):
       # release-bump.sh runs `cargo metadata` while refreshing Cargo.lock,
       # and the pinned toolchain keeps that off the runner's preinstalled
       # cargo.
-      - uses: dtolnay/rust-toolchain@360a4e93673de6630fac2478bc9e35244b01a759 # 1.88.0
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
       # Self-contained step: the script self-checks consistency and restores
       # the files on failure, so a failed bump means no commit ever happens.
@@ -194,7 +199,7 @@ jobs:
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
 
@@ -247,7 +252,7 @@ jobs:
           ( cd "$(dirname "$lib")" && shasum -a 256 "$(basename "$lib")" > "$(basename "$lib")".sha256 )
           cat "$lib.sha256"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xcframework-${{ matrix.target }}
           path: |
@@ -274,14 +279,14 @@ jobs:
     outputs:
       sha: ${{ steps.commit.outputs.sha }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
 
       # The xcframework legs' libraries. Only those five artifacts exist
       # in the run at this point; the staging loop below copies exactly
       # the five it names.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: staging
 
@@ -373,10 +378,208 @@ jobs:
 
       # After the push: the artifact is the FINAL zip (a retried rebase
       # rebuilt it), byte-identical to what the tagged Package.swift pins.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: swift-xcframework
           path: target/apple/RelateFFI.xcframework.zip
+
+  # The Linux x86-64 CLI is built in the pinned baseline container, not on
+  # the ubuntu-latest runner: the runner's link environment puts x86-64-v2
+  # and x86-64-v3 in the binary's ELF GNU property note ("x86 ISA needed"),
+  # which refuses older CPUs. rust:1.99-bookworm is the pinned build image
+  # every baseline lane uses (Dockerfile.baseline, ADR-0495); its glibc
+  # 2.36 caps the artifact's symbol floor. The gate steps derive both
+  # properties from the built artifact, fail the release when the ISA level
+  # or the glibc floor exceeds the documented promise, and hand the derived
+  # floor to the channel builders (docs/api/cli/spec.md, "Platform
+  # requirements").
+  cli-linux-amd64:
+    name: CLI (x86_64-unknown-linux-gnu, baseline ISA)
+    needs: [release-owner, version, swift-stamp]
+    runs-on: ubuntu-latest
+    container: rust:1.99-bookworm
+    outputs:
+      glibc_floor: ${{ steps.glibc_floor.outputs.floor }}
+    steps:
+      # The eMudhra CA break (2026-10): crates.io TLS fetches ride this
+      # image's CA bundle, so the pre-existing jobs' CA step runs before any
+      # cargo network access. The image runs as root, so its `sudo` spelling
+      # is dropped.
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        run: |
+          apt-get update
+          apt-get install --only-upgrade -y ca-certificates
+          update-ca-certificates --fresh
+          # Post-condition (remediation assurance): the compromised root
+          # must be absent from the rebuilt store -- an on-path attacker
+          # replaying validly-signed metadata could otherwise make the
+          # upgrade a silent no-op behind a green check. A fixed runner
+          # image satisfies this too, so it never false-fails the lane.
+          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+      # The installer runs from the default checkout — the workflow's own
+      # tree — never the stamped ref, so no repo script executes from a
+      # ref-overridden checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Embedded dependency manifests, same as the other CLI legs
+      # (RELEASING.md, "Embedded dependency manifests").
+      - name: Install cargo-auditable (pinned)
+        run: bash scripts/install-cargo-auditable.sh "$RUNNER_TEMP/cargo-auditable" >> "$GITHUB_PATH"
+
+      # Build from the stamped release commit (ADR-0572) — the one tree
+      # every artifact and the tag share. The x86-64 baseline target-CPU
+      # pin is committed in .cargo/config.toml (reviewed beside the
+      # ISA gate's --pinned-toolchain vouch that relies on it); this
+      # lane sets no RUSTFLAGS env, because an env would replace the
+      # config table.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.swift-stamp.outputs.sha }}
+
+      - name: Build (auditable)
+        run: cargo auditable build -p relate-cli --release --target x86_64-unknown-linux-gnu
+
+      - name: Rename binary
+        run: cp target/x86_64-unknown-linux-gnu/release/relate relate-linux-amd64
+
+      # The lane's vouch: the pinned container's rustc+gcc link emits no
+      # "x86 ISA needed" GNU property note at baseline, so the gate runs
+      # with --pinned-toolchain — the one caller that may pass a
+      # note-less binary. A note listing x86-64-v2/v3/v4 fails the
+      # release with or without the vouch.
+      - name: Check the x86-64 baseline ISA
+        run: bash scripts/check-linux-isa.sh --pinned-toolchain relate-linux-amd64
+
+      - name: Check the glibc floor
+        id: glibc_floor
+        run: echo "floor=$(bash scripts/check-glibc-floor.sh relate-linux-amd64)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: relate-linux-amd64
+          path: relate-linux-amd64
+
+  # The Debian/Ubuntu channel (ADR-0659): the .deb and the signed APT
+  # repository tree that serves it, built from the release's own binaries
+  # and attached as one tarball per architecture for relate-web to serve at
+  # /apt. The metadata is signed with the repository key (REPO_GPG_KEY,
+  # ADR-0630) and the committed public key rides the tree, so a user's apt
+  # trusts exactly that anchor.
+  apt-repo:
+    name: APT repository (${{ matrix.arch }}, signed)
+    needs: [release-owner, version, swift-stamp, cli-linux-amd64, cli]
+    # Like every secret-using publish job (ADR-0630): REPO_GPG_KEY is
+    # environment-scoped, and the `release` environment's branch policy is
+    # what gates a run dispatched from a non-main ref to it.
+    environment: release
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, asset: relate-linux-amd64 }
+          - { arch: arm64, asset: relate-linux-arm64 }
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          # Post-condition (remediation assurance): the compromised root
+          # must be absent from the rebuilt store -- an on-path attacker
+          # replaying validly-signed metadata could otherwise make the
+          # upgrade a silent no-op behind a green check. A fixed runner
+          # image satisfies this too, so it never false-fails the lane.
+          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.swift-stamp.outputs.sha }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: artifacts
+
+      - name: Build the .deb and the signed repository tree
+        env:
+          REPO_GPG_KEY: ${{ secrets.REPO_GPG_KEY }}
+        run: |
+          set -euo pipefail
+          chmod +x "artifacts/${{ matrix.asset }}"
+          scripts/build-apt-repo.sh "artifacts/${{ matrix.asset }}" "${{ matrix.arch }}" \
+            "${{ needs.version.outputs.version }}" \
+            "${{ needs.cli-linux-amd64.outputs.glibc_floor }}" "$RUNNER_TEMP/apt-${{ matrix.arch }}"
+          tar -C "$RUNNER_TEMP/apt-${{ matrix.arch }}" \
+            -czf "relate-apt-repo-${{ matrix.arch }}.tar.gz" .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: relate-apt-repo-${{ matrix.arch }}
+          path: relate-apt-repo-${{ matrix.arch }}.tar.gz
+
+  # The Fedora/RHEL/openSUSE channel (ADR-0659): the rpm and the signed
+  # YUM/DNF repository tree dnf reads, built in the channel's own
+  # distribution from the release's baseline-ISA x86-64 binary and attached
+  # as one tarball for relate-web to serve at /rpm. The builder writes the
+  # metadata with createrepo_c and signs repomd.xml through
+  # scripts/sign-repo-metadata.sh with the repository key (REPO_GPG_KEY,
+  # ADR-0630); the committed public key rides the tree. The container is a
+  # pinned Fedora release: `latest` would move the rpm's build inputs under
+  # a released tree, so the tag is bumped deliberately, never by drift.
+  rpm-repo:
+    name: RPM repository (signed)
+    needs: [release-owner, version, swift-stamp, cli-linux-amd64]
+    # Same binding as apt-repo above, for the same key.
+    environment: release
+    runs-on: ubuntu-latest
+    container: fedora:43
+    steps:
+      # The standing posture (CVE-2026-111943): the compromised eMudhra root
+      # must be gone before the toolchain install below fetches from the
+      # Fedora repositories. This is the Fedora spelling of the pre-existing
+      # release jobs' apt step.
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        run: dnf upgrade -y ca-certificates && update-ca-trust extract
+
+      # rpmbuild, createrepo_c and gpg are the builder's toolchain; the
+      # checkout action and the tar packaging need git, python3 and tar.
+      - name: Install the RPM toolchain
+        run: dnf install -y git python3 rpm-build createrepo_c gnupg2 tar gzip
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.swift-stamp.outputs.sha }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: relate-linux-amd64
+          path: artifacts
+
+      - name: Build the rpm and the signed repository tree
+        env:
+          REPO_GPG_KEY: ${{ secrets.REPO_GPG_KEY }}
+        run: |
+          set -euo pipefail
+          chmod +x artifacts/relate-linux-amd64
+          python3 scripts/build_rpm_repo.py --binary artifacts/relate-linux-amd64 \
+            --version "${{ needs.version.outputs.version }}" \
+            --glibc-floor "${{ needs.cli-linux-amd64.outputs.glibc_floor }}" \
+            --output "$RUNNER_TEMP/rpm"
+          tar -C "$RUNNER_TEMP/rpm" -czf relate-rpm-repo.tar.gz .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: relate-rpm-repo
+          path: relate-rpm-repo.tar.gz
 
   cli:
     name: CLI (${{ matrix.target }})
@@ -387,7 +590,6 @@ jobs:
     strategy:
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu,  runner: ubuntu-latest,  artifact: relate-linux-amd64 }
           - { target: aarch64-unknown-linux-gnu,  runner: ubuntu-latest,  artifact: relate-linux-arm64 }
           - { target: x86_64-apple-darwin,        runner: macos-15-intel, artifact: relate-darwin-amd64 }
           - { target: aarch64-apple-darwin,       runner: macos-latest,   artifact: relate-darwin-arm64 }
@@ -409,10 +611,27 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+      # The installer runs from the default checkout — the workflow's own
+      # tree — never the stamped ref, so no repo script executes from a
+      # ref-overridden checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Embedded dependency manifests: the non-Windows legs build through
+      # cargo-auditable (pinned install, the install-binaryen.sh pattern), so
+      # every shipped `relate` binary carries its crate list in the `.dep-v0`
+      # linker section — `cargo audit bin <binary>` reads it (RELEASING.md,
+      # "Embedded dependency manifests"). The Windows leg is owned by the
+      # windows-authenticode-signing lane and builds exactly as before —
+      # plain `cargo build`, same command and env; that lane integrates the
+      # manifest on Windows.
+      - name: Install cargo-auditable (pinned)
+        if: runner.os != 'Windows'
+        run: bash scripts/install-cargo-auditable.sh "$RUNNER_TEMP/cargo-auditable" >> "$GITHUB_PATH"
+
       # Build from the stamped release commit (ADR-0572) — the one tree
       # every artifact and the tag share — so artifacts carry the release
       # version.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.swift-stamp.outputs.sha }}
 
@@ -437,7 +656,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
+      - name: Build (auditable)
+        if: runner.os != 'Windows'
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo auditable build -p relate-cli --release --target ${{ matrix.target }}
+
       - name: Build
+        if: runner.os == 'Windows'
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo build -p relate-cli --release --target ${{ matrix.target }}
@@ -491,7 +717,71 @@ jobs:
           MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
           MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      # Authenticode-sign the windows binary with the shared composite action
+      # (ADR-0594) so SmartScreen shows a signed publisher. Same invocation
+      # point as the macOS leg — after the rename, before upload — but the
+      # signing is remote (DigiCert Software Trust Manager): the action
+      # installs the smctl client, authenticates a DigiCert ONE API user
+      # from the SM_* step env, and signs with a keypair held in DigiCert's
+      # key management, so no code-signing certificate material exists on
+      # the runner. The API user's client-authentication certificate — the
+      # one credential smctl needs as a file — is decoded here, by the
+      # caller, because the action itself never writes certificate material
+      # to disk (ADR-0594); this is DigiCert's documented CI pattern of a
+      # base64 secret decoded to the runner temp dir. The prepare and sign
+      # steps below self-skip with a warning while WINDOWS_SIGN_API_KEY is
+      # unset — the cleanup runs either way — and once the key is set the
+      # leg fails closed. They are skipped on the linux and darwin legs.
+      - name: Prepare the DigiCert client certificate (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          WINDOWS_SIGN_CLIENT_CERT_FILE_B64: ${{ secrets.WINDOWS_SIGN_CLIENT_CERT_FILE_B64 }}
+        run: |
+          set -euo pipefail
+          # Nothing to decode while the DigiCert credentials are unset: the
+          # signing action skips on an empty SM_API_KEY (ADR-0594).
+          if [ -z "${WINDOWS_SIGN_CLIENT_CERT_FILE_B64:-}" ]; then
+            echo "WINDOWS_SIGN_CLIENT_CERT_FILE=" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          # Key material must never be world/group-readable, even
+          # transiently (same guard as the SSHSIG step in the
+          # create-release job).
+          umask 077
+          mkdir -p "$RUNNER_TEMP/relate-windows-signing"
+          cert="$RUNNER_TEMP/relate-windows-signing/client-auth.p12"
+          printf '%s' "$WINDOWS_SIGN_CLIENT_CERT_FILE_B64" | base64 --decode > "$cert"
+          echo "WINDOWS_SIGN_CLIENT_CERT_FILE=$cert" >> "$GITHUB_ENV"
+
+      - name: Sign with Authenticode (Windows)
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-sign
+        with:
+          binary: ${{ matrix.artifact }}.exe
+        env:
+          SM_HOST: ${{ vars.WINDOWS_SIGN_SM_HOST }}
+          SM_API_KEY: ${{ secrets.WINDOWS_SIGN_API_KEY }}
+          SM_CLIENT_CERT_FILE: ${{ env.WINDOWS_SIGN_CLIENT_CERT_FILE }}
+          SM_CLIENT_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CLIENT_CERT_PASSWORD }}
+          WINDOWS_SIGN_KEYPAIR_ALIAS: ${{ vars.WINDOWS_SIGN_KEYPAIR_ALIAS }}
+          WINDOWS_SIGN_CERT_FINGERPRINT: ${{ vars.WINDOWS_SIGN_CERT_FINGERPRINT }}
+
+      - name: Clean up the decoded DigiCert client certificate (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: bash
+        run: |
+          # The decoded client-authentication certificate lives only for
+          # this leg and is removed even when signing failed (ADR-0594);
+          # the literal fallback covers a failure before the path was
+          # exported to $GITHUB_ENV.
+          cert="${WINDOWS_SIGN_CLIENT_CERT_FILE:-$RUNNER_TEMP/relate-windows-signing/client-auth.p12}"
+          if [ -n "$cert" ] && [ -f "$cert" ]; then
+            rm -f "$cert"
+            echo "Removed the decoded DigiCert client certificate."
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}*
@@ -525,10 +815,29 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+      # The installer runs from the default checkout — the workflow's own
+      # tree — never the stamped ref, so no repo script executes from a
+      # ref-overridden checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Embedded dependency manifests for the shipped FFI libraries: every
+      # leg (Windows included — no lane owns a leg of this job) builds
+      # through cargo-auditable (pinned install, the install-binaryen.sh
+      # pattern), so the cdylib (.so/.dylib/.dll) carries its crate list in
+      # the `.dep-v0` section and answers `cargo audit bin`. The section is
+      # allocated data, not debuginfo: the Linux packaging's
+      # `strip --strip-unneeded` keeps it. The staticlib carries no manifest
+      # — archives have no link step for the injection; the cdylib is the
+      # auditable surface (the same tree's staticlibs for the Swift
+      # XCFramework are the xcframework lanes' exclusion reason).
+      - name: Install cargo-auditable (pinned)
+        shell: bash
+        run: bash scripts/install-cargo-auditable.sh "$RUNNER_TEMP/cargo-auditable" >> "$GITHUB_PATH"
+
       # Build from the stamped release commit (ADR-0572) — the one tree
       # every artifact and the tag share — so artifacts carry the release
       # version.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.swift-stamp.outputs.sha }}
 
@@ -556,7 +865,7 @@ jobs:
       - name: Build FFI
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build -p relate-ffi --release --target ${{ matrix.target }}
+        run: cargo auditable build -p relate-ffi --release --target ${{ matrix.target }}
 
       - name: Package FFI artifacts
         shell: bash
@@ -600,7 +909,7 @@ jobs:
           fi
           tar czf relate-ffi-${{ matrix.target }}.tar.gz -C ffi-package .
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: relate-ffi-${{ matrix.target }}
           path: relate-ffi-${{ matrix.target }}.tar.gz
@@ -640,11 +949,11 @@ jobs:
       # Build from the stamped release commit (ADR-0572) — the one tree
       # every artifact and the tag share — so artifacts carry the release
       # version.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.swift-stamp.outputs.sha }}
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -661,7 +970,7 @@ jobs:
           manylinux: auto
           sccache: true
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-wheels-${{ matrix.runner }}-${{ matrix.target }}
           path: |
@@ -689,32 +998,32 @@ jobs:
       # Package from the stamped release commit (ADR-0572) so the jars
       # carry the release version stamped by scripts/release-bump.sh
       # (the pom is a sweep surface).
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.swift-stamp.outputs.sha }}
 
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "17"
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: relate-ffi-aarch64-apple-darwin
           path: ffi/darwin-arm64
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: relate-ffi-x86_64-apple-darwin
           path: ffi/darwin-x64
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: relate-ffi-aarch64-unknown-linux-gnu
           path: ffi/linux-arm64
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: relate-ffi-x86_64-unknown-linux-gnu
           path: ffi/linux-x64
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: relate-ffi-x86_64-pc-windows-msvc
           path: ffi/win32-x64
@@ -743,10 +1052,107 @@ jobs:
           mvn -B -f clients/java/pom.xml package -Drelate.natives.dir="$PWD/natives"
           ls clients/java/target/*.jar
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: java-jars
           path: clients/java/target/*.jar
+
+  # The .NET client's NuGet package (ADR-0652): one fat package carrying every
+  # supported RID's native library, packed from this release's own FFI
+  # artifacts — the same bytes the other clients stage, so the package can
+  # never ship a native this release did not build. It rides the release as an
+  # attested asset because publish-registries.yml publishes only from release
+  # assets.
+  dotnet-nupkg:
+    name: NuGet package (Relate.Net)
+    needs: [release-owner, version, swift-stamp, ffi]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        run: |
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+
+      # Package from the stamped release commit (ADR-0572) so the package
+      # carries the release version: the csproj is a release-bump sweep
+      # surface, and the check below refuses a package whose name is not the
+      # release version.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.swift-stamp.outputs.sha }}
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '8.0.x'
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ffi
+
+      # The release-side half of the RID vocabulary: each FFI artifact's
+      # target maps to the RID (and library file name) the package's own table
+      # in clients/dotnet/build/RelateNative.targets declares. A missing pair
+      # fails the pack loudly there, never silently ships a short package.
+      - name: Stage every supported RID's native library
+        shell: bash
+        run: |
+          set -euo pipefail
+          while read -r target rid lib; do
+            mkdir -p "dist/$rid"
+            tar xzf "ffi/relate-ffi-$target/relate-ffi-$target.tar.gz" -C "dist/$rid" "./$lib"
+          done <<'PAIRS'
+          x86_64-unknown-linux-gnu linux-x64 librelate_ffi.so
+          aarch64-unknown-linux-gnu linux-arm64 librelate_ffi.so
+          x86_64-apple-darwin osx-x64 librelate_ffi.dylib
+          aarch64-apple-darwin osx-arm64 librelate_ffi.dylib
+          x86_64-pc-windows-msvc win-x64 relate_ffi.dll
+          PAIRS
+          find dist -type f | sort
+
+      - name: Restore locked managed dependencies
+        run: dotnet restore clients/dotnet/src/Relate.Net --locked-mode
+
+      - name: Pack the fat package
+        run: |
+          set -euo pipefail
+          dotnet pack clients/dotnet/src/Relate.Net --no-restore -c Release \
+            -p:RelateNativeDistDir="$PWD/dist" -o out
+
+      # Count is the invariant the pack exists for: five runtimes folders, one
+      # per supported RID, and a package name that is the release version —
+      # a stale csproj version or a missing native fails here rather than
+      # reaching nuget.org.
+      - name: Check the package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.version.outputs.version }}"
+          nupkg="out/Relate.Net.$version.nupkg"
+          if [ ! -f "$nupkg" ]; then
+            echo "expected $nupkg; packed: $(ls out)" >&2
+            exit 1
+          fi
+          test -f "out/Relate.Net.$version.snupkg"
+          natives="$(unzip -l "$nupkg" | grep -c 'runtimes/[^/]*/native/')"
+          if [ "$natives" -ne 5 ]; then
+            echo "expected 5 runtimes/<rid>/native entries, found $natives" >&2
+            unzip -l "$nupkg" >&2
+            exit 1
+          fi
+          unzip -l "$nupkg" | grep 'runtimes/'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dotnet-nupkg
+          path: |
+            out/*.nupkg
+            out/*.snupkg
 
   npm-platform:
     name: npm platform package (${{ matrix.npm_name }})
@@ -779,15 +1185,15 @@ jobs:
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
       # Pack from the stamped release commit (ADR-0572) so the manifest
       # carries the release version stamped by scripts/release-bump.sh.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.swift-stamp.outputs.sha }}
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: relate-ffi-${{ matrix.target }}
           path: ffi
@@ -806,7 +1212,7 @@ jobs:
           mkdir -p dist
           npm pack "./clients/javascript/platforms/${{ matrix.npm_name }}" --pack-destination dist
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-platform-${{ matrix.npm_name }}
           path: dist/*.tgz
@@ -836,19 +1242,31 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The installer runs from the default checkout — the workflow's own
+      # tree — never the stamped ref, so no repo script executes from a
+      # ref-overridden checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Embedded dependency manifest for the wasm bundle: build-wasm.sh
+      # --auditable drives the cargo step through the pinned cargo-auditable,
+      # so the shipped relate_bg.wasm carries its crate list in the .dep-v0
+      # custom section (verified to survive wasm-bindgen and wasm-opt).
+      - name: Install cargo-auditable (pinned)
+        run: bash scripts/install-cargo-auditable.sh "$RUNNER_TEMP/cargo-auditable" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.swift-stamp.outputs.sha }}
 
-      # Keep @rev in sync with rust-toolchain.toml (channel = "1.88.0"):
+      # Keep @rev in sync with rust-toolchain.toml (channel = "1.99.1"):
       # the action installs the toolchain named by @rev, including any
       # components/targets; @stable would put them on a toolchain nothing
       # uses because cargo resolves rust-toolchain.toml instead.
-      - uses: dtolnay/rust-toolchain@360a4e93673de6630fac2478bc9e35244b01a759 # 1.88.0
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
         with:
           targets: wasm32-unknown-unknown
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
 
@@ -861,14 +1279,14 @@ jobs:
         run: bash scripts/install-binaryen.sh "$RUNNER_TEMP/binaryen" >> "$GITHUB_PATH"
 
       - name: Build the wasm bundle
-        run: bash scripts/build-wasm.sh --mode release
+        run: bash scripts/build-wasm.sh --mode release --auditable
 
       - name: npm pack
         run: |
           mkdir -p dist
           npm pack ./surfaces/relate-wasm/pkg --pack-destination dist
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-wasm
           path: dist/*.tgz
@@ -897,20 +1315,44 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.swift-stamp.outputs.sha }}
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
 
+      - name: Pin the platform optionalDependencies for the published manifest
+        # The repo manifest carries file: links (the npm platform ADR):
+        # repo checkouts and npm ci hold at every commit. The published
+        # package pins the registry packages at this release's version —
+        # injected here from the checkout's own version field, so the
+        # pins are correct by construction and the repository manifest
+        # carries no version to bump. The one implementation is
+        # npm_json.py's pin verb (the same module every release-sweep
+        # read goes through). The pack below fails closed on the
+        # injection: the packed manifest must carry registry pins, never
+        # a file: link.
+        run: |
+          python3 scripts/lib/npm_json.py pin clients/javascript/package.json
       - name: npm pack
         run: |
           mkdir -p dist
           npm pack ./clients/javascript --pack-destination dist
+          # Fail closed on the injection: the tarball's manifest must pin
+          # every platform package at this release's version, never carry
+          # the repository's file: links into a published artifact.
+          T="$(ls dist/*.tgz)"
+          V="$(python3 -c 'import json;print(json.load(open("clients/javascript/package.json"))["version"])')"
+          tar -xOf "$T" package/package.json | python3 -c '
+          import json, sys
+          pins = json.load(sys.stdin)["optionalDependencies"]
+          assert pins and all(v == sys.argv[1] for v in pins.values()), pins
+          assert all(not str(v).startswith("file:") for v in pins.values()), pins
+          print("published platform pins verified:", pins)' "$V"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-main
           path: dist/*.tgz
@@ -921,7 +1363,7 @@ jobs:
     # published tag pointing at a release commit. The npm pack jobs are part
     # of the invariant: a broken npm package blocks the tag like every other
     # artifact, so the published npm version always equals the tag.
-    needs: [version, swift-stamp, cli, ffi, python, java, npm-platform, npm-wasm, npm-main]
+    needs: [version, swift-stamp, cli, cli-linux-amd64, apt-repo, rpm-repo, ffi, python, java, dotnet-nupkg, npm-platform, npm-wasm, npm-main]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -942,7 +1384,7 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.swift-stamp.outputs.sha }}
 
@@ -994,7 +1436,7 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.swift-stamp.outputs.sha }}
 
@@ -1002,7 +1444,7 @@ jobs:
       # official Python driver, so a broken entrypoint, binary or auth setup
       # fails here instead of reaching ECR. 6.x, because the 5.x driver
       # rejects any server agent that doesn't start with Neo4j/.
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - run: python -m pip install neo4j==6.4.1
@@ -1032,7 +1474,7 @@ jobs:
 
       # create-release downloads every artifact in the run and attaches
       # relate-* and *.tar.gz files, so the tarball's name must match neither.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-image
           path: server-image.tar
@@ -1058,7 +1500,7 @@ jobs:
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: server-image
 
@@ -1070,7 +1512,7 @@ jobs:
           role-to-assume: ${{ secrets.AWS_ECR_PUSH_ROLE_ARN }}
           aws-region: us-east-1
 
-      - uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+      - uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
         id: ecr
 
       # The image is identified by its config digest: it survives save/load
@@ -1137,14 +1579,14 @@ jobs:
       # and the guard below reads main's workspace version. Full depth:
       # scripts/release-next-version.sh computes from the git tag list, and
       # by needs-ordering the tag job has already pushed this run's tag.
-      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
-      # Keep @rev in sync with rust-toolchain.toml (channel = "1.88.0"):
+      # Keep @rev in sync with rust-toolchain.toml (channel = "1.99.1"):
       # scripts/release-bump.sh runs `cargo metadata` to refresh Cargo.lock
       # after the sweep rewrites the workspace version pins.
-      - uses: dtolnay/rust-toolchain@360a4e93673de6630fac2478bc9e35244b01a759 # 1.88.0
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
       - name: Advance main to the next unreleased version
         env:
@@ -1221,11 +1663,11 @@ jobs:
     steps:
       # Check out the tag the `tag` job just pushed so the release is cut from
       # exactly the tagged commit.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.tag }}
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
 
@@ -1233,7 +1675,8 @@ jobs:
         run: |
           mkdir -p release
           find artifacts -type f \( -name "relate-*" -o -name "*.whl" -o -name "*.tar.gz" \
-            -o -name "*.jar" -o -name "RelateFFI.xcframework.zip" \) \
+            -o -name "*.jar" -o -name "*.nupkg" -o -name "*.snupkg" \
+            -o -name "RelateFFI.xcframework.zip" \) \
             -exec cp {} release/ \;
 
       # The third-party notices the binaries carry (LABS-1690): the committed
@@ -1245,23 +1688,40 @@ jobs:
       # verifies the attestation before uploading anything, so bytes swapped
       # onto the release after the fact cannot ride the trusted publishers.
       # The FFI archives are registry-bound too: the maven-central job
-      # stages its natives from them.
+      # stages its natives from them, and so does the NuGet package's own
+      # leg.
       - name: Attest registry-bound assets
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             release/relate_db-*.whl
             release/relate_db-*.tar.gz
             release/relate-*.tgz
             release/relate-ffi-*.tar.gz
+            release/Relate.Net.*.nupkg
+            release/Relate.Net.*.snupkg
 
-      # Publish SHA256 checksums for the downloadable CLI binaries so users can
-      # verify downloads against the SHA256SUMS asset referenced from the README.
-      # The first line names the release (ADR-0457): it sits inside the bytes
-      # the signature covers, so `upgrade` and install.sh can bind the version
-      # they requested to the artifact they verify. Write it before the
-      # manifest is signed, with the exact published tag.
-      - name: Generate SHA256SUMS for CLI binaries
+      # The asset manifest (assets.json): one entry per staged release asset —
+      # name, sha256, size — so package-manager channels and installers verify
+      # exactly what they fetch. Generated and gated HERE, before SHA256SUMS,
+      # so the checksum set signed next carries an assets.json line: the signed
+      # anchor that makes the manifest trustworthy. The check fails the release
+      # if any staged asset would ship without an entry. The manifest carries no
+      # entry for itself — a file cannot contain its own digest.
+      - name: Generate and gate the release asset manifest
+        run: |
+          python3 scripts/release_asset_manifest.py generate release
+          python3 scripts/release_asset_manifest.py check release release/assets.json
+
+      # Publish SHA256 checksums for the CLI binaries and the asset manifest so
+      # users can verify downloads against the SHA256SUMS asset referenced from
+      # the README, and a package-manager channel can trust assets.json. The
+      # manifest is generated above, so its line is checksummed here and the
+      # signature below covers it. The first line names the release (ADR-0457):
+      # it sits inside the bytes the signature covers, so `upgrade` and
+      # install.sh can bind the version they requested to the artifact they
+      # verify. Write it before signing, with the exact published tag.
+      - name: Generate SHA256SUMS
         working-directory: release
         shell: bash
         env:
@@ -1277,8 +1737,12 @@ jobs:
             echo "release tag '$RELEASE_TAG' is not vX.Y.Z" >&2
             exit 1
           fi
+          if [ ! -f assets.json ]; then
+            echo "the release asset manifest (assets.json) is missing" >&2
+            exit 1
+          fi
           printf '# relate-release-version: %s\n' "$RELEASE_TAG" > SHA256SUMS
-          shasum -a 256 "${binaries[@]}" >> SHA256SUMS
+          shasum -a 256 "${binaries[@]}" assets.json >> SHA256SUMS
           cat SHA256SUMS
 
       # SSHSIG signature (namespace relate-release) over SHA256SUMS, so one
@@ -1303,13 +1767,86 @@ jobs:
           ssh-keygen -Y sign -f "$keyfile" -n relate-release SHA256SUMS
           test -s SHA256SUMS.sig
 
+      # The post-signing gate: the signed checksum set must carry the
+      # manifest's own digest, not merely a line naming it. The gate above
+      # ran before SHA256SUMS existed (it covers the manifest); this one
+      # binds the signed bytes to these manifest bytes.
+      - name: Gate the signed SHA256SUMS anchor
+        run: |
+          python3 scripts/release_asset_manifest.py anchor release release/assets.json
+
       # tag_name is explicit: on workflow_dispatch there is no tag context for
       # action-gh-release to infer, so we pass the tag created by the tag job.
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ needs.version.outputs.tag }}
           files: release/*
           generate_release_notes: true
+
+      # The Homebrew formula for this tag, rendered from the assets.json the
+      # release just published (ADR-0659). The dry run prints the formula and
+      # writes nothing — the render is proven on every release. The update
+      # itself pushes to the project tap; GITHUB_TOKEN cannot write another
+      # repository, so it needs HOMEBREW_TAP_TOKEN, and without it the update
+      # is skipped with a notice (the relate-web poke's shape).
+      - name: Update the Homebrew tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/homebrew_formula.py release/assets.json "$RELEASE_TAG" \
+            --tap-dir tap --dry-run
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set — skipping the Homebrew tap update."
+            exit 0
+          fi
+          git clone --depth 1 \
+            "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/relatedb/homebrew-tap.git" tap
+          python3 scripts/homebrew_formula.py release/assets.json "$RELEASE_TAG" --tap-dir tap
+          cd tap
+          git config user.name "release-bot"
+          git config user.email "actions@github.com"
+          git add Formula/relate.rb
+          if git diff --cached --quiet; then
+            echo "the tap already carries the $RELEASE_TAG formula"
+            exit 0
+          fi
+          git commit -m "relate $RELEASE_TAG"
+          git push
+
+      # The Scoop manifest for this tag, rendered from the assets.json the
+      # release just published (ADR-0659) and pushed to the project bucket
+      # (the same shape as the tap update above). GITHUB_TOKEN cannot write
+      # another repository, so it needs SCOOP_BUCKET_TOKEN, and without it
+      # the update is skipped with a notice.
+      - name: Update the Scoop bucket
+        env:
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          bucket="$RUNNER_TEMP/bucket"
+          python3 scripts/scoop_manifest.py generate release/assets.json \
+            --tag "$RELEASE_TAG" --output "$bucket/relate.json"
+          if [ -z "${SCOOP_BUCKET_TOKEN:-}" ]; then
+            echo "::notice::SCOOP_BUCKET_TOKEN is not set — skipping the Scoop bucket update."
+            exit 0
+          fi
+          git clone --depth 1 \
+            "https://x-access-token:${SCOOP_BUCKET_TOKEN}@github.com/relatedb/scoop-bucket.git" bucket-repo
+          mkdir -p bucket-repo/bucket
+          cp "$bucket/relate.json" bucket-repo/bucket/relate.json
+          cd bucket-repo
+          git config user.name "release-bot"
+          git config user.email "actions@github.com"
+          git add bucket/relate.json
+          if git diff --cached --quiet; then
+            echo "the bucket already carries the $RELEASE_TAG manifest"
+            exit 0
+          fi
+          git commit -m "relate $RELEASE_TAG"
+          git push
 
   # Smoke-gate the actual packed release tarballs before anything publishes:
   # install them into fresh projects and run a query through each surface.
@@ -1336,30 +1873,30 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.swift-stamp.outputs.sha }}
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npm-main
           path: smoke/main
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npm-wasm
           path: smoke/wasm
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npm-platform-linux-x64
           path: smoke/platform
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: relate-ffi-x86_64-unknown-linux-gnu
           path: smoke/ffi
@@ -1379,17 +1916,36 @@ jobs:
           test -f "$NPM_SMOKE_PLATFORM_TGZ"
           bash scripts/npm-smoke-test.sh
 
-  # Registry publishing (npm, PyPI, crates.io) lives in its own workflow
-  # (ADR-0560, ADR-0278): dispatchable by hand with a tag plus per-registry
-  # toggles for dry runs and partial-failure recovery, and callable here
-  # once the GitHub release and its assets exist. The call defaults OFF:
-  # the chained run's OIDC token names release.yml, and the registries'
-  # trusted publishers register publish-registries.yml — the v1.0.0 PyPI
-  # leg failed on exactly this mismatch (run 43065962701). Publish by
-  # direct dispatch against the tag; opt in with registries=true only
-  # after registering release.yml on every registry (docs/PUBLISHING.md).
-  # An offline release also skips the call; the website, Slack, and
-  # canary jobs are unaffected by this input.
+  # Registry publishing (npm, crates.io, Chocolatey) lives in its own
+  # workflow (ADR-0560, ADR-0278): dispatchable by hand with a tag plus
+  # per-registry toggles for dry runs and partial-failure recovery, and
+  # callable here once the GitHub release and its assets exist. The call
+  # sits behind the registries opt-in; npm and crates.io accept the
+  # chained OIDC identity (release.yml is registered as a trusted
+  # publisher on both — the v1.4.0 cut published both green through this
+  # call). PyPI does NOT ride the call: PyPI's Trusted Publishing does
+  # not support reusable workflows, so no PyPI registration can accept
+  # the chained token (the v1.0.0, v1.3.0 and v1.4.0 cuts each failed
+  # the leg — run 46014385599 the latest) — the release publishes PyPI
+  # through its own inline publish-pypi job below (ADR-0710), and
+  # publish-registries.yml keeps its PyPI leg for direct-dispatch
+  # recovery only. An offline release also skips the call; the website,
+  # Slack, and canary jobs are unaffected by this input.
+  #
+  # Maven Central does NOT ride this opt-in: it publishes through its own
+  # call below (publish-maven-central) on every non-offline release
+  # (ADR-0704) — no registry-side registration to do first, Central
+  # authenticates a static token, not the run's identity — and its four
+  # credentials are repository secrets (ADR-0630) the call forwards
+  # explicitly: a called workflow's `secrets` context carries only what
+  # its caller passes, repository secrets included — the v1.2.0 cut's
+  # call forwarded nothing and the job died importing an empty signing
+  # key (run 44705331863).
+  #
+  # NuGet (ADR-0652) stays out of this call: its trusted-publishing policy
+  # names publish-registries.yml while a chained token names release.yml,
+  # and its input defaults off on the called path. Publish it by direct
+  # dispatch, exactly like the OIDC legs above.
   publish-registries:
     name: Publish to registries
     needs: [version, create-release, npm-smoke-gate]
@@ -1400,8 +1956,10 @@ jobs:
     # nested job requests but the caller does not grant (attestations:
     # read, added to the nested verify jobs by #180) invalidates the
     # whole workflow file at dispatch (startup failure, run 43064659136).
-    # No secrets: inherit — the called workflow runs on OIDC alone and
-    # needs none.
+    # No secrets: inherit — the called workflow's OIDC registries need
+    # none; only the Chocolatey push's API key is forwarded (a called
+    # workflow's `secrets` context carries nothing its caller does not
+    # pass, so an unforwarded key would always read empty and skip).
     permissions:
       id-token: write
       contents: read
@@ -1409,6 +1967,133 @@ jobs:
     uses: ./.github/workflows/publish-registries.yml
     with:
       tag: ${{ needs.version.outputs.tag }}
+      # Off on the chained path by construction (the called workflow
+      # defaults it off too): a chained PyPI token names release.yml,
+      # which PyPI structurally rejects — publish-pypi below owns the
+      # leg, and the called workflow's PyPI job is the direct-dispatch
+      # recovery arm.
+      pypi: false
+    secrets:
+      CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+
+  # PyPI, inline in this workflow — NOT through the publish-registries
+  # call: PyPI's Trusted Publishing does not support reusable workflows,
+  # so a chained call's OIDC token names release.yml and no registration
+  # on publish-registries.yml can accept it (the v1.0.0, v1.3.0 and
+  # v1.4.0 cuts each failed the chained leg; ADR-0710). This job is the
+  # top-level workflow the token names, so the PyPI trusted publisher
+  # for relate-db registers release.yml (docs/PUBLISHING.md). Same steps
+  # as the publish-registries.yml PyPI leg — which stays the
+  # direct-dispatch recovery arm for tags this run did not publish:
+  # artifacts come from the release's assets, verified against this
+  # run's build attestations, and the publish is trusted publishing, no
+  # API token anywhere.
+  publish-pypi:
+    name: Publish relate-db to PyPI
+    needs: [version, create-release, npm-smoke-gate]
+    if: ${{ !inputs.offline && inputs.registries }}
+    # The `release` environment binds this job like every registry
+    # publish job: its main-only deployment branch rule is the
+    # repository-config half, and the PyPI publisher's environment field
+    # names it, so a token minted outside `release` is unusable. No
+    # required reviewers — the release must not block here.
+    environment: release
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+      attestations: read
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        run: |
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+
+      - name: Download the release's wheels and sdist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'relate_db-*.whl' --pattern 'relate_db-*.tar.gz' \
+            --dir dist --clobber
+
+      - name: Check artifact count
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          if [ "${#wheels[@]}" -ne 5 ] || [ "${#sdists[@]}" -ne 1 ]; then
+            echo "expected 5 wheels and 1 sdist, found ${#wheels[@]} wheel(s) and ${#sdists[@]} sdist(s)" >&2
+            exit 1
+          fi
+
+      # Count is not provenance: verify every asset against the release
+      # run's build attestation (created by this run's create-release
+      # job), so bytes attached to the release after the fact cannot
+      # ride the trusted publisher.
+      - name: Verify build provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in dist/*.whl dist/*.tar.gz; do
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref refs/heads/main
+          done
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist/
+
+  # The Maven Central publish runs on every non-offline release
+  # (ADR-0704, lifting ADR-0630 §2's shared opt-in): its own call because
+  # its inputs differ — maven on, every other channel off (the OIDC
+  # three and Chocolatey, which the call above publishes when
+  # `registries` is on), so a release deploys the jars exactly once. The
+  # four Central credentials are repository secrets
+  # (ADR-0630) and are passed explicitly: a called workflow's `secrets`
+  # context carries only what its caller forwards, repository secrets
+  # included, and the v1.2.0 cut's call forwarded nothing — the job
+  # died importing an empty signing key (run 44705331863). No
+  # `environment` key here: GitHub forbids it on a `uses` job — and
+  # none is needed, the credentials are repository-level secrets. The
+  # deployment publishes itself once Central validates it
+  # (autoPublish=true, ADR-0630) — a failed validation fails this job.
+  publish-maven-central:
+    name: Publish the Java client to Maven Central
+    needs: [version, create-release]
+    if: ${{ !inputs.offline }}
+    # Same grant as the OIDC call: a nested job's scope the caller does
+    # not grant invalidates the whole workflow file at dispatch, whether
+    # or not that job runs.
+    permissions:
+      id-token: write
+      contents: read
+      attestations: read
+    uses: ./.github/workflows/publish-registries.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+      maven: true
+      npm: false
+      pypi: false
+      crates-io: false
+      chocolatey: false
+    secrets:
+      MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_KEY }}
+      MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+      MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+      MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
 
   # Chained explicitly because the `release: published` event fired by
   # action-gh-release (GITHUB_TOKEN) never triggers downstream workflows
@@ -1427,8 +2112,19 @@ jobs:
       # slack-announce job posts it after the whole pipeline is green.
       slack: false
     # Reusable workflows receive no secrets unless asked (the v0.9.2 run
-    # failed fast on the empty FIREWORKS_API_KEY check).
-    secrets: inherit
+    # failed fast on the empty FIREWORKS_API_KEY check): exactly the ones
+    # this path uses — FIREWORKS_API_KEY for the agent run, and the
+    # RELEASE_NOTES_MODEL override (ADR-0618 §3) so the chain honors a
+    # repository secret the same as a direct dispatch does. The webhook
+    # stays unpassed: slack is false on this call (ADR-0465 — the payload
+    # is posted by the release run's own slack-announce job, which reads
+    # the repository secret itself), the callee declares the secret
+    # optional with a logged skip when unset (LABS-133), and the agent
+    # run works over prompt-injectable changelog text — no secret rides
+    # along that its path does not need.
+    secrets:
+      FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
+      RELEASE_NOTES_MODEL: ${{ secrets.RELEASE_NOTES_MODEL }}
   # ADR-0129's update-website chain is gone: the website lives in the
   # separate relate-web repository (ADR-0546), which pulls what it needs —
   # this repo never pushes content into it. The only handoff is the
@@ -1469,7 +2165,7 @@ jobs:
       # The generator at the stamped release commit (the release publishes
       # with the script it shipped with); distribution carries install.sh
       # and install.ps1.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.swift-stamp.outputs.sha }}
           sparse-checkout: |
@@ -1568,7 +2264,7 @@ jobs:
       # unconditionally sources the shared TOML reader for the
       # EXPECTED_VERSION default.
       - name: Checkout the smoke script (sparse)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.swift-stamp.outputs.sha }}
           sparse-checkout: |
@@ -1639,6 +2335,71 @@ jobs:
           relate upgrade --check
           if ($LASTEXITCODE -ne 0) { throw 'upgrade --check failed' }
 
+  # The Windows package channel (ADR-0659 §4). The manifests are generated
+  # from the release's own asset manifest: the installer URL is the tagged
+  # relate-windows-amd64.exe asset and its sha256 is the published
+  # assets.json entry, never a re-derived value. `winget validate` gates the
+  # schema before wingetcreate submits the version bump to
+  # microsoft/winget-pkgs; a missing WINGET_TOKEN skips the submission with
+  # a notice (the channel lives outside this repository), and the
+  # winget_dry_run dispatch input stops after validation. Offline releases
+  # touch nothing outside GitHub, so they skip the job.
+  winget:
+    name: winget manifests
+    needs: [version, create-release]
+    if: ${{ !inputs.offline }}
+    # WINGET_TOKEN is environment-scoped like REPO_GPG_KEY above.
+    environment: release
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.tag }}
+
+      - name: Download the release asset manifest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download $env:TAG --pattern assets.json --dir winget-release
+
+      - name: Generate the winget manifests
+        run: >
+          python scripts/winget_manifests.py generate
+          winget-release/assets.json
+          --version $env:VERSION --output winget-manifests
+
+      - name: Validate the manifests with winget
+        run: winget validate --manifest winget-manifests
+
+      # The submitter is installed in its own step, pinned to an exact
+      # version, so the process that later holds WINGET_TOKEN is a known
+      # build: a floating `winget install` inside the token step could run a
+      # release published after this one was reviewed.
+      - name: Install the pinned wingetcreate
+        shell: pwsh
+        run: |
+          winget install --id Microsoft.WingetCreate --exact --version 1.28.1.0 --silent --accept-package-agreements --accept-source-agreements
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Submit the version bump to microsoft/winget-pkgs
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          DRY_RUN: ${{ inputs.winget_dry_run }}
+        run: |
+          if ($env:DRY_RUN -eq 'true' -or -not $env:WINGET_TOKEN) {
+            if (-not $env:WINGET_TOKEN) { Write-Warning 'WINGET_TOKEN is not set; the winget version bump is not submitted.' }
+            python scripts/winget_manifests.py submit winget-manifests --dry-run
+            exit 0
+          }
+          python scripts/winget_manifests.py submit winget-manifests --token $env:WINGET_TOKEN
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   # ADR-0465: the Slack announcement is the release pipeline's final step.
   # The release-notes run generates the payload early — publish-releases-json
   # and the live site need the prepended notes (ADR-0250) — but
@@ -1697,7 +2458,7 @@ jobs:
       # self-update-smoke precedent). Sparse checkout:
       # release-notes-slack.sh is self-contained.
       - name: Checkout the Slack policy script (sparse)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.swift-stamp.outputs.sha }}
           sparse-checkout: |
@@ -1706,7 +2467,7 @@ jobs:
       # posting. Restored under target/release-notes so the script is
       # invoked on the exact path release-notes.yml uses.
       - name: Download the generated Slack payload
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-notes-slack-payload
           path: target/release-notes

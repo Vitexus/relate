@@ -17,8 +17,8 @@ use relate_core::Result;
 
 use crate::ctx::ExecCtx;
 use crate::exec::pattern_policies::{MatchTail, Matched};
-use crate::exec::pushdown::{MatchCap, Residual};
-use crate::exec::rider::{PathProbe, Rider};
+use crate::exec::pushdown::{residual_ok, MatchCap, Residual};
+use crate::exec::rider::{PathProbe, Rider, StreamRiderFn};
 use crate::row::Row;
 use crate::UsedSet;
 
@@ -60,11 +60,10 @@ enum SinkKind<'r, 'a> {
     /// cap: the fold sees every bound row.
     Fold {
         fold: &'r mut dyn FnMut(Row) -> Result<()>,
-        /// Rows the fold has accepted (the fold ran to completion on them):
-        /// the Fold arm's own state — no other arm touches it, so it lives
-        /// here, not on the shared struct.
-        folded: usize,
     },
+    /// Streaming consumer receiving each residual-passing `(Row, UsedSet)`
+    /// without materializing an intermediate buffer; returning `true` halts.
+    Stream { sink: StreamRiderFn<'r> },
 }
 
 impl<'r, 'a> MatchedSink<'r, 'a> {
@@ -92,6 +91,7 @@ impl<'r, 'a> MatchedSink<'r, 'a> {
                 },
                 collect_halt,
             ),
+            Some(Rider::Stream(sink)) => (SinkKind::Stream { sink: &mut **sink }, collect_halt),
             None => (
                 SinkKind::Collect {
                     tail,
@@ -117,7 +117,7 @@ impl<'r, 'a> MatchedSink<'r, 'a> {
     ) -> Self {
         Self {
             residual,
-            kind: SinkKind::Fold { fold, folded: 0 },
+            kind: SinkKind::Fold { fold },
             halt,
         }
     }
@@ -133,15 +133,6 @@ impl<'r, 'a> MatchedSink<'r, 'a> {
     /// at every level.
     pub(super) fn halt_cell(&self) -> &'r Cell<bool> {
         self.halt
-    }
-
-    /// Rows the fold has accepted so far (always 0 for a non-fold sink): a
-    /// caller comparing two reads learns whether a step produced any.
-    pub(super) fn folded(&self) -> usize {
-        match &self.kind {
-            SinkKind::Fold { folded, .. } => *folded,
-            _ => 0,
-        }
     }
 
     /// Whether the consumer is answered — the one halt query, over both
@@ -178,9 +169,11 @@ impl<'r, 'a> MatchedSink<'r, 'a> {
                     self.halt.set(true);
                 }
             }
-            SinkKind::Fold { fold, folded } => {
-                fold(row)?;
-                *folded += 1;
+            SinkKind::Fold { fold } => fold(row)?,
+            SinkKind::Stream { sink } => {
+                if residual_ok(ctx.graph, &row, ctx.params, residual)? && sink(row, used())? {
+                    self.halt.set(true);
+                }
             }
         }
         Ok(())

@@ -20,8 +20,9 @@ use relate_core::NodeId;
 use relate_planner::DegreeMoments;
 
 use super::count_state::{CountDelta, LabelMutation};
-use super::shard;
-use super::{Graph, LabelCache, RelRow};
+use super::rebuild::{LabelCache, RelRow};
+use super::shard::{self, ShardPartition};
+use super::Graph;
 
 /// The histogram family's map: per-(label, rel-type) out-degree bucket
 /// counts, [`Graph::DEGREE_BUCKETS`] each. A type rather than a bare
@@ -273,11 +274,14 @@ impl Graph {
     /// has a tail.
     pub(crate) fn pattern_any_degree_tail(&self) -> Option<u64> {
         let histograms = self.degree_histograms.lock().unwrap();
-        let type_ids: HashSet<u32> = histograms.keys().map(|&(_, type_id)| type_id).collect();
-        type_ids
-            .into_iter()
-            .filter_map(|type_id| Self::type_tail(&histograms, type_id))
-            .reduce(u64::saturating_add)
+        let mut per_type: HashMap<u32, u64> = HashMap::new();
+        for (&(_, type_id), buckets) in histograms.iter() {
+            if let Some(tail) = Self::bucket_tail(buckets) {
+                let max = per_type.entry(type_id).or_insert(tail);
+                *max = (*max).max(tail);
+            }
+        }
+        per_type.into_values().reduce(u64::saturating_add)
     }
 
     /// The highest tail over every label's histogram for one type id.
@@ -352,12 +356,17 @@ impl Graph {
                     .fold(0u128, |acc, &s| acc.saturating_add(s.saturating_mul(s))),
             );
             moments.sum = moments.sum.saturating_add(sum);
+            // A label with no live node left only has high-water buckets:
+            // nothing is there to cross, so its term is zero. `checked_div`
+            // is `None` for exactly that one case (clippy's
+            // `manual_checked_div` requires this spelling over an
+            // `if nodes == 0` branch, which the gate rejects), so the zero
+            // is the degenerate case itself rather than a default over it.
+            let cross_mean = cross_pairs.checked_div(nodes).unwrap_or(0);
             moments.sum_sq = moments
                 .sum_sq
                 .saturating_add(sum_sq)
-                .saturating_add(if nodes == 0 { 0 } else { cross_pairs / nodes });
-            // (A label with no live node left only has high-water
-            // buckets: nothing is there to cross, so its term is zero.)
+                .saturating_add(cross_mean);
         }
         moments
     }
@@ -421,7 +430,7 @@ impl Graph {
         &self,
         rows: &[RelRow],
         labels: &LabelCache,
-        shards: &[Vec<usize>],
+        shards: &mut ShardPartition,
     ) {
         let parts = shard::run_shards(shards, |shard| {
             Self::degree_histogram_part(rows, labels, shard)

@@ -12,11 +12,11 @@ use relate_core::{Error, Result, Value};
 use crate::eval::is_agg_expr;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
-use relate_ir::Projection;
+use relate_ir::{Expr, Projection};
 
-use super::aggregate::{GroupSubclauses, WhereMode};
+use super::aggregate::GroupSubclauses;
 use super::order::{resolve_page_bounds, window_capacity, OrderKeys, PageBounds};
-use super::scope::{has_star_item, is_star_item, ProjectionFields};
+use super::scope::{has_star_item, is_star_item, projection_names, ProjectionFields};
 
 /// Which merge path owns a `RETURN`/`WITH` projection — the three
 /// exclusive shapes, decided once at classification so no consumer
@@ -49,10 +49,9 @@ impl ProjectionShape {
     /// error is swallowed (the WHERE form returned zero rows, the ORDER
     /// BY form sorted on null keys), so the combination fails closed.
     pub(crate) fn decide(fields: &ProjectionFields<'_>) -> Result<Self> {
-        let aggregating_subclause = fields.order.iter().any(|o| is_agg_expr(&o.expr))
-            || fields.where_clause.is_some_and(is_agg_expr);
+        let aggregating_subclause = fields.subclause_aggregates();
         let star = has_star_item(fields.items);
-        let has_agg = fields.items.iter().any(|p| is_agg_expr(&p.expr))
+        let has_agg = fields.items_aggregate()
             || fields.group_by.is_some()
             || (fields.distinct && aggregating_subclause);
         if fields.distinct && star && aggregating_subclause {
@@ -107,11 +106,28 @@ impl ProjectionShape {
         self.facts().aggregating
     }
 
+    /// Whether the shape passes its feed through row by row: a
+    /// non-aggregating shape with no `ORDER BY`. Each item is evaluated per
+    /// row, a post-projection `WHERE` filters per row, and `SKIP`/`LIMIT`
+    /// and `DISTINCT` apply on the stream, so the producer is never
+    /// materialized ([`ProjectionClass::streams_pass`] is the clause's
+    /// reading of the same fact).
+    pub(crate) fn passes_stream(&self, fields: &ProjectionFields<'_>) -> bool {
+        !self.aggregating() && fields.order.is_empty()
+    }
+
     /// Whether the projection carries a `*` item — the shape a `*` owns
     /// outright, or the aggregating form that groups by every carried
     /// variable.
     pub(crate) fn star(&self) -> bool {
         self.facts().star
+    }
+    /// Whether the shape is the plain one: no aggregation and no `*` item,
+    /// so each row projects alone and the clause keys its rows by the
+    /// declared output columns.
+    pub(crate) fn plain(&self) -> bool {
+        let facts = self.facts();
+        !facts.aggregating && !facts.star
     }
 }
 
@@ -123,6 +139,76 @@ impl ProjectionShape {
 struct ShapeFacts {
     aggregating: bool,
     star: bool,
+}
+
+/// The HAVING plan: the aggregating WHERE's predicate and the hidden
+/// column its per-group value parks under — one fact, one presence. The
+/// emission parks the value per group; the finish tail's page filter
+/// reads it back under the same column. The aggregating counterpart of
+/// [`OrderKeys`]: owned by the projection's classification, read
+/// through its accessors, never re-derived.
+#[derive(Clone)]
+pub(crate) struct HavingPlan<'a> {
+    predicate: &'a Expr,
+    parked: String,
+}
+
+impl<'a> HavingPlan<'a> {
+    /// Plan construction — the classification's one derivation site.
+    pub(crate) fn new(predicate: &'a Expr, parked: String) -> Self {
+        Self { predicate, parked }
+    }
+
+    /// The predicate, still evaluated once per group at emission
+    /// (ADR-0453 §2: aggregate calls fold the group, non-aggregate
+    /// leaves read the projected row).
+    pub(crate) fn predicate(&self) -> &'a Expr {
+        self.predicate
+    }
+
+    /// The hidden column the per-group value parks under — uncollided
+    /// against the projection's own names the way the sort keys' prefix
+    /// is, so the result extraction never shows it.
+    pub(crate) fn parked(&self) -> &str {
+        &self.parked
+    }
+}
+
+/// ADR-0453's one WHERE split, as one value with one presence: the
+/// aggregating arm carries its plan, the plain arm the predicate the
+/// tail evaluates on the paged row. `None` is no WHERE at all — three
+/// states, one field, no combination to keep in sync.
+#[derive(Clone)]
+pub(crate) enum WhereMode<'a> {
+    Having(HavingPlan<'a>),
+    Plain(&'a Expr),
+}
+
+impl<'a> WhereMode<'a> {
+    /// The predicate, whichever arm — the seed keeps what it reads in
+    /// both.
+    pub(crate) fn predicate(&self) -> &'a Expr {
+        match self {
+            Self::Having(plan) => plan.predicate(),
+            Self::Plain(predicate) => predicate,
+        }
+    }
+
+    /// The HAVING plan, `None` for the plain arm.
+    pub(crate) fn having(&self) -> Option<&HavingPlan<'a>> {
+        match self {
+            Self::Having(plan) => Some(plan),
+            Self::Plain(_) => None,
+        }
+    }
+
+    /// The plain predicate, `None` for the HAVING arm.
+    pub(crate) fn plain(&self) -> Option<&'a Expr> {
+        match self {
+            Self::Plain(predicate) => Some(predicate),
+            Self::Having(_) => None,
+        }
+    }
 }
 
 /// A `RETURN`/`WITH` projection's row-independent classification — the
@@ -142,11 +228,12 @@ pub(crate) struct ProjectionClass<'a> {
     pub(crate) fields: ProjectionFields<'a>,
     /// The decided shape: which merge path owns the clause.
     pub(crate) shape: ProjectionShape,
-    /// ADR-0453's one WHERE split, decided once in the mode the pipeline
-    /// reads: an aggregating path whose WHERE carries aggregate calls
-    /// takes it as HAVING (evaluated per group inside the aggregation);
-    /// every other WHERE form — any WHERE on a non-aggregating path
-    /// included — stays the plain post-merge filter.
+    /// ADR-0453's one WHERE split, as the one value it is: the HAVING
+    /// plan (the aggregating arm — the aggregation answers the
+    /// predicate per group, parks the value under the plan's hidden
+    /// column, and the finish tail filters the paged rows on it), the
+    /// plain predicate the tail evaluates on the paged row, or no WHERE
+    /// at all.
     pub(crate) where_mode: Option<WhereMode<'a>>,
     /// The eager pre-projection page ([`pages_eagerly`]) on a
     /// non-aggregating shape: `SKIP`/`LIMIT` with no `ORDER BY`,
@@ -182,13 +269,50 @@ pub(crate) fn pages_eagerly(fields: &ProjectionFields<'_>) -> bool {
         && (fields.skip.is_some() || fields.limit.is_some())
 }
 
+/// The sort's bounds-free precondition: there is an ordering to cut, a
+/// `LIMIT` to bound it, and no `DISTINCT` pass (which runs *after* the
+/// sort, so a pre-distinct cut would answer fewer rows than the distinct
+/// page deserves). The one home of these three facts —
+/// [`ProjectionClass::sort_cut`] reads them for the cutoff.
+pub(crate) fn may_cut(fields: &ProjectionFields<'_>) -> bool {
+    !fields.distinct && !fields.order.is_empty() && fields.limit.is_some()
+}
+
+/// Whether a projection's `DISTINCT` is the first-seen pass over its input
+/// stream (ADR-0660): the pass keeps only its charged seen-set, so it
+/// neither collects the input nor sorts it. A shape that aggregates, or an
+/// ordering (which runs on the distinct output), keeps the post-merge pass.
+/// The one home of the decision: the projection's own consumption
+/// ([`ProjectionClass::streams_distinct`]) reads it.
+pub(crate) fn streams_distinct(fields: &ProjectionFields<'_>, shape: ProjectionShape) -> bool {
+    fields.distinct && !shape.aggregating() && fields.order.is_empty()
+}
+
 impl<'a> ProjectionClass<'a> {
     /// The plan over an already-decided shape — the one construction
     /// site of the parked-key plan and the output names.
-    pub(crate) fn new(fields: &ProjectionFields<'a>, shape: ProjectionShape) -> Self {
+    pub(crate) fn new(
+        graph: &ExecGraph<'_>,
+        fields: &ProjectionFields<'a>,
+        shape: ProjectionShape,
+    ) -> Self {
         let aggregating = shape.aggregating();
+        // ADR-0453's one WHERE split and the HAVING form's parked column
+        // are one decision, taken in one match: an aggregating path whose
+        // WHERE carries aggregate calls takes the HAVING plan (the
+        // predicate, and the hidden column — uncollided against the
+        // projection's own names the way the sort keys' prefix is, so the
+        // result extraction never shows it — its per-group value parks
+        // under); every other WHERE form stays the plain post-merge
+        // filter. At most one is present.
         let where_mode = match fields.where_clause {
-            Some(w) if aggregating && is_agg_expr(w) => Some(WhereMode::Having(w)),
+            Some(w) if aggregating && is_agg_expr(w) => Some(WhereMode::Having(HavingPlan::new(
+                w,
+                graph.uncolliding_prefix(
+                    "__having",
+                    projection_names(fields.items).iter().map(String::as_str),
+                ),
+            ))),
             Some(w) => Some(WhereMode::Plain(w)),
             None => None,
         };
@@ -204,7 +328,12 @@ impl<'a> ProjectionClass<'a> {
             shape,
             where_mode,
             eager_paged: !aggregating && pages_eagerly(fields),
-            order_keys: OrderKeys::new(fields.order, fields.items, fields.group_by.is_some()),
+            order_keys: OrderKeys::new(
+                graph,
+                fields.order,
+                fields.items,
+                fields.group_by.is_some(),
+            ),
             out_names: value_items.iter().map(|(_, name)| name.clone()).collect(),
             value_items,
         }
@@ -218,7 +347,7 @@ impl<'a> ProjectionClass<'a> {
     pub(crate) fn group_subclauses<'b>(&'b self, scope: Option<&'b Row>) -> GroupSubclauses<'b> {
         GroupSubclauses {
             order: &self.order_keys,
-            where_mode: self.where_mode,
+            where_mode: self.where_mode.as_ref(),
             import_scope: scope,
         }
     }
@@ -240,18 +369,67 @@ impl<'a> ProjectionClass<'a> {
 
     /// The sort's cutoff — `skip + limit`, the most rows an ordered page can
     /// need ([`window_capacity`]) — or `None` when the sort must keep every
-    /// row: no order keys, no `LIMIT` (a `SKIP`-only window is unbounded),
-    /// a `DISTINCT` pass (its set is the declared breaker and the pass runs
-    /// *after* the sort, so a pre-distinct cut would answer fewer rows than
-    /// the distinct page deserves), or an overflowing sum. The one
-    /// derivation of the cutoff; [`Self::window_keep`] masks it for the
-    /// shape that takes a streaming window, and the finish tail's sort
-    /// reads this value rather than recomputing it.
+    /// row: [`may_cut`]'s precondition fails (no order keys, no `LIMIT`, a
+    /// `DISTINCT` pass) or the sum overflows. The one derivation of the
+    /// cutoff; [`Self::window_keep`] masks it for the shape that takes a
+    /// streaming window, and the finish tail's sort reads this value rather
+    /// than recomputing it.
     pub(crate) fn sort_cut(&self, bounds: PageBounds) -> Option<std::num::NonZeroUsize> {
-        if self.order_keys.is_empty() || self.fields.distinct {
+        if !may_cut(&self.fields) {
             return None;
         }
         window_capacity(bounds.skip, bounds.limit).and_then(std::num::NonZeroUsize::new)
+    }
+
+    /// Whether a *generated* feed reaching this projection stays generated,
+    /// for exactly three reasons: the aggregation folds it into the group
+    /// table, the ordered window folds it into the bounded heap, and the
+    /// pass-through shape consumes it row by row ([`Self::streams_pass`],
+    /// whose `DISTINCT` first-seen pass — a non-aggregating, unordered
+    /// shape — keeps each row only long enough to decide it). Every row is
+    /// evaluated as it arrives, so folding the generator changes no answer.
+    /// This is the projection's own decision over the bounds it resolved
+    /// once: a parked feed that resolves to no window is collected, not
+    /// folded. [`prepare_input`][super::project::prepare_input] is its one
+    /// reader.
+    pub(crate) fn folds_feed(&self, bounds: PageBounds) -> bool {
+        self.shape.streams() || self.streams_pass() || self.window_keep(bounds).is_some()
+    }
+
+    /// Whether the clause passes its input through as a stream: the shape's
+    /// own fact ([`ProjectionShape::passes_stream`]) over this clause's
+    /// fields. The landing funnel's page container
+    /// ([`land_feed`][super::post_merge::land_feed]) applies the page and
+    /// `DISTINCT` on the stream.
+    pub(crate) fn streams_pass(&self) -> bool {
+        self.shape.passes_stream(&self.fields)
+    }
+
+    /// Whether this clause's `DISTINCT` is the first-seen pass on its input
+    /// stream rather than the post-merge pass — the class's reading of
+    /// [`streams_distinct`].
+    pub(crate) fn streams_distinct(&self) -> bool {
+        streams_distinct(&self.fields, self.shape)
+    }
+
+    /// Whether the clause takes the pass-through page container — the one
+    /// place that rule is spelled. The fold funnel's superset
+    /// ([`land_feed`][super::post_merge::land_feed]): a named-`DISTINCT`
+    /// shape, a plain `WHERE`, or any page. The `MATCH` sink admits the
+    /// narrower named-`DISTINCT` form alone (its rows arrive unprojected,
+    /// so a plain page is the projection path's).
+    pub(crate) fn takes_page_container(&self, bounds: PageBounds) -> bool {
+        self.streams_pass()
+            && (self.streams_distinct() || self.plain_where().is_some() || bounds.is_paged())
+    }
+
+    /// ADR-0453's plain `WHERE` on this clause — the trailing predicate the
+    /// page container applies to its answered page, or the finish tail to
+    /// the page it cut. The one home of the plain/HAVING split: every
+    /// consumer of the fact reads it here, never re-deriving it from
+    /// `where_mode`.
+    pub(crate) fn plain_where(&self) -> Option<&'a Expr> {
+        self.where_mode.as_ref().and_then(WhereMode::plain)
     }
 
     /// The bounded window this clause folds its producer into — its sort

@@ -201,7 +201,8 @@ impl PlanFixture {
     /// node's own classification and metrics.
     fn of(node: &relate::PlanNode) -> PlanFixture {
         PlanFixture {
-            value: relate::value_to_cypher(&node.to_value()),
+            value: relate::plan_value_to_cypher(&node.to_value())
+                .expect("a fixture's plan tree sits far under the budget"),
             profiled: node.is_profiled(),
             metrics: node.metrics,
         }
@@ -240,14 +241,7 @@ fn profile_fixture() -> PlanFixture {
             memory_bytes: 25,
             expression_built_bytes: 7,
             time_ns: 26_000,
-            reads: Default::default(),
-            phases: Default::default(),
-            start: None,
-            kernel: None,
-            batched: false,
-            zone_skips: 0,
-            frontier: Default::default(),
-            frontier_decline: None,
+            ..Default::default()
         })),
     )
 }

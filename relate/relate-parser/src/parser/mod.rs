@@ -3,6 +3,14 @@ use crate::error::{ParseError, ParseResult, SUPPORTED_CYPHER_VERSION};
 use crate::lexer::tokenize_with_options;
 use crate::token::{is_clause_boundary, is_contextual_clause_keyword, Token, TokenType};
 use relate_names::SmallName;
+mod comprehension_where;
+mod side_effects;
+mod speculation;
+
+use comprehension_where::{ComprehensionWhereContext, PipeScan};
+use side_effects::{LabelMixFlags, LabelMixTarget, PatternSideEffectFlags, QuantifierForms};
+use speculation::{ProbeGate, Speculation};
+
 // `pub(crate)` beyond the parser module for the statement normalizer
 // (ADR-0503), which extracts the same values the parser would bind.
 use interp::parse_interp_body;
@@ -226,6 +234,9 @@ struct Parser<'a> {
     /// [`MAX_NESTING_DEPTH`] (ADR-0257) so deeply nested subquery bodies
     /// cannot overflow the stack via pure statement recursion.
     statement_depth: u32,
+    /// Memo for [`Parser::path_ident_never_bound`]: the token scan runs at
+    /// most once per parse.
+    path_ident_never_bound_memo: std::cell::OnceCell<bool>,
     /// Current statement-block nesting depth (ADR-0257): incremented on
     /// entering `parse_statement_block`, decremented on exit. Every
     /// statement-nesting cycle funnels through `parse_statement_block` --
@@ -261,49 +272,46 @@ struct Parser<'a> {
     /// the `statement_depth` cap never engages on that cycle (LABS-69).
     /// Capped at [`MAX_NESTING_DEPTH`].
     clause_depth: u32,
-    /// True while parsing the `WHERE`-part expression of a list/pattern
-    /// comprehension. There, a bare `|` is genuinely ambiguous: it could
-    /// continue a label-expression disjunction (`x:A|B`) or be the
-    /// comprehension's own map-expression separator (`WHERE x:A | expr]`).
-    /// `parse_label_or` consults this flag to check, before committing to
-    /// the disjunction reading, whether doing so would strand a
-    /// well-formed label chain in front of tokens that can't follow one
-    /// (e.g. `.` for property access) -- see `label_or_pipe_is_ambiguous`,
-    /// which answers the question with a pure token-level scan.
-    comprehension_where_ambiguous_pipe: bool,
-    /// Whether the comprehension being parsed *requires* a map expression
-    /// after its `|` separator (a pattern comprehension always does, a list
-    /// comprehension need not). A `]` right after the scanned label chain
-    /// then proves that `|` was the separator, not a label disjunction --
-    /// see `label_or_pipe_is_ambiguous`.
-    comprehension_where_map_required: bool,
+    /// The comprehension-WHERE context currently active, if any: which
+    /// comprehension's `WHERE`-part expression (or `IN` source
+    /// expression) is being parsed — carrying the construct's closer
+    /// token and opener index that the pipe classification's one-pass
+    /// scan reads (see [`ComprehensionWhereContext`]) — one state with
+    /// one lifecycle owner, [`Parser::with_comprehension_where`].
+    /// While a context is active a bare `|` is genuinely ambiguous: it
+    /// could continue a label-expression disjunction (`x:A|B`), continue
+    /// a `<value type>` union (`IS :: STRING | INTEGER`) or be the
+    /// comprehension's own map-expression separator (`WHERE x:A |
+    /// expr]`). `parse_label_or` and the type-union loop
+    /// (`parse_value_type_at_current_depth`) resolve that through the one
+    /// shared mechanism, [`Parser::ambiguous_pipe_continuation`], which
+    /// consults this state before committing to the disjunction/union
+    /// reading.
+    comprehension_where: Option<ComprehensionWhereContext>,
+    /// The one-pass pipe scan of the active comprehension-WHERE context
+    /// (see [`comprehension_where::PipeScan`]): computed at context entry,
+    /// restored with the context — the per-pipe classification is a
+    /// lookup into it.
+    comprehension_pipe_scan: Option<PipeScan>,
     /// Depth of `EXISTS { … }` bodies currently being parsed. An unbounded
     /// quantified path pattern under REPEATABLE ELEMENTS is safe inside an
     /// existence probe (the probe stops at the first row) and is accepted
     /// there, while a top-level match still rejects it (42N53).
     exists_subquery_depth: u32,
-    /// Memo of `pattern_comprehension_follows_equals` verdicts, keyed by
-    /// the token position of the `=` the probe starts at. The parse is
-    /// deterministic and the probe restores the token position and every
-    /// side-effect flag before returning, so the verdict depends only on
-    /// that position -- and a `true` verdict is always re-parsed for real
-    /// by the caller, which re-enforces the nesting-depth caps. Without
-    /// the memo, each level of a nested `[v = (n {p: ...}) | ...]` shape
-    /// probes *and* re-parses the whole nested term, giving 2^k parse
-    /// cost (LABS-183: ~0.7 s release at k=20, doubling per level); with
-    /// it each position is probed once and the shape is O(k^2) overall.
-    pattern_comprehension_probe_memo: std::collections::HashMap<usize, bool>,
-    /// Memo of `scan_label_primary_extent`'s group-case extents, keyed by
-    /// the opener's absolute token index and the scan's nesting depth. The
-    /// scan is a pure function of `self.tokens` (fixed for the parse) and
-    /// that depth -- `dynamic_label_quantifier_at(pos - self.pos)` reads
-    /// `tokens[self.pos + (pos - self.pos)]` == `tokens[pos]`, so `self.pos`
-    /// cancels out, and scan positions always stay at or past `self.pos` --
-    /// so a cached entry always equals a fresh scan. Without it each level
-    /// of a nested wide label disjunction re-walks its whole child subtree
-    /// (O(width * depth^2), ~31 s on a slow Windows debug runner); with it
-    /// every group extent is computed once (O(tokens)).
-    label_group_extent_memo: std::collections::HashMap<(usize, u32), Option<usize>>,
+    /// The speculative-probe state — probe depth, the per-(position,
+    /// gate) verdict memo, and the node-pattern tree cache — one owner
+    /// with the policies documented on it (`parser/speculation.rs`).
+    speculation: Speculation,
+    /// Nesting depth of pattern-element label/type chain parses (a node
+    /// pattern's labels, a relationship pattern's types), guarded by the
+    /// `depth_guard_family!` registration below. Inside an element's own
+    /// chain a `{` is the element's inline property map, not a map
+    /// projection, so the comprehension pipe-ambiguity rule's `{` dead
+    /// end must not fire there — `chain_tail_ends_where` gates its
+    /// `{` and `]` arms through this; the element parsers scope their
+    /// `parse_label_spec` calls
+    /// through [`Parser::with_pattern_element_depth`].
+    pattern_element_depth: u32,
     /// The parse-affecting preview opt-ins for this parse (see
     /// [`crate::lexer::ParseOptions`]). Set once by `Parser::new` from the
     /// entry point's options; never mutated mid-parse, so nested and
@@ -313,138 +321,6 @@ struct Parser<'a> {
     /// [`LabelMixTarget`]). Saved and restored around each clause so a
     /// nested subquery body's clauses choose their own side.
     label_mix_target: LabelMixTarget,
-}
-
-/// The clause-level side-effect flags a pattern parse can set. Kept as one
-/// `Copy` field on `Parser` (`Parser::side_effects`) so a speculative
-/// `parse_pattern_path` probe snapshots and restores them by plain
-/// assignment (see `pattern_comprehension_follows_equals`), and the
-/// clause-start reset is a single `Default::default()` (plus the two
-/// quantifier flags' per-clause reset for nested clauses).
-#[derive(Default, Clone, Copy)]
-struct PatternSideEffectFlags {
-    /// The label-mixing forms seen in the clause currently being parsed.
-    /// `parse_insert` reads this for its own clause-local rejection (a
-    /// `:A:B` chain is never allowed in INSERT); it is reset at the start of
-    /// every clause, nested or not.
-    clause_labels: LabelMixFlags,
-    /// The label-mixing forms seen by the read clauses accumulated in the
-    /// current scope. Neo4j keeps the read side (MATCH/WITH/RETURN label
-    /// predicates) and the write side (CREATE/INSERT; MERGE counts as both)
-    /// apart: inside one `CALL { … }` body `MATCH (n:A:B)` followed by
-    /// `CREATE (m IS B)` is legal, while two MATCHes (or a MERGE and a
-    /// CREATE) mixing the forms are not. See `PatternSideEffectFlags::read_labels`.
-    read_labels: LabelMixFlags,
-    /// The write side of the split described on [`Self::read_labels`].
-    write_labels: LabelMixFlags,
-    /// The forms the ONE label/type expression currently being parsed has
-    /// seen (`legacy_conjunction` and `gql_symbol` only). Reset at the
-    /// entry of `parse_label_expr_body`; `mixed-label-syntax` admits
-    /// mixing across separate label expressions of one clause, but Neo4j
-    /// keeps it illegal *within* one expression
-    /// (GpmSyntaxMixingAllowedAcceptance "Mixing : conjunction with
-    /// GPM-only label/type expression operators": `(n:A|B:C)`).
-    expression_labels: LabelMixFlags,
-    /// True if a parenthesized label-expression group (`(A:B)`, `(A&B)`,
-    /// ...) was parsed anywhere in the clause currently being parsed.
-    /// CIP-114: CREATE/MERGE/MATCH allow this grouping, but INSERT does
-    /// not -- `parse_insert` checks this flag after parsing its pattern,
-    /// same reset/scoping as [`Self::clause_labels`].
-    label_saw_paren_group: bool,
-    /// The quantifier forms seen anywhere in the clause currently being
-    /// parsed. Neo4j rejects mixing the pre-GPM bracket quantifier
-    /// (`[*min..max]`, including a bare `[*]`) with a GPM postfix/QPP
-    /// quantifier (`->+`, `->*`, `->{m,n}`, `((...)...){m,n}`) *within the
-    /// same clause* -- but not across separate clauses/statements (CIP-40
-    /// quantifier-mixing.feature scenario 9 vs scenario 10), checked in
-    /// `check_quantifier_mixing`.
-    quantifiers: QuantifierForms,
-    /// Quantifier forms seen inside pattern comprehensions of the clause
-    /// currently being parsed (accumulated across all of its
-    /// comprehensions). A comprehension's inner pattern is its own pattern
-    /// context: its quantifier forms never combine with the clause's own
-    /// (a legacy `[:R*1..2]` inside a comprehension nested in a quantified
-    /// path pattern's WHERE is legal, Neo4j
-    /// QuantifiedPathPatternAcceptance "Pattern comprehension containing a
-    /// variable-length relationship inside a QPP is allowed"), but two
-    /// comprehensions in the same clause still combine with each other
-    /// (CIP-40 label-expression-mixing.feature scenario 13,
-    /// quantifier-mixing.feature scenario 10) -- so these are a separate
-    /// accumulator, checked separately from [`Self::quantifiers`].
-    comprehension_quantifiers: QuantifierForms,
-}
-
-/// The two quantifier syntaxes whose mixing Neo4j rejects within one clause.
-#[derive(Default, Clone, Copy)]
-struct QuantifierForms {
-    /// A legacy bracket-syntax variable-length quantifier (`[*min..max]`).
-    legacy_bracket: bool,
-    /// A GPM postfix or QPP quantifier.
-    gpm_form: bool,
-}
-
-impl QuantifierForms {
-    fn mixed(self) -> bool {
-        self.legacy_bracket && self.gpm_form
-    }
-
-    /// Folds another accumulator's forms into this one.
-    fn absorb(&mut self, other: Self) {
-        self.legacy_bracket |= other.legacy_bracket;
-        self.gpm_form |= other.gpm_form;
-    }
-}
-
-/// The three label-expression forms whose mixing Neo4j rejects within one
-/// clause (CIP-14/CIP-40).
-#[derive(Default, Clone, Copy)]
-struct LabelMixFlags {
-    /// A legacy multi-label colon-conjunction (`:A:B`).
-    legacy_conjunction: bool,
-    /// A GQL label-expression symbol (`&`, `!`, `%`, a grouping paren, or
-    /// `|` on a node).
-    gql_symbol: bool,
-    /// A pattern-position `IS` label/type introducer (`(n IS A)`,
-    /// `-[IS R]->`), even without any GQL symbol beside it.
-    is_introducer: bool,
-}
-
-impl LabelMixFlags {
-    /// The within-one-expression rule (used on the `expression_labels`
-    /// accumulator): colon-conjunction beside a GQL symbol.
-    fn within_expression_mixing(&self) -> bool {
-        self.legacy_conjunction && self.gql_symbol
-    }
-
-    /// The rejection this set of forms triggers, if any. The GQL-symbol rule
-    /// is reported before the `IS` rule, matching the reference engine's
-    /// 42I10-before-42I29 precedence.
-    fn mixing(&self) -> Option<&'static str> {
-        if self.legacy_conjunction && self.gql_symbol {
-            return Some(
-                "InvalidLabelExpression: mixing label expression symbols (|, &, !, and %) with colon (:) between labels is not allowed",
-            );
-        }
-        if self.legacy_conjunction && self.is_introducer {
-            return Some(
-                "MixedIsAndColonConjunction: cannot mix the IS introducer with colon-conjunction within the same clause",
-            );
-        }
-        None
-    }
-}
-
-/// Which accumulator(s) the label forms of the clause being parsed feed.
-/// Neo4j keeps read clauses and write clauses apart when combining the forms
-/// across the clauses of one subquery scope; MERGE is both, and a label
-/// specification written by SET/REMOVE never joins either side.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum LabelMixTarget {
-    #[default]
-    None,
-    Read,
-    Write,
-    Both,
 }
 
 /// A single postfix accessor (`.prop` or CIP-131's `[<expr>]`) parsed after
@@ -570,14 +446,15 @@ impl<'a> Parser<'a> {
             label_mix_target: LabelMixTarget::None,
             in_when_branch_body: 0,
             statement_depth: 0,
+            path_ident_never_bound_memo: std::cell::OnceCell::new(),
             block_depth: 0,
             expr_depth: 0,
             clause_depth: 0,
-            comprehension_where_ambiguous_pipe: false,
-            comprehension_where_map_required: false,
+            comprehension_where: None,
+            comprehension_pipe_scan: None,
             exists_subquery_depth: 0,
-            pattern_comprehension_probe_memo: std::collections::HashMap::new(),
-            label_group_extent_memo: std::collections::HashMap::new(),
+            speculation: Speculation::default(),
+            pattern_element_depth: 0,
             options,
         })
     }
@@ -599,6 +476,21 @@ impl<'a> Parser<'a> {
 
     fn peek_type(&self) -> TokenType {
         self.peek().ty
+    }
+
+    /// The one consuming read of the comparison table
+    /// ([`TokenType::comparison_spelling`], set and spelling together in
+    /// the token layer): the spelling of a comparison operator at the
+    /// cursor, consuming its token, or `None` leaving the cursor alone —
+    /// every comparison build site with an operator token at the cursor
+    /// reads the table through this, never a hand-rolled
+    /// peek-then-consume pair. (The one site without a token to read —
+    /// simple-CASE's plain-value default, `parse_when_operand_element` —
+    /// builds from the table's own [`TokenType::EQUALS`] constant.)
+    fn take_comparison_spelling(&mut self) -> Option<&'static str> {
+        let spelling = self.peek_type().comparison_spelling()?;
+        self.next_token();
+        Some(spelling)
     }
 
     /// Looks ahead `offset` tokens past the current position (0 == `peek`)
@@ -626,11 +518,50 @@ impl<'a> Parser<'a> {
         Self::token_is_ident(self.peek_at(offset), word)
     }
 
+    /// `<keyword> <non-reserved word>` lookahead: `lead` is the keyword
+    /// token (`AS`, `WITH`), the second token an ident-like non-reserved
+    /// word spelled `word` (`ANALYZER`, `CONSTANT`, `CONSOLIDATED` -- the
+    /// set grows with the grammar, so the shape lives once).
+    pub(super) fn peek_keyword_word(&self, lead: TokenType, word: &str) -> bool {
+        self.peek_type() == lead
+            && self.peek_at(1).ty.is_ident_like()
+            && self.peek_at(1).literal.eq_ignore_ascii_case(word)
+    }
+
     /// True if `tok` is a case-insensitive identifier matching `word` — the
     /// token-level core of [`Self::peek_at_is_ident`], for call sites that
     /// already hold the token.
     pub(super) fn token_is_ident(tok: &Token, word: &str) -> bool {
         tok.ty == TokenType::Identifier && tok.literal.eq_ignore_ascii_case(word)
+    }
+
+    /// Whether the token at absolute index `i` is the identifier `PATH`
+    /// directly followed by `[` -- the one spelling of the constructor's
+    /// opener, shared by the parse-time peek and the whole-statement scan.
+    pub(super) fn is_path_opener_at(&self, i: usize) -> bool {
+        self.tokens
+            .get(i)
+            .is_some_and(|tok| Self::token_is_ident(tok, "PATH"))
+            && self
+                .tokens
+                .get(i + 1)
+                .is_some_and(|next| next.ty == TokenType::LeftBracket)
+    }
+
+    /// Whether every identifier spelled `path` (any case) in the whole
+    /// statement is directly followed by `[`. A variable is introduced and
+    /// used by tokens that are never followed by `[` (`path = ...`, `AS
+    /// path`, `RETURN path`), so when this holds `path` is bound nowhere and
+    /// a `PATH [x]` cannot be a subscript of it: the one-element path
+    /// constructor (ADR-0637). Conservative by construction -- any other use
+    /// of the name keeps the subscript reading.
+    pub(super) fn path_ident_never_bound(&self) -> bool {
+        *self.path_ident_never_bound_memo.get_or_init(|| {
+            self.tokens
+                .iter()
+                .enumerate()
+                .all(|(i, tok)| !Self::token_is_ident(tok, "PATH") || self.is_path_opener_at(i))
+        })
     }
 
     /// True when the cursor is on the `ALL` set-quantifier spelling
@@ -824,6 +755,26 @@ impl<'a> Parser<'a> {
         with_doc = "[`Parser::with_expr_depth`] for `block_depth`.",
     }
 
+    depth_guard_family! {
+        field = pattern_element_depth,
+        enter = enter_pattern_element_depth,
+        exit = exit_pattern_element_depth,
+        with = with_pattern_element_depth,
+        enter_doc = "Enter one level of pattern-element label/type chain \
+            nesting (a node pattern's labels, a relationship pattern's \
+            types). Scoped by the element parsers around their \
+            `parse_label_spec` calls so the comprehension pipe-ambiguity \
+            rule's `{` dead end stays suppressed for exactly that chain \
+            (see `chain_tail_ends_where`).",
+        exit_doc = "Pairs with [`Parser::enter_pattern_element_depth`]; \
+            balanced by construction through \
+            [`Parser::with_pattern_element_depth`].",
+        with_doc = "Runs `f` one pattern-element chain level deep: the \
+            element parsers' one way to scope a `parse_label_spec` call, \
+            so the depth is balanced by construction and no `?` can sit \
+            between enter and exit.",
+    }
+
     /// Parses an `Integer` token as a `u32` bound (relationship hop count,
     /// path quantifier bound, number of paths/groups) via the checked
     /// [`parse_int_literal`] path. Literals that don't fit are a typed parse
@@ -841,8 +792,90 @@ impl<'a> Parser<'a> {
         u32::try_from(value)
             .map_err(|_| self.int_literal_error(tok, IntLiteralError::Overflow, site))
     }
+    /// Type of the token at absolute index `pos` (`EOF` past the end) --
+    /// the absolute-index counterpart of [`Self::peek_at`] for
+    /// token-level scans, in the idiom of `scan_dot_chain_for_call`.
+    fn token_type_at(&self, pos: usize) -> TokenType {
+        match self.tokens.get(pos) {
+            Some(t) => t.ty,
+            None => TokenType::EOF,
+        }
+    }
+
+    /// Lookahead from `self.pos` without consuming tokens: true when
+    /// `target` appears at depth 0 before the closer that ends the
+    /// construct opened just before `self.pos` (the caller has already
+    /// consumed the opener). Only the bracket kinds in [`BracketSet`]
+    /// count toward the depth, so a paren-only scan (inside a call's
+    /// argument list) and an all-bracket scan (inside a comprehension
+    /// brace, whose source expression can nest brackets and parens) are
+    /// explicit per-site choices. The one scan behind
+    /// [`Parser::trim_args_have_top_level_from`],
+    /// [`Parser::pipe_before_closing_paren`], and
+    /// [`Parser::has_pipe_before_matching_brace`].
+    fn top_level_token_before_matching_close(
+        &self,
+        target: TokenType,
+        brackets: BracketSet,
+    ) -> bool {
+        let mut depth = 0usize;
+        let mut pos = self.pos;
+        loop {
+            match self.token_type_at(pos) {
+                TokenType::EOF => return false,
+                ty if brackets.opens(ty) => depth += 1,
+                ty if brackets.closes(ty) => {
+                    if depth == 0 {
+                        return false; // the construct's own closer
+                    }
+                    depth -= 1;
+                }
+                ty if ty == target && depth == 0 => return true,
+                _ => {}
+            }
+            pos += 1;
+        }
+    }
 }
 
+/// The bracket kinds a
+/// [`Parser::top_level_token_before_matching_close`] scan counts toward
+/// its depth — the per-site choice of which groups are transparent,
+/// declared beside the scan it parameterizes.
+#[derive(Clone, Copy)]
+enum BracketSet {
+    /// Only `(` / `)` nest: the scan runs inside a call's argument list.
+    Parens,
+    /// `{`, `[`, and `(` all nest: the scan runs inside a comprehension
+    /// brace, whose source expression can contain brackets and parens.
+    AllBrackets,
+}
+
+impl BracketSet {
+    /// True when `ty` is an opening bracket of one of this set's kinds.
+    fn opens(self, ty: TokenType) -> bool {
+        match self {
+            BracketSet::Parens => ty == TokenType::LeftParen,
+            BracketSet::AllBrackets => matches!(
+                ty,
+                TokenType::LeftBrace | TokenType::LeftBracket | TokenType::LeftParen
+            ),
+        }
+    }
+
+    /// True when `ty` is a closing bracket of one of this set's kinds.
+    fn closes(self, ty: TokenType) -> bool {
+        match self {
+            BracketSet::Parens => ty == TokenType::RightParen,
+            BracketSet::AllBrackets => matches!(
+                ty,
+                TokenType::RightBrace | TokenType::RightBracket | TokenType::RightParen
+            ),
+        }
+    }
+}
+
+mod annotations;
 mod case;
 mod clauses;
 mod definitions;
@@ -852,8 +885,13 @@ mod is_predicate;
 mod labels;
 mod literals;
 mod names;
+// The operator spellings (ADR-0505 §2) — imported explicitly by the
+// submodules that use them (`case`, `expressions`, `is_predicate`,
+// `annotations`).
+mod operators;
 mod patterns;
 
+pub use definitions::literal_argument_mismatch;
 pub use patterns::selector_is_selective;
 mod schema;
 mod search;
@@ -891,46 +929,6 @@ fn contains_gpm_quantification(elements: &[PatternElement]) -> bool {
         PatternElement::Node(_) => false,
     })
 }
-
-fn comparison_op(ty: TokenType) -> Option<&'static str> {
-    match ty {
-        TokenType::Equals => Some(EQUALS),
-        TokenType::NotEquals => Some("<>"),
-        TokenType::LessThan => Some("<"),
-        TokenType::GreaterThan => Some(">"),
-        TokenType::LessEqual => Some("<="),
-        TokenType::GreaterEqual => Some(">="),
-        TokenType::RegexMatch => Some("=~"),
-        _ => None,
-    }
-}
-
-/// The AST's one spelling table for operator text (ADR-0505 §2): the `op`
-/// fields of `BinaryExpr`, `UnaryExpr` and `StringMatchExpr` are
-/// `&'static str` drawn from these constants, so every producer consults
-/// the table and no spelling is re-spelled at a build site. The comparison
-/// family's spellings live in the `comparison_op` token-to-spelling table
-/// above — its own one table, consumed by every comparison build site —
-/// with one exception: the equality spelling is a named constant below,
-/// because simple-CASE's plain-value default (`parse_when_operand_element`)
-/// builds the same comparison without a token to read the table from.
-const EQUALS: &str = "=";
-const OR: &str = "OR";
-const XOR: &str = "XOR";
-const AND: &str = "AND";
-const NOT: &str = "NOT";
-/// `+`, shared by the unary and binary producers.
-const PLUS: &str = "+";
-/// `-`, shared by the unary and binary producers.
-const MINUS: &str = "-";
-const CONCAT: &str = "||";
-const MUL: &str = "*";
-const DIV: &str = "/";
-const MOD: &str = "%";
-const POW: &str = "^";
-const STARTS_WITH: &str = "STARTS WITH";
-const ENDS_WITH: &str = "ENDS WITH";
-const CONTAINS: &str = "CONTAINS";
 
 // Test-only probe for the CIP-272 map-comprehension lookahead: counts the
 // speculative full parses entered for a `{` in expression position. A brace

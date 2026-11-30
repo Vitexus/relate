@@ -8,14 +8,19 @@ use super::clock::ClockKind;
 use super::construct::date_from_week;
 use super::duration::parse_duration_iso;
 use super::duration_pattern::parse_duration_pattern;
+use super::field::first_month_of_quarter;
 use super::pattern::{invalid_value, parse_instant_pattern};
 use super::zone::{
-    ambiguous_datetime_err, parse_offset, resolve_wall_forward, sub_offset, wall_clock, zone_kind,
-    WallClock, ZoneSpec,
+    parse_offset, resolve_wall_forward, sub_offset, zone_kind, zone_offset_mismatch, OverlapPolicy,
+    WrittenZone,
 };
-use super::{range_err, weekday_from_i, Temporal};
+use super::{decimal_comma_as_dot, range_err, weekday_from_i, CivilZonedFields, Temporal};
 
 pub fn parse_iso(kind: &str, s: &str) -> Result<Temporal> {
+    // The one literal-entry trim: the offset scans and the form parsers
+    // all read the trimmed text (the leaf parsers' own trims are
+    // idempotent).
+    let s = s.trim();
     match kind {
         "date" => parse_date_str(s),
         // One arm and one parser per time kind: a `localtime` literal never
@@ -29,6 +34,23 @@ pub fn parse_iso(kind: &str, s: &str) -> Result<Temporal> {
         "duration" => parse_duration_iso(s),
         _ => Err(Error::ty(format!("unknown temporal kind {kind}"))),
     }
+}
+
+/// Whether a `-` split is a compact time's offset rather than part of its
+/// fraction: the body is a digits-and-separator run under
+/// [`decimal_comma_as_dot`], and the tail is a non-empty offset by the one
+/// grammar [`zone::parse_offset`] owns — so the offset spelling set has
+/// exactly one owner, in prose as well as in code.
+fn compact_time_offset(body: &str, off: &str) -> bool {
+    // The offset half reads the one grammar `zone::parse_offset` owns —
+    // a second offset spelling here could disagree with the parser that
+    // consumes the split (an empty tail is not an offset: the grammar
+    // reads it as zero, this predicate must not).
+    decimal_comma_as_dot(body)
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '.')
+        && !off.is_empty()
+        && parse_offset(off).is_ok()
 }
 
 /// Whether a time literal carries an offset marker: a `+`/`Z` suffix, or a
@@ -66,6 +88,13 @@ pub fn parse_pattern(kind: &str, value: &str, pattern: &str) -> Result<Temporal>
     parse_instant_pattern(kind, value, pattern)
 }
 
+/// Whether `year` is inside chrono's `NaiveDate` range — the one statement
+/// of the chrono/civil representation split, consulted by the date parse,
+/// the far-year body parse, and the named-zone rejection's bounds.
+fn in_chrono_year_range(year: i64) -> bool {
+    (i64::from(NaiveDate::MIN.year())..=i64::from(NaiveDate::MAX.year())).contains(&year)
+}
+
 fn parse_civil_ymd(s: &str) -> Option<(i64, u32, u32)> {
     let t = s.trim();
     let (sign, rest) = if let Some(rest) = t.strip_prefix('+') {
@@ -86,13 +115,40 @@ fn parse_civil_ymd(s: &str) -> Option<(i64, u32, u32)> {
     Some((year, month, day))
 }
 
+/// The ISO quarter date form `YYYYQn` — the first day of that quarter,
+/// as a built date (the fall-through family's contract, like
+/// [`parse_week_date`] beside it). Live-verified contract (2026.10.1): a
+/// leading `+` is optional (the caller strips it), the year is exactly
+/// four unsigned digits, `Q` is uppercase and the quarter 1-4 — lowercase
+/// `q`, short years and `-` signs are rejections, never quarter
+/// spellings. The month is [`first_month_of_quarter`], the field
+/// module's one derivation of the quarter→month relation.
+fn quarter_date(t: &str) -> Option<NaiveDate> {
+    let b: &[u8; 6] = t.as_bytes().try_into().ok()?;
+    match *b {
+        // The guard proves the four year digits, so the year reads
+        // straight off them — no second (infallible) parse to keep in
+        // step with the pattern.
+        [a, b_, c, d, b'Q', q @ b'1'..=b'4'] if [a, b_, c, d].iter().all(u8::is_ascii_digit) => {
+            let year = i32::from(a - b'0') * 1000
+                + i32::from(b_ - b'0') * 100
+                + i32::from(c - b'0') * 10
+                + i32::from(d - b'0');
+            let month = first_month_of_quarter(u32::from(q - b'0'))
+                .expect("the byte pattern bounds the quarter to 1..=4");
+            NaiveDate::from_ymd_opt(year, month, 1)
+        }
+        _ => None,
+    }
+}
+
 fn parse_date_str(s: &str) -> Result<Temporal> {
     if let Some((year, month, day)) = parse_civil_ymd(s) {
         // One calendar check per branch: inside chrono's range
         // `NaiveDate::from_ymd_opt` is the calendar, and outside it
         // `is_civil_date` is (the check chrono cannot make for an i64 year).
         // The split only chooses the representation.
-        if (i64::from(NaiveDate::MIN.year())..=i64::from(NaiveDate::MAX.year())).contains(&year) {
+        if in_chrono_year_range(year) {
             let date =
                 NaiveDate::from_ymd_opt(i32::try_from(year).map_err(|_| range_err())?, month, day)
                     .ok_or_else(|| Error::ty(format!("invalid date '{s}'")))?;
@@ -152,31 +208,37 @@ pub fn padded_iso_date_value(s: &str) -> Option<Value> {
     NaiveDate::from_ymd_opt(year, month, day).map(|d| Value::Temporal(Temporal::Date(d)))
 }
 
+/// The date-part spellings `parse_date_flexible` accepts, in try order:
+/// the quarter form, the dashed and compact ISO calendars, the year-month,
+/// compact year-month and year-alone completions, then the week and
+/// ordinal forms. One entry per spelling — adding one is a row, not a
+/// branch in the chain.
+const DATE_FORMS: &[fn(&str) -> Option<NaiveDate>] = &[
+    quarter_date,
+    |t| NaiveDate::parse_from_str(t, "%Y-%m-%d").ok(),
+    |t| NaiveDate::parse_from_str(t, "%Y%m%d").ok(),
+    |t| {
+        (t.len() == 7 && t.as_bytes().get(4) == Some(&b'-'))
+            .then(|| NaiveDate::from_ymd_opt(t[..4].parse().ok()?, t[5..].parse().ok()?, 1))
+            .flatten()
+    },
+    |t| {
+        (t.len() == 6 && t.chars().all(|c| c.is_ascii_digit()))
+            .then(|| NaiveDate::parse_from_str(&format!("{t}01"), "%Y%m%d").ok())
+            .flatten()
+    },
+    |t| {
+        (t.len() == 4 && t.chars().all(|c| c.is_ascii_digit()))
+            .then(|| NaiveDate::from_ymd_opt(t.parse().ok()?, 1, 1))
+            .flatten()
+    },
+    parse_week_date,
+    parse_ordinal_date,
+];
+
 fn parse_date_flexible(s: &str) -> Option<NaiveDate> {
     let t = s.trim().trim_start_matches('+');
-    if let Ok(d) = NaiveDate::parse_from_str(t, "%Y-%m-%d") {
-        return Some(d);
-    }
-    if let Ok(d) = NaiveDate::parse_from_str(t, "%Y%m%d") {
-        return Some(d);
-    }
-    if t.len() == 7 && t.as_bytes().get(4) == Some(&b'-') {
-        if let (Ok(y), Ok(m)) = (t[..4].parse::<i32>(), t[5..].parse::<u32>()) {
-            return NaiveDate::from_ymd_opt(y, m, 1);
-        }
-    }
-    if t.len() == 6 && t.chars().all(|c| c.is_ascii_digit()) {
-        if let Ok(d) = NaiveDate::parse_from_str(&format!("{t}01"), "%Y%m%d") {
-            return Some(d);
-        }
-    }
-    if t.len() == 4 && t.chars().all(|c| c.is_ascii_digit()) {
-        return NaiveDate::from_ymd_opt(t.parse().ok()?, 1, 1);
-    }
-    if let Some(d) = parse_week_date(t) {
-        return Some(d);
-    }
-    parse_ordinal_date(t)
+    DATE_FORMS.iter().find_map(|form| form(t))
 }
 
 fn parse_week_date(s: &str) -> Option<NaiveDate> {
@@ -218,15 +280,7 @@ fn parse_localdatetime_str(s: &str) -> Result<Temporal> {
     if let Ok(dt) = parse_naive_dt(body) {
         return Ok(Temporal::LocalDateTime(dt));
     }
-    let (date_s, time_s) = match body.split_once('T') {
-        Some((d, t)) => (d, Some(t)),
-        None => (body, None),
-    };
-    if let Temporal::CivilDate { year, month, day } = parse_date_str(date_s)? {
-        let time = match time_s {
-            Some(t) if !t.is_empty() => parse_naive_time(t).unwrap_or(NaiveTime::MIN),
-            _ => NaiveTime::MIN,
-        };
+    if let Some((year, month, day, time)) = parse_civil_body(body) {
         return Ok(Temporal::CivilDateTime {
             year,
             month,
@@ -237,9 +291,14 @@ fn parse_localdatetime_str(s: &str) -> Result<Temporal> {
     Err(Error::ty(format!("cannot parse localdatetime '{s}'")))
 }
 
-fn parse_naive_time(s: &str) -> Result<NaiveTime> {
+fn parse_naive_time(input: &str) -> Result<NaiveTime> {
+    // The decimal-separator policy at the time-of-day funnel; the parsed
+    // text carries the normalized separator while a rejection quotes the
+    // caller's own spelling. The literal-entry trim is [`parse_iso`]'s —
+    // every caller here already carries trimmed text.
+    let s = decimal_comma_as_dot(input);
     for fmt in ["%H:%M:%S%.f", "%H:%M:%S", "%H:%M", "%H%M%S", "%H%M"] {
-        if let Ok(t) = NaiveTime::parse_from_str(s, fmt) {
+        if let Ok(t) = NaiveTime::parse_from_str(&s, fmt) {
             return Ok(t);
         }
     }
@@ -275,7 +334,7 @@ fn parse_naive_time(s: &str) -> Result<NaiveTime> {
             }
         }
     }
-    Err(Error::ty(format!("cannot parse time '{s}'")))
+    Err(Error::ty(format!("cannot parse time '{input}'")))
 }
 
 pub fn datetime_from_epoch(seconds: i64, nanos: i64) -> Result<Temporal> {
@@ -294,8 +353,9 @@ pub fn datetime_from_epoch_millis(ms: i64) -> Result<Temporal> {
 }
 
 fn parse_naive_dt(s: &str) -> Result<NaiveDateTime> {
-    let normalized = s.replace(' ', "T");
-    let (body, _) = split_offset(&normalized);
+    // Only `T` separates the date from the time (ISO 8601, as Neo4j reads
+    // it): a space-separated text is a rejection, never a silent rewrite.
+    let (body, _) = split_offset(s);
     // chrono's `%Y` needs the sign for a year outside `0000..=9999`
     // (`+275760-09-13T00:00`, the reference engine's maximum datetime), so
     // try the text as written before the unsigned spelling the shorter
@@ -308,26 +368,17 @@ fn parse_naive_dt(s: &str) -> Result<NaiveDateTime> {
             "%Y-%m-%dT%H:%M:%S",
             "%Y-%m-%dT%H:%M",
             "%Y-%m-%dT%H",
-            "%Y-%m-%d",
         ] {
             if let Ok(dt) = NaiveDateTime::parse_from_str(candidate, fmt) {
                 return Ok(dt);
             }
-            if fmt == "%Y-%m-%d" {
-                if let Ok(d) = NaiveDate::parse_from_str(candidate, fmt) {
-                    return Ok(d.and_time(NaiveTime::MIN));
-                }
-            }
+        }
+        if let Ok(d) = NaiveDate::parse_from_str(candidate, "%Y-%m-%d") {
+            return Ok(d.and_time(NaiveTime::MIN));
         }
     }
-    let (date_s, time_s) = match unsigned.split_once('T') {
-        Some((d, t)) => (d, t),
-        None => {
-            return parse_date_flexible(unsigned)
-                .map(|d| d.and_time(NaiveTime::MIN))
-                .ok_or_else(|| Error::ty(format!("cannot parse localdatetime '{s}'")));
-        }
-    };
+    // A text with no `T` is a date alone; an empty time part is midnight.
+    let (date_s, time_s) = unsigned.split_once('T').unwrap_or((unsigned, ""));
     let date = parse_date_flexible(date_s)
         .ok_or_else(|| Error::ty(format!("cannot parse localdatetime '{s}'")))?;
     let time = if time_s.is_empty() {
@@ -352,13 +403,7 @@ fn split_offset(s: &str) -> (&str, Option<&str>) {
             if s[..i].contains('T') || s[..i].contains(':') {
                 return (&s[..i], Some(&s[i..]));
             }
-            let body = &s[..i];
-            let off = &s[i + 1..];
-            let compact_time = body.chars().all(|c| c.is_ascii_digit() || c == '.');
-            let offset_ok = off.contains(':')
-                && off.chars().all(|c| c.is_ascii_digit() || c == ':')
-                || off.chars().all(|c| c.is_ascii_digit()) && matches!(off.len(), 2 | 4);
-            if compact_time && offset_ok {
+            if compact_time_offset(&s[..i], &s[i + 1..]) {
                 return (&s[..i], Some(&s[i..]));
             }
         }
@@ -377,10 +422,6 @@ fn parse_zoned_time(s: &str) -> Result<Temporal> {
 }
 
 /// The one spelling of a named zone contradicted by a supplied offset.
-fn zone_offset_mismatch(zone: &str) -> Error {
-    Error::ty(format!("Timezone and offset do not match: {zone}"))
-}
-
 /// A supplied offset must name the zone's own offset at that wall clock; a
 /// contradicting offset is rejected, never silently replaced by the zone's.
 /// The one check every non-overlap zone arm shares.
@@ -402,54 +443,37 @@ fn parse_zoned_dt(s: &str) -> Result<Temporal> {
     // inside a DST overlap: `datetime('2020-10-25T02:30+01:00[Europe/Stockholm]')`
     // is the post-transition 02:30, not an error.
     let (body, body_offset) = split_offset(body);
-    let local = parse_naive_dt(body)?;
+    // The chrono parse stays first so its own rejections — a malformed
+    // time, an unparsable date — answer exactly as before; the civil
+    // fallback (ADR-0683) only claims a body whose year is outside
+    // chrono's range, and only an offset or `Z` zone spec can complete it.
+    let local = match parse_naive_dt(body) {
+        Ok(dt) => dt,
+        Err(chrono_err) => {
+            return match parse_civil_body(body) {
+                Some(wall) => civil_zoned_dt(s, zone_part, body_offset, wall),
+                None => Err(chrono_err),
+            }
+        }
+    };
     if let Some(z) = zone_part {
         let want = body_offset.map(parse_offset).transpose()?;
         // Every arm answers the same three facts — the (possibly
         // gap-shifted) wall clock, its offset, and the zone spelling to
         // keep — and the value is built once.
-        let (local, offset, zone) = match zone_kind(z) {
-            ZoneSpec::Iana(_) | ZoneSpec::Other(_) => {
-                let (local, offset) = match wall_clock(z, local)? {
-                    // A supplied offset must name the zone's own offset at
-                    // that wall clock; a contradicting offset is rejected,
-                    // never silently replaced by the zone's offset.
-                    WallClock::Unique { offset } => {
-                        check_matching_offset(z, want, offset)?;
-                        (local, offset)
-                    }
-                    WallClock::Ambiguous { earlier, later } => {
-                        let offset = match want {
-                            Some(want) if want == earlier => earlier,
-                            Some(want) if want == later => later,
-                            _ => return Err(ambiguous_datetime_err()),
-                        };
-                        (local, offset)
-                    }
-                    // An explicit offset cannot name a wall clock that never
-                    // occurs; without one, Neo4j shifts the clock forward by
-                    // the gap (ADR-0178's gap rule refined).
-                    WallClock::Gap { .. } if want.is_some() => return Err(ambiguous_datetime_err()),
-                    WallClock::Gap { .. } => resolve_wall_forward(z, local, None)?,
-                };
+        let spec = zone_kind(z);
+        let (local, offset, zone) = match spec.written() {
+            // A supplied offset must name the zone's own occurrence of
+            // the wall clock (never silently replaced), an overlap needs
+            // one, and a gap shifts forward only when none was written.
+            None => {
+                let policy = want.map_or(OverlapPolicy::Reject, OverlapPolicy::Require);
+                let (local, offset) = resolve_wall_forward(z, local, policy)?;
                 (local, offset, Some(z.to_string()))
             }
-            ZoneSpec::Utc => {
-                check_matching_offset(z, want, 0)?;
-                (local, 0, Some("Z".into()))
-            }
-            // The classifier already split the two spellings: a numeric
-            // offset stays offset-only, a `GMT`/`UTC` prefixed one keeps its
-            // spelling as the value's zone.
-            ZoneSpec::Fixed(_) => {
-                let offset = parse_offset(z)?;
-                check_matching_offset(z, want, offset)?;
-                (local, offset, None)
-            }
-            ZoneSpec::Prefixed(_) => {
-                let offset = parse_offset(z)?;
-                check_matching_offset(z, want, offset)?;
-                (local, offset, Some(z.to_string()))
+            Some(written) => {
+                let (offset, zone) = resolve_written_zone(written, z, want)?;
+                (local, offset, zone)
             }
         };
         return Ok(Temporal::DateTime {
@@ -463,4 +487,96 @@ fn parse_zoned_dt(s: &str) -> Result<Temporal> {
         offset: 0,
         zone: Some("Z".into()),
     })
+}
+
+/// The far-year civil body of a zoned literal (ADR-0683): a wall clock
+/// whose year is outside chrono's range, or `None` — an in-range body
+/// never reaches the caller (the chrono parse took it), and a malformed
+/// one stays with the chrono parse's own error.
+/// The far-year civil wall clock one `Y-M-D` body names — the one body
+/// parse the localdatetime and zoned-literal paths share (ADR-0683):
+/// `None` unless the year is outside chrono's range (an in-range body
+/// reached a civil fallback only because the chrono parse rejected it,
+/// and its rejection stands), an absent or empty time part is midnight,
+/// and a present malformed time declines — never a midnight substitution.
+fn parse_civil_body(body: &str) -> Option<(i64, u32, u32, NaiveTime)> {
+    // A date-alone body is midnight, the chrono parse's own rule.
+    let (date_s, time_s) = body.split_once('T').unwrap_or((body, ""));
+    let (year, month, day) = parse_civil_ymd(date_s)?;
+    if in_chrono_year_range(year) {
+        return None;
+    }
+    // The calendar check `parse_date_str` applies to its civil branch: an
+    // impossible far-year date declines, so the chrono parse's `invalid
+    // date` rejection stands instead of a stored impossible value.
+    if !is_civil_date(year, month, day) {
+        return None;
+    }
+    let time = if time_s.is_empty() {
+        NaiveTime::MIN
+    } else {
+        parse_naive_time(time_s).ok()?
+    };
+    Some((year, month, day, time))
+}
+
+/// Complete a far-year zoned datetime (ADR-0683): the civil wall clock
+/// plus an offset or `Z` zone spec — the two spellings whose completion
+/// never runs a zone-calendar resolution. A named zone at a far year keeps
+/// the rejection; the resolver is chrono-bound there.
+fn civil_zoned_dt(
+    s: &str,
+    zone_part: Option<&str>,
+    body_offset: Option<&str>,
+    wall: (i64, u32, u32, NaiveTime),
+) -> Result<Temporal> {
+    let (year, month, day, time) = wall;
+    let want = body_offset.map(parse_offset).transpose()?;
+    let (offset, zone) = match zone_part {
+        // No offset and no bracket: the UTC reading, as the chrono path.
+        None => (0, Some("Z".to_string())),
+        Some(z) => match zone_kind(z).written() {
+            Some(written) => resolve_written_zone(written, z, want)?,
+            None => {
+                return Err(Error::ty(format!(
+                    "cannot parse datetime '{s}': a named time zone needs a year within \
+                     {}..={}",
+                    NaiveDate::MIN.year(),
+                    NaiveDate::MAX.year()
+                )))
+            }
+        },
+    };
+    Ok(Temporal::CivilZoned(Box::new(CivilZonedFields {
+        year,
+        month,
+        day,
+        time,
+        offset,
+        zone,
+    })))
+}
+
+/// The `(offset, zone spelling)` a written-offset zone spec completes to
+/// — the one policy the chrono path and the far-year civil fallback
+/// share: `Z` and a numeric offset stay offset-only, a `GMT`/`UTC`
+/// prefixed one keeps its spelling as the value's zone, and a supplied
+/// offset must match the zone's own (never silently replaced).
+fn resolve_written_zone(
+    written: WrittenZone,
+    z: &str,
+    want: Option<i32>,
+) -> Result<(i32, Option<String>)> {
+    match written {
+        WrittenZone::Utc => {
+            check_matching_offset(z, want, 0)?;
+            Ok((0, Some("Z".to_string())))
+        }
+        WrittenZone::Fixed | WrittenZone::Prefixed => {
+            let offset = parse_offset(z)?;
+            check_matching_offset(z, want, offset)?;
+            let zone = matches!(written, WrittenZone::Prefixed).then(|| z.to_string());
+            Ok((offset, zone))
+        }
+    }
 }

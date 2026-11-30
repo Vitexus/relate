@@ -34,6 +34,7 @@ res.Namespace                                   // typed Namespace — resolved 
 res.Bookmark                                    // "relate:<n>" after a write
 res.Stats                                       // typed Stats — the 11 mutation counters, zeros included (ADR-0216)
 res.Plan                                        // *PlanDocument — EXPLAIN/PROFILE
+                                                // a seek-started MATCH nests display-only fused children (ADR-0622) — ordinary `children` entries; the wire plan marks them with `FusedInto`; this document adds `fused_into`/`fused_metrics` (null on a real operator)
 res.Notifications                               // [] on a plain run; Severity / Category are typed, closed vocabularies
 
 _ = conn.Begin()                                // explicit transaction
@@ -56,7 +57,7 @@ bookmark, _ := conn.Commit()                    // "" when nothing committed
 - **Every value is typed** — `int64` (lossless, 2^53+1 round-trips),
   `string` (interior NULs kept), `[]any` / `map[string]any`, `Node` /
   `Relationship` (element ids, labels / type, properties), `Path`, temporals
-  as component structs (not ISO strings), `Point`, `Vector`, `Duration`.
+  as component structs (not ISO strings), `Point`, `IntVector` / `FloatVector`, `Duration`.
   Entities also carry the deprecated numeric ids: `Node.ID`, `Relationship.ID`
   / `StartID` / `EndID` are exactly `id(n)`, `id(r)`, `id(startNode(r))`,
   `id(endNode(r))` (ADR-0506); prefer the element ids for lookups.
@@ -64,7 +65,14 @@ bookmark, _ := conn.Commit()                    // "" when nothing committed
   unsigned integers, floats, `bool`, `string`, slices / arrays,
   `map[string]T` (keys sorted) and structs by `json` tag; an unsupported
   type is refused before the statement runs with
-  `parameter "<name>": unsupported parameter type T`. Never concatenate
+  `parameter "<name>": unsupported parameter type T`. The client's own
+  value types (`Date`, `LocalTime`, `Time`, `LocalDateTime`, `DateTime`,
+  `Duration`, `Point`, `IntVector`, `FloatVector`) bind through their typed putters — a
+  value read from a result round-trips as a parameter of the same kind at
+  any depth; a `DateTime` with a non-empty `Zone` binds by that zone (the
+  engine re-resolves the offset), and a vector's coordinate family is its type
+  (`IntVector` / `FloatVector`). Entities (`Node`, `Relationship`, `Path`) refuse —
+  pass `.Properties` (or a path's elements) explicitly. Never concatenate
   untrusted input into the statement text.
 - **Errors are typed, never message-sniffed** — engine and boundary failures
   are `*relate.Error` with `Code`, `GQLStatus`, `Stage`
@@ -78,6 +86,7 @@ bookmark, _ := conn.Commit()                    // "" when nothing committed
   unlimited; `:memory:` vanishes on close. `Close` is idempotent and any
   method after it returns `ErrClosed` (`errors.Is`); a dropped handle is
   closed by its finalizer, but do not rely on it.
+- **Statement timeout (ADR-0692):** `conn.SetStatementTimeout(d)` bounds each statement on the connection (`0` clears; the default is none). A statement past it returns an `*Error` with code `…TransactionTimedOutClientConfiguration`; the connection stays usable.
 
 ## Spec
 

@@ -32,8 +32,12 @@ pub(super) fn bi_format(_graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> R
 /// `duration()`: the one shared construction policy
 /// (`temporal::construct_named`) behind the builtin dispatch, the
 /// front-end's literal folding, and the scan-predicate specialization.
-pub(super) fn bi_date(_graph: &ExecGraph<'_>, n: &str, vals: Vec<Value>) -> Result<Value> {
-    temporal::construct_named(n, &vals)
+///
+/// The one-string-argument `datetime` form is a pure parse, served through
+/// the statement's hashed-value memo (`ConstructMemos`, which owns the
+/// decision).
+pub(super) fn bi_date(graph: &ExecGraph<'_>, n: &str, vals: Vec<Value>) -> Result<Value> {
+    graph.construct_temporal(n, &vals)
 }
 pub(super) fn bi_datetime_fromepoch(
     _graph: &ExecGraph<'_>,
@@ -69,24 +73,29 @@ pub(super) fn bi_timestamp(_graph: &ExecGraph<'_>, _n: &str, _vals: Vec<Value>) 
 /// `duration.between` and its `duration.in*` siblings: the unit comes from
 /// the row (`Applied::Between`), never from the call name, and
 /// the two operands are the whole argument list — the dispatcher enforced the
-/// row's exactly-two contract, so the signature states it. `n` is only the
-/// called spelling for the messages.
-pub(super) fn between_call(
-    unit: temporal::BetweenUnit,
-    n: &str,
-    [a, b]: [Value; 2],
-) -> Result<Value> {
-    Ok(match (a, b) {
-        (Value::Null, _) | (_, Value::Null) => Value::Null,
-        (Value::Temporal(a), Value::Temporal(b)) => {
-            Value::Temporal(temporal::duration_between_unit(&a, &b, unit)?)
-        }
-        _ => {
-            return Err(Error::syntax(format!(
-                "Invalid call signature: {n} needs temporal values"
-            )))
-        }
-    })
+/// row's exactly-two contract, so the signature states it. Every spelling
+/// prints the same rejection: live names the underlying signature `Between`
+/// for all five (`duration.between`, `duration_between` and the three
+/// `duration.in*`, each probed 2026-11-27 on 2026.10.1), so the message
+/// carries no called spelling.
+pub(super) fn between_call(unit: temporal::BetweenUnit, [a, b]: [Value; 2]) -> Result<Value> {
+    match (&a, &b) {
+        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+        (Value::Temporal(x), Value::Temporal(y)) => Ok(Value::Temporal(
+            temporal::duration_between_unit(x, y, unit)?,
+        )),
+        // Live rejects the non-temporal operands as the call's own
+        // failure — ProcedureCallFailed under 42001 (probed 2026-11-20
+        // on 2026.10.1), not a syntax rejection — with the echoed input
+        // list as the message (`Invalid call signature for Between:
+        // Provided input was [String("abc"), String("def")]`, probed
+        // 2026-11-27 on 2026.10.1 for every spelling).
+        _ => Err(Error::procedure_call(format!(
+            "Invalid call signature for Between: Provided input was [{}, {}]",
+            a.pretty_print(),
+            b.pretty_print()
+        ))),
+    }
 }
 
 /// `<kind>.truncate(...)`: a unit, an optional value, and an optional fields
@@ -111,7 +120,10 @@ pub(super) fn truncate_call(kind: temporal::ClockKind, vals: Vec<Value>) -> Resu
     match value {
         Value::Temporal(value) => Ok(Value::Temporal(temporal::truncate(kind, unit, value, map)?)),
         Value::Null => Ok(Value::Null),
-        _ => Err(Error::syntax(format!(
+        // Live rejects the non-temporal value as the call's own failure —
+        // ProcedureCallFailed under 42001 (probed 2026-11-20 on 2026.10.1
+        // for both truncate spellings), not a syntax rejection.
+        _ => Err(Error::procedure_call(format!(
             "Invalid call signature: {}.truncate needs a temporal value",
             kind.name()
         ))),
@@ -226,5 +238,25 @@ mod tests {
             panic!("timestamp() must return an INTEGER, got {result:?}");
         };
         assert_eq!(ms, temporal::now_epoch_millis());
+    }
+
+    /// A non-temporal operand is the call's own failure — live's
+    /// `ProcedureCallFailed` class (probed 2026-11-20 on 2026.10.1), not a
+    /// syntax rejection — and the message is live's byte-for-byte: the
+    /// `Between` signature name and the echoed, pretty-printed input list
+    /// (probed 2026-11-27 on 2026.10.1, every spelling of the family).
+    #[test]
+    fn between_call_non_temporal_operands_fail_the_call() {
+        let err = between_call(
+            temporal::BetweenUnit::Months,
+            [Value::String("abc".into()), Value::String("def".into())],
+        )
+        .expect_err("non-temporal operands must fail the call");
+        assert!(matches!(err, Error::ProcedureCall(_)), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "ProcedureError: Invalid call signature for Between: \
+             Provided input was [String(\"abc\"), String(\"def\")]"
+        );
     }
 }

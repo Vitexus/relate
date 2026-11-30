@@ -7,12 +7,13 @@ use std::collections::BTreeMap;
 use relate_core::Value;
 use relate_ir::Direction;
 
-use crate::exec::test_support::{build, try_exec_cypher, try_exec_cypher_params, Builder};
+use crate::exec::test_support::{build, exec_autocommit, try_exec_cypher_params, Builder};
 use crate::graph::Graph;
 use crate::shortest::test_support::counting_expands;
 
 use super::anchor::{take_anchor_arms, AnchorArm};
-use super::{take_route_runs, with_forced_gpm};
+pub(super) use super::guard::InnerPlanKind;
+use super::{take_qpp_plans, take_route_runs, with_forced_gpm};
 
 /// Relationships shortest-path searches followed, (pattern, input row)
 /// evaluations the shortest-path route accepted, and the anchor arms those
@@ -24,17 +25,21 @@ pub(super) struct Counts {
     pub route_runs: u64,
     /// The [`AnchorArm`] each anchored route run took, in order.
     pub arms: Vec<AnchorArm>,
+    /// The [`InnerPlanKind`] of each 1-hop QPP boundary node filter prepared.
+    pub qpp_plans: Vec<InnerPlanKind>,
 }
 
 /// `f`'s result and the [`Counts`] it caused.
 pub(super) fn counting<T>(f: impl FnOnce() -> T) -> (T, Counts) {
     let _ = take_route_runs();
     let _ = take_anchor_arms();
+    let _ = take_qpp_plans();
     let (out, expands) = counting_expands(f);
     let counts = Counts {
         expands,
         route_runs: take_route_runs(),
         arms: take_anchor_arms(),
+        qpp_plans: take_qpp_plans(),
     };
     (out, counts)
 }
@@ -75,6 +80,40 @@ pub(super) fn self_loops(loops: usize) -> Graph {
     b.done()
 }
 
+/// 200 `:N` nodes (`id` text, `g` parity) on a ring with `*3` chords;
+/// `indexed` declares the RANGE index the point seeks need.
+fn ring_graph(indexed: bool) -> Graph {
+    let g = Graph::default();
+    if indexed {
+        exec_autocommit(&g, "CREATE INDEX FOR (n:N) ON (n.id)").unwrap();
+    }
+    exec_autocommit(
+        &g,
+        "UNWIND range(0, 199) AS i CREATE (:N {id: toString(i), g: i % 2})",
+    )
+    .unwrap();
+    exec_autocommit(
+        &g,
+        "MATCH (a:N), (b:N) WHERE (toInteger(a.id) + 1) % 200 = toInteger(b.id) \
+         OR (toInteger(a.id) * 3) % 200 = toInteger(b.id) CREATE (a)-[:R]->(b)",
+    )
+    .unwrap();
+    g
+}
+
+/// The ring with the RANGE index on `id` the point seeks need.
+pub(super) fn ring() -> Graph {
+    ring_graph(true)
+}
+
+/// The ring with no index: no seek serves an endpoint.
+pub(super) fn ring_unindexed() -> Graph {
+    ring_graph(false)
+}
+
+/// The variable-length relationship the ring tests walk.
+pub(super) const BODY: &str = "-[:R*..6]->";
+
 /// Rows of `q` and the [`Counts`] it caused.
 pub(super) fn run(g: &Graph, q: &str) -> (Vec<Vec<Value>>, Counts) {
     run_params(g, q, &BTreeMap::new())
@@ -112,8 +151,14 @@ pub(super) fn gpm_params(g: &Graph, q: &str, params: &BTreeMap<String, Value>) -
 /// The route's answer to `q` is the GPM walk's — rows, or the same error —
 /// and returns the run's [`Counts`].
 pub(super) fn parity(g: &Graph, q: &str) -> Counts {
-    let (routed, counts) = counting(|| try_exec_cypher(g, q));
-    let (oracle, oracle_counts) = counting(|| with_forced_gpm(|| try_exec_cypher(g, q)));
+    parity_params(g, q, &BTreeMap::new())
+}
+
+/// [`parity`] with statement parameters.
+pub(super) fn parity_params(g: &Graph, q: &str, params: &BTreeMap<String, Value>) -> Counts {
+    let (routed, counts) = counting(|| try_exec_cypher_params(g, q, params));
+    let (oracle, oracle_counts) =
+        counting(|| with_forced_gpm(|| try_exec_cypher_params(g, q, params)));
     assert_eq!(
         oracle_counts.route_runs, 0,
         "the oracle must bypass the route for {q}"

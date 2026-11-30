@@ -38,6 +38,14 @@ use super::pushdown::{residual_ok, Residual};
 pub(crate) trait BindingSink {
     fn offer(&mut self, graph: &ExecGraph<'_>, row: Row, used: &UsedRels) -> Result<()>;
     fn halted(&self) -> bool;
+
+    /// Whether the clause's fold is a full window ordered ascending by
+    /// `id(var)`: a start-node loop over an id-ascending candidate list can
+    /// stop, since no later candidate enters the window. The default, a sink
+    /// with no such fold, never stops the loop.
+    fn id_order_saturated(&self, _var: &relate_names::SmallName) -> bool {
+        false
+    }
 }
 
 /// Collect bindings, optionally stopping once a [`MatchCap`] is full.
@@ -92,6 +100,10 @@ impl BindingSink for CollectSink<'_, '_, '_, '_> {
 
     fn halted(&self) -> bool {
         self.cap.as_ref().is_some_and(|cap| cap.full())
+    }
+
+    fn id_order_saturated(&self, var: &relate_names::SmallName) -> bool {
+        self.tail.id_order_saturated(var)
     }
 }
 
@@ -206,9 +218,14 @@ impl BindingSink for &PathProbe<'_> {
 /// verdict cell). One argument, not two independent nullable modes —
 /// the invalid both-present combination is unrepresentable, and the
 /// halt cell derives from the rider.
+/// Streaming row consumer riding a one-path match: called with each matched
+/// `(Row, UsedSet)`; returns `Ok(true)` to halt the walk early.
+pub(crate) type StreamRiderFn<'cap> = &'cap mut (dyn FnMut(Row, UsedSet) -> Result<bool> + 'cap);
+
 pub(crate) enum Rider<'a, 'cap> {
     Cap(&'cap mut MatchCap<'a>),
     Probe(&'a PathProbe<'a>),
+    Stream(StreamRiderFn<'cap>),
 }
 
 /// The classic walk's sink for whatever rides the one-path match — the
@@ -223,6 +240,10 @@ pub(crate) enum Rider<'a, 'cap> {
 pub(crate) enum PathSink<'out, 'cap, 'data, 'tail> {
     Probe(&'data PathProbe<'data>),
     Collect(CollectSink<'out, 'cap, 'data, 'tail>),
+    Stream {
+        sink: StreamRiderFn<'cap>,
+        halt: bool,
+    },
 }
 
 impl<'out, 'cap, 'data, 'tail> PathSink<'out, 'cap, 'data, 'tail> {
@@ -236,6 +257,10 @@ impl<'out, 'cap, 'data, 'tail> PathSink<'out, 'cap, 'data, 'tail> {
         match rider {
             Some(Rider::Probe(probe)) => PathSink::Probe(probe),
             Some(Rider::Cap(cap)) => PathSink::Collect(collect_sink(out, Some(cap), tail)),
+            Some(Rider::Stream(sink)) => PathSink::Stream {
+                sink: &mut **sink,
+                halt: false,
+            },
             None => PathSink::Collect(collect_sink(out, None, tail)),
         }
     }
@@ -262,6 +287,12 @@ impl BindingSink for PathSink<'_, '_, '_, '_> {
         match self {
             PathSink::Probe(probe) => probe.offer(graph, row, used),
             PathSink::Collect(sink) => sink.offer(graph, row, used),
+            PathSink::Stream { sink, halt } => {
+                if sink(row, used.to_set())? {
+                    *halt = true;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -269,6 +300,14 @@ impl BindingSink for PathSink<'_, '_, '_, '_> {
         match self {
             PathSink::Probe(probe) => probe.halted(),
             PathSink::Collect(sink) => sink.halted(),
+            PathSink::Stream { halt, .. } => *halt,
+        }
+    }
+
+    fn id_order_saturated(&self, var: &relate_names::SmallName) -> bool {
+        match self {
+            PathSink::Probe(_) | PathSink::Stream { .. } => false,
+            PathSink::Collect(sink) => sink.id_order_saturated(var),
         }
     }
 }
@@ -310,9 +349,7 @@ mod tests {
     #[test]
     fn finished_offers_drop_the_carried_rels() {
         // LABS-822: a finish tail's offers arrive with their used-sets
-        // dropped — the offered rels are not carried. (The
-        // shared-empty representation those drops read is the
-        // implementation's own cost story, in `UsedSet::default`.)
+        // dropped — the offered rels are not carried.
         let sets = offered_sets(MatchTail::Finish { reduce: None }, &[&[1, 2], &[3]]);
         assert_eq!(sets.len(), 2);
         assert!(sets.iter().all(|used| used.is_empty()));

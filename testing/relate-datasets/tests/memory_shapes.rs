@@ -28,18 +28,31 @@ use relate_datasets::shapes::{
 // the array reserves the next power of two, so flat (1,000 nodes, no
 // relationships) drops another 22,080. Relationship shapes also drop the
 // relationship and adjacency map slots.
+// ADR-0599: the adjacency floor's 16-byte hop and the sealed tier's
+// exact-size pricing move the rel-bearing shapes down — ring -16,000,
+// fanout -16,160, dense ring -128,000, mid-degree -1,796,096; the
+// relationship-free shapes are untouched.
 // ADR-0589: each distinct label set adds one entry to the label-set map
 // (148 bytes for a one-label set): flat and ring carry one set, fanout two.
+// ADR-0617: the dense span arrays reserve the smaller of the 1.5 ladder
+// and the doubling. The Small shapes' 1,000-span arrays sit on the
+// doubling's own rung (1,024), so their pins stand; dense ring's
+// relationship span (8,008) passes the ladder's 8,090 rung below the
+// doubling's 8,192, so it drops 14,688.
 const BASE: u64 = 258;
+// REL8-280: every delta chunk's header carries the 8-byte stability
+// baseline, so each unsealed (node, type, direction) chunk charges 40 B —
+// ring and dense ring +16,000 (2,000 out+in chunks), fanout +8,000.
 const RING: u64 = 575_784;
-const FANOUT: u64 = 520_046;
+const FANOUT: u64 = 511_886;
 const FLAT: u64 = 222_688;
-const DENSE_RING: u64 = 2_256_986;
+const DENSE_RING: u64 = 2_130_298;
 /// One label set like ring and dense ring (ADR-0589's +148), one node
 /// label count entry, and the same per-relationship terms as dense ring
-/// at 96,512 relationships — 12× dense ring's volume. The adjacency is
-/// the dominant term: 96 average hops on both endpoints of every node.
-const MID_DEGREE: u64 = 28_850_522;
+/// at 91,552 relationships — the straddling ladder's smaller group
+/// (1,456 hops over 16 nodes, average 91, REL8-280). The adjacency is
+/// the dominant term: 91 average hops on both endpoints of every node.
+const MID_DEGREE: u64 = 21_170_650;
 /// Flat, one attribute, one range index on `id`. `1,000 × 62` on top of [`FLAT`].
 const FLAT_RANGE: u64 = 284_688;
 /// Flat, one attribute, plus one text, one point, and one range index.

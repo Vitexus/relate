@@ -15,8 +15,8 @@ use relate_core::{
 };
 use relate_ir::Expr;
 
-use super::literal::{reject_non_integer_literal, static_arg_value};
 use crate::binding::{Binding, Env, EnvBridge};
+use crate::literal::{reject_non_integer_literal, static_arg_value};
 
 /// Env-free per-name call rules: a rule judges the call's argument list and
 /// returns the authored rejection. Rows live in [`FUNCTION_META`].
@@ -275,8 +275,8 @@ fn check_arity_contract(contract: ArityContract, count: usize) -> Result<()> {
 /// GQLSTATUS 22G03 before any row is produced (`length([1, 2, 3])`,
 /// `length('a string')`, probed 2026-11-11). The `rejected_kinds` column
 /// refuses the same kinds (and the entity kinds) when they arrive bound to
-/// a variable; any other value keeps the runtime backstop (`bi_length`,
-/// same message).
+/// a variable; any other value keeps the runtime backstop (the length
+/// form row's `path_length`, same message).
 ///
 /// A number or boolean literal is deliberately left to the runtime
 /// backstop: live resolves it the same way, but the corpus's

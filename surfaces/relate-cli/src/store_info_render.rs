@@ -26,7 +26,7 @@ const NOTE_JSON_CODEC: &str = "a JSON-codec store keeps the format version, coun
 /// Why a markdown-codec store reports envelope-only fields; selected
 /// from the codec at the one construction boundary (`from_store_info`)
 /// and printed after the store block on every human surface.
-const NOTE_MARKDOWN_CODEC: &str = "a markdown-codec store keeps the format version, counts and the index/constraint catalog in the .cypherlite sidecar manifest, which a cold info read never uses to walk the vault";
+const NOTE_MARKDOWN_CODEC: &str = "a markdown-codec store keeps the format version, counts and the index/constraint catalog in the .relate sidecar manifest, which a cold info read never uses to walk the vault";
 
 /// Why an experimental-codec store (rkyv) reports envelope-only fields:
 /// its image differs in container but not in what a cold read skips.
@@ -91,8 +91,10 @@ enum SnapshotInfo {
 impl SnapshotInfo {
     /// The snapshot's codec, from the one variant→codec mapping: an
     /// envelope's codec is its own field, a Parquet manifest's codec is
-    /// its variant, and a fresh store has none (`None`). Every renderer
-    /// consults this accessor; none re-spells the mapping.
+    /// its variant, and a fresh store has none (`None`). The JSON
+    /// projection consults it; the text renderer's arms already match
+    /// the variant and name its codec directly.
+    #[cfg(feature = "info")]
     fn codec(&self) -> Option<SnapshotCodecKind> {
         match self {
             SnapshotInfo::Fresh => None,
@@ -156,7 +158,7 @@ impl InfoReport {
                 let note = match codec {
                     SnapshotCodecKind::Json => NOTE_JSON_CODEC,
                     SnapshotCodecKind::Markdown => NOTE_MARKDOWN_CODEC,
-                    SnapshotCodecKind::Rkyv => NOTE_EXPERIMENTAL_CODEC,
+                    SnapshotCodecKind::Rkyv | SnapshotCodecKind::Vortex => NOTE_EXPERIMENTAL_CODEC,
                     SnapshotCodecKind::Parquet => unreachable!(
                         "an envelope snapshot is never parquet: a parquet store carries the full manifest"
                     ),
@@ -223,12 +225,9 @@ impl InfoReport {
                 commit_ts,
                 ..
             } => {
-                // The variant's codec from the one accessor
-                // (`SnapshotInfo::codec`), never re-spelled here.
+                // The arm's own variant is the codec.
                 lines.extend(checkpoint_rows(
-                    self.snapshot
-                        .codec()
-                        .expect("a parquet snapshot's codec is parquet"),
+                    SnapshotCodecKind::Parquet,
                     format_version.to_string(),
                     *checkpoint_lsn,
                     *commit_ts,
@@ -585,10 +584,12 @@ mod tests {
 
     #[cfg(feature = "info")]
     #[test]
-    fn json_object_has_a_fixed_key_set_with_nulls_for_unavailable() {
-        // serde_json's default map orders keys alphabetically; the contract
-        // is the fixed key SET, not the order.
-        let mut keys = [
+    fn json_object_has_a_fixed_key_sequence_with_nulls_for_unavailable() {
+        // ADR-0634: the JSON serializes in `to_json`'s construction order —
+        // the declaration order below — so the fixed key set is pinned as
+        // a sequence: a reordered or inserted key fails here, not only a
+        // missing one.
+        let keys = [
             "layout",
             "superblock_version",
             "codec",
@@ -602,7 +603,6 @@ mod tests {
             "indexes",
             "constraints",
         ];
-        keys.sort_unstable();
         for snapshot in [
             StoreSnapshot::Parquet(manifest()),
             StoreSnapshot::Envelope {
@@ -618,7 +618,7 @@ mod tests {
             assert_eq!(
                 object.keys().cloned().collect::<Vec<_>>(),
                 keys.iter().map(|k| k.to_string()).collect::<Vec<_>>(),
-                "every snapshot shape emits the same fixed key set"
+                "every snapshot shape emits the same fixed key sequence"
             );
         }
         let json_codec = InfoReport::from_store_info(&info(StoreSnapshot::Envelope {

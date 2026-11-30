@@ -3,14 +3,16 @@
 //! mean/tail policy, and the orientation and part-order decisions they
 //! drive.
 
-use relate_ir::Clause;
+use relate_ir::{BinaryOp, Clause};
 use relate_names::{NamedToken, SmallName};
 
 use super::*;
 use crate::plan_with_stats;
-use crate::stats::NoPatternStats;
+use crate::stats::{ContainsCount, NoPatternStats};
 
+mod range;
 mod seek;
+mod selectivity;
 
 /// One parse and leading-MATCH destructure — the front half every
 /// endpoint consumer rides (the closure keeps the query alive for the
@@ -26,6 +28,35 @@ fn with_leading_match<R>(cypher: &str, f: impl FnOnce(&PathPattern, Option<&Expr
         panic!("expected a leading MATCH");
     };
     f(&patterns[0], where_clause.as_ref())
+}
+
+/// The endpoint tests' one "nothing is bound" fact — the `Bound`
+/// every endpoint estimate is called with.
+fn unbound(_: &str) -> bool {
+    false
+}
+
+/// One endpoint estimate over the parsed pieces — the single
+/// `endpoint_estimate` spelling every consumer rides (with the
+/// `unbound` fact every endpoint test uses).
+fn endpoint_of(
+    pattern: &PathPattern,
+    where_clause: Option<&Expr>,
+    stats: &dyn PatternStats,
+) -> Estimate {
+    endpoint_estimate(
+        &pattern.nodes[0],
+        &unbound,
+        where_conjuncts_of(where_clause).iter().copied(),
+        stats,
+    )
+}
+
+/// One parse → leading MATCH → endpoint estimate.
+fn estimate_of(cypher: &str, stats: &dyn PatternStats) -> Estimate {
+    with_leading_match(cypher, |pattern, where_clause| {
+        endpoint_of(pattern, where_clause, stats)
+    })
 }
 
 fn label_stats(labels: &'static [(&'static str, u64)]) -> Stub {
@@ -665,4 +696,62 @@ fn cheaper_independent_part_runs_first() {
         &stats,
     );
     assert_eq!(first_label(&patterns[0]), "Tiny");
+}
+
+#[test]
+fn inline_where_on_start_still_folds_and_reverses_to_selective_end() {
+    let stats = Stub {
+        labels: &[("User", 1_000_000)],
+        equals: &[("User", "id", "5867", 1)],
+        rels: &[("KNOWS", 10_000_000)],
+        ..Stub::EMPTY
+    };
+    let patterns = patterns_of(
+        "MATCH (a:User WHERE a.age > 20)-[:KNOWS]->(b:User) WHERE b.id = '5867' RETURN count(*)",
+        &stats,
+    );
+    let p = &patterns[0];
+    // Reversed so `b` (with folded `{id: '5867'}`) is first in both `nodes` and `elements`.
+    assert_eq!(
+        p.nodes[0].variable.as_ref().map(|v| v.to_string()),
+        Some("b".to_string())
+    );
+    assert!(
+        p.nodes[0].properties.is_some(),
+        "b.id = '5867' must fold into b.properties"
+    );
+    match p.elements.first() {
+        Some(relate_ir::PatternElement::Node(first_elem)) => {
+            assert_eq!(
+                first_elem.variable.as_ref().map(|v| v.to_string()),
+                Some("b".to_string())
+            );
+            assert!(
+                first_elem.properties.is_some(),
+                "elements[0] must mirror folded properties for the GPM walker"
+            );
+        }
+        other => panic!("expected Node as elements[0], got {other:?}"),
+    }
+}
+
+#[test]
+fn inline_where_referencing_peer_keeps_written_order() {
+    let stats = Stub {
+        labels: &[("User", 1_000_000)],
+        equals: &[("User", "id", "5867", 1)],
+        rels: &[("KNOWS", 10_000_000)],
+        ..Stub::EMPTY
+    };
+    let patterns = patterns_of(
+        "MATCH (a:User)-[:KNOWS]->(b:User WHERE b.age > a.age) WHERE b.id = '5867' RETURN count(*)",
+        &stats,
+    );
+    assert_eq!(
+        patterns[0].nodes[0]
+            .variable
+            .as_ref()
+            .map(|v| v.to_string()),
+        Some("a".to_string())
+    );
 }

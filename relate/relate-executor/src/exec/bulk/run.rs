@@ -23,7 +23,7 @@ const CANCEL_CHECK_STRIDE: u64 = 1024;
 /// is the variant, keeping the two id namespaces apart; a node's `work`
 /// estimate is 1 + incident-degree, a relationship's is uniformly 1.
 #[derive(Debug, Clone, Copy)]
-enum BulkEntity {
+pub(super) enum BulkEntity {
     Node { id: NodeId, work: u64 },
     Rel { id: RelId },
 }
@@ -41,7 +41,7 @@ impl BulkEntity {
 /// variant carries everything its execution arm needs, so there is no
 /// kind/targets pairing to get wrong.
 #[derive(Debug)]
-enum TargetsInner {
+pub(super) enum TargetsInner {
     /// `DELETE`: deduplicated entities in id order (nodes first).
     Delete {
         detach: bool,
@@ -70,6 +70,16 @@ enum TargetsInner {
 #[derive(Debug)]
 pub struct BulkTargets(TargetsInner);
 
+/// The row-space size of a batched write: the product of the factor id
+/// sets — one empty factor empties the whole space (issue 77). The one
+/// spelling both the threshold estimate and the `DELETE` guard read.
+fn factor_space_len(factor_ids: &[Vec<i64>]) -> u64 {
+    factor_ids
+        .iter()
+        .map(|ids| ids.len() as u64)
+        .fold(1u64, u64::saturating_mul)
+}
+
 impl BulkTargets {
     /// The estimated touched-entity count used against the batching
     /// threshold: entity count plus incident relationships for `DELETE`,
@@ -82,10 +92,7 @@ impl BulkTargets {
                 .fold(0u64, u64::saturating_add),
             TargetsInner::Set { factors, .. }
             | TargetsInner::Remove { factors, .. }
-            | TargetsInner::Create { factors, .. } => factors
-                .iter()
-                .map(|ids| ids.len() as u64)
-                .fold(1u64, u64::saturating_mul),
+            | TargetsInner::Create { factors, .. } => factor_space_len(factors),
         }
     }
 }
@@ -111,7 +118,7 @@ fn run_budgeted(
 ) -> Result<bool> {
     let mut spent = 0u64;
     while cursor.next < total {
-        if cursor.next % CANCEL_CHECK_STRIDE == 0 {
+        if cursor.next.is_multiple_of(CANCEL_CHECK_STRIDE) {
             view.check_cancelled()?;
         }
         let work = step(cursor.next)?;
@@ -198,7 +205,7 @@ impl BulkWrite {
     /// row space — deleting an entity is idempotent, so each id is
     /// processed once), preflight `DeleteConnectedNode` for a
     /// non-`DETACH` delete, and estimate each entity's work.
-    fn collect_delete_targets(
+    pub(super) fn collect_delete_targets(
         &self,
         view: &ExecGraph<'_>,
         detach: bool,
@@ -207,6 +214,29 @@ impl BulkWrite {
     ) -> Result<TargetsInner> {
         let mut node_ids: Vec<NodeId> = Vec::new();
         let mut rel_ids: Vec<RelId> = Vec::new();
+        // The row space is the cross product of ALL factors, named or
+        // not: one empty factor empties it, so the DELETE deletes
+        // nothing (issue 77) — the same `factor_space_len` product the
+        // row-driven arms' `total_work` charges (the DELETE arm sums
+        // entity work and never sees the row space, so this guard is
+        // the empty-factor fact's one home on this path).
+        if factor_space_len(factor_ids) == 0 {
+            return Ok(TargetsInner::Delete {
+                detach,
+                entities: Vec::new(),
+            });
+        }
+        // The ids are positional, one list per factor in `self.factors`
+        // order (built by `collect_targets`); state the pairing once so
+        // a disagreeing caller fails loudly instead of `zip` truncating
+        // to the shorter side.
+        assert_eq!(
+            self.factors.len(),
+            factor_ids.len(),
+            "bulk DELETE pairs each factor with exactly one id list: {} factors, {} id lists",
+            self.factors.len(),
+            factor_ids.len(),
+        );
         for (factor, ids) in self.factors.iter().zip(factor_ids) {
             if !targets.contains(&factor.var) {
                 continue;
@@ -226,10 +256,14 @@ impl BulkWrite {
             // while no concurrent writer adds a relationship after this
             // snapshot.
             for &id in &node_ids {
-                let connected = view
+                // The probe's predicate is infallible; an error that
+                // ever becomes constructible must fail loudly, not
+                // read as "no neighbor" — which would delete a
+                // connected node as if it had none.
+                let hit = view
                     .try_find_neighbor(id, Direction::Both, &[], |_| Ok::<bool, ()>(true))
-                    .is_ok_and(|hit| hit.is_some());
-                if connected {
+                    .expect("the neighbor probe's predicate is infallible");
+                if hit.is_some() {
                     return Err(crate::graph::delete_connected_node_error());
                 }
             }

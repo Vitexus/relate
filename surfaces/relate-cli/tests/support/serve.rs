@@ -5,7 +5,8 @@
 //! ports, and stop the child on SIGINT — or wait for a child that exits by
 //! itself (a startup failure) and drain its stderr — one copy of the
 //! spawn/port/SIGINT/wait policy, shared by `e2e_serve.rs`,
-//! `e2e_serve_read_only.rs`, and `e2e_serve_durability.rs`.
+//! `e2e_serve_bolt.rs`, `e2e_serve_read_only.rs`, and
+//! `e2e_serve_durability.rs`.
 //!
 //! Compiled only when both served surfaces are in the build — the same
 //! gate as the suites that use it (a lean bundle's `serve` has no
@@ -48,6 +49,18 @@ pub fn free_port() -> u16 {
         .port()
 }
 
+/// The serve store path under a tempdir (`<dir>/graph`) — one
+/// `.expect` for the store path's UTF-8 (the `binary_path_str` policy
+/// in `support/mod.rs`, for the store path instead of the binary
+/// path). Every serve suite routes its `<dir>/graph` store path through it.
+pub fn graph_db(dir: &TempDir) -> String {
+    dir.path()
+        .join("graph")
+        .to_str()
+        .expect("the store path is UTF-8")
+        .to_string()
+}
+
 /// Wait until both ports accept connections (or fail the test).
 pub fn wait_for_ports(ports: &[u16]) {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -74,14 +87,16 @@ pub struct ServeChild {
 }
 
 /// The one spawn-policy core both spawners call: create the tempdir that
-/// is the child's `HOME`, apply it plus the Stdio triple (null stdin,
-/// null stdout, piped stderr), spawn, and wrap the child in the
-/// [`ServeChild`] guard. Callers prepare args and any extra env on `cmd`
-/// first.
-fn spawn_with_home(cmd: &mut Command) -> ServeChild {
+/// is the child's `HOME`, apply it plus the Stdio triple (the caller's
+/// `stdin` — null for every serve that exits on signals or its own
+/// lifecycle, held-open piped for the mixed stdio run the disposition
+/// pin keeps alive — null stdout, piped stderr), spawn, and wrap the
+/// child in the [`ServeChild`] guard. Callers prepare args and any
+/// extra env on `cmd` first.
+fn spawn_with_home(cmd: &mut Command, stdin: Stdio) -> ServeChild {
     let home = tempdir();
     cmd.env("HOME", home.path())
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     ServeChild {
@@ -97,21 +112,28 @@ pub fn spawn_serve(db: &str, http_port: u16, mcp_port: u16, auth: Option<&str>) 
     spawn_serve_with(db, http_port, mcp_port, auth, &[])
 }
 
-/// The both-surface serve command every spawner starts from — the one
-/// copy of the argument assembly, so a second spawner cannot drift on the
-/// base shape.
-fn serve_command(db: &str, http_port: u16, mcp_port: u16, extra: &[&str]) -> Command {
+/// The serve command every spawner starts from — the one copy of the
+/// `serve --database DB` base plus the surface arguments the spawner
+/// names, so no spawner re-assembles the base shape.
+fn serve_args(db: &str, surfaces: &[&str]) -> Command {
     let mut cmd = cli_command();
-    cmd.args([
-        "serve",
-        "--database",
+    cmd.args(["serve", "--database", db]).args(surfaces);
+    cmd
+}
+
+/// [`serve_args`] for the both-surface run (`--http`, `--mcp` listeners)
+/// plus the caller's trailing `extra` arguments.
+fn serve_command(db: &str, http_port: u16, mcp_port: u16, extra: &[&str]) -> Command {
+    let mut cmd = serve_args(
         db,
-        "--http",
-        &http_port.to_string(),
-        "--mcp",
-        &mcp_port.to_string(),
-    ])
-    .args(extra);
+        &[
+            "--http",
+            &http_port.to_string(),
+            "--mcp",
+            &mcp_port.to_string(),
+        ],
+    );
+    cmd.args(extra);
     cmd
 }
 
@@ -158,7 +180,20 @@ pub fn spawn_serve_with_env(
         cmd.env(key, value);
     }
     apply_auth(&mut cmd, auth);
-    spawn_with_home(&mut cmd)
+    spawn_with_home(&mut cmd, Stdio::null())
+}
+
+/// Spawn the mixed run — the HTTP listener beside the foreground stdio
+/// transport (`--mcp stdio`) — with its stdin held OPEN: the stdio
+/// transport blocks reading it, so the run stays alive until a signal
+/// lands, which is exactly what the mixed-run disposition pin asserts
+/// (SIGINT must still terminate it by default disposition; the guard's
+/// child owns the open pipe, so the run lives as long as the guard).
+#[cfg(all(unix, feature = "mcp"))]
+pub fn spawn_mixed_stdio_serve(db: &str, http_port: u16) -> ServeChild {
+    let mut cmd = serve_args(db, &["--http", &http_port.to_string(), "--mcp", "stdio"]);
+    apply_auth(&mut cmd, None);
+    spawn_with_home(&mut cmd, Stdio::piped())
 }
 
 /// Spawn `serve` with one surface invocation (`surface`, e.g.
@@ -177,12 +212,9 @@ fn spawn_malformed_env(
     key: &str,
     value: impl AsRef<OsStr>,
 ) -> ServeChild {
-    let mut cmd = cli_command();
-    cmd.args(["serve", "--database", db])
-        .args(surface)
-        .env(key, value.as_ref())
-        .env_remove("RELATE_AUTH");
-    spawn_with_home(&mut cmd)
+    let mut cmd = serve_args(db, surface);
+    cmd.env(key, value.as_ref()).env_remove("RELATE_AUTH");
+    spawn_with_home(&mut cmd, Stdio::null())
 }
 
 /// Spawn `serve --bolt 0` with a deliberately malformed
@@ -242,6 +274,33 @@ pub fn spawn_serve_with_malformed_tx_idle_timeout(db: &str) -> ServeChild {
 #[cfg(unix)]
 pub fn spawn_stdio_with_malformed_env(key: &str) -> ServeChild {
     spawn_malformed_env(":memory:", &["--mcp", "stdio"], key, "soon")
+}
+
+/// The assert half of the malformed-env setup-ordering pins: the child
+/// `spawn` starts fails startup with exit 1, the `needle` names the
+/// malformed variable as the reported failure, and — because auth must
+/// not have run yet — no token file is left behind. One copy of the
+/// wait/exit/needle/token policy beside [`spawn_malformed_env`]'s spawn
+/// half, so the per-variable tests (identity, max-connections, tx idle
+/// timeout — across the serve suites) state only their spawn helper and
+/// needle.
+#[cfg(unix)]
+pub fn malformed_env_fails_before_auth(db: &str, spawn: fn(&str) -> ServeChild, needle: &str) {
+    let mut child = spawn(db);
+    let (status, stderr) = child.wait_and_drain_stderr();
+    assert_eq!(status.code(), Some(1), "serve must exit 1: {stderr}");
+    assert!(
+        stderr.contains(needle),
+        "the reported failure must be {needle}: {stderr}"
+    );
+    let token = relate_auth::token_path(db)
+        .expect("the temp store path is a local URI")
+        .expect("a persistent store has a token path");
+    assert!(
+        !token.exists(),
+        "a malformed env var ({needle}) must fail before auth persists {}",
+        token.display()
+    );
 }
 
 impl ServeChild {

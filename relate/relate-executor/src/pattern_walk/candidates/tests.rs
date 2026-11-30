@@ -19,7 +19,7 @@ use crate::overlay::{intersect_ids, union_ids, ExecGraph};
 use crate::row::Row;
 
 use super::seek::ServedIds;
-use super::{node_candidates, node_candidates_capped, Capped};
+use super::{node_candidates, node_candidates_capped, point_candidates_capped, Capped};
 
 /// One node with `labels` and the name/age pair the fixtures filter on —
 /// the fixture shape every test here reads. Callers batch their fixture
@@ -231,10 +231,44 @@ fn a_capped_funnel_is_complete_at_the_cap_and_over_past_it() {
     };
     let mut ids = same_name(&g, 4);
     ids.sort_unstable();
-    assert!(matches!(capped(&g, 4), Capped::Within(got) if got == ids));
-    assert!(matches!(capped(&g, 3), Capped::Over(_)));
-    assert!(matches!(capped(&g, 0), Capped::Over(_)));
+    assert!(matches!(capped(&g, 4), Some(Capped::Within(got)) if got == ids));
+    assert!(matches!(capped(&g, 3), Some(Capped::Over)));
+    assert!(matches!(capped(&g, 0), Some(Capped::Over)));
     assert_eq!(candidates(&g, &np), ids);
+}
+
+/// A point-only ask is answered only by a point seek: with no seek serving
+/// the variable the ask declines, and no scan runs, where the plain ask
+/// scans.
+#[test]
+fn a_point_only_funnel_declines_the_scan() {
+    let g = Graph::default();
+    same_name(&g, 5);
+    let np = pattern("p", &["Person"], None);
+    let _ = crate::ctx::take_node_reads();
+    let ask = point_candidates_capped(
+        &ExecGraph::read(&g),
+        &np,
+        &Row::new(),
+        &BTreeMap::new(),
+        &[],
+        100,
+    )
+    .unwrap();
+    assert!(ask.is_none());
+    assert_eq!(crate::ctx::take_node_reads(), 0);
+    assert!(matches!(
+        node_candidates_capped(
+            &ExecGraph::read(&g),
+            &np,
+            &Row::new(),
+            &BTreeMap::new(),
+            &[],
+            100
+        )
+        .unwrap(),
+        Some(Capped::Within(ids)) if ids.len() == 5
+    ));
 }
 
 /// The scan stops at the first match past the cap: the node reads the
@@ -259,10 +293,138 @@ fn a_capped_funnel_stops_scanning_past_the_cap() {
         16,
     )
     .unwrap();
-    assert!(matches!(capped, Capped::Over(_)));
+    assert!(matches!(capped, Some(Capped::Over)));
     assert_eq!(crate::ctx::take_node_reads(), 17);
     assert_eq!(candidates(&g, &np).len(), 200);
     assert_eq!(crate::ctx::take_node_reads(), 200);
+}
+
+/// The point ask over `p.name = <value>` / `IN <values>` (a WHERE-form
+/// conjunct), capped at `cap`, on `view` — the shortest route's endpoint
+/// ask for a non-unique property.
+fn point_where(
+    view: &ExecGraph<'_>,
+    np: &NodePattern,
+    bound: Expr,
+    op: BinaryOp,
+    cap: usize,
+) -> Option<Capped> {
+    point_candidates_capped(
+        view,
+        np,
+        &Row::new(),
+        &BTreeMap::new(),
+        &[comparison("p", "name", op, bound)],
+        cap,
+    )
+    .unwrap()
+}
+
+fn bob() -> Expr {
+    Expr::RuntimeValue(Value::String("Bob".into()))
+}
+
+/// REL8-1799: a non-unique property `=` point seek stops its posting
+/// read at `cap + 1` matches — the node reads stay at `cap + 1` where
+/// the complete posting list is `n` — and still answers the complete
+/// list at or under the cap, from the lazy postings and from a declared
+/// RANGE index alike.
+#[test]
+fn a_capped_point_ask_stops_reading_postings_past_the_cap() {
+    for declared in [false, true] {
+        let g = Graph::default();
+        let mut ids = same_name(&g, 200);
+        ids.sort_unstable();
+        if declared {
+            test_support::range_index(&g, "Person", "name");
+        }
+        let np = pattern("p", &["Person"], None);
+        let view = ExecGraph::read(&g);
+        let _ = crate::ctx::take_node_reads();
+        assert!(
+            matches!(
+                point_where(&view, &np, bob(), BinaryOp::Eq, 16),
+                Some(Capped::Over)
+            ),
+            "declared={declared}"
+        );
+        assert_eq!(crate::ctx::take_node_reads(), 17, "declared={declared}");
+        assert!(matches!(
+            point_where(&view, &np, bob(), BinaryOp::Eq, 200),
+            Some(Capped::Within(got)) if got == ids
+        ));
+    }
+}
+
+/// An `IN` list unions its values' matches (deduplicated) under the cap,
+/// and a write overlay answers in full so a scratch node counts.
+#[test]
+fn a_capped_point_ask_unions_in_values_and_sees_the_overlay() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let a = labeled_node(&g, &["Person"], "Al", 1);
+    let b = labeled_node(&g, &["Person"], "Bob", 2);
+    let _c = labeled_node(&g, &["Person"], "Cy", 3);
+    g.commit_write();
+    let np = pattern("p", &["Person"], None);
+    let list = Expr::RuntimeValue(Value::List(
+        vec![
+            Value::String("Al".into()),
+            Value::String("Bob".into()),
+            Value::String("Al".into()),
+        ]
+        .into(),
+    ));
+    let view = ExecGraph::read(&g);
+    let mut want = vec![a, b];
+    want.sort_unstable();
+    assert!(matches!(
+        point_where(&view, &np, list.clone(), BinaryOp::In, 2),
+        Some(Capped::Within(got)) if got == want
+    ));
+    assert!(matches!(
+        point_where(&view, &np, list.clone(), BinaryOp::In, 1),
+        Some(Capped::Over)
+    ));
+    let scratch = crate::exec::test_support::write_scratch(&g);
+    let write_view = ExecGraph::write(&g, &scratch);
+    write_view
+        .create_node(
+            vec!["Person".into()],
+            BTreeMap::from([("name".into(), Value::String("Al".into()))]),
+        )
+        .unwrap();
+    assert!(matches!(
+        point_where(&write_view, &np, list.clone(), BinaryOp::In, 2),
+        Some(Capped::Over)
+    ));
+    assert!(matches!(
+        point_where(&write_view, &np, list, BinaryOp::In, 3),
+        Some(Capped::Within(got)) if got.len() == 3
+    ));
+}
+
+/// A pattern property map re-narrows the served ids, so the point ask
+/// serves it in full: the capped answer is still exact either side of
+/// the cap, never a truncated subset read as complete.
+#[test]
+fn a_point_ask_with_a_pattern_map_serves_in_full() {
+    let g = Graph::default();
+    same_name(&g, 20);
+    let np = pattern(
+        "p",
+        &["Person"],
+        Some(&[("name", Value::String("Bob".into()))]),
+    );
+    let view = ExecGraph::read(&g);
+    assert!(matches!(
+        point_where(&view, &np, bob(), BinaryOp::Eq, 20),
+        Some(Capped::Within(got)) if got.len() == 20
+    ));
+    assert!(matches!(
+        point_where(&view, &np, bob(), BinaryOp::Eq, 19),
+        Some(Capped::Over)
+    ));
 }
 
 /// The fold's nested shape: the pattern's own conjunction `base` carried
@@ -363,26 +525,55 @@ fn nested_disjunction_seeks_per_arm_conjunctions() {
     assert_eq!(ids, expected);
 }
 
-/// A disjunct label with no index on the sought pair declines the whole
-/// union (the OR-union pass's every-arm-served rule): the funnel falls
-/// to the scan tail, whose answer is every node id — the label
-/// expression and the predicate are re-applied per candidate by the
-/// walk, so the decline keeps the answer, only the seek is lost.
+/// A disjunct label with no declared index still serves its arm — from
+/// the lazy equality postings (ADR-0614): the OR-union's every-arm-
+/// served rule holds without DDL, so the union answers the arms' keyed
+/// candidates (each arm once, the decoys out) instead of falling to the
+/// whole-store scan the pre-ADR-0614 decline took.
 #[test]
-fn an_unindexed_disjunct_arm_declines_to_the_scan_tail() {
+fn an_undeclared_disjunct_arm_serves_from_the_lazy_postings() {
     let g = Graph::default();
     g.begin_write().unwrap();
     let model = labeled_node(&g, &["Model"], "m", 7);
     let source = labeled_node(&g, &["Source"], "s", 7);
     let _other_label = labeled_node(&g, &["Other"], "o", 7);
     g.commit_write();
-    // Only :Model(age) carries an index: the :Source arm cannot serve.
+    // Only :Model(age) carries a declared index; the :Source arm serves
+    // from the lazy postings.
     test_support::range_index(&g, "Model", "age");
 
     let ids = candidates_with(
         &g,
         &or_node(Some("p"), &["Model", "Source"]),
         &[comparison("p", "age", BinaryOp::Eq, Expr::Int(7))],
+    );
+    let mut expected = vec![model, source];
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+}
+
+/// A disjunct arm whose seek the postings cannot serve — a comparison
+/// window, not an equality — still declines the whole union (the
+/// OR-union pass's every-arm-served rule): the funnel falls to the scan
+/// tail, whose answer is every node id — the label expression and the
+/// predicate are re-applied per candidate by the walk, so the decline
+/// keeps the answer, only the seek is lost.
+#[test]
+fn an_unservable_disjunct_arm_declines_to_the_scan_tail() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let model = labeled_node(&g, &["Model"], "m", 7);
+    let source = labeled_node(&g, &["Source"], "s", 7);
+    let _other_label = labeled_node(&g, &["Other"], "o", 7);
+    g.commit_write();
+    // Only :Model(age) carries an index: the :Source arm's window cannot
+    // serve — the lazy postings answer equalities, not comparisons.
+    test_support::range_index(&g, "Model", "age");
+
+    let ids = candidates_with(
+        &g,
+        &or_node(Some("p"), &["Model", "Source"]),
+        &[comparison("p", "age", BinaryOp::Gt, Expr::Int(6))],
     );
     // The scan tail's answer: every node id, the per-candidate check
     // filters from here.
@@ -515,7 +706,7 @@ fn a_capped_probe_reads_cap_plus_one_for_every_scan_shape() {
             CAP,
         )
         .unwrap();
-        assert!(matches!(got, Capped::Over(_)));
+        assert!(matches!(got, Some(Capped::Over)));
         crate::ctx::take_node_reads()
     };
     let name = [("name", Value::String("Bob".into()))];

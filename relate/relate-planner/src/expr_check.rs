@@ -13,20 +13,18 @@ use relate_front::agg::is_aggregate_name as is_agg_fn;
 use relate_ir::{BinaryOp, Clause, Expr, MapProjectionItem, UnaryOp};
 use relate_names::SmallName;
 
-use crate::binding::{pattern_local_bindings, Binding, Env, EnvBridge};
+use crate::binding::{require_bound, Binding, Env, EnvBridge};
 use crate::expr_text::graph_call_text;
 use crate::names::query_output_names_with_seed;
 use crate::names::query_with_persistent_imports;
 use crate::pattern::{check_path_exprs, check_pattern_pred_vars};
-use crate::validate::{clause_is_write, validate_part_with_env};
+use crate::validate::chain::validate_nested_body;
 
 mod function_meta;
-pub(crate) mod literal;
 pub(crate) mod shadowing;
 
+use crate::literal::is_static_non_bool;
 use function_meta::apply_function_meta;
-pub(crate) use literal::float_integer_site;
-use literal::{is_non_integer_literal, is_static_non_bool};
 use shadowing::{reject_binding_shadowing, reject_projection_shadowing};
 
 /// Where an expression sits, which decides the two policies a position
@@ -49,15 +47,14 @@ impl ExprPos {
         matches!(self, ExprPos::Boolean(_))
     }
 
-    /// The position `expr`'s operands enter: a boolean connective or `NOT`
-    /// reads booleans, every other node reads values.
-    fn of_operands(expr: &Expr) -> Self {
-        match expr {
-            Expr::Unary {
-                op: UnaryOp::Not, ..
-            } => ExprPos::Boolean("NOT"),
-            Expr::Binary { op, .. } if op.is_boolean() => ExprPos::Boolean(op.as_str()),
-            _ => ExprPos::Value,
+    /// The position a binary operator's operands enter: a boolean connective
+    /// reads booleans, every other operator reads values (`NOT` is the one
+    /// boolean-reading unary, spelled at its arm).
+    fn of_binary_operands(op: BinaryOp) -> Self {
+        if op.is_boolean() {
+            ExprPos::Boolean(op.as_str())
+        } else {
+            ExprPos::Value
         }
     }
 
@@ -158,24 +155,6 @@ pub(crate) fn check_nonneg_int_arg(expr: &Expr) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn check_positive_int_arg(expr: &Expr, what: &str) -> Result<()> {
-    match expr {
-        Expr::Int(i) if *i <= 0 => Err(Error::syntax(format!(
-            "InvalidArgument: {what} must be a positive integer"
-        ))),
-        Expr::Unary {
-            op: UnaryOp::Minus,
-            expr,
-        } if matches!(expr.as_ref(), Expr::Int(_) | Expr::Float(_)) => Err(Error::syntax(format!(
-            "InvalidArgument: {what} must be a positive integer"
-        ))),
-        _ if is_non_integer_literal(expr) => Err(Error::syntax(format!(
-            "InvalidArgumentType: {what} must be an integer"
-        ))),
-        _ => Ok(()),
-    }
-}
-
 /// Whether the expression is non-static for CIP-34 concurrency / CIP-198
 /// retry-duration purposes: it references a variable, a map projection (its
 /// base is a row value), a pattern, or a subquery — at any nesting depth.
@@ -183,17 +162,7 @@ pub(crate) fn check_positive_int_arg(expr: &Expr, what: &str) -> Result<()> {
 /// comprehension under a subscript) can smuggle a variable past the check.
 pub(crate) fn expr_non_static(expr: &Expr) -> bool {
     expr.any(&mut |e| {
-        matches!(
-            e,
-            Expr::Variable(_)
-                | Expr::MapProjection { .. }
-                | Expr::PatternPred { .. }
-                | Expr::PatternComp { .. }
-                | Expr::ShortestPath { .. }
-                | Expr::ExistsSubquery { .. }
-                | Expr::CountSubquery { .. }
-                | Expr::CollectSubquery { .. }
-        )
+        matches!(e, Expr::Variable(_) | Expr::MapProjection { .. }) || e.is_scope_bearing()
     })
 }
 
@@ -221,10 +190,11 @@ fn is_known_function(name: &str) -> bool {
 /// single-column requirement — lives in its own `check_expr_ctx` arm, at the
 /// site that owns that difference.
 fn check_subquery_expression(
-    env: &Env,
+    scope: crate::validate::Scope,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
     query: &relate_ir::Query,
 ) -> Result<Vec<String>> {
+    let env = &scope.env;
     let imported: Vec<String> = env.keys().cloned().collect();
     reject_projection_shadowing(query, &imported)?;
     // The shadowing test reads the ORIGINAL body: `scoped_query` below
@@ -235,13 +205,19 @@ fn check_subquery_expression(
     // clauses, so the loop sees the same clauses either way.
     reject_binding_shadowing(query, env)?;
     let scoped_query = query_with_persistent_imports(query, &imported);
-    if query
-        .parts
-        .iter()
-        .any(|part| matches!(part.clauses.last(), Some(Clause::Finish)))
-    {
+    // One chain-composition gate: the body is the whole statement chain, so
+    // a `NEXT` stage's FINISH or write is the same violation as the first
+    // stage's. The first violation reports its authored error.
+    if crate::query_any_clause(&scoped_query, &mut |clause| {
+        matches!(clause, Clause::Finish)
+    }) {
         return Err(Error::syntax(
             "InvalidClauseComposition: FINISH is not allowed in a subquery expression",
+        ));
+    }
+    if crate::validate::write::query_contains_write(&scoped_query, is_write_procedure) {
+        return Err(Error::syntax(
+            "InvalidClauseComposition: writes are not allowed in subquery expressions",
         ));
     }
     // Non-entity imports are shadowable by this body's own pattern
@@ -255,20 +231,7 @@ fn check_subquery_expression(
     // name — per-row constants the body may reference without grouping by
     // them, ADR-0453) and the shadowable non-entity subset from `env`.
     for part in &scoped_query.parts {
-        if part
-            .clauses
-            .iter()
-            .any(|clause| clause_is_write(clause, is_write_procedure))
-        {
-            return Err(Error::syntax(
-                "InvalidClauseComposition: writes are not allowed in subquery expressions",
-            ));
-        }
-        validate_part_with_env(
-            part,
-            crate::validate::Scope::expression_body(env.clone()),
-            is_write_procedure,
-        )?;
+        validate_nested_body(&part.clauses, scope.clone(), is_write_procedure)?;
     }
     query_output_names_with_seed(&scoped_query, imported, &std::collections::HashSet::new())
 }
@@ -281,9 +244,7 @@ fn check_expr_ctx(
 ) -> Result<()> {
     match expr {
         Expr::Variable(v) => {
-            if !env.contains_name(v) {
-                return Err(v.with_str(Error::undefined_variable));
-            }
+            require_bound(env, v)?;
         }
         Expr::Star => {}
         Expr::Function { name, args, .. } => {
@@ -295,15 +256,17 @@ fn check_expr_ctx(
             }
             expr.try_each_child(&mut |child| check_expr(env, &mut *is_write_procedure, child))?;
         }
-        Expr::Unary { .. } => {
-            let operand_pos = ExprPos::of_operands(expr);
-            expr.try_each_child(&mut |c| {
-                check_expr_ctx(env, &mut *is_write_procedure, c, operand_pos)?;
-                operand_pos.reject_static_non_bool(c)
-            })?;
+        Expr::Unary { op, expr: operand } => {
+            let operand_pos = match op {
+                UnaryOp::Not => ExprPos::Boolean("NOT"),
+                UnaryOp::Plus | UnaryOp::Minus | UnaryOp::IsNull | UnaryOp::IsNotNull => {
+                    ExprPos::Value
+                }
+            };
+            check_operands(env, is_write_procedure, operand_pos, &[operand.as_ref()])?;
         }
         Expr::Binary { op, left, right } => {
-            check_binary(env, is_write_procedure, expr, *op, left, right)?;
+            check_binary(env, is_write_procedure, *op, left, right)?;
         }
         Expr::Case {
             when_then,
@@ -406,10 +369,11 @@ fn check_expr_ctx(
                     "InvalidArgumentType: a node pattern is not a valid predicate",
                 ));
             }
-            // The same expression checks a pattern comprehension's path gets
-            // (the arm above): a pattern expression's element predicates are
-            // Boolean-typed like every other WHERE-bearing pattern position
-            // (CIP-190 `(where {…})` in a clause WHERE is this arm).
+            // A pattern expression's element predicates are Boolean-typed
+            // like every other WHERE-bearing pattern position (a
+            // `(where {…})` in a clause WHERE is this arm); a pattern
+            // comprehension's path gets the same rule through its lowered
+            // `collect { … }` body's own clause check.
             check_path_exprs(env, is_write_procedure, path)?;
         }
         Expr::ShortestPath { path, .. } => {
@@ -418,30 +382,6 @@ fn check_expr_ctx(
             // `shortestPath()` pattern's element predicates are
             // Boolean-typed like every other WHERE-bearing pattern position.
             check_path_exprs(env, is_write_procedure, path)?;
-        }
-        Expr::PatternComp {
-            path,
-            predicate,
-            projection,
-        } => {
-            // A pattern comprehension introduces its own pattern variables;
-            // an inline element predicate may reference any of them, whether
-            // declared earlier or later in the same pattern (CIP-17/CIP-18
-            // 5.2.1), so check the pattern's expressions against the
-            // comprehension's own scope. The scope reads the one pattern
-            // binding classification (`pattern_local_bindings`, the table
-            // `bind_path` also reads), so a var-length relationship
-            // variable or a quantified-path variable binds the same way
-            // here as in a MATCH.
-            let mut inner = env.clone();
-            for (name, binding) in pattern_local_bindings(path) {
-                inner.insert_name(name.clone(), binding);
-            }
-            check_path_exprs(&inner, is_write_procedure, path)?;
-            if let Some(p) = predicate {
-                check_pred(&inner, is_write_procedure, p)?;
-            }
-            check_expr(&inner, is_write_procedure, projection)?;
         }
         Expr::MapProjection {
             expr: target,
@@ -461,19 +401,25 @@ fn check_expr_ctx(
                         }
                     }
                     MapProjectionItem::Variable { name } => {
-                        if !env.contains_name(name) {
-                            return Err(name.with_str(Error::undefined_variable));
-                        }
+                        require_bound(env, name)?;
                     }
                     MapProjectionItem::AllProperties => {}
                 }
             }
         }
         Expr::ExistsSubquery { query } | Expr::CountSubquery { query } => {
-            check_subquery_expression(env, is_write_procedure, query)?;
+            check_subquery_expression(
+                crate::validate::Scope::expression_body(env.clone()),
+                is_write_procedure,
+                query,
+            )?;
         }
-        Expr::CollectSubquery { query } => {
-            let names = check_subquery_expression(env, is_write_procedure, query)?;
+        Expr::CollectSubquery { query, path_shadow } => {
+            let names = check_subquery_expression(
+                crate::validate::Scope::comprehension_body(env.clone(), path_shadow.as_ref()),
+                is_write_procedure,
+                query,
+            )?;
             if names.len() != 1 {
                 return Err(Error::syntax(
                     "CollectExpressionMustReturnSingleColumn: COLLECT { } requires one column",
@@ -485,12 +431,12 @@ fn check_expr_ctx(
         // runtime (Neo4j's 22N27/22NB1 static gate fires at the same phase);
         // non-literal floats are handled at runtime.
         Expr::Subscript { expr: inner, index } => {
-            literal::reject_float_integer_site(expr)?;
+            crate::literal::reject_float_integer_site(expr)?;
             check_expr(env, is_write_procedure, inner)?;
             check_expr(env, is_write_procedure, index)?;
         }
         Expr::Slice { .. } => {
-            literal::reject_float_integer_site(expr)?;
+            crate::literal::reject_float_integer_site(expr)?;
             expr.try_each_child(&mut |child| check_expr(env, &mut *is_write_procedure, child))?;
         }
         // Every other variant (literals, parameters, label predicates,
@@ -559,12 +505,29 @@ fn check_call(
     Ok(())
 }
 
+/// Walk every operand at `pos`, then reject a statically non-boolean one when
+/// `pos` reads booleans: all operands are walked first, so a name error
+/// outranks the static type rejection.
+fn check_operands(
+    env: &Env,
+    is_write_procedure: &mut impl FnMut(&str) -> bool,
+    pos: ExprPos,
+    operands: &[&Expr],
+) -> Result<()> {
+    for operand in operands {
+        check_expr_ctx(env, is_write_procedure, operand, pos)?;
+    }
+    for operand in operands {
+        pos.reject_static_non_bool(operand)?;
+    }
+    Ok(())
+}
+
 /// A binary node's checks: the absorbing-constant fold, operand walks, the
 /// boolean-operand requirement, and the `IN` list rule.
 fn check_binary(
     env: &Env,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
-    expr: &Expr,
     op: BinaryOp,
     left: &Expr,
     right: &Expr,
@@ -579,15 +542,12 @@ fn check_binary(
     if op.absorbing_constant(left, right).is_some() {
         return Ok(());
     }
-    let operand_pos = ExprPos::of_operands(expr);
-    for c in [left, right] {
-        check_expr_ctx(env, is_write_procedure, c, operand_pos)?;
-    }
-    // The boolean operators require boolean operands: both operands are
-    // walked first, so a name error outranks the static type rejection.
-    for c in [left, right] {
-        operand_pos.reject_static_non_bool(c)?;
-    }
+    check_operands(
+        env,
+        is_write_procedure,
+        ExprPos::of_binary_operands(op),
+        &[left, right],
+    )?;
     if op == BinaryOp::In {
         if let Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::String(_) = right {
             return Err(Error::syntax(format!(

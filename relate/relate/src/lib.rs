@@ -5,6 +5,7 @@ mod checkpoint;
 mod clone;
 mod commit;
 mod commit_timing;
+mod committed;
 mod connection;
 mod engines;
 mod explain;
@@ -17,6 +18,8 @@ mod open_config;
 mod phase_timing;
 mod plan_bytes;
 mod plan_cache;
+mod plan_footprint;
+mod plan_grade;
 mod plan_node;
 mod procedures;
 mod profile;
@@ -32,6 +35,7 @@ pub mod test_opts;
 #[cfg(test)]
 mod tests;
 mod token_budget;
+mod token_changes;
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -40,21 +44,28 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-pub use plan_node::{ClauseMetrics, PlanArtifacts, PlanNode, PlanWarning};
+pub use plan_node::{
+    ChildRole, ClauseMetrics, FusedChild, FusedChildMetrics, PlanArtifacts, PlanEstimate, PlanNode,
+    PlanWarning,
+};
 pub use relate_core::{
     node_element_id, parse_node_element_id, parse_rel_element_id, rel_element_id,
 };
 pub use relate_storage::{
-    cypher_to_value, value_to_cypher, MarkdownBodyProperties, SnapshotCodecKind, WalRecord,
+    cypher_to_value, plan_value_to_cypher, value_to_cypher, MarkdownBodyProperties,
+    SnapshotCodecKind, WalRecord, MAX_PLAN_WIRE_DEPTH,
 };
 
 pub use binding::{
-    binding_error_metadata, execute_wire, params_from_json, params_from_map, params_from_value,
-    plan_wire_json, query_result_to_cypher_rows, query_result_to_wire, query_stats_to_wire,
-    run_script_wire, timing_stamp_ms,
+    binding_error_metadata, execute_wire, params_from_json, params_from_map, params_from_map_with,
+    params_from_value, plain_param_value, plan_wire_json, query_result_to_cypher_rows,
+    query_result_to_wire, query_stats_to_wire, run_script_wire, timing_stamp_ms,
 };
 pub use clone::CloneOptions;
-pub use connection::{Connection, Executed, ExecutionFailure};
+pub use connection::{Connection, Executed, ExecutionFailure, StreamEvent};
+pub use relate_core::deadline::{
+    Limit as StatementLimit, TimeoutPolicy, DEFAULT_STATEMENT_TIMEOUT_SECS,
+};
 /// A cooperative cancellation flag for a running query (ADR-0111).
 ///
 /// A transport (or any caller) holds a handle and calls [`CancelToken::cancel`]
@@ -77,8 +88,8 @@ pub use relate_core::Namespace;
 pub use relate_core::{
     next_depth, parse_expression_memory_limit, parse_memory_limit, parse_positive_memory_limit,
     require_positive_memory_limit, uuid_hyphenated, uuid_parse, value_depth_exceeded,
-    ArithmeticFailure, CapacityKind, Error, Node, Path, PropertyMap, Relationship, Result,
-    Temporal, Value, MAX_VALUE_DEPTH,
+    ArgumentFault, ArithmeticFailure, CapacityKind, Error, Node, Path, PropertyMap, Relationship,
+    Result, Temporal, Value, MAX_VALUE_DEPTH,
 };
 pub use relate_core::{
     require_traversal_depth, traversal_depth_exceeded_message, MAX_TRAVERSAL_DEPTH,
@@ -97,9 +108,10 @@ pub use relate_error::{
     INTERNAL_MESSAGE,
 };
 pub use relate_executor::{
-    FrontierCounters, FrontierDecline, FrontierDeclineReason, FrontierRunDecline, KernelRung,
-    PatternEngine, PhaseTimes, Procedure, PullKind, QueryStats, StartReason, StatementEffect,
-    StoreReads, WalkStart,
+    BatchFlow, CsvRemote, ExpandIntoCounters, FrontierCounters, FrontierDecline,
+    FrontierDeclineReason, FrontierRunDecline, InTxBatches, KernelRung, MemoCounters,
+    PatternEngine, PhaseTimes, Procedure, PullKind, QueryStats, RemoteFailure, StartReason,
+    StatementEffect, StoreReads, VectorScanCounters, WalkStart,
 };
 // Research-only (speed-of-light kernels), quarantined behind the
 // non-default `research` cargo feature (ADR-0476): this re-export and the
@@ -142,7 +154,7 @@ pub use relate_executor::REARRIVAL_WORK_BUDGET;
 /// shares.
 pub use relate_model::wire::{
     notification_to_neo4j_json, notification_to_wire_json, notifications_to_wire_json,
-    Notification, NotificationCategory, NotificationKind, NotificationSeverity,
+    EstimateProvenance, Notification, NotificationCategory, NotificationKind, NotificationSeverity,
 };
 pub use relate_planner::QueryType;
 // LABS-1120: the plan-cache outcome rides the result header — the one
@@ -154,8 +166,12 @@ pub(crate) use shared::ReadPause;
 pub(crate) use shared::{check_loaded_graph, ensure_writable, report_trimmed_tail, Shared};
 pub use token_budget::TokenPoolSnapshot;
 
-use checkpoint::checkpoint_now;
-use commit::{format_commit_timing, CommitTimingBuf};
+use checkpoint::Trigger;
+use commit_timing::{format_commit_timing, CommitTimingBuf};
+/// The redo vocabulary a replicated record carries — the element type of
+/// [`Database::apply_replicated`]'s argument, so it needs the public path a
+/// public signature requires.
+pub use relate_engine_api::RedoOp;
 /// Open handle to a Relate database.
 pub struct Database {
     inner: Arc<Shared>,
@@ -305,6 +321,19 @@ pub struct OpenOptions {
     /// value, fail open. A set `RELATE_TOKEN_ADMISSION` fails open:
     /// the limit is the switch.
     pub concurrent_logical_workspace_limit: Option<u64>,
+    /// The per-commit WAL payload cap in bytes (ADR-0650): one commit
+    /// record whose serialized form crosses it is refused before any frame
+    /// is written, with the message that names the smaller-transaction
+    /// forms. Unset keeps the 256 MiB default; the
+    /// `RELATE_WAL_PAYLOAD_LIMIT` environment variable is the fallback
+    /// when this is `None` (the same `SIZE` grammar as every memory knob).
+    /// `Some(0)`, a zero or unparsable value, and a value above the WAL
+    /// frame format's 32-bit record-length bound are `Error::Semantic`
+    /// naming the source the value came from. Independent of
+    /// [`OpenOptions::concurrent_logical_workspace_limit`], which bounds
+    /// how many large commits may be in flight — this bounds how large
+    /// each may be.
+    pub wal_payload_limit: Option<u64>,
     /// The largest explicit traversal hop bound a statement may ask for
     /// (LABS-610, ADR-0466): `*1..N`, `*..N` and a CIP-28 quantifier
     /// `{1,N}` above this fail at admission with `TraversalDepthExceeded`,
@@ -325,6 +354,17 @@ pub struct OpenOptions {
     /// does not parse fails open with a semantic error, like the other
     /// memory-limit knobs.
     pub expression_memory_limit: Option<u64>,
+    /// The shared live-bytes budget of the executor's memo tables, in whole
+    /// MiB (ADR-0657). `Some(0)` disables the budgeted tables (no table is
+    /// allocated and every pure check runs as without a memo); the compiled
+    /// regex cache and the `IN`-list membership index stay on. The
+    /// node-label memo is a budgeted table too, so it is off at zero. `None` uses `RELATE_EXPRESSION_MEMO_BUDGET`
+    /// (a plain non-negative integer of MiB) and otherwise the default,
+    /// 16. Each table's ceiling is half the budget. A value that does not
+    /// parse, or is too large to express in bytes, fails open naming the
+    /// setting, before the store lease. Speed and memory only: every
+    /// budget returns the same rows.
+    pub expression_memo_budget: Option<u64>,
     /// Opt-in safe mode (LABS-680, ADR-0477): refuse agent-typical
     /// dangerous statement shapes — a new named node without a label, and a
     /// `MATCH` read without `LIMIT` or a reducing aggregate (the exemption is
@@ -332,6 +372,27 @@ pub struct OpenOptions {
     /// aggregate). Default `false`; never auto-detected. A policy, not a
     /// database limit.
     pub safe_mode: bool,
+    /// The experimental Vortex columnar property store (ADR-0665, the
+    /// gate is ADR-0703): `true` attaches the store at this open — point
+    /// reads and the equality/aggregate lookups route to it, writes
+    /// publish through its delta overlay, answers unchanged. `false`
+    /// (the default) keeps the compact records FOR THIS OPEN — the
+    /// `RELATE_PREVIEW=vortex-store` row outranks it: with the row set,
+    /// every open in the process attaches, whatever this field says.
+    /// Served only by a build carrying the `vortex-store` cargo feature —
+    /// the opt-in on any other build fails the open closed naming the
+    /// feature, never silently ignored.
+    pub vortex_store: bool,
+    /// The typed preview-feature opt-in (ADR-0719): an already-resolved
+    /// set — each surface parses its own spelling once, at its own
+    /// boundary, with [`PreviewFeatures::parse_named`] (the CLI's
+    /// `--preview`, the wasm and Python parameters), so a bad name
+    /// refuses where it was written. Unioned at open with the
+    /// `RELATE_PREVIEW` variable and the store-committed `relate.yaml`
+    /// `preview:` list — additive only, never a removal. The embedder's
+    /// choice, and the only source a wasm host has. The default,
+    /// [`PreviewFeatures::none`], opts into nothing.
+    pub preview: PreviewFeatures,
     /// Snapshot codec for an empty URI (ADR-0050). `None` uses
     /// `RELATE_SNAPSHOT_FORMAT` or the build's default,
     /// [`SnapshotCodecKind::default`] (Parquet with the `parquet` feature,
@@ -353,6 +414,28 @@ pub struct OpenOptions {
     /// Maximum bytes read per CSV source. `None` defaults to 8 MiB; valid
     /// overrides are 1 through 64 MiB. Does not enable file access by itself.
     pub load_csv_max_bytes: Option<u64>,
+    /// The `host:port` a serving surface advertises for this store
+    /// (ADR-0729): the bound address of the Bolt or HTTP listener the
+    /// store is opened for, reported as the `address` column of `SHOW
+    /// DATABASES`. `None` — the default, and the embedded engine — reports
+    /// a null `address`. Installed once on the store-level bundle at open.
+    pub advertised_address: Option<String>,
+    /// The host's fetcher for http(s) `LOAD CSV` sources (ADR-0723). `None`
+    /// — the default — denies every http(s) source with a message saying
+    /// remote sources are not enabled; no environment variable supplies a
+    /// fetcher. The fetcher is read under the same
+    /// `load_csv_max_bytes` limit as a local file, and setting it enables
+    /// neither local files nor anything else: it is independent of
+    /// `load_csv_dir`.
+    pub load_csv_remote: Option<Arc<dyn CsvRemote>>,
+    /// How many threads the open's load phase may use: the snapshot decode,
+    /// the adjacency rebuild, and a follower's gap reload. `None` uses
+    /// `RELATE_LOAD_THREADS`, then the machine's available parallelism.
+    /// `Some(0)`, and a zero, non-integer or non-UTF-8 environment value,
+    /// fail open with `Error::Semantic` before the store is leased; a set
+    /// pre-rename spelling of the variable fails open like every retired
+    /// name (ADR-0517).
+    pub load_threads: Option<usize>,
     /// Writable, frozen read-only, a read-only WAL follower, or the
     /// ephemeral turn-into (ADR-0136, ADR-0137, ADR-0500).
     /// [`OpenMode::Follow`] and [`OpenMode::Ephemeral`] are read-only.
@@ -475,7 +558,30 @@ impl Database {
 
     pub fn checkpoint(&self) -> Result<()> {
         ensure_writable(&self.inner)?;
-        checkpoint_now(&self.inner)
+        checkpoint::checkpoint_with(&self.inner, Trigger::Explicit)
+    }
+
+    /// The close path's checkpoint shape (ADR-0646): the automatic
+    /// trigger — durable stores dump, `:memory:` recycles only
+    /// (ADR-0105) — with the no-op skip. A session whose WAL holds
+    /// nothing uncheckpointed over an already-published snapshot
+    /// writes nothing at all; a session that committed, or replayed a
+    /// pending tail, publishes exactly like [`Self::checkpoint`].
+    /// Surfaces that checkpoint on exit call this instead of
+    /// [`Self::checkpoint`], whose explicit contract is to always
+    /// write. A read-only handle succeeds without writing (the
+    /// [`Self::checkpoint_if_writable`] shape).
+    ///
+    /// ```
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let path = dir.path().join("db");
+    /// let db = relate::Database::open(path.to_str().unwrap()).unwrap();
+    /// db.connect().unwrap().query("CREATE (:N)").unwrap();
+    /// db.checkpoint_if_pending().unwrap(); // publishes the commit
+    /// db.checkpoint_if_pending().unwrap(); // nothing pending over the published snapshot: writes nothing
+    /// ```
+    pub fn checkpoint_if_pending(&self) -> Result<()> {
+        self.close_checkpoint_when_writable(Trigger::Close)
     }
 
     /// Research-only (speed-of-light kernels), quarantined behind the
@@ -490,14 +596,37 @@ impl Database {
         &self.inner.graph
     }
 
+    /// ADR-0703: whether this open attached the experimental Vortex
+    /// property store — the opt-in resolved at open (the typed field or
+    /// the `vortex-store` preview row), served only by a feature build.
+    /// The CLI's store-info note is the reader; doc-hidden like the seam
+    /// it asks.
+    #[doc(hidden)]
+    pub fn vortex_store_attached(&self) -> bool {
+        // The executor's predicate is compiled unconditionally (the
+        // attach cell exists in every build) and answers false wherever
+        // nothing attached — no second feature-gated path for one
+        // boolean.
+        self.inner.graph.has_attached_prop_store()
+    }
+
     /// Checkpoint when this handle can write. A read-only or follow handle
     /// succeeds without writing (ADR-0136). [`Self::checkpoint`] still
     /// returns the read-only error.
     pub fn checkpoint_if_writable(&self) -> Result<()> {
+        self.close_checkpoint_when_writable(Trigger::Explicit)
+    }
+
+    /// The read-only-succeeds-without-writing gate's one home (ADR-0136):
+    /// both close-shaped checkpoints delegate through here, so the
+    /// no-op policy for a read-only handle cannot drift between them.
+    /// The mode is the typed [`Trigger`], never an erased fn pointer.
+    fn close_checkpoint_when_writable(&self, trigger: Trigger) -> Result<()> {
         if self.is_read_only() {
             Ok(())
         } else {
-            self.checkpoint()
+            ensure_writable(&self.inner)?;
+            checkpoint::checkpoint_with(&self.inner, trigger)
         }
     }
 
@@ -514,9 +643,7 @@ impl Database {
     /// empty, unlimited graph (ADR-0099).
     pub fn memory_usage(&self) -> Result<(u64, Option<u64>)> {
         let _read = self.inner.read_guard()?;
-        let used = self.inner.total_used_bytes();
-        let limit = self.inner.resolved.logical_graph_size_limit;
-        Ok((used, if limit == 0 { None } else { Some(limit) }))
+        Ok((self.inner.total_used_bytes(), self.inner.size_limit()))
     }
 
     /// Tokens reserved in the process pool. `None` when admission is off.
@@ -607,11 +734,13 @@ impl Database {
     }
 
     /// Replica write path: validate redo IDs and complete named label-existence
-    /// enforcement metadata, append to this WAL, then `apply_redo`. Assigns a
-    /// new LSN; keeps the source `commit_ts` and graph IDs. Created IDs and
-    /// relationship endpoints outside `0..i64::MAX` return `Error::Storage`
-    /// without appending.
-    pub fn apply_replicated(&self, record: &WalRecord) -> Result<u64> {
-        commit::commit_replicated(&self.inner, record)
+    /// enforcement metadata, append to this WAL, then `apply_redo`. It takes
+    /// the source `commit_ts` and its redo, and assigns a new LSN — the
+    /// source's own LSN is not part of what this path consumes, so it is not
+    /// part of the call: a caller cannot state one, fabricated or not. Keeps
+    /// the graph IDs. Created IDs and relationship endpoints outside
+    /// `0..i64::MAX` return `Error::Storage` without appending.
+    pub fn apply_replicated(&self, commit_ts: u64, ops: Vec<RedoOp>) -> Result<u64> {
+        commit::commit_replicated(&self.inner, commit_ts, ops)
     }
 }

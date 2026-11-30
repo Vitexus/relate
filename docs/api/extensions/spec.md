@@ -157,8 +157,12 @@ From then on the traffic is MCP's: the child writes JSON-RPC 2.0 requests
 on stdout and reads the host's responses from stdin. The child is the MCP
 client (it drives the import); the host is the MCP server (it alone owns
 the `Database`) — `initialize`, `notifications/initialized`, `tools/list`
-and `tools/call`, the subset the five tools need, so a child written
-against an MCP SDK mounts unchanged. Stderr is the child's own; the host
+and `tools/call`, the subset the five tools need. A child written against
+an MCP SDK keeps the SDK's protocol layer, which completes the handshake
+and the JSON-RPC traffic unchanged; the one extension-specific step is the
+envelope line read first, over a transport the child builds on the two
+pipes it was handed (the SDKs' stock stdio transport spawns a server,
+where here the host spawned *us*). Stderr is the child's own; the host
 drains it capped (64 KiB retained, past that truncated with a marker) and
 rides it into the exit-failure errors, sanitized.
 
@@ -346,6 +350,9 @@ handshake's reading for the whole session; a child that needs per-call
 feedback declares `per-batch`.
 
 After the handshake the host serves `tools/list` and `tools/call`. A
+`tools/call`'s `arguments` is an object (absent or `null` is the empty
+object); `null` is absent for every optional member (`parameters`,
+`parameters.rows`, `starters`), including on `report_output`. A
 message without an id is a notification and is read and ignored;
 `notifications/*` are the only methods that may omit the id — a `tools/call`
 without one is fatal (`the MCP request 'tools/call' carries no id; only
@@ -409,7 +416,7 @@ an engine failure are JSON-RPC error responses:
 | A request that is not JSON-RPC 2.0 | `-32600` | `unsupported JSON-RPC version '<version>'` |
 | An unknown (non-notification) method | `-32601` | `unknown method '<method>'` |
 | An unknown tool | `-32602` | `unknown tool '<name>'` |
-| A malformed `tools/call` payload | `-32602` | `invalid tools/call params: <detail>` |
+| A malformed `tools/call` payload (including a non-object `arguments`: `"arguments" must be an object`) | `-32602` | `invalid tools/call params: <detail>` |
 | The statement byte cap | `-32602` | `the statement exceeds the <n>-byte statement cap` |
 | The rows cap | `-32602` | `the call carries <n> rows, over the <n>-row cap` |
 | The statements cap | `-32602` | `the call carries <n> statements, over the <n>-statement cap` |
@@ -516,7 +523,7 @@ Two verbs are the extension program's reserved words (ADR-0429 §1):
 ```text
 relate extension init <name> [--lang sh|py|ts|rust]
 relate extension install <name> [--github REPO@TAG|@SHA] [--url URL]
-                               [--from DIR] [--version V] [--force]
+                               [--from DIR|URL] [--version V] [--force]
                                [--re-approve | --approve SHA]
 relate extension list [--available | --trust]
 relate extension remove <name> [--forget-pin]
@@ -563,7 +570,16 @@ the release channel and its one signing root (`extensions.json` beside
 a package from a GitHub release pinned to a commit (below); `--from DIR` installs an
 unpacked package directory offline — the CI and air-gap path, the
 executable resolving inside the directory it names (an
-intermediate-directory symlink is a refusal); `--url URL` is the
+intermediate-directory symlink is a refusal), and `--from URL` the same
+loose-files layout over the network — the URL names the manifest (a last
+path segment ending in `.json`) or a path `extension.json` is appended
+to, a pasted `github.com` `blob`/`tree` URL is rewritten to its raw form
+first (a GitHub page that names no content — a bare repository URL, a
+URL stopped at the verb — is refused with the form that works), and the
+executable is fetched from the manifest's own folder or a
+relative subfolder of it (an empty or escaping path is a refusal before
+the executable fetch; third-party tier, the same transport gate as `--url`);
+`--url URL` is the
 explicit third-party trust act, https only — a non-https URL is a usage
 error before any fetch; every install runs the same manifest, protocol
 and collision checks and records provenance; nothing pre-seeds, nothing
@@ -630,8 +646,8 @@ record.
 
 The result is the tier ladder's fourth rung: first-party (the signed
 channel), github-pin (a commit-pinned GitHub release), third-party
-(`--url`, unsigned — the invocation is the act), local (`--from`, the
-directory is the act).
+(`--url` and `--from URL`, unsigned — the invocation is the act), local
+(`--from DIR`, the directory is the act).
 
 The importer extraction has landed (ADR-0431 §11): `fs-to-graph` and
 `git-to-graph` are first-party extension crates speaking MCP stdio — the
@@ -640,8 +656,8 @@ channel's first real content. The crates live in the workspace's
 (the placement ADR-0431 §11 records), each with its committed
 `package/extension.json` beside its source — the manifest the release
 pipeline will pack beside the built executable, and the one manifest the
-CLI e2e installs and drives (`surfaces/relate-cli/tests/e2e_fs_to_graph.rs`
-and `surfaces/relate-cli/tests/e2e_git_to_graph.rs`, the per-subject
+CLI e2e installs and drives (`surfaces/relate-cli/tests/integration/e2e_fs_to_graph.rs`
+and `surfaces/relate-cli/tests/integration/e2e_git_to_graph.rs`, the per-subject
 importer suites).
 Two summary deltas the wire forces on the importers, recorded here because
 the e2e pins them: the child's summary names its target `the store` (the
@@ -836,7 +852,7 @@ fixture suites below: the shipped children are not run in CI.
 [examples/run.md](examples/run.md) — author and install a fixture
 package, run it into a store, and query the result. Its runnable form is
 the end-to-end suite
-[`surfaces/relate-cli/tests/e2e_run.rs`](../../../surfaces/relate-cli/tests/e2e_run.rs),
+[`surfaces/relate-cli/tests/integration/e2e_run.rs`](../../../surfaces/relate-cli/tests/integration/e2e_run.rs),
 which runs the same fixture child through the real binary in CI (the
 wire-driven tests are unix-gated, like the host and protocol suites).
 
@@ -848,5 +864,5 @@ asset's parse, the manifest's agreement with the child).
 [examples/mcp-mount.md](examples/mcp-mount.md) — the MCP stdio mount's
 line protocol: the envelope, the `initialize` handshake and its
 confirmation, and the five tools. Its runnable form is
-[`surfaces/relate-cli/tests/e2e_extension_mcp.rs`](../../../surfaces/relate-cli/tests/e2e_extension_mcp.rs)
+[`surfaces/relate-cli/tests/integration/e2e_extension_mcp.rs`](../../../surfaces/relate-cli/tests/integration/e2e_extension_mcp.rs)
 plus the compiled fixture child the suite installs.

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use relate_core::{CancelToken, Error, QueryClockGuard, Result, Value};
 use relate_ir::{Clause, LabelExpr};
 use relate_names::{SmallName, Token};
-use relate_planner::{clause_mutates_store, clause_projects_rows, plan_any_clause, LogicalPlan};
+use relate_planner::{clause_mutates_store, clause_writes_store, plan_any_clause, LogicalPlan};
 
 use crate::metrics::{PlanMetricsSink, PlanMetricsSite};
 
@@ -22,30 +22,34 @@ use crate::overlay::ExecGraph;
 use crate::procedure_registry::call_writes_store;
 use crate::StatementEffect;
 pub(crate) use profiling::{
-    arm_store_profiling, count_frontier, count_neighbor_walks, count_zone_skip, frontier_counters,
-    record_walk_start, restore_store_profiling, store_reads, take_walk_start, zone_skips,
-    WalkTallies,
+    arm_store_profiling, count_frontier, count_neighbor_walks, count_vector_scan, count_zone_skip,
+    record_memos, record_walk_start, restore_store_profiling, take_walk_start, DeltaSnapshot,
+    StageDelta, WalkStartSwap, WalkTallies,
 };
 #[cfg(test)]
 pub(crate) use profiling::{
-    disarm_store_profiling, take_frontier_counters, take_hop_expands, take_neighbor_walks,
-    take_node_reads, take_zone_skips,
+    disarm_store_profiling, memo_counters, take_frontier_counters, take_hop_expands,
+    take_neighbor_walks, take_node_reads, take_zone_skips,
 };
 
 pub(crate) mod agg_fold;
 pub(crate) mod aggregate;
 pub(crate) mod batch;
+pub(crate) mod batch_tail;
 pub(crate) mod bulk;
 pub(crate) mod call;
 pub(crate) mod candidates;
 pub(crate) mod catalog;
 pub(crate) mod catalog_schema;
 pub(crate) mod catalog_show;
+pub(crate) mod create_admission;
 // ADR-0468's SoA chunk type layer: the types, the conversion, and the
 // operator-serving constructions the batch chain (exec/batch.rs) reads.
 pub(crate) mod chunk;
 pub(crate) mod classification;
 mod clause_arms;
+pub(crate) mod compose;
+mod conditional_branches;
 pub(crate) mod constraint_validation;
 pub(crate) mod create;
 pub(crate) mod ddl;
@@ -54,32 +58,48 @@ pub(crate) mod ddl_options;
 pub(crate) mod dispatch;
 pub(crate) mod exists_probe;
 pub(crate) mod expand;
+pub(crate) mod expand_into;
+#[cfg(test)]
+mod expand_into_tests;
+mod expr_safety;
 pub(crate) mod far_probe;
+pub(crate) mod feed;
 pub(crate) mod fulltext;
 pub(crate) mod gpm;
 pub(crate) mod graph_type_schema;
 mod load_csv;
 mod match_arm;
+// The plan-grade probe (ADR-0687 decision 6): private module, its two
+// public types re-exported below (one public path).
+mod plan_grade;
+mod profile_chain;
 mod profile_tick;
-// The LABS-348 hub join — the whole family (gate, join, row-shape
-// helpers, test hooks), invoked by the driver at its pattern-0→
-// pattern-1 boundary (`match_clause::match_paths`) over the caller's
-// own pattern-0 rows.
-pub(crate) mod hub_join;
+mod read;
+// Composable HashJoin and SemiMasker SIP (subsuming hub_join).
+pub(crate) mod join;
+pub(crate) use join as hash_join;
+pub(crate) use join::cross as hash_join_cross;
+pub(crate) use join::semi_mask;
+pub(crate) use join::varlen as hash_join_varlen;
+// Frontier NFA and BFS traversal engine (ADR-0478).
+pub(crate) mod frontier;
 // ADR-0473 (LABS-644): the contracted traversal kernels — structural
 // matcher, cost gate, chain and hub-star operators over the substrate.
 pub(crate) mod kernels;
 pub(crate) mod match_cap;
 pub(crate) mod match_chain;
 pub(crate) mod match_clause;
+pub(crate) mod match_consumer;
 pub(crate) mod match_folds;
+pub(crate) mod morsel_agg;
+mod morsel_agg_types;
+pub(crate) mod morsel_pipeline;
 pub(crate) mod named_path;
 // The one engine fork (`match_one_path`) every per-path consumer routes
 // through — the driver's pattern loop (match_clause), the hub join's
 // plain-side enumeration, and the exists probe's dispatch — hoisted
 // beside `expand` so every consumer imports it downward.
 pub(crate) mod one_path;
-pub(crate) mod ontology;
 pub(crate) mod order;
 pub(crate) mod pattern_policies;
 pub(crate) mod pivot;
@@ -92,8 +112,15 @@ pub(crate) mod property_defaults;
 pub(crate) mod pushdown;
 pub(crate) mod rel_seek;
 pub(crate) mod rider;
+mod row_production;
+#[cfg(test)]
+mod row_production_tests;
 pub(crate) mod scope;
 pub(crate) mod search;
+pub(crate) mod search_filters;
+mod seeded_count;
+#[cfg(test)]
+mod seeded_count_tests;
 pub(crate) mod shortest_eval;
 pub(crate) mod sink;
 mod stats_short_circuit;
@@ -102,11 +129,12 @@ pub(crate) mod top_k;
 pub(crate) mod union;
 pub(crate) mod unwind;
 pub(crate) mod vector;
-pub(crate) mod vector_filters;
+pub(crate) mod walk_plans;
 pub(crate) mod write;
 
 pub use catalog_show::catalog_create_statements;
-pub use procedures::value_matches_proc_type;
+pub use plan_grade::GradeProbe;
+pub use read::{execute_read_at, execute_read_streaming_at};
 
 /// The read path's one rejection policy: the message a `ClauseMode::Read`
 /// clause loop refuses `c` with, or `None` to dispatch it. The dispatcher
@@ -148,9 +176,8 @@ pub(crate) fn read_path_rejection(c: &Clause) -> Option<&'static str> {
 ///   and cannot mutate the store.
 pub(crate) fn mutates_store(clause: &Clause) -> bool {
     match clause {
-        Clause::LoadCsv { .. } => false,
         Clause::Call { name, .. } => name.with_str(call_writes_store),
-        other => clause_mutates_store(other),
+        other => clause_writes_store(other),
     }
 }
 
@@ -173,8 +200,29 @@ pub(crate) fn plan_mutates_store(plan: &LogicalPlan) -> bool {
     plan_any_clause(plan, &mut mutates_store)
 }
 
+/// Record on the statement's view every name the plan declares — the one
+/// per-clause vocabulary ([`scope::clause_declared_names`]) folded
+/// cumulatively over the same canonical plan walk
+/// ([`plan_mutates_store`]'s `plan_any_clause`), nested bodies (`CALL { … }`,
+/// `FOREACH`, expression subqueries) included, so the set is complete
+/// before any clause runs and does not depend on which body has run. A
+/// name declared only in a nested body is therefore declared
+/// statement-wide; no synthetic column can carry it, because every
+/// synthetic prefix is chosen past the declared set
+/// ([`ExecGraph::uncolliding_prefix`]). Cumulative: a name dropped by a
+/// later `WITH` stays declared, since rows between the two still carry it.
+/// Called only by [`ExecGraph::begin_statement`], so the reset and this
+/// seeding are one operation no entry can split.
+pub(crate) fn declare_plan_names(graph: &ExecGraph<'_>, plan: &LogicalPlan) {
+    plan_any_clause(plan, &mut |clause| {
+        let names = scope::clause_declared_names(clause);
+        graph.declare_names(names.iter().map(String::as_str));
+        false
+    });
+}
+
 use constraint_validation::validate_constraints;
-use dispatch::{execute_part_read_seeded, run_clauses};
+use dispatch::{run_clauses, PartStrategies};
 use scope::visible_keys;
 pub(crate) use shortest_eval::{eval_shortest, ShortestWant};
 pub(crate) use subquery_eval::{eval_collect_query, eval_count_query, eval_exists_query};
@@ -273,6 +321,12 @@ impl QueryResult {
     ) -> Self {
         Self::finished(columns, rows, stats, StatementEffect::None)
     }
+
+    /// CIP-159's empty unit result — no columns, no rows, default stats —
+    /// the one spelling of the terminal-void answer.
+    pub(crate) fn unit() -> Self {
+        Self::intermediate(Vec::new(), Vec::new(), QueryStats::default())
+    }
 }
 
 /// The plan, parameters, source text, and authenticated principal shared by
@@ -338,6 +392,16 @@ pub struct ReadAdmission<'a> {
     pub ontology_document: Option<&'a str>,
 }
 
+/// The write boundary a batch of writes closes with, in order: the graph
+/// type's property default values, then the constraint validation. One
+/// home beside the write pipeline — the statement boundary
+/// ([`execute`]) and the `CALL { … } IN TRANSACTIONS` batch attempt both
+/// call it, so the two cannot drift.
+pub(crate) fn close_write_boundary(graph: &ExecGraph<'_>) -> Result<()> {
+    property_defaults::apply_property_defaults(graph)?;
+    validate_constraints(graph)
+}
+
 /// Execute a write-capable plan, then validate the constraints against what
 /// it wrote (ADR-0172). Each call starts a fresh CSV memo even when `graph`
 /// is reused across statements.
@@ -349,8 +413,7 @@ pub fn execute(graph: &ExecGraph<'_>, request: &ExecRequest<'_>) -> Result<Query
     // the post-statement constraint validation sees the defaulted
     // properties like any other write. They are writes, so they land
     // before the effect's applied fact is read (below).
-    property_defaults::apply_property_defaults(graph)?;
-    validate_constraints(graph)?;
+    close_write_boundary(graph)?;
     finish_statement(result, graph, attempted)
 }
 
@@ -381,64 +444,74 @@ pub(crate) fn execute_unvalidated(
 /// ([`plan_mutates_store`]), recorded here before any rows flow and handed to
 /// [`finish_statement`] unchanged.
 fn run_statement(graph: &ExecGraph<'_>, request: &ExecRequest<'_>) -> Result<(QueryResult, bool)> {
-    let attempted = plan_mutates_store(request.plan);
-    // One statement entry: the CSV memo, the statement-spanning scratch state
-    // (ADR-0309 stats + the ADR-0402 applied count) and the ADR-0395
-    // nested-evaluation budget restart together.
-    graph.begin_statement();
-    graph.check_cancelled()?;
-    let _clock = QueryClockGuard::new();
-    let qctx = QueryCtx::new(request.query_text)
-        .with_principal(request.principal)
-        .with_batch_commit(request.batch_commit);
-    let result = execute_plan_stage_seeded(
+    let entry = begin_statement_entry(graph, request)?;
+    let result = walk_statement(
         graph,
         request.plan,
-        request.params,
-        vec![Row::new()],
-        qctx,
+        vec![entry.root],
         request.plan_metrics,
+        |part_clauses, part_seeds, site, strategies| {
+            let (mut rows, last) = run_clauses(
+                graph,
+                part_clauses,
+                request.params,
+                part_seeds,
+                entry.ctx,
+                site,
+                Some(strategies),
+            )?;
+            Ok(call::concluding_part_result(
+                graph,
+                part_clauses,
+                &mut rows,
+                last,
+                graph.stats(),
+            ))
+        },
     )?;
-    Ok((result, attempted))
+    Ok((result, entry.attempted))
 }
 
-/// Execute a read-only plan at the caller-pinned timestamp in `admission`
-/// without repinning. The caller must keep its `Graph::pin_now()` guard alive
-/// through this call so version GC cannot discard rows visible at
-/// `snapshot_ts`, and must capture `schema` alongside that pin while
-/// serializing with graph publication.
-///
-/// There is deliberately no graph-only wrapper that acquires both itself: the
-/// publication read guard lives on the embedded database's `Shared` state, not
-/// on a bare `Graph`, so such a wrapper could not capture the pin and schema
-/// atomically. Admission must happen under that guard at the caller.
-pub fn execute_read_at(admission: &ReadAdmission<'_>) -> Result<QueryResult> {
-    let view = ExecGraph::read_at(admission.graph, admission.snapshot_ts)
-        .with_schema(admission.schema)
-        .with_cancel(admission.cancel)
-        .with_ontology_document(admission.ontology_document);
-    view.check_cancelled()?;
-    let _clock = QueryClockGuard::new();
-    // A read admission records its write-attempt fact from the same canonical
-    // plan walk as every write entry — never a hardcoded "a read cannot
-    // write": a mutation operator reaching this route is still an attempt (the
-    // read-only scratch refuses to apply it). A read view applies nothing, so
-    // its applied count is the zero the admission starts with.
-    let attempted = plan_mutates_store(admission.request.plan);
-    // ADR-0395: the freshly constructed view carries a zeroed counter —
-    // the read admission's statement gets its own budget.
-    let qctx =
-        QueryCtx::new(admission.request.query_text).with_principal(admission.request.principal);
-    let mut result = execute_plan_read_seeded(
-        &view,
-        admission.request.plan,
-        admission.request.params,
-        vec![Row::new()],
-        qctx,
-        admission.request.plan_metrics,
-    )?;
-    result.stats = QueryStats::default();
-    finish_statement(result, &view, attempted)
+/// The statement-entry prelude's one product: the statement's single root
+/// seed row, its write-attempt fact ([`plan_mutates_store`], walked before
+/// any rows flow), the [`QueryCtx`] its clauses run under, and the clock
+/// guard that pins the statement's clock. The guard's contract — it must
+/// outlive the run — is a field of this value, so an entry that keeps the
+/// entry alive for the run keeps the clock pinned; no caller has to remember
+/// a tuple slot.
+struct StatementEntry<'q> {
+    root: Row,
+    attempted: bool,
+    ctx: QueryCtx<'q>,
+    /// Pins the statement's clock; never read, dropped with the entry.
+    _clock: QueryClockGuard,
+}
+
+/// The prelude every statement entry runs, in one place: the one
+/// statement-entry operation ([`ExecGraph::begin_statement`]) with the single
+/// root row it mints, the cancellation check, the statement clock, and the
+/// entry facts. Both entries pass the same [`ExecRequest`] bundle, so the
+/// request's own fields are the one source of the plan, the query text, the
+/// principal and the batch-commit sink — and the clock is the graph's own
+/// ([`ExecGraph::transaction_clock`], `None` on a read view, its transaction
+/// clock on a write view), never a parameter beside the same fact.
+fn begin_statement_entry<'q>(
+    graph: &ExecGraph<'_>,
+    request: &'q ExecRequest<'q>,
+) -> Result<StatementEntry<'q>> {
+    let root = graph.begin_statement(request.plan);
+    graph.check_cancelled()?;
+    let clock = QueryClockGuard::within(graph.transaction_clock());
+    let attempted = plan_mutates_store(request.plan);
+    let ctx = QueryCtx::new(request.query_text)
+        .with_principal(request.principal)
+        .with_batch_commit(request.batch_commit);
+    Ok(StatementEntry {
+        root,
+        attempted,
+        ctx,
+        _clock: clock,
+    })
 }
 
 /// Name the statement's effect and finish the result — the one assignment to
@@ -457,7 +530,11 @@ fn finish_statement(
     attempted: bool,
 ) -> Result<QueryResult> {
     result.effect = StatementEffect::from_facts(attempted, graph.applied_ops() > 0);
-    finish_tokens(result)
+    let result = finish_tokens(result)?;
+    // ADR-0691: last, so the effect stamp and the token poll stay the
+    // boundary's exactly-once steps and a refusal is only ever the cap's.
+    graph.check_result_expansion(&result.rows)?;
+    Ok(result)
 }
 
 fn finish_tokens(result: QueryResult) -> Result<QueryResult> {
@@ -492,7 +569,10 @@ pub(crate) fn result_seed_rows(result: &QueryResult) -> Vec<Row> {
 /// PROFILE tick still reads these rows. [`materialize_rows`] is the move
 /// path, used once a tick has already recorded the clause.
 pub(crate) fn rows_as_result(graph: &ExecGraph<'_>, rows: &[Row]) -> QueryResult {
-    let mut columns = rows.first().map(visible_keys).unwrap_or_default();
+    let mut columns = rows
+        .first()
+        .map(|row| visible_keys(graph, row))
+        .unwrap_or_default();
     columns.sort();
     let data = rows
         .iter()
@@ -590,118 +670,115 @@ pub(crate) fn materialize_rows_strict(
     materialize_rows_with(rows, columns, Missing::Error)
 }
 
-/// The rows a projection consumes: held in a vector, or generated one at a
-/// time by an `UNWIND` the projection is fused with. The aggregation's
-/// offer walk (`aggregate_ex`) consumes either row-bearing form, so a
-/// fused `UNWIND` never materializes the rows it feeds; a `Folded` feed
-/// holds rows its producer already folded, so its consumer finishes it
-/// (`aggregate_rows`) instead of walking it. The projection pipeline's
-/// input shape lives here — the seam the dispatcher (which builds a
-/// feed), the `UNWIND` producer (which generates one) and the projection
-/// and aggregation consumers (which read one) all already reach, so no
-/// producer module carries the consumer-shared type.
+/// The rows a projection consumes: the one inter-clause stream — a held
+/// container or a generator clause fused into the projection (ADR-0660) —
+/// or the aggregation a producer already folded the rows into. The stream
+/// is the only row-bearing form; a `Folded` feed holds no rows, so its
+/// consumer finishes it (`aggregate_rows`) instead of walking it. The
+/// projection pipeline's input shape lives here — the seam the dispatcher
+/// (which builds one), the generator producers (which feed one) and the
+/// projection and aggregation consumers (which read one) all already
+/// reach; the stream machinery itself lives in [`feed`], beside this seam.
 pub(crate) enum RowFeed<'a> {
-    Held(Vec<Row>),
-    Unwind(unwind::UnwindFeed<'a>),
+    /// The one inter-clause stream: a held container, or a generator the
+    /// projection is fused with.
+    Held(feed::RowStream<'a>),
     /// Rows already folded into an [`aggregate::Aggregation`] by the
     /// producer: the projection only finishes it. Built by the streaming
     /// match sink.
     Folded(Box<aggregate::Aggregation<'a>>),
 }
 
-impl RowFeed<'_> {
+impl<'a> RowFeed<'a> {
     /// The rows already in hand, for the decisions that read the row shape
-    /// before the walk starts. A generated feed has none yet.
+    /// before the walk starts. A generated stream has none yet.
     pub(crate) fn probe(&self) -> &[Row] {
         match self {
-            RowFeed::Held(rows) => rows,
-            RowFeed::Unwind(_) | RowFeed::Folded(_) => &[],
-        }
-    }
-
-    /// The feed's row walk: every row of the two row-bearing forms, one at
-    /// a time and fallibly, folded through `offer`. A `Folded` feed offers
-    /// no rows (its producer already folded them): its consumer finishes
-    /// that variant without ever reaching this walk, so a folded feed
-    /// arriving here is an engine wiring error, reported loudly rather
-    /// than silently presented as an empty input.
-    pub(crate) fn try_for_each(self, mut offer: impl FnMut(Row) -> Result<()>) -> Result<()> {
-        match self {
-            RowFeed::Held(rows) => rows.into_iter().try_for_each(offer),
-            RowFeed::Unwind(mut feed) => feed.try_for_each(|row| offer(row?)),
-            RowFeed::Folded(_) => Err(Error::internal(
-                "a folded feed is finished by its consumer, never re-offered",
-            )),
+            RowFeed::Held(stream) => stream.probe(),
+            RowFeed::Folded(_) => &[],
         }
     }
 }
 
-/// One stage-walk driver for both dispatch modes (ADR-0344 phase 2
-/// review): fold the stage's parts through the runner, then recurse into
-/// the NEXT stage with the shared seeding policy (ADR-0287) and the
-/// stage count — the scaffolding exists once; the write and read
-/// entries supply only their per-part runner. The stage travels with the
-/// walk (the tree's stage numbering: the root is stage 1, every NEXT
-/// link one later), so the PROFILE metrics key's stage fact stays the
-/// tree's own.
-/// A stage's per-part runner: the stage's number, the part's index, its
-/// clauses, and its seed rows into that part's result — the write and
-/// read walkers supply their own mode.
-type PartRunner<'a> = dyn Fn(usize, usize, &[Clause], Vec<Row>) -> Result<QueryResult> + 'a;
-
-fn walk_plan_stages(
-    plan: &LogicalPlan,
-    stage: usize,
-    seeds: Vec<Row>,
-    run_part: &PartRunner,
-) -> Result<QueryResult> {
-    // A stage with one part consumes the seeds. Later parts of a UNION
-    // each need the same bag, so those plans still clone it.
-    let result = if plan.parts.len() == 1 {
-        run_part(stage, 0, plan.parts[0].as_slice(), seeds)?
-    } else {
-        union::fold_parts(plan, |part, part_clauses| {
-            run_part(stage, part, part_clauses, seeds.clone())
-        })?
-    };
-    match &plan.next {
-        Some(next) => walk_plan_stages(
-            next,
-            stage + 1,
-            next_seeds(&result, plan.parts.iter().map(|p| p.as_slice())),
-            run_part,
-        ),
-        None => Ok(result),
-    }
-}
-
-fn execute_plan_stage_seeded(
+/// One statement's stage walk — the one spelling both statement entries run
+/// after their prelude (ADR-0344 phase 2 review): the walk starts at the
+/// plan's root stage over the entry's seeds, folds each stage's parts
+/// through the entry's per-part runner, and recurses into the NEXT stage with
+/// the shared seeding policy (ADR-0287) and the stage count (the tree's stage
+/// numbering: the root is stage 1, every NEXT link one later). Each part's
+/// PROFILE site is derived here, where the `(stage, part)` key is known — the
+/// sink the admission attached and the part's own numbers, one fact — and
+/// the statement's constructor-memo facts are reported once the walk
+/// finished. The entries supply only the per-part runner: the write path's
+/// clause loop with its concluding result, the read path's read part.
+fn walk_statement(
     graph: &ExecGraph<'_>,
     plan: &LogicalPlan,
-    params: &BTreeMap<String, Value>,
     seeds: Vec<Row>,
-    qctx: QueryCtx<'_>,
     sink: Option<&dyn PlanMetricsSink>,
+    run_part: impl Fn(
+        &[Clause],
+        Vec<Row>,
+        Option<PlanMetricsSite<'_>>,
+        PartStrategies<'_>,
+    ) -> Result<QueryResult>,
 ) -> Result<QueryResult> {
-    walk_plan_stages(plan, 1, seeds, &|stage, part, part_clauses, part_seeds| {
-        let (mut rows, last) = run_clauses(
-            graph,
-            part_clauses,
-            params,
-            part_seeds,
-            qctx,
-            // The statement-level walker: the PROFILE site — the sink the
-            // admission attached and this part's (stage, part) key, one
-            // fact — rides to the clause loop.
-            sink.map(|sink| PlanMetricsSite::at(sink, stage, part)),
-        )?;
-        Ok(call::concluding_part_result(
-            part_clauses,
-            &mut rows,
-            last,
-            graph.stats(),
-        ))
-    })
+    fn walk_stages(
+        plan: &LogicalPlan,
+        stage: usize,
+        seeds: Vec<Row>,
+        sink: Option<&dyn PlanMetricsSink>,
+        run_part: &impl Fn(
+            &[Clause],
+            Vec<Row>,
+            Option<PlanMetricsSite<'_>>,
+            PartStrategies<'_>,
+        ) -> Result<QueryResult>,
+    ) -> Result<QueryResult> {
+        let site = |part: usize| sink.map(|sink| PlanMetricsSite::at(sink, stage, part));
+        // A stage with one part consumes the seeds. Later parts of a UNION
+        // each need the same bag, so those plans still clone it.
+        let result = if plan.parts.len() == 1 {
+            run_part(
+                plan.parts[0].as_slice(),
+                seeds,
+                site(0),
+                PartStrategies::for_part(plan, 0),
+            )?
+        } else {
+            union::fold_parts(plan, |part, part_clauses| {
+                run_part(
+                    part_clauses,
+                    seeds.clone(),
+                    site(part),
+                    PartStrategies::for_part(plan, part),
+                )
+            })?
+        };
+        match &plan.next {
+            Some(next) => walk_stages(
+                next,
+                stage + 1,
+                next_seeds(&result, plan.parts.iter().map(|p| p.as_slice())),
+                sink,
+                run_part,
+            ),
+            None => Ok(result),
+        }
+    }
+    let result = walk_stages(plan, 1, seeds, sink, &run_part)?;
+    report_statement_memos(graph, sink);
+    Ok(result)
+}
+
+/// Hand the statement's constructor-memo facts (ADR-0654 §3) to the
+/// PROFILE sink once the statement finished: they serve any expression, so
+/// they belong to the statement, not to an operator. A non-PROFILE
+/// statement has no sink and reads nothing.
+fn report_statement_memos(graph: &ExecGraph<'_>, sink: Option<&dyn PlanMetricsSink>) {
+    if let Some(sink) = sink {
+        sink.record_statement_memos(graph.construct_memo_record());
+    }
 }
 
 /// The NEXT-stage seeding policy (one spelling, every NEXT-chain walker
@@ -713,96 +790,18 @@ pub(crate) fn next_seeds<'p>(
     parts: impl Iterator<Item = &'p [Clause]>,
 ) -> Vec<Row> {
     let mut seeds = result_seed_rows(result);
-    if seeds.is_empty() && parts_have_unit_output(parts) {
+    if seeds.is_empty() && row_production::parts_have_unit_output(parts) {
         seeds.push(Row::new());
     }
     seeds
-}
-
-pub(crate) fn execute_plan_read_seeded(
-    graph: &ExecGraph<'_>,
-    plan: &LogicalPlan,
-    params: &BTreeMap<String, Value>,
-    seeds: Vec<Row>,
-    qctx: QueryCtx<'_>,
-    sink: Option<&dyn PlanMetricsSink>,
-) -> Result<QueryResult> {
-    walk_plan_stages(plan, 1, seeds, &|stage, part, part_clauses, part_seeds| {
-        execute_part_read_seeded(
-            graph,
-            part_clauses,
-            params,
-            part_seeds,
-            qctx,
-            // The statement-level walker, read mode: the PROFILE site —
-            // sink and this part's (stage, part) key, one fact — rides to
-            // the clause loop here too.
-            sink.map(|sink| PlanMetricsSite::at(sink, stage, part)),
-        )
-    })
-}
-
-/// Whether a finished stage seeds the next `NEXT` stage with one unit row
-/// when its own result is empty (ADR-0287). Data-write parts
-/// (`CREATE`/`MERGE`/`DELETE`/`SET`/`REMOVE`/`FOREACH`/`CALL { … }`) and
-/// `FINISH` count, and so do schema/admin DDL parts — the IR-native
-/// index/constraint variants outright, and `Clause::Catalog` exactly when
-/// the canonical `relate-front` predicate says the command is NOT
-/// row-producing. Row-producing catalog commands (the SHOW family and
-/// `TERMINATE TRANSACTIONS`) keep their row semantics: they seed the next
-/// stage from their projected rows, never with a unit row.
-fn parts_have_unit_output<'p>(mut parts: impl Iterator<Item = &'p [Clause]>) -> bool {
-    parts.all(|part| part.last().is_some_and(unit_output_clause))
-}
-
-/// Whether the clause concluding a part makes that part unit output: an
-/// empty result still seeds the next `NEXT` stage with one row (ADR-0287).
-/// [`clause_spills_rows`] decides it, plus the one arm this seeding policy
-/// adds over that classification: `CALL { … }` is a data write in the
-/// ADR-0287 vocabulary, even though its merged rows are a statement result
-/// of its own.
-fn unit_output_clause(clause: &Clause) -> bool {
-    matches!(clause, Clause::CallSubquery { .. }) || !clause_spills_rows(clause)
-}
-
-/// Whether the clause concluding a part spills statement rows when it runs
-/// — the planner's published [`clause_projects_rows`] table plus the one
-/// refinement only this layer can make: a `WHEN`/`ELSE` conditional whose
-/// branch bodies are all unit output spills no rows (the per-row driver's
-/// buckets stay empty), so it projects none. Every concluding-clause
-/// policy reads this one answer — the `CALL { … }` merge policy
-/// ([`part_projects_rows`]), a conditional branch body's row-lessness and
-/// the NEXT-stage seeding policy ([`unit_output_clause`]) — so a unit
-/// conditional body is a unit body everywhere: its caller's outer rows
-/// pass through, never drop, and its `IN TRANSACTIONS` iterations report
-/// their status rows.
-fn clause_spills_rows(clause: &Clause) -> bool {
-    if !clause_projects_rows(clause) {
-        return false;
-    }
-    match clause {
-        Clause::Conditional {
-            branches,
-            else_query,
-        } => call::conditional_produces_rows(branches, else_query.as_deref()),
-        _ => true,
-    }
-}
-
-/// Whether a part (one UNION arm) projects statement rows of its own — the
-/// one classification over the concluding-clause vocabulary
-/// ([`clause_spills_rows`]: the planner table plus the all-unit
-/// conditional refinement), read by the `CALL { … }` merge policy and by a
-/// conditional branch body's row-lessness (and, through
-/// [`unit_output_clause`], by the NEXT-stage seeding policy).
-pub(crate) fn part_projects_rows(clauses: &[Clause]) -> bool {
-    clauses.last().is_none_or(clause_spills_rows)
 }
 
 #[cfg(test)]
 mod aggregate_charge_tests;
 #[cfg(test)]
 mod aggregate_footprint_tests;
+#[cfg(test)]
+mod aggregate_percentile_tests;
 #[cfg(test)]
 mod aggregate_pool_tests;
 #[cfg(test)]
@@ -811,6 +810,8 @@ mod aggregate_tests;
 mod batch_limit_tests;
 #[cfg(test)]
 mod batch_tests;
+#[cfg(test)]
+mod breaker_stream_tests;
 #[cfg(test)]
 mod chunk_tests;
 #[cfg(test)]
@@ -833,9 +834,16 @@ mod foreach;
 mod foreach_tests;
 pub mod graph_stats;
 #[cfg(test)]
+mod graph_stats_key_tests;
+#[cfg(test)]
 mod graph_stats_tests;
 #[cfg(test)]
+mod hub_join_gate_tests;
+#[cfg(test)]
 mod id_seek_tests;
+mod index_aggregates;
+#[cfg(test)]
+mod index_aggregates_tests;
 #[cfg(test)]
 mod integer_arg_tests;
 #[cfg(test)]
@@ -852,13 +860,25 @@ mod match_fold_tests;
 #[cfg(test)]
 mod match_memory_tests;
 #[cfg(test)]
+mod morsel_agg_tests;
+#[cfg(test)]
+mod morsel_pipeline_tests;
+#[cfg(test)]
 mod nested_eval_tests;
+#[cfg(test)]
+mod one_hop_fold_tests;
+#[cfg(test)]
+mod path_fold_lookup_tests;
 #[cfg(test)]
 mod path_fold_tests;
 #[cfg(test)]
 mod pivot_tests;
 #[cfg(test)]
+mod plan_grade_tests;
+#[cfg(test)]
 mod predicate_spec_tests;
+#[cfg(test)]
+mod procedures_tests;
 #[cfg(test)]
 mod profiling_tests;
 #[cfg(test)]
@@ -872,6 +892,11 @@ mod rel_list_binding_tests;
 #[cfg(test)]
 mod rel_seek_tests;
 #[cfg(test)]
+mod seek_readiness_tests;
+#[cfg(test)]
+mod set_labels_function_tests;
+mod shortcut_common;
+#[cfg(test)]
 mod shortest_expression_tests;
 #[cfg(test)]
 mod shortest_path_tests;
@@ -881,3 +906,7 @@ mod subquery_eval_tests;
 pub(crate) mod test_support;
 #[cfg(test)]
 mod text_seek_tests;
+#[cfg(test)]
+mod walk_plans_tests;
+#[cfg(test)]
+mod write_tests;

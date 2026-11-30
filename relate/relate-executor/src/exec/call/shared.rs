@@ -10,17 +10,17 @@
 //! columns, whose values the merge takes from the outer row (the per-row
 //! path's imported-name exclusion rule). The analysis lives in the
 //! executor rather than the planner because the check set is not static:
-//! for the naked `CALL { }` form it is the outer rows' runtime key set
-//! (plus its homogeneity), known only at execution.
+//! for the naked `CALL { }` form it is the arms' leading importing `WITH`
+//! names, read off the runtime outer rows (plus their homogeneity), known
+//! only at execution.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
-use relate_core::{Result, Value};
+use relate_core::Result;
 use relate_ir::{expr_vars, Clause, Expr, Projection, Query};
 
-use super::{empty_body_row, execute_query_scoped, import_seed, merge_body_export, SubquerySpec};
-use crate::ctx::QueryCtx;
-use crate::exec::scope::nested_seed_row;
+use super::import_seed;
+use crate::exec::scope::{nested_seed_row, terminal_return_items};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
@@ -39,11 +39,11 @@ impl SharedExecution {
     /// row-equivalent; the merge also excludes these columns, mirroring the
     /// per-row path's imported-name exclusion. Exactly the seed's keys: for
     /// a `(vars)` scope the seed is built from exactly those names, and for
-    /// the naked form it is every outer key — rebinding an outer name
-    /// inside the body is a compile error (`VariableAlreadyBound`), so a
-    /// body-exported column colliding with an outer name is always a
-    /// same-name pass-through and keeping the outer row's own value matches
-    /// the per-row merge.
+    /// the naked form from its arms' leading importing `WITH` names
+    /// ([`super::naked_import_row`]) — a body-exported column colliding with an
+    /// import is a same-name pass-through (a body that rebinds the name is
+    /// declined as not import-invariant), so keeping the outer row's own
+    /// value matches the per-row merge.
     pub(super) fn check(&self) -> HashSet<String> {
         self.seed.keys().cloned().collect()
     }
@@ -55,9 +55,12 @@ impl SharedExecution {
 /// (per-row key sets may differ), or a naked body over heterogeneous outer
 /// schemas (a pass-through name missing from some outer row would gain a
 /// null export per row that the shared merge's exclusion would instead
-/// keep absent). The seed comes from the same `import_seed` as the per-row
-/// path, so a missing import is its internal error here too.
+/// keep absent). The seed comes from the same per-row derivations
+/// (`import_seed` / [`super::naked_import_row`]) as the per-row path, so a
+/// missing import is its internal error here too.
 pub(super) fn shared_execution_plan(
+    graph: &ExecGraph<'_>,
+    query: &relate_ir::Query,
     scope: &relate_ir::CallScope,
     rows: &[Row],
 ) -> Result<Option<SharedExecution>> {
@@ -77,13 +80,20 @@ pub(super) fn shared_execution_plan(
             {
                 return Ok(None);
             }
-            // The naked scope seeds the body from the outer row minus the
-            // enclosing clause engine's internal columns, exactly like the
-            // per-row path (`call_subquery_row`); the check set follows the
-            // stripped seed, since an internal slot is never a binding the
-            // body could compute from.
-            let seed = nested_seed_row(first);
-            (!seed.is_empty()).then_some(SharedExecution { seed })
+            // The naked scope seeds the body from its arms' leading
+            // importing `WITH` names, exactly like the per-row path
+            // (`call_subquery_row`) — the one derivation
+            // ([`super::naked_import_row`]). A single-arm body needs no
+            // per-arm restriction (its imports *are* the seed); a UNION
+            // body's arms can import different sets, which one shared
+            // execution cannot express, so it runs per row instead.
+            // Eligibility first: a UNION body never shares, so its seed (an
+            // allocating, fallible walk) is not built for it.
+            if query.parts.len() != 1 {
+                return Ok(None);
+            }
+            let seed = super::naked_import_row(query.parts.iter(), &nested_seed_row(graph, first))?;
+            Some(SharedExecution { seed })
         }
         _ => None,
     })
@@ -220,10 +230,10 @@ fn body_safe_clause(clause: &Clause, check: &HashSet<String>) -> bool {
 /// folded `on_clause`: a nested query exists only under a clause or
 /// expression this same walk already refuses.
 pub(super) fn import_invariant_body(query: &Query, check: &HashSet<String>) -> bool {
-    if query.next.is_some() || query.parts.len() != 1 {
+    if !query.is_single_flat_part() {
         return false;
     }
-    if !matches!(query.parts[0].clauses.last(), Some(Clause::Return { .. })) {
+    if terminal_return_items(&query.parts[0]).is_none() {
         return false;
     }
     let mut clauses_clean = true;
@@ -232,45 +242,8 @@ pub(super) fn import_invariant_body(query: &Query, check: &HashSet<String>) -> b
         query,
         &mut |clause| clauses_clean &= body_safe_clause(clause, check),
         &mut |expr| {
-            exprs_clean &= !matches!(expr, Expr::Function { name, .. }
-                if name.with_str(crate::eval::is_nondeterministic));
-            exprs_clean &= !expr.is_scope_bearing();
+            exprs_clean &= !crate::eval::is_row_unstable_node(expr);
         },
     );
     clauses_clean && exprs_clean
-}
-
-/// The shared-execution fast path itself: execute once on the plan's seed
-/// with that seed as the body's importing scope (exactly like the per-row
-/// path), then merge the single result against every outer row.
-pub(super) fn exec_call_subquery_shared(
-    graph: &ExecGraph<'_>,
-    rows: Vec<Row>,
-    spec: SubquerySpec<'_>,
-    plan: SharedExecution,
-    params: &BTreeMap<String, Value>,
-    qctx: QueryCtx<'_>,
-) -> Result<Vec<Row>> {
-    // One fact, one read: the checked names are the seed's keys, computed
-    // before the seed moves into the one scoped entry.
-    let check = plan.check();
-    // Same import set as the per-row path: only a scope
-    // clause shapes its arms onto the exported names. (The shared plan only
-    // reaches here for `(vars)`/naked scopes, so `check` is exactly that
-    // import set.)
-    let scoped_imports = spec.scope.has_scope_clause().then_some(&check);
-    let result = execute_query_scoped(graph, spec.query, params, plan.seed, scoped_imports, qctx)?;
-    if result.rows.is_empty() {
-        return Ok(rows
-            .into_iter()
-            .filter_map(|row| empty_body_row(row, spec.optional, spec.query, spec.scope))
-            .collect());
-    }
-    let mut out = Vec::new();
-    for row in &rows {
-        for values in &result.rows {
-            out.push(merge_body_export(row, &result.columns, values, &check));
-        }
-    }
-    Ok(out)
 }

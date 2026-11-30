@@ -8,7 +8,7 @@
 //! error naming the known names — never a silent ignore.
 //!
 //! Only syntax-extending features gate: a purely additive function name
-//! never needs the opt-in, so it never lands in this registry. Three
+//! never needs the opt-in, so it never lands in this registry. Four
 //! gate classes are recorded exceptions. (a) ADR-0378, widened by
 //! ADR-0593: a built-in surface whose contract tracks a non-final
 //! external spec — the `ontology` row gates the `db.ontology.*`
@@ -25,7 +25,11 @@
 //! the name-gate rule in namespace form, so a hidden database is
 //! indistinguishable from an unknown one at every resolution site: listed
 //! by no catalog, rejected by the site's own unknown-database path, never
-//! the authored error. None of the exceptions is general — additive
+//! the authored error. (d) ADR-0703: a *storage representation* — the
+//! `vortex-store` row gates an experimental property store's attach at
+//! `Database::open` itself, so its disabled form is not an error at all:
+//! the default compact records answer unchanged, and no statement can ask
+//! for the store by name. None of the exceptions is general — additive
 //! function names and surfaces on our own pinned contract still never
 //! gate. Each gated feature checks the gate where it would otherwise be
 //! parsed or dispatched; while disabled a syntax or procedure-family check
@@ -42,13 +46,75 @@ use crate::error_kinds::TckErrorClass;
 
 use crate::Error;
 
-/// The one registry: each preview feature's variant, doc comment, and
-/// kebab-case `RELATE_PREVIEW` name are declared from this single
+/// The `ParseOptions` field a parse-site feature switches on, one variant per
+/// option. The front applies each through one total `match`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ParseOption {
+    ObfuscatedLiterals,
+    MixedLabelSyntax,
+    CypherAnnotations,
+    PathConstruction,
+}
+
+macro_rules! detector_kinds {
+    ($($variant:ident),* $(,)?) => {
+        /// The front's AST detector a detected feature is checked by, one
+        /// variant per distinct detector. The front dispatches through one
+        /// total `match`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum DetectorKind {
+            $($variant,)*
+        }
+
+        impl DetectorKind {
+            /// Every detector kind, declaration order: derived from the same
+            /// list as the enum, so a new kind joins it without a second edit.
+            pub const ALL: &'static [DetectorKind] = &[$(DetectorKind::$variant),*];
+        }
+    };
+}
+
+detector_kinds!(
+    HybridSearch,
+    LocalCallables,
+    Float16,
+    PathConstruction,
+    Chronological,
+);
+
+/// Where in the pipeline a preview feature's gate is checked, for the
+/// sites whose consumers a test can read. A feature gated where this
+/// vocabulary cannot name the site (statement validation, run-time
+/// evaluation, the executor's graph-type layer) declares
+/// [`GateSite::GatedElsewhere`]; a row never declares no site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GateSite {
+    /// The lexer or parser decides it, through this parse option.
+    ParseOption(ParseOption),
+    /// The front's AST detector loop rejects the feature's syntax.
+    AstDetector(DetectorKind),
+    /// The graph-type family: the front's one graph-type walk reports the
+    /// features a statement's graph-type bodies use, checked in the same
+    /// admission loop.
+    GraphTypeMembership,
+    /// A function name is admitted or hidden by the function registry.
+    NameAdmission,
+    /// Procedure dispatch gates a built-in procedure family.
+    ProcedureDispatch,
+    /// The namespace registry hides a fixed namespace.
+    Namespace,
+    /// Gated at a site this vocabulary does not name; the row's own doc says
+    /// where. Distinct from "ungated": an empty site list is rejected.
+    GatedElsewhere,
+}
+
+/// The one registry: each preview feature's variant, doc comment,
+/// kebab-case `RELATE_PREVIEW` name, and gate sites are declared from this single
 /// list, so a variant cannot exist without its name and vice versa — a
 /// forgotten row is a compile error, not a runtime `expect`. Every other
 /// spelling of a feature name derives from [`PREVIEW_FEATURE_TABLE`].
 macro_rules! preview_feature_registry {
-    ($(($variant:ident, $doc:literal, $name:literal)),* $(,)?) => {
+    ($(($variant:ident, $doc:literal, $name:literal, [$($site:expr),* $(,)?])),* $(,)?) => {
         /// A gated preview Cypher feature. The table order is the
         /// registry order; rows are never renumbered, only appended.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -74,6 +140,16 @@ macro_rules! preview_feature_registry {
         /// runtime wrap.
         const _: () = assert!([$(stringify!($variant)),*].len() <= 32);
 
+        // A row never declares no gate site: an empty list would conflate
+        // "gated where the vocabulary cannot name it" (`GatedElsewhere`)
+        // with "not gated".
+        $(
+            const _: () = assert!(
+                ![$(stringify!($site)),*].is_empty(),
+                concat!(stringify!($variant), " declares no gate site")
+            );
+        )*
+
         impl PreviewFeature {
             /// The feature's kebab-case `RELATE_PREVIEW` name. The
             /// exhaustive match is the compile guarantee the registry
@@ -81,6 +157,13 @@ macro_rules! preview_feature_registry {
             pub fn kebab_name(self) -> &'static str {
                 match self {
                     $(PreviewFeature::$variant => $name,)*
+                }
+            }
+
+            /// The pipeline sites that check this feature's gate.
+            pub fn gate_sites(self) -> &'static [GateSite] {
+                match self {
+                    $(PreviewFeature::$variant => &[$($site),*],)*
                 }
             }
 
@@ -97,11 +180,11 @@ macro_rules! preview_feature_registry {
 }
 
 preview_feature_registry! {
-    (HybridSearch, "CIP-278 hybrid search `COMBINE` (reserved; lands later).", "hybrid-search"),
-    (LocalCallables, "CIP-231 local callables: DEFINE PROCEDURE/FUNCTION, ADR-0382.", "local-callables"),
-    (GraphTypeOptProps, "CIP-283 graph-type optional properties (`prop :: ANY` in element types).", "graph-type-opt-props"),
-    (GraphTypeDefaultValues, "CIP-262 graph-type property default values (`DEFAULT ON COMMIT <value expression>`).", "graph-type-default-values"),
-    (GraphTypeImpliedLabels, "CIP-266 graph-type implied labels that identify node element types (inheritance).", "graph-type-implied-labels"),
+    (HybridSearch, "CIP-278 hybrid search `COMBINE` (reserved; lands later).", "hybrid-search", [GateSite::AstDetector(DetectorKind::HybridSearch)]),
+    (LocalCallables, "CIP-231 local callables: DEFINE PROCEDURE/FUNCTION, ADR-0382.", "local-callables", [GateSite::AstDetector(DetectorKind::LocalCallables)]),
+    (GraphTypeOptProps, "CIP-283 graph-type optional properties (`prop :: ANY` in element types).", "graph-type-opt-props", [GateSite::GraphTypeMembership]),
+    (GraphTypeDefaultValues, "CIP-262 graph-type property default values (`DEFAULT ON COMMIT <value expression>`).", "graph-type-default-values", [GateSite::GraphTypeMembership]),
+    (GraphTypeImpliedLabels, "CIP-266 graph-type implied labels that identify node element types (inheritance).", "graph-type-implied-labels", [GateSite::GraphTypeMembership]),
     (
         Ontology,
         "The ontology feature's whole dialect surface: the `db.ontology.*` procedures \
@@ -111,7 +194,8 @@ preview_feature_registry! {
          visibility (ADR-0593 — the namespace exists to host this feature's stored \
          document, so its listing advertises the same non-final surface the procedures \
          do). Row, mapping and gates are removed once the spec and CIP-287 are final.",
-        "ontology"
+        "ontology",
+        [GateSite::ProcedureDispatch, GateSite::Namespace]
     ),
     (
         ObfuscatedLiterals,
@@ -120,8 +204,9 @@ preview_feature_registry! {
          behaviors differ: enabled it lexes as a literal, disabled the stream is the ordinary \
          `*` tokens and the parser's own syntax error -- Neo4j's disabled form is a syntax \
          error, not ADR-0371's authored preview error, so the gate never reaches the front \
-         detector loop (its arm returns false).",
-        "obfuscated-literals"
+         detector loop (the registry names no detector site for it).",
+        "obfuscated-literals",
+        [GateSite::ParseOption(ParseOption::ObfuscatedLiterals)]
     ),
     (
         MixedLabelSyntax,
@@ -129,7 +214,8 @@ preview_feature_registry! {
          colon-conjunction, GQL label-expression symbols and the `IS` introducer may mix \
          across the label expressions of one clause (gates at parse, threaded to the parser \
          as `ParseOptions`; mixing inside ONE label expression stays rejected).",
-        "mixed-label-syntax"
+        "mixed-label-syntax",
+        [GateSite::ParseOption(ParseOption::MixedLabelSyntax)]
     ),
     (
         Float16CoordinateTypes,
@@ -137,7 +223,8 @@ preview_feature_registry! {
          Neo4j's own configuration toggle: the types in a \
          `VECTOR<…>` type expression and the `vector(<list>, <dim>, <type>)` constructor. \
          Detected on the parsed AST; the disabled form is ADR-0371's authored error.",
-        "float16-coordinate-types"
+        "float16-coordinate-types",
+        [GateSite::AstDetector(DetectorKind::Float16)]
     ),
     (
         ChronologicalComparisons,
@@ -145,17 +232,8 @@ preview_feature_registry! {
          (`a IS [NOT] BEFORE | AFTER | SAME INSTANT | SAME REPRESENTATION b`), mirroring \
          Neo4j's own toggle. Detected on the \
          parsed AST; the disabled form is ADR-0371's authored error.",
-        "chronological-comparisons"
-    ),
-    (
-        ComplexSearchPatterns,
-        "Neo4j's vector-search complex-pattern mode: \
-         a SEARCH clause's MATCH statement keeps its own pattern shape -- several components, \
-         variable-length hops, quantified and selected paths, several bound variables, \
-         predicates outside the binding -- instead of the floor's single node or \
-         single-hop relationship. Widens the front's SEARCH validation; disabled, every \
-         pattern-shape rejection keeps firing.",
-        "complex-search-patterns"
+        "chronological-comparisons",
+        [GateSite::AstDetector(DetectorKind::Chronological)]
     ),
     (
         CollectionZip,
@@ -164,14 +242,27 @@ preview_feature_registry! {
          records the name as front-end registered but unreachable \
          -- no `SHOW FUNCTIONS` row, 42N48 under CYPHER 5 and 25 -- so the default dialect must \
          not advertise it. Row and gate are deleted when a Neo4j release ships the function.",
-        "coll-zip"
+        "coll-zip",
+        [GateSite::NameAdmission]
     ),
     (
         CollectionHas,
         "CIP-286: the `coll.hasAnyOf`/`coll.hasAllOf`/\
          `coll.hasNoneOf` collection functions, callable and `SHOW`-listed only under this \
          opt-in (ADR-0497). One row for the three-name family; deleted when CIP-286 ships.",
-        "coll-has"
+        "coll-has",
+        [GateSite::NameAdmission]
+    ),
+    (
+        CypherAnnotations,
+        "CIP-281 Cypher annotations: clause-level `@name(params)` markers before a \
+         clause, parsed and semantically checked, then discarded (no runtime effect). \
+         Gates at the lexer, the one point the two behaviors differ: enabled, `@` lexes \
+         as the annotation introducer; disabled, it is the ordinary `unexpected \
+         character: @` syntax error. Row and gate are deleted when the CIP ships in a \
+         release.",
+        "cypher-annotations",
+        [GateSite::ParseOption(ParseOption::CypherAnnotations)]
     ),
     (
         GqlStddevAliases,
@@ -180,7 +271,45 @@ preview_feature_registry! {
          GQL spellings, so the default dialect advertises and dispatches only the `stdev_*` \
          rows. The gate keeps the `@doc`-derived 78/78 reachable. Deleted when a release \
          registers the spellings (or the scenarios are re-pinned).",
-        "gql-stddev-aliases"
+        "gql-stddev-aliases",
+        [GateSite::NameAdmission]
+    ),
+    (
+        GraphTypeShowVariants,
+        "CIP-275 graph-type display variants of SHOW CURRENT GRAPH TYPE: consolidated and flattened.",
+        "graph-type-show-variants",
+        [GateSite::GraphTypeMembership]
+    ),
+    (
+        PathConstruction,
+        "The `PATH [n1, r1, n2, ...]` path constructor: builds a path value from an \
+         alternating node, relationship, ... list. Detected at the parse point (the \
+         `PATH` word before `[`); the disabled form is ADR-0371's authored error.",
+        "path-construction",
+        [GateSite::ParseOption(ParseOption::PathConstruction), GateSite::AstDetector(DetectorKind::PathConstruction)]
+    ),
+    (
+        PathConcatenation,
+        "The `p1 || p2` path concatenation: joins two paths that share a boundary \
+         node. Gates the `||` operator over path operands at evaluation; the disabled \
+         form is the existing `||` operand type error, not the authored error.",
+        "path-concatenation",
+        [GateSite::GatedElsewhere]
+    ),
+    (
+        VortexStore,
+        "The Vortex columnar property store (ADR-0665), experimental: an \
+         alternative storage representation behind the executor's PropStore \
+         seam. The registry's first storage-representation row (ADR-0703): \
+         the gate is at `Database::open`, not at a parse or dispatch site — \
+         the row attaches the store for every open in the process (the typed \
+         `OpenOptions::vortex_store` field opts in one open), and a build \
+         without the `vortex-store` cargo feature fails the open closed \
+         naming the feature. While disabled nothing changes: the default \
+         compact records answer, and no statement can ask for the store, so \
+         there is no authored disabled-error.",
+        "vortex-store",
+        [GateSite::GatedElsewhere]
     ),
 }
 
@@ -216,30 +345,62 @@ impl PreviewFeatures {
         Self(0)
     }
 
+    /// Parse one opt-in value — the single grammar every preview
+    /// source shares (ADR-0719): the `RELATE_PREVIEW` environment
+    /// variable, the store-committed `relate.yaml` `preview:` list,
+    /// and the typed `OpenOptions.preview` field all resolve through
+    /// here, each naming its own `source` in a failure. A
+    /// comma-separated list of kebab-case feature names, whitespace
+    /// tolerated around each name. An empty or blank value enables
+    /// nothing. An unknown name (including an empty list segment) is a
+    /// loud usage error naming the known names — fail-closed, never
+    /// silently ignored.
+    pub fn parse_named(source: &str, raw: &str) -> Result<Self, Error> {
+        if raw.trim().is_empty() {
+            return Ok(Self::none());
+        }
+        Self::from_names(source, raw.split(',').map(str::trim))
+    }
+
+    /// Resolve already-separated feature names — the per-name half of
+    /// the one grammar, for a source whose names arrive as a typed list
+    /// (the store-committed `relate.yaml` `preview:` sequence, ADR-0719)
+    /// rather than one comma string. Every name resolves against the
+    /// registry or the whole call fails naming `source` and the known
+    /// names; an empty name is an unknown name, never a silent skip. No
+    /// names enables nothing.
+    pub fn from_names<'a>(
+        source: &str,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, Error> {
+        names.into_iter().try_fold(Self::none(), |enabled, name| {
+            let feature = PreviewFeature::from_kebab_name(name).ok_or_else(|| {
+                Error::semantic(format!(
+                    "{}: invalid {source} value: unknown preview feature \
+                     '{name}' (known features: {})",
+                    TckErrorClass::SemanticError.as_str(),
+                    known_feature_names(),
+                ))
+            })?;
+            Ok(enabled.with_feature(feature))
+        })
+    }
+
+    /// An optional surface parameter — absent opts into nothing, present
+    /// parses with [`Self::parse_named`]. The one statement of the
+    /// "optional opt-in" rule the binding surfaces (the wasm and Python
+    /// parameters) share; each keeps only its own error mapping.
+    pub fn parse_optional(source: &str, raw: Option<&str>) -> Result<Self, Error> {
+        raw.map_or(Ok(Self::none()), |raw| Self::parse_named(source, raw))
+    }
+
     /// Parse one `RELATE_PREVIEW` value: a comma-separated list of
     /// kebab-case feature names, whitespace tolerated around each name.
     /// An empty or blank value enables nothing. An unknown name (including
     /// an empty list segment) is a loud usage error naming the known
     /// names — fail-closed, never silently ignored.
     pub fn parse(raw: &str) -> Result<Self, Error> {
-        if raw.trim().is_empty() {
-            return Ok(Self::none());
-        }
-        let mut enabled = Self(0);
-        for name in raw.split(',') {
-            let name = name.trim();
-            let feature = PreviewFeature::from_kebab_name(name).ok_or_else(|| {
-                Error::semantic(format!(
-                    "{}: invalid RELATE_PREVIEW value: unknown preview feature \
-                     '{name}' (known features: {})",
-                    TckErrorClass::SemanticError.as_str(),
-                    known_feature_names(),
-                ))
-            })?;
-            // A fieldless variant's discriminant is its registry index.
-            enabled.0 |= 1 << (feature as u32);
-        }
-        Ok(enabled)
+        Self::parse_named(PREVIEW_ENV_VAR, raw)
     }
 
     /// Whether `feature` is enabled for this store — the typed gate
@@ -256,6 +417,14 @@ impl PreviewFeatures {
         Self(self.0 | (1 << (feature as u32)))
     }
 
+    /// The union of two resolved sets (ADR-0719): every preview source
+    /// is additive — the environment variable, the store-committed
+    /// config and the typed open option stack through here, and none
+    /// removes. Order is irrelevant.
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     /// The gate check: `Ok(())` when `feature` is enabled, otherwise the
     /// authored fail-closed error of [`preview_feature_disabled`].
     pub fn require(self, feature: PreviewFeature) -> Result<(), Error> {
@@ -264,6 +433,91 @@ impl PreviewFeatures {
         } else {
             Err(preview_feature_disabled(feature))
         }
+    }
+}
+
+/// The preview opt-in's environment variable (ADR-0371) — the one
+/// spelling of its name: the open reads it, and its parse failure cites
+/// it.
+pub const PREVIEW_ENV_VAR: &str = "RELATE_PREVIEW";
+
+/// The store-committed config file's one spelling (ADR-0719 decision 1:
+/// no JSON twin, no second name) — the store-committed preview carrier's
+/// name, here beside the variable's so every layer that names a carrier
+/// (the storage reader, the `SHOW SETTINGS` provenance) reads one fact.
+pub const STORE_CONFIG_FILE: &str = "relate.yaml";
+
+/// One of the preview opt-in's three additive carriers (ADR-0719
+/// decision 3) — the typed vocabulary of [`PreviewSources`]. It carries
+/// no display text: each layer that names a carrier (a parse failure, the
+/// `SHOW SETTINGS` provenance) spells it where that text belongs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewSource {
+    /// The `RELATE_PREVIEW` environment variable — the machine's local
+    /// extra, where an environment exists.
+    Env,
+    /// The store-committed `relate.yaml` `preview:` list — the store's
+    /// declared contract.
+    Config,
+    /// The typed `OpenOptions.preview` field — the embedder's choice,
+    /// each surface's own opt-in spelling (the CLI's `--preview`, the
+    /// wasm parameter, the Python keyword).
+    Option,
+}
+
+/// The preview opt-in's resolved sources (ADR-0719 decision 3): the
+/// three additive carriers, kept per-set so the resolved surface can
+/// report which source enabled each feature. The union is derived —
+/// never stored beside its parts — so the parts and the whole cannot
+/// drift: every gate reads [`Self::union`], and `SHOW SETTINGS`
+/// (ADR-0719 decision 6) reads [`Self::carriers`] for the provenance it
+/// reports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreviewSources {
+    /// [`PreviewSource::Env`]'s set.
+    pub env: PreviewFeatures,
+    /// [`PreviewSource::Config`]'s set.
+    pub config: PreviewFeatures,
+    /// [`PreviewSource::Option`]'s set.
+    pub option: PreviewFeatures,
+}
+
+impl PreviewSources {
+    /// Every carrier with its set, in the fixed order the provenance
+    /// reports them — the one table [`Self::union`] and
+    /// [`Self::carriers`] read. Built by an exhaustive destructure, so a
+    /// new carrier field is a compile error here, never a source silently
+    /// left out of the union.
+    fn parts(&self) -> [(PreviewSource, PreviewFeatures); 3] {
+        let Self {
+            env,
+            config,
+            option,
+        } = *self;
+        [
+            (PreviewSource::Env, env),
+            (PreviewSource::Config, config),
+            (PreviewSource::Option, option),
+        ]
+    }
+
+    /// The three sources' additive union (ADR-0719 decision 3) — the
+    /// resolved set every gate reads, derived here so it is never
+    /// stored beside the parts it comes from.
+    pub fn union(&self) -> PreviewFeatures {
+        self.parts()
+            .into_iter()
+            .fold(PreviewFeatures::none(), |set, (_, part)| set.union(part))
+    }
+
+    /// The carriers that enabled `feature`, in [`Self::parts`]' order —
+    /// the provenance `SHOW SETTINGS` reports. Empty exactly when the
+    /// union has the feature off.
+    pub fn carriers(&self, feature: PreviewFeature) -> impl Iterator<Item = PreviewSource> {
+        self.parts()
+            .into_iter()
+            .filter(move |(_, part)| part.enabled(feature))
+            .map(|(source, _)| source)
     }
 }
 
@@ -308,6 +562,20 @@ mod tests {
             assert_eq!(PreviewFeature::from_kebab_name(name), Some(*feature));
         }
         assert_eq!(PreviewFeature::from_kebab_name("nope"), None);
+    }
+
+    #[test]
+    fn gate_sites_never_repeat_within_a_row() {
+        for feature in PREVIEW_FEATURES {
+            let mut seen = std::collections::HashSet::new();
+            for site in feature.gate_sites() {
+                assert!(
+                    seen.insert(*site),
+                    "{} repeats {site:?}",
+                    feature.kebab_name()
+                );
+            }
+        }
     }
 
     #[test]
@@ -404,5 +672,70 @@ mod tests {
                 error
             );
         }
+    }
+
+    #[test]
+    fn the_sources_union_derives_additively_from_its_parts() {
+        // ADR-0719: the parts are the stored fact and the union
+        // derives — one feature per source stacks, and a part's
+        // removal narrows the derived union the same open would
+        // otherwise resolve.
+        let sources = PreviewSources {
+            env: PreviewFeatures::parse("hybrid-search").unwrap(),
+            config: PreviewFeatures::parse("ontology").unwrap(),
+            option: PreviewFeatures::parse("local-callables").unwrap(),
+        };
+        let union = sources.union();
+        for feature in [PreviewFeature::HybridSearch, PreviewFeature::Ontology] {
+            assert!(union.enabled(feature), "{}", feature.kebab_name());
+        }
+        // A feature no source carries is off, and an empty set of
+        // sources derives nothing.
+        assert!(!union.enabled(PreviewFeature::Float16CoordinateTypes));
+        assert_eq!(PreviewSources::default().union(), PreviewFeatures::none());
+        // The parts stay separable: each source reports only its own.
+        assert!(sources.env.enabled(PreviewFeature::HybridSearch));
+        assert!(!sources.env.enabled(PreviewFeature::Ontology));
+        assert!(sources.config.enabled(PreviewFeature::Ontology));
+    }
+
+    #[test]
+    fn the_carriers_report_every_enabling_source_in_order() {
+        // ADR-0719 decision 6: the provenance names exactly the enabling
+        // carriers, in order — and none for a feature no source carries.
+        let stacked = PreviewSources {
+            env: PreviewFeatures::parse("ontology").unwrap(),
+            option: PreviewFeatures::parse("ontology").unwrap(),
+            ..PreviewSources::default()
+        };
+        assert_eq!(
+            stacked
+                .carriers(PreviewFeature::Ontology)
+                .collect::<Vec<_>>(),
+            [PreviewSource::Env, PreviewSource::Option]
+        );
+        assert_eq!(stacked.carriers(PreviewFeature::HybridSearch).count(), 0);
+    }
+
+    #[test]
+    fn from_names_resolves_each_name_without_the_comma_grammar() {
+        // A list item is one name: a comma inside it is an unknown name,
+        // never two features (ADR-0719 — the config's typed list).
+        let error = PreviewFeatures::from_names("src", ["ontology,coll-zip"]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unknown preview feature 'ontology,coll-zip'"),
+            "{error}"
+        );
+        // An empty name is unknown, not skipped; no names enable nothing.
+        assert!(PreviewFeatures::from_names("src", [""]).is_err());
+        assert_eq!(
+            PreviewFeatures::from_names("src", []).unwrap(),
+            PreviewFeatures::none()
+        );
+        assert!(PreviewFeatures::from_names("src", ["ontology", "coll-zip"])
+            .unwrap()
+            .enabled(PreviewFeature::CollectionZip));
     }
 }

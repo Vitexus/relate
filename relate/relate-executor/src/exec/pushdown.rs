@@ -5,18 +5,17 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use relate_core::{Result, Value};
-use relate_ir::{BinaryOp, Clause, Expr, PathPattern, RemoveItem, SetItem};
+use relate_ir::{clause_read_vars, BinaryOp, Clause, Expr, PathPattern};
 use relate_names::SmallName;
 
-use crate::eval::{expr_vars, label_expr_vars, predicate_holds};
+use crate::eval::{expr_vars, predicate_holds};
 use crate::overlay::ExecGraph;
-use crate::row::Row;
+use crate::row::{row_bound, Row};
 
 pub(crate) use super::agg_fold::FoldedReturn;
 pub(crate) use super::match_cap::{match_limit_cap, MatchCap};
 use super::scope::{
-    add_gpm_element_names, call_scope_reads, for_each_pattern_bound_name, has_star_item,
-    is_internal_column, ProjectionFields,
+    call_scope_reads, for_each_pattern_bound_name, has_star_item, ProjectionFields,
 };
 
 static ANON: AtomicU64 = AtomicU64::new(1);
@@ -26,24 +25,13 @@ pub(crate) struct Residual<'a> {
     pub scope: &'a HashSet<String>,
 }
 
-/// The degenerate residual — no conjuncts, empty scope: the one spelling
-/// of "read with no residual pushdown", used by every caller that reads
-/// candidates without a MATCH predicate of its own (the eval walk engine,
-/// the agg folds, the exists probe, the shortest-route start).
 impl Residual<'_> {
-    /// The degenerate case of [`Self::with_conjuncts`]: no conjuncts
-    /// either.
+    /// The degenerate residual — no conjuncts, empty scope: the one
+    /// spelling of "read with no residual pushdown".
     pub(crate) fn empty() -> Residual<'static> {
-        Self::with_conjuncts(&[])
-    }
-
-    /// Seek material without a scope: conjuncts to consider, no names
-    /// bound — the one spelling of that shape, so no caller fabricates a
-    /// dead local scope beside its conjuncts.
-    pub(crate) fn with_conjuncts(conjuncts: &[Expr]) -> Residual<'_> {
         static EMPTY_SCOPE: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
         Residual {
-            conjuncts,
+            conjuncts: &[],
             scope: EMPTY_SCOPE.get_or_init(HashSet::new),
         }
     }
@@ -51,22 +39,36 @@ impl Residual<'_> {
 
 /// The unscoped readiness kernel: every variable the expression names is
 /// bound in `row`. [`conjunct_ready`] narrows it to a residual's scope.
+/// The names-bound walk is the eval tier's one kernel
+/// ([`relate_ir::all_vars_satisfy`]) with the row tier's one membership
+/// predicate ([`crate::row::row_bound`]) — the same spelling the seek
+/// recognizers' readiness reads, never re-spelled here.
 pub(crate) fn expr_ready(expr: &Expr, row: &Row) -> bool {
-    let mut vars = HashSet::new();
-    expr_vars(expr, &mut vars);
-    vars.iter().all(|name| row.contains_key(name))
+    relate_ir::all_vars_satisfy(expr, crate::row::row_bound(row))
 }
 
 /// Whether `expr` can be evaluated against `row`: every variable it names
-/// that `scope` can bind is present. Names outside the scope are
+/// that `scope` can bind is present, the loop's optional `binding` (the
+/// element's own variable, bound on every candidate before the residual
+/// runs) counting as present. Names outside the scope are
 /// subquery-local — `EXISTS { MATCH (z) … }` names `z`, which the
 /// subquery itself binds — so they never gate readiness; the caller's
 /// later predicate pass covers an expression that is not ready here.
-pub(crate) fn conjunct_ready(expr: &Expr, row: &Row, scope: &HashSet<String>) -> bool {
-    let mut vars = HashSet::new();
-    expr_vars(expr, &mut vars);
-    vars.retain(|v| scope.contains(v));
-    vars.iter().all(|v| row.contains_key(v))
+/// The kernel ([`relate_ir::all_vars_satisfy`]) with the scope's
+/// narrowing folded into the membership — the one spelling of it, read
+/// by both this predicate and [`ready_conjuncts`]'s filter: a name gates
+/// readiness only when the scope can bind it and neither the row nor
+/// the loop's binding has it.
+pub(crate) fn conjunct_ready(
+    expr: &Expr,
+    row: &Row,
+    scope: &HashSet<String>,
+    binding: Option<&SmallName>,
+) -> bool {
+    let bound = row_bound(row);
+    relate_ir::all_vars_satisfy(expr, |v| {
+        !scope.contains(v) || binding.is_some_and(|b| b.with_str(|t| t == v)) || bound(v)
+    })
 }
 
 /// The degenerate residual pass — no settled conjuncts — the one-line
@@ -110,18 +112,10 @@ pub(crate) fn ready_conjuncts<'a>(
         .iter()
         .enumerate()
         .filter(|(index, c)| {
-            if settled.contains(index) {
-                return false;
-            }
-            let mut vars = HashSet::new();
-            expr_vars(c, &mut vars);
-            vars.retain(|v| residual.scope.contains(v));
-            if let Some(bound) = binding {
-                bound.with_str(|text| {
-                    vars.remove(text);
-                });
-            }
-            vars.iter().all(|v| row.contains_key(v))
+            // The binding name compares through `with_str` inside the one
+            // readiness predicate — no owned String per call (this
+            // derivation runs once per candidate loop's entry row).
+            !settled.contains(index) && conjunct_ready(c, row, residual.scope, binding)
         })
         .map(|(_, c)| c)
         .collect()
@@ -180,7 +174,7 @@ pub(crate) fn flatten_and_owned(expr: &Expr) -> Vec<Expr> {
 /// evaluated *before* projection), its sort keys, its `SKIP`/`LIMIT`, and —
 /// for `WITH` — its `WHERE`. One helper for both clause arms, so a new
 /// projection field lands in one place.
-fn projection_needs(fields: &ProjectionFields<'_>, needed: &mut HashSet<String>) {
+pub(crate) fn projection_needs(fields: &ProjectionFields<'_>, needed: &mut HashSet<String>) {
     for i in fields.items {
         expr_vars(&i.expr, needed);
     }
@@ -241,180 +235,55 @@ fn projection_has_scope_bearing_expr(fields: &ProjectionFields<'_>) -> bool {
         || fields.where_clause.is_some_and(scope_bearing)
 }
 
+/// The one give-up policy of the MATCH trim: a catalog command, a
+/// conditional or `FOREACH` body, or a whole-row `CALL { }` scope (which
+/// imports every column) leaves the trim undecided, so the caller keeps the
+/// whole row.
+fn abandons_trim(clause: &Clause) -> bool {
+    match clause {
+        Clause::Catalog(_) | Clause::Conditional { .. } | Clause::Foreach { .. } => true,
+        Clause::CallSubquery { scope, .. } => call_scope_reads(scope).is_none(),
+        _ => false,
+    }
+}
+
 pub(crate) fn live_from(suffix: &[Clause]) -> Option<HashSet<String>> {
     let mut needed = HashSet::new();
     for c in suffix {
+        // The one give-up policy, consulted once before any clause's reads.
+        if abandons_trim(c) {
+            return None;
+        }
         match c {
-            Clause::Catalog(_) => return None,
-            Clause::Match {
-                patterns,
-                where_clause,
-                search,
-                ..
-            } => {
-                add_pattern_names(patterns, &mut needed);
-                if let Some(w) = where_clause {
-                    expr_vars(w, &mut needed);
-                }
-                if let Some(search) = search {
-                    for expr in search.spec.exprs() {
-                        expr_vars(expr, &mut needed);
-                    }
-                }
-            }
-            Clause::Create { patterns } => add_pattern_names(patterns, &mut needed),
-            Clause::CreateIndex { .. }
-            | Clause::DropIndex { .. }
-            | Clause::ShowIndexes
-            | Clause::Finish => {}
-            Clause::LoadCsv { url, .. } => expr_vars(url, &mut needed),
-            Clause::CallSubquery {
-                in_transactions,
-                scope,
-                ..
-            } => {
-                // A whole-row scope keeps everything live; an import list
-                // keeps the names it names (the one `call_scope_reads` rule).
-                let vars = call_scope_reads(scope)?;
-                needed.extend(vars.iter().map(|name| name.to_string()));
-                if let Some(tx) = in_transactions {
-                    if let Some(n) = &tx.batch_size {
-                        expr_vars(n, &mut needed);
-                    }
-                }
-            }
-            Clause::Merge {
-                pattern,
-                on_create,
-                on_match,
-            } => {
-                add_pattern_names(std::slice::from_ref(pattern), &mut needed);
-                for s in on_create.iter().chain(on_match.iter()) {
-                    set_item_vars(s, &mut needed);
-                }
-            }
-            Clause::Delete { expressions, .. } => {
-                for e in expressions {
-                    expr_vars(e, &mut needed);
-                }
-            }
-            Clause::Set { items } => {
-                for i in items {
-                    set_item_vars(i, &mut needed);
-                }
-            }
-            Clause::Remove { items } => {
-                for i in items {
-                    remove_item_vars(i, &mut needed);
-                }
-            }
-            Clause::Unwind { expression, .. } => expr_vars(expression, &mut needed),
-            Clause::Call { args, .. } => {
-                for a in args.args() {
-                    expr_vars(a, &mut needed);
-                }
-            }
-            Clause::Conditional { branches, .. } => {
-                for (predicate, _) in branches {
-                    expr_vars(predicate, &mut needed);
-                }
-                return None;
-            }
-            Clause::Foreach { list, .. } => {
-                expr_vars(list, &mut needed);
-                return None;
-            }
-            // A bare USE graph name is a catalog identifier, not a row variable.
-            Clause::Use { .. } => {}
+            // A projection's live set is its own position policy.
             Clause::Return { .. } | Clause::With { .. } => {
                 let fields = ProjectionFields::from_clause(c)
                     .expect("Return/With always extract to ProjectionFields");
                 return projection_live(&fields, &mut needed);
             }
+            // Every other clause's read set is the canonical per-clause
+            // enumeration (an import list's names included), so no slot list
+            // lives here.
+            other => clause_read_vars(other, &mut needed),
         }
     }
     None
 }
 
-pub(crate) fn add_pattern_names(patterns: &[PathPattern], out: &mut HashSet<String>) {
-    for p in patterns {
-        if let Some(v) = &p.variable {
-            out.insert(v.to_string());
-        }
-        if let Some(predicate) = p.where_clause.as_deref() {
-            expr_vars(predicate, out);
-        }
-        for n in &p.nodes {
-            if let Some(v) = &n.variable {
-                out.insert(v.to_string());
-            }
-            if let Some(props) = &n.properties {
-                expr_vars(props, out);
-            }
-            if let Some(expr) = &n.label_expr {
-                label_expr_vars(expr, out);
-            }
-        }
-        for r in &p.rels {
-            if let Some(v) = &r.variable {
-                out.insert(v.to_string());
-            }
-            if let Some(props) = &r.properties {
-                expr_vars(props, out);
-            }
-            if let Some(expr) = &r.type_expr {
-                label_expr_vars(expr, out);
-            }
-        }
-        add_gpm_element_names(&p.elements, out);
-    }
-}
-
-pub(crate) fn set_item_vars(item: &SetItem, out: &mut HashSet<String>) {
-    match item {
-        SetItem::Property { target, value }
-        | SetItem::ReplaceAll { target, value }
-        | SetItem::MergeMap { target, value } => {
-            expr_vars(target, out);
-            expr_vars(value, out);
-        }
-        SetItem::Labels { target, labels } => {
-            expr_vars(target, out);
-            for label in labels {
-                label_expr_vars(label, out);
-            }
-        }
-        SetItem::LabelsFunction { target, value, .. } => {
-            expr_vars(target, out);
-            expr_vars(value, out);
-        }
-    }
-}
-
-pub(crate) fn remove_item_vars(item: &RemoveItem, out: &mut HashSet<String>) {
-    match item {
-        RemoveItem::Property { target } => expr_vars(target, out),
-        RemoveItem::Labels { target, labels } => {
-            expr_vars(target, out);
-            for label in labels {
-                label_expr_vars(label, out);
-            }
-        }
-    }
-}
-
-pub(crate) fn trim_rows(rows: &mut [Row], live: &HashSet<String>) {
+pub(crate) fn trim_rows(graph: &ExecGraph<'_>, rows: &mut [Row], live: &HashSet<String>) {
     for row in rows {
-        row.retain(|k, _| live.contains(k) || is_internal_column(k));
+        row.retain(|k, _| live.contains(k) || graph.is_internal_key(k));
     }
 }
 
-pub(crate) fn match_scope(row: &Row, patterns: &[PathPattern]) -> HashSet<String> {
-    let mut s: HashSet<String> = row
-        .keys()
-        .filter(|k| !is_internal_column(k))
-        .cloned()
-        .collect();
+pub(crate) fn match_scope(
+    graph: &ExecGraph<'_>,
+    row: &Row,
+    patterns: &[PathPattern],
+) -> HashSet<String> {
+    // The row-key half is the one visible-keys walk; the pattern half adds
+    // the names this clause is about to bind.
+    let mut s: HashSet<String> = super::scope::visible_keys(graph, row).into_iter().collect();
     for pattern in patterns {
         for_each_pattern_bound_name(pattern, &mut |name| {
             s.insert(name.to_string());
@@ -423,6 +292,12 @@ pub(crate) fn match_scope(row: &Row, patterns: &[PathPattern]) -> HashSet<String
     s
 }
 
-pub(crate) fn anon_name() -> String {
-    format!("__a{}", ANON.fetch_add(1, Ordering::Relaxed))
+/// A fresh anonymous-element name: the `__a` prefix through the one
+/// freshening policy ([`ExecGraph::uncolliding_prefix`], lengthened past
+/// every declared name), then the global counter — so a user binding such
+/// as `` `__a0` `` is never overwritten by (or read back as) a synthetic
+/// one, by construction rather than a retry loop.
+pub(crate) fn anon_name(graph: &ExecGraph<'_>) -> String {
+    let prefix = graph.uncolliding_prefix("__a", std::iter::empty());
+    format!("{prefix}{}", ANON.fetch_add(1, Ordering::Relaxed))
 }

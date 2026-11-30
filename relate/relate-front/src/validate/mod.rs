@@ -31,7 +31,7 @@
 //!   the ADR-0497 preview-name admission gate
 //!   (`validate_function_admission`).
 //! - [`static_literal`]: the literal-type/constant vocabulary the static
-//!   rules share (`StaticLitType`, the constant fold, the arithmetic-operator
+//!   rules share (`LiteralValueKind`, the constant fold, the arithmetic-operator
 //!   set).
 //! - [`static_types`]: the operator rules decidable from *literal* operand
 //!   types (boolean-operator operands, `IN` lists, `properties()`,
@@ -74,6 +74,7 @@ use relate_error::{EngineError, ErrorKind};
 use relate_parser::{Clause, Expr, SearchSpec, Statement};
 
 mod aggregation;
+mod call_sites;
 mod delete;
 mod dynamic;
 mod expressions;
@@ -83,6 +84,7 @@ mod graph_type_gate;
 mod index_hint;
 mod match_shape;
 mod page_bounds;
+mod pattern;
 mod safe_mode;
 mod scope;
 mod search;
@@ -96,11 +98,13 @@ mod static_types;
 mod structure;
 mod writes;
 
-pub(crate) use self::aggregation::{alias_shadows_its_own_base, is_aliased};
+pub(crate) use self::aggregation::{alias_shadows_its_own_base, is_aliased, non_aggregating};
 pub use self::aggregation::{
     validate_aggregation_semantics, validate_clause_slots, validate_expression_slots,
     validate_order_by_aggregation,
 };
+pub(crate) use self::call_sites::{validate_call_sites, CallSite};
+pub(crate) use self::expressions::reject_aggregate_call_args;
 pub use self::expressions::validate_expression_constraints;
 pub(crate) use self::functions::validate_function_admission;
 pub use self::functions::{
@@ -108,12 +112,11 @@ pub use self::functions::{
     KNOWN_FUNCTIONS,
 };
 pub use self::index_hint::validate_index_hints;
-pub(crate) use self::match_shape::validate_expr_pattern_shape;
 pub use self::match_shape::validate_match_shape;
+pub(crate) use self::match_shape::validate_shortest_path_expr_shape;
 pub use self::page_bounds::validate_limit_skip;
 pub(crate) use self::safe_mode::validate_statement_shape;
 pub use self::scope::validate_variable_types;
-pub(crate) use self::search::search_pattern_is_complex;
 pub(crate) use self::search::validate_search_clauses;
 pub(crate) use self::self_reference::validate_create_self_reference_conservative;
 pub use self::show::{
@@ -122,18 +125,20 @@ pub use self::show::{
 };
 pub use self::static_calls::validate_static_call_types;
 pub(crate) use self::static_types::validate_static_operator_types;
+pub(crate) use self::structure::validate_projection_names;
 pub use self::structure::{
-    validate_column_name_conflicts, validate_count_subquery_union_shapes,
-    validate_expr_traversal_bounds, validate_foreach_body, validate_next_no_admin_commands,
-    validate_relationship_uniqueness, validate_shortest_path_mixing, validate_traversal_bounds,
-    validate_union_columns, validate_use_placement,
+    validate_count_subquery_union_shapes, validate_expr_traversal_bounds, validate_foreach_body,
+    validate_next_no_admin_commands, validate_relationship_uniqueness,
+    validate_shortest_path_mixing, validate_traversal_bounds, validate_union_columns,
+    validate_use_placement,
 };
-pub(crate) use self::writes::validate_param_property_shorthand;
+pub(crate) use self::writes::{
+    validate_expr_param_property_shorthand, validate_param_property_shorthand,
+};
 
-/// The store's resolved preview set, carried into validation so the gates
-/// that do not parse syntax can read it: today the `complex-search-patterns`
-/// opt-in, which lifts the SEARCH pattern-shape restriction,
-/// and the ADR-0497 function-name admission gate. The default is every gate
+/// The store's resolved preview set, carried into lowering so the gates
+/// that do not parse syntax can read it: today the ADR-0497
+/// function-name admission gate. The default is every gate
 /// closed -- the dialect floor. One struct so a nested or speculative
 /// lowering inherits its caller's dialect by plain field copy; a gate that
 /// only *detects* a construct (`chronological-comparisons`,
@@ -280,6 +285,13 @@ pub(crate) fn statement_uses_chronological_comparisons(
     statement_any_expr(stmt, |expr| matches!(expr, Expr::ChronologicalCompare(_)))
 }
 
+/// Whether the statement's AST uses the `PATH [ ... ]` constructor anywhere --
+/// the predicate the ADR-0371 `path-construction` preview gate checks. A walk
+/// error propagates, as for the other detectors.
+pub(crate) fn statement_uses_path_construction(stmt: &Statement) -> Result<bool, EngineError> {
+    statement_any_expr(stmt, |expr| matches!(expr, Expr::PathConstruct(_)))
+}
+
 // ---- ADR-0257 nesting-depth guard and whole-tree validation ----
 
 use crate::ast::stmt_ref::StmtRef;
@@ -384,11 +396,7 @@ pub(crate) fn validate_scoped_dynamic_operands(
 /// top-level-only (FOREACH bodies, which share the enclosing scope, are
 /// reached by `validate_variable_types`'s own recursion instead).
 pub fn validate_statement_tree(stmt: &Statement) -> Result<(), EngineError> {
-    validate_statement_tree_with_options_and_policy(
-        stmt,
-        ValidateOptions::default(),
-        StatementPolicy::default(),
-    )
+    validate_statement_tree_with_policy(stmt, StatementPolicy::default())
 }
 
 /// [`validate_statement_tree`] with the store's resolved traversal-depth
@@ -398,26 +406,50 @@ pub fn validate_statement_tree_with_limits(
     stmt: &Statement,
     max_traversal_depth: u32,
 ) -> Result<(), EngineError> {
-    validate_statement_tree_with_options_and_policy(
-        stmt,
-        ValidateOptions::default(),
-        StatementPolicy::unsafened(max_traversal_depth),
-    )
+    validate_statement_tree_with_policy(stmt, StatementPolicy::unsafened(max_traversal_depth))
 }
 
-/// The rules every subquery body owns, named once: 42I39's shortest-path
-/// mixing in every body, plus the UNION-shape rules COUNT alone carries.
+/// A statement body nested in a clause or an expression, by the rule set it
+/// takes.
+#[derive(Clone, Copy)]
+enum NestedBody {
+    CallSubquery,
+    ConditionalArm,
+    Exists,
+    Count,
+    Collect,
+}
+
+/// The rules every nested body owns, named once — the one decision of which
+/// apply where: 42I39's shortest-path mixing in every subquery body, the
+/// UNION-shape rules COUNT alone carries, and the call-site rules at the
+/// body's call site (a `CALL { … }` body or `WHEN`/`ELSE` arm at `Body`, an
+/// `EXISTS`/`COUNT`/`COLLECT` body at `Expression`). A `WHEN`/`ELSE` arm is
+/// a conditional's branch, not a subquery, so the subquery-body rules do
+/// not apply to it.
 ///
-/// The CALL clause arm and the expression-subquery arm both route through
-/// this, so the body rule set has one home. (A full fix would carry a
-/// subquery-body role on the statement walk and apply the rules in
-/// `validate_statement_node`; this narrower shape leaves the walk untouched
-/// while removing the four hand-listed rule invocations.)
-fn validate_subquery_body(body: &Statement, counts: bool) -> Result<(), EngineError> {
-    if counts {
-        validate_count_subquery_union_shapes(body)?;
-    }
-    validate_shortest_path_mixing(body)
+/// The CALL clause arm, the conditional arm and the expression-subquery arm
+/// all route through this. (A full fix would carry the body role on the
+/// statement walk and apply the rules in `validate_statement_node`; this
+/// narrower shape leaves the walk untouched while keeping one rule home.)
+fn validate_nested_body(body: &Statement, kind: NestedBody) -> Result<(), EngineError> {
+    let site = match kind {
+        NestedBody::ConditionalArm => CallSite::Body,
+        NestedBody::CallSubquery => {
+            validate_shortest_path_mixing(body)?;
+            CallSite::Body
+        }
+        NestedBody::Count => {
+            validate_count_subquery_union_shapes(body)?;
+            validate_shortest_path_mixing(body)?;
+            CallSite::Expression
+        }
+        NestedBody::Exists | NestedBody::Collect => {
+            validate_shortest_path_mixing(body)?;
+            CallSite::Expression
+        }
+    };
+    self::call_sites::validate_statement_call_sites(body, site)
 }
 
 /// Parse `query` and run one clause-battery checker over its top-level
@@ -440,39 +472,36 @@ pub(crate) fn parse_and_validate_tree(query: &str) -> Result<(), String> {
     validate_statement_tree(&stmt).map_err(|error| error.to_string())
 }
 
-/// The one implementation behind the entry points: the ADR-0371 validation
-/// gates, the LABS-610 traversal-depth admission limit, and the LABS-680
-/// safe-mode shape rules all ride the same battery. Crate-internal (every
-/// caller is inside `relate-front`); the historical public entries
+/// The one implementation behind the entry points: the LABS-610
+/// traversal-depth admission limit and the LABS-680 safe-mode shape rules
+/// ride the same battery. Crate-internal (every caller is inside
+/// `relate-front`); the historical public entries
 /// (`validate_statement_tree`) remain the public surface.
-pub(crate) fn validate_statement_tree_with_options_and_policy(
+pub(crate) fn validate_statement_tree_with_policy(
     stmt: &Statement,
-    options: ValidateOptions,
     policy: StatementPolicy,
 ) -> Result<(), EngineError> {
     validate_nesting_depth(stmt)?;
-    // The CALL composition rules apply to a statement body and to every
-    // CALL-subquery body (below), never to an expression subquery: a
-    // `CALL … YIELD` may legitimately conclude an `EXISTS`/`COUNT` body.
-    validate_call_composition(&stmt.clauses)?;
+    // The CALL call-site rules apply to the top-level statement's parts here,
+    // and to every nested body at its own site below: a `CALL { … }` body
+    // and a `WHEN`/`ELSE` arm at `Body`, an `EXISTS`/`COUNT`/`COLLECT` body
+    // at `Expression`.
+    self::call_sites::validate_statement_call_sites(stmt, CallSite::of_statement(stmt))?;
     // LABS-709: constant dynamic property-key/label operands are rejected
     // here, before execution, so a bad constant cannot hide behind a
     // zero-row MATCH. The walk owns the operand positions and fires the
     // visit during the clause descent — after the statement battery above,
     // so the historical first-error precedence is unchanged.
-    let mut validate_operand =
-        |expr: &Expr, token: relate_core::DynamicNameToken| dynamic::validate_operand(expr, token);
     walk_statement_tree_with_operands(
         stmt,
-        &mut |node| validate_statement_node(node, options, policy),
+        &mut |node| validate_statement_node(node, policy),
         // A subquery body is its own statement, so `validate_statement_node`
         // cannot tell it from a top-level one; the 42I39 mixing rule applies
         // only inside those bodies; separate top-level MATCH clauses stay
         // legal.
         &mut |clause| match clause {
             Clause::CallSubquery(csq) => {
-                validate_subquery_body(&csq.statement, false)?;
-                validate_call_composition(&csq.statement.clauses)?;
+                validate_nested_body(&csq.statement, NestedBody::CallSubquery)?;
                 // A scoped `CALL (…) { … }` body is never a canonical
                 // standalone SHOW/TERMINATE statement, so the composability
                 // rules apply (live 2026.10: `CALL () { SHOW SETTINGS }` is
@@ -487,13 +516,24 @@ pub(crate) fn validate_statement_tree_with_options_and_policy(
                     Ok(())
                 }
             }
+            Clause::Conditional(conditional) => conditional
+                .branches
+                .iter()
+                .map(|branch| &branch.body)
+                .chain(conditional.else_body.as_ref())
+                .try_for_each(|body| validate_nested_body(body, NestedBody::ConditionalArm)),
             _ => Ok(()),
         },
         &mut |expr| {
             validate_expr_traversal_bounds(expr, policy.max_traversal_depth)?;
             // The expression-embedded pattern shapes: a shortest-path
             // expression's own shape and its bound endpoints.
-            validate_expr_pattern_shape(expr)?;
+            validate_shortest_path_expr_shape(expr)?;
+            // The expression half of the CREATE-only whole-map parameter
+            // shorthand: a pattern an expression carries is a MATCH
+            // pattern, so the shorthand rejects in it exactly as in a
+            // MATCH clause's own pattern.
+            validate_expr_param_property_shorthand(expr)?;
             // The expression-node half of the non-aggregating-position
             // policy (comprehension/quantifier/reduce slots): the walk
             // visits every expression of every clause at every depth, so a
@@ -504,13 +544,15 @@ pub(crate) fn validate_statement_tree_with_options_and_policy(
             // kind carrying the UNION-shape rule (CIP-63 leaves EXISTS and
             // COLLECT unrestricted), and every body gets the mixing check.
             match expr {
-                Expr::CountSubquery(cs) => validate_subquery_body(&cs.statement, true),
-                Expr::ExistsSubquery(cs) => validate_subquery_body(&cs.statement, false),
-                Expr::CollectSubquery(cs) => validate_subquery_body(&cs.statement, false),
+                Expr::CountSubquery(cs) => validate_nested_body(&cs.statement, NestedBody::Count),
+                Expr::ExistsSubquery(cs) => validate_nested_body(&cs.statement, NestedBody::Exists),
+                Expr::CollectSubquery(cs) => {
+                    validate_nested_body(&cs.statement, NestedBody::Collect)
+                }
                 _ => Ok(()),
             }
         },
-        &mut validate_operand,
+        &mut dynamic::validate_operand,
     )
 }
 
@@ -525,11 +567,7 @@ pub(crate) fn validate_statement_tree_with_options_and_policy(
 /// validators run their whole-chain scan at the chain's head only — the
 /// walk visits every link, and a non-head link's suffix re-scan was
 /// redundant (and quadratic on long chains).
-fn validate_statement_node(
-    stmt: StmtRef<'_>,
-    options: ValidateOptions,
-    policy: StatementPolicy,
-) -> Result<(), EngineError> {
+fn validate_statement_node(stmt: StmtRef<'_>, policy: StatementPolicy) -> Result<(), EngineError> {
     let clauses = stmt.clauses();
     validate_show_output_uniqueness(clauses)?;
     validate_param_property_shorthand(clauses)?;
@@ -545,10 +583,10 @@ fn validate_statement_node(
     validate_create_self_reference_conservative(clauses)?;
     validate_relationship_uniqueness(clauses)?;
     validate_order_by_aggregation(clauses)?;
-    validate_column_name_conflicts(clauses)?;
+    validate_projection_names(clauses)?;
     validate_use_placement(stmt)?;
     validate_next_no_admin_commands(stmt)?;
-    validate_search_clauses(clauses, options)?;
+    validate_search_clauses(clauses)?;
     validate_static_operator_types(clauses)?;
     validate_static_call_types(clauses)?;
     validate_limit_skip(clauses)?;
@@ -582,51 +620,6 @@ fn validate_statement_node(
     Ok(())
 }
 
-/// The `CALL` composition rules the parser and the per-clause validators
-/// cannot decide alone (live 2026.10):
-///
-/// - parentheses are mandatory in a `CALL` that is not the standalone
-///   single-clause query (`MATCH (n) CALL db.labels` /
-///   `CALL db.labels YIELD … RETURN …` are 42001);
-/// - a standalone call cannot carry its `YIELD … WHERE` filter;
-/// - a query cannot conclude with `CALL … YIELD` unless the call is the
-///   whole query (42N71) — the missing-RETURN half of the procedure rules.
-///
-/// The separate 42N25 rule (a non-void in-query call must name its columns)
-/// needs the procedure registry and lives in the facade's `validate_calls`.
-fn validate_call_composition(clauses: &[Clause]) -> Result<(), EngineError> {
-    for clause in clauses {
-        let Clause::CallProcedure(cp) = clause else {
-            continue;
-        };
-        if !cp.explicit_args && (clauses.len() > 1 || cp.where_expr.is_some()) {
-            return Err(EngineError::semantic(
-                ErrorKind::UnexpectedSyntax,
-                "InvalidArgumentPassingMode: a procedure call is missing parentheses".to_string(),
-            ));
-        }
-        if clauses.len() == 1 && cp.where_expr.is_some() {
-            return Err(EngineError::semantic(
-                ErrorKind::InvalidClauseComposition,
-                "InvalidClauseComposition: a standalone call cannot carry a WHERE clause"
-                    .to_string(),
-            ));
-        }
-    }
-    if clauses.len() > 1 {
-        if let Some(Clause::CallProcedure(cp)) = clauses.last() {
-            if cp.yields.present() {
-                return Err(EngineError::semantic(
-                    ErrorKind::IncompleteQuery,
-                    "incomplete query: a query cannot conclude with CALL together with YIELD"
-                        .to_string(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// 42N71 (incomplete query): a statement body consisting of nothing but
 /// `USE` clauses cannot stand as a query (`RETURN EXISTS { USE neo4j }`, a
 /// bare top-level `USE neo4j`). Neo4j's rule is that the query must conclude
@@ -635,15 +628,19 @@ fn validate_call_composition(clauses: &[Clause]) -> Result<(), EngineError> {
 /// EXISTS/COUNT/COLLECT- and CALL-subquery bodies all arrive here as their
 /// own statement node, so one check covers every surface.
 fn reject_use_only_statement(clauses: &[Clause]) -> Result<(), EngineError> {
-    if !clauses.is_empty()
-        && clauses
+    if let Some(last) = clauses.last() {
+        if clauses
             .iter()
             .all(|clause| matches!(clause, Clause::Use(_)))
-    {
-        return Err(EngineError::semantic(
-            ErrorKind::IncompleteQuery,
-            "incomplete query: a query must conclude with a RETURN clause, a FINISH clause, an update clause, a unit subquery call, or a procedure call".to_string(),
-        ));
+        {
+            return Err(EngineError::semantic(
+                ErrorKind::IncompleteQuery,
+                format!(
+                    "incomplete query: a query cannot conclude with {}; it must conclude with a RETURN clause, a FINISH clause, an update clause, a unit subquery call, or a procedure call",
+                    last.keyword()
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -673,6 +670,19 @@ pub(crate) fn parse_and_validate_expression_constraints(query: &str) -> Result<(
 mod tests {
     use super::*;
     use relate_test_support::run_with_big_stack;
+
+    #[test]
+    fn the_use_only_rejection_names_the_concluding_clause() {
+        // The 42N71 rejection derives the offending clause's keyword from
+        // the one parser table instead of hand-writing it (the CALL half is
+        // pinned beside the call-site rules).
+        let stmt = relate_parser::parse("USE neo4j").unwrap();
+        let err = reject_use_only_statement(&stmt.clauses).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot conclude with USE"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn expression_chain_depth_is_counted_by_the_depth_guard() {

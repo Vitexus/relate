@@ -21,13 +21,13 @@ same until that pair exists.
 | --- | --- | --- |
 | `failfast` | ubuntu | Previous run's failed checks, annotated and cheap-replayed first (below) |
 | `lint` | ubuntu | fmt, clippy (workspace + CLI bundles + no-parquet), boundaries, keyword probe, OS-matrix check |
-| `test` | linux-4-core-x86 | Full unit/integration suite in 3 exec-balanced matrix shards (`engine`, `storage`, `planner`; LABS-310 round 3), documented Rust API examples on the engine shard (runner pilot, below) |
+| `test` | linux-4-core-x86 | Full unit/integration suite in 3 exec-balanced matrix shards (`engine`, `storage`, `light`; LABS-310 round 3), documented Rust API examples on the engine shard (runner pilot, below) |
 | `feature-bundles` | ubuntu | CLI `agent`/`minimal` bundles, engine without `parquet` |
 | `stack-release` | linux-4-core-x86 | Stack-depth engine tests, release profile (ADR-0259); on the 4-core runner group with the other release-profile lanes (runner pilot, [runtime.md](runtime.md)) |
 | `corpus` | linux-4-core-x86 | Corpus-profile build once, then TCK + CIP-eval + cookbook-native + the LDBC SF0.1 answer gate as steps of the same job (ADR-0252; profile split per ADR-0212; LDBC slice per ADR-0251 §6, [cadences.md](cadences.md)) |
 | `python` | linux-4-core-x86 | Rust-side binding tests, wheel build, full pytest |
-| `os-smoke` | macos | Storage filesystem depth + full surface smoke set (incl. Python wheel link, npm, Maven) |
-| `swift` | macos | `make test-swift`, after `make build-xcframework` in a step of its own ([build-caches.md](build-caches.md), "The Swift lane"): three-slice static XCFramework, `swift test`, the `docs/api/swift` examples, the release-stamp harness, the iOS example's core tests and simulator build (ADR-0433) |
+| `os-smoke` | macos-5-core-arm64 | Storage filesystem depth + full surface smoke set (incl. Python wheel link, npm, Maven) |
+| `swift` | macos-5-core-arm64 | `make test-swift`, after `make build-xcframework` in a step of its own ([build-caches.md](build-caches.md), "The Swift lane"): three-slice static XCFramework, `swift test`, the `docs/api/swift` examples, the release-stamp harness, the iOS example's core tests and simulator build (ADR-0433) |
 | `os-filesystem` | windows | Storage filesystem depth, both feature sets, on an ImDisk ramdisk |
 | `os-surface` | windows | Trimmed surface lane (below), on an ImDisk ramdisk |
 | `relate-bolt` | ubuntu | Bolt suite sharded by test binary (`concurrency`/`e2e`/`smoke` legs) with the 151-test lib suite further partitioned at test level across 4 runners (`nextest --partition count:N/4`) — the concurrency battery stays a single isolated leg (timing-sensitive), plus the official-driver smoke + documented examples (the docker image smoke is the nightly `docker-smoke` lane, [cadences.md](cadences.md)) |
@@ -40,6 +40,7 @@ same until that pair exists.
 | `memory-shape` | `vars.LOADTEST_RUNNER` | Fixed graph shapes, then the min/max envelope. An envelope miss warns and the job stays green (ADR-0544). A wrong count still fails. Posts one self-updating pull-request comment. The nightly cadence runs the same stage and does not comment |
 | `jepsen-harness-sanity`, `jepsen` | ubuntu | Jepsen crash-durability lane (LABS-650): the dockerized n=1 set + kill -9 harness from `testing/jepsen` against the stock product image, built on the runner with the docker-smoke recipe (buildx `--load`). Plain docker jobs — no Sonic stage, no `sonic-init` need (the `os-smoke` precedent). `jepsen` is full-CI-gated (ready-for-review) and bounded by `timeout-minutes`; every nonzero jepsen verdict (1 check failed, 2 unknown) fails it, and the run log + jepsen store upload as forensics. Drafts run only `jepsen-harness-sanity`: the compose-config validation |
 | `test-8core-ab`, `python-8core-ab` | linux-8-core-x86 | Dispatch-only A/B replicas of the Test shards and the Python lane (LABS-310 round 4, [runtime.md](runtime.md)); never on the PR path. The Rust preamble itself is the shared `.github/actions/setup-rust-ci` composite action (round 4), one canonical copy for all 18 Rust lanes |
+| `load-perf` (standalone workflow, not a ci.yml stage) | `vars.LOADTEST_RUNNER` | The REL8-211 load ground truth (1M+1M through one `UNWIND ... CREATE`, 3 rounds, fresh store) on a quiet host: execute/wall/user/RSS per round in the job summary. Reporting only — no envelope, no gate (the sqlite-gate rule; [load-perf.md](load-perf.md)). Ready PRs, `main` pushes, and dispatch on any ref carrying the workflow file (pre-merge heads get their numbers at ready-for-review, on the merge ref) |
 
 The loadtest-baselines gate note: its `make compare-loadtests` step stays
 commented out (LABS-305, pre-existing) — the freeze-gate re-enable is
@@ -103,6 +104,13 @@ without paying the cleanup time. Before/after walls, the disk-headroom
 check, and the 2x success bar are recorded in
 [runtime.md](runtime.md). The loadtest/baseline lanes stay pinned to their
 ADR-0070 environment class and are untouched; the Windows lanes keep ImDisk.
+
+The macOS lanes are the second exception: `os-smoke` and `swift` moved off
+the free-tier `macos-latest` to the org's `macos-5-core-arm64` runner (arm64,
+same image). The `os-sweep` cadence lane stays on `macos-latest` — it is
+non-gating, so a bigger runner buys nothing ([cadences.md](cadences.md)).
+`scripts/check-os-matrix.py` keys its per-OS coverage on the runner-label
+families, so both labels resolve to the macOS family.
 
 ## Windows ramdisk (ImDisk)
 

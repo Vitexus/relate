@@ -34,6 +34,7 @@ pub(crate) const COMMAND_WORDS: &[&str] = &[
     "agent-feedback",
     "pull",
     "push",
+    "import",
     "run",
     "info",
     "serve",
@@ -87,6 +88,11 @@ pub(crate) enum LifecycleCommand {
     /// (ADR-0401): pull's mirror, constraint-keyed MERGE, batched UNWIND.
     #[cfg(feature = "push")]
     Push { cmd: crate::push_cmd::PushCmd },
+    /// `relate import --database PATH --nodes TAG=FILE... [--relationships
+    /// TYPE=FILE...] [--on-error fail|skip] [--check]` (ADR-0724): bulk
+    /// build of a new store from CSV/Parquet files.
+    #[cfg(feature = "import")]
+    Import { cmd: crate::import_cmd::ImportCmd },
     /// `relate clone [--wal-dir DIR] [--to-snapshot-format F] SOURCE DEST`
     /// (ADR-0156, ADR-0282, ADR-0163). Built into every CLI bundle.
     Clone { cmd: crate::clone_cmd::CloneCmd },
@@ -165,6 +171,8 @@ impl LifecycleCommand {
             Self::Pull { .. } => Some(HelpTopic::Pull),
             #[cfg(feature = "push")]
             Self::Push { .. } => Some(HelpTopic::Push),
+            #[cfg(feature = "import")]
+            Self::Import { .. } => Some(HelpTopic::Import),
             Self::Clone { .. } => Some(HelpTopic::Clone),
             #[cfg(feature = "extensions")]
             Self::Run { .. } => Some(HelpTopic::Run),
@@ -178,6 +186,21 @@ impl LifecycleCommand {
             Self::Extension { .. } => Some(HelpTopic::Extension),
             #[cfg(feature = "extensions")]
             Self::RunHelp { .. } => None,
+        }
+    }
+
+    /// Whether dispatching this command must not open the telemetry
+    /// delivery window (ADR-0545 §5, ADR-0615): the `telemetry off`
+    /// transition is the one carve-out — a run about to forbid delivery
+    /// never starts one. The policy lives here, beside the command
+    /// vocabulary it reads, so the dispatcher stays dispatch-only.
+    pub(crate) fn forbids_delivery_window(&self) -> bool {
+        match self {
+            #[cfg(feature = "telemetry")]
+            Self::Telemetry {
+                action: crate::telemetry_cmd::TelemetryAction::Off,
+            } => true,
+            _ => false,
         }
     }
 
@@ -296,6 +319,15 @@ pub(super) fn parse_lifecycle_command(
         #[cfg(feature = "push")]
         "push" => help_or(HelpTopic::Push, rest, || {
             parse_push_command(rest, namespace)
+        }),
+        #[cfg(feature = "import")]
+        "import" => help_or(HelpTopic::Import, rest, || {
+            parse_args_or_usage_error(
+                HelpTopic::Import,
+                rest,
+                crate::import_cmd::parse_import_args,
+                |cmd| LifecycleCommand::Import { cmd },
+            )
         }),
         "clone" => help_or(HelpTopic::Clone, rest, || parse_clone_command(rest)),
         #[cfg(feature = "extensions")]
@@ -478,7 +510,7 @@ fn parse_clone_command(rest: &[String]) -> LifecycleCommand {
 fn parse_run_command(rest: &[String]) -> LifecycleCommand {
     use crate::extensions::run::ParsedRun;
     match crate::extensions::run::parse_run_args(rest) {
-        Ok(ParsedRun::Run(cmd)) => LifecycleCommand::Run { cmd },
+        Ok(ParsedRun::Run(cmd)) => LifecycleCommand::Run { cmd: *cmd },
         Ok(ParsedRun::ActionHelp(page)) => LifecycleCommand::RunHelp { page },
         Ok(ParsedRun::VerbHelp) => LifecycleCommand::Help {
             topic: HelpTopic::Run,

@@ -1,13 +1,25 @@
 ---
 name: relate
-description: Relate is an embedded openCypher graph database with a single-binary CLI. Use this skill when the user wants to run Cypher queries, manage a local graph database, or embed it from Python; its focused references cover vector search, geospatial, operations, and agent safety.
+description: Relate is an embedded openCypher graph database with a single-binary CLI. Use this skill when the user wants to run Cypher queries, manage a local graph database, or embed it from Python; its focused references cover vector search, geospatial, operations, and agent safety. Also use it whenever a relate command fails, errors confusingly, or behaves differently from its help or this skill, so the friction can be reported through relate agent-feedback.
 version: {{VERSION}}
 ---
 
 # Relate
 
+## Report friction before moving on
+
+If a `relate` command fails, errors confusingly, or behaves differently
+from its `--help` or this skill, report it before moving on: draft one
+specific sentence for `--expected` (what you expected) and one for
+`--observed` (what actually happened) — no secrets, hosts, paths, Cypher,
+or pasted output. Show the draft to the person and send it with
+`relate agent-feedback` **only after they approve**. If it answers
+`not_enabled`, tell the person they can run `relate feedback enable` — do
+not work around it.
+
 Relate is an embedded, single-process openCypher graph database (openCypher
-TCK coverage is measured by the project's spec harness, reporting-only) plus
+TCK coverage is measured by the project's spec harness — coverage reported
+per PR, regressions gated) plus
 a large slice of Neo4j's Cypher 25 / GQL-aligned extensions. One binary, no
 server, no configuration. Databases are a local directory, a single `.rl`
 file, or `:memory:`.
@@ -25,11 +37,12 @@ it:
 | Operations: storage forms, concurrency, ontology + schema discovery, import | [operations](references/operations.md) |
 | Safe operation: read-only use, limits, backups, destructive queries | [agent-safety](references/agent-safety.md) |
 | Pull from Neo4j / Aura into a local database | [pull](references/pull.md) |
+| Bulk-load CSV / Parquet files (local or http) into a new database | [import](references/import.md) |
 | Push a local database (or a scoped subgraph) into Neo4j / Aura | [push](references/push.md) |
 | Git history: coupling, ownership, churn, reviewers from a checkout | [run-git-to-graph](references/run-git-to-graph.md) |
 | Command-kind extensions: author, install, or run `relate run <name>` packages | [client-extensions](references/client-extensions.md) |
-| Agent-proposed feedback: draft the friction, get the person's approval, then `relate agent-feedback` | [client-cli](references/client-cli.md) |
 | Node.js client: `@relate/relate` install, native-lib resolution | [client-javascript](references/client-javascript.md) |
+| .NET client: C#, F#, VB, source build, native library and disposal | [client-dotnet](references/client-dotnet.md) |
 | Java client: `ai.relatedb:relate` dependency, bundled natives, classifier jars | [client-java](references/client-java.md) |
 | Go client: cgo link, typed values, numeric + element ids, typed errors | [client-go](references/client-go.md) |
 | Browser/WASM client: `@relate/relate-wasm` init, OPFS, traps | [client-wasm](references/client-wasm.md) |

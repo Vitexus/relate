@@ -8,6 +8,7 @@
 
 use relate_core::DynamicNameToken;
 use relate_error::{EngineError, ErrorKind};
+use relate_names::SmallName;
 use relate_parser::{Clause, Expr, ExprEdge, LocalDefinitionBody, PatternElement, Statement};
 
 use super::stmt_ref::StmtRef;
@@ -21,6 +22,85 @@ use clause::walk_clause_exprs_tree;
 pub(crate) type StmtVisit<'v> = dyn FnMut(StmtRef<'_>) -> Result<(), EngineError> + 'v;
 pub(crate) type ClauseVisit<'v> = dyn FnMut(&Clause) -> Result<(), EngineError> + 'v;
 pub(crate) type ExprVisit<'v> = dyn FnMut(&Expr) -> Result<(), EngineError> + 'v;
+
+/// The AST walker's depth-guard error, flattened to a syntax error: the
+/// one conversion, consulted by every walk boundary — the local-callables
+/// resolver's walks (rewrite and validate), the preview gate's detectors,
+/// the compat-callables injection's collection walk (ADR-0699), and the
+/// depth guards in the parse entries — instead of an ad-hoc closure per
+/// site. It lives here, beside the walk family and the depth errors it
+/// flattens, so no feature module hosts a general-purpose helper.
+pub(crate) fn walker_error(error: EngineError) -> relate_core::Error {
+    relate_core::Error::syntax(error.to_string())
+}
+
+/// A projection's expression slot, by evaluation position: the projection
+/// items evaluate against the clause's input; `ORDER BY`, `SKIP` and
+/// `LIMIT` against the projection view.
+enum ProjectionSlot<'a> {
+    Item(&'a Expr),
+    Tail(&'a Expr),
+}
+
+/// The one enumeration of a projection's expression slots — star-filtered
+/// items, `ORDER BY`, `SKIP`, `LIMIT` — beside their evaluation position.
+/// Both the whole-tree projection walk and the positional consumer read it,
+/// so a new projection slot is added here once.
+fn for_each_projection_slot<'a>(
+    items: &'a [relate_parser::ReturnItem],
+    group_by: Option<&'a relate_parser::GroupBySpec>,
+    order_by: &'a [relate_parser::OrderByItem],
+    skip: Option<&'a Expr>,
+    limit: Option<&'a Expr>,
+    on_slot: &mut impl FnMut(ProjectionSlot<'a>) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    for item in items {
+        if !item.all {
+            on_slot(ProjectionSlot::Item(&item.expr))?;
+        }
+    }
+    // `GROUP BY` keys reference the projection's own aliases, so they join
+    // the tail slots; `GROUP BY ALL` / `GROUP BY ()` carry no expression.
+    if let Some(relate_parser::GroupBySpec::Keys(keys)) = group_by {
+        for key in keys {
+            on_slot(ProjectionSlot::Tail(key))?;
+        }
+    }
+    for ob in order_by {
+        on_slot(ProjectionSlot::Tail(&ob.expr))?;
+    }
+    for bound in [skip, limit].into_iter().flatten() {
+        on_slot(ProjectionSlot::Tail(bound))?;
+    }
+    Ok(())
+}
+
+/// Visit a `WITH` clause's expression roots by evaluation position: the
+/// projection items evaluate against the clause's input, every later slot
+/// (`WHERE`, `ORDER BY`, `SKIP`, `LIMIT`) against the projection view. The
+/// slot enumeration itself is [`for_each_projection_slot`]; the `WHERE`
+/// is the one WITH-only tail slot.
+pub(crate) fn walk_with_expr_positions(
+    wc: &relate_parser::WithClause,
+    on_item: &mut ExprVisit<'_>,
+    on_tail: &mut ExprVisit<'_>,
+) -> Result<(), EngineError> {
+    for_each_projection_slot(
+        &wc.items,
+        wc.group_by.as_ref(),
+        &wc.order_by,
+        wc.skip.as_ref(),
+        wc.limit.as_ref(),
+        &mut |slot| match slot {
+            ProjectionSlot::Item(expr) => on_item(expr),
+            ProjectionSlot::Tail(expr) => on_tail(expr),
+        },
+    )?;
+    if let Some(where_expr) = &wc.where_expr {
+        on_tail(where_expr)?;
+    }
+    Ok(())
+}
 
 /// A visit for one dynamic name operand and the token namespace its position
 /// implies: the inner expression of a dynamic label/type atom (`Label`), or a
@@ -185,13 +265,25 @@ pub(crate) fn walk_clause_list_tree(
     descend: SubqueryDescent,
     visit_expr: &mut ExprVisit,
 ) -> Result<(), EngineError> {
+    walk_clause_list_tree_with_clauses(clauses, descend, visit_expr, &mut |_: &Clause| Ok(()))
+}
+
+/// [`walk_clause_list_tree`] with the clause visitor the walk reserves:
+/// the visitor fires once per clause of the list — the same single
+/// traversal the expression visitor below it walks — for the checks
+/// decided per clause shape rather than per expression.
+pub(crate) fn walk_clause_list_tree_with_clauses(
+    clauses: &[Clause],
+    descend: SubqueryDescent,
+    visit_expr: &mut ExprVisit,
+    visit_clause: &mut ClauseVisit,
+) -> Result<(), EngineError> {
     let mut skip_stmt = |_: StmtRef<'_>| Ok(());
-    let mut skip_clause = |_: &Clause| Ok(());
     let mut skip_operand = |_: &Expr, _: DynamicNameToken| Ok(());
     let enter_all = |_: &Expr, _: &Expr| true;
     let mut walk = TreeWalk {
         stmt: &mut skip_stmt,
-        clause: &mut skip_clause,
+        clause: visit_clause,
         expr: visit_expr,
         operand: &mut skip_operand,
         descend,
@@ -371,27 +463,19 @@ fn walk_clauses_tree(
 
 fn walk_projection_exprs_tree(
     items: &[relate_parser::ReturnItem],
+    group_by: Option<&relate_parser::GroupBySpec>,
     order_by: &[relate_parser::OrderByItem],
     skip: Option<&Expr>,
     limit: Option<&Expr>,
     depths: Depths,
     walk: &mut TreeWalk<'_, '_>,
 ) -> Result<(), EngineError> {
-    for item in items {
-        if !item.all {
-            walk_expr_at(&item.expr, depths, walk)?;
-        }
-    }
-    for ob in order_by {
-        walk_expr_at(&ob.expr, depths, walk)?;
-    }
-    if let Some(s) = skip {
-        walk_expr_at(s, depths, walk)?;
-    }
-    if let Some(l) = limit {
-        walk_expr_at(l, depths, walk)?;
-    }
-    Ok(())
+    for_each_projection_slot(items, group_by, order_by, skip, limit, &mut |slot| {
+        let expr = match slot {
+            ProjectionSlot::Item(expr) | ProjectionSlot::Tail(expr) => expr,
+        };
+        walk_expr_at(expr, depths, walk)
+    })
 }
 
 fn walk_page_stages_tree(
@@ -513,10 +597,28 @@ fn walk_element_exprs_tree(
 
 /// Strip wrapping parentheses.
 pub(crate) fn unparen(expr: &Expr) -> &Expr {
-    match expr {
-        Expr::Paren(inner) => unparen(inner),
-        other => other,
+    expr.unparen()
+}
+
+/// The `v.key` static property access — a property of a variable by a
+/// static name, never a dynamic `n[expr]` bracket access. The one
+/// recognizer for the parser AST, beside [`unparen`], owning the whole
+/// paren-transparency policy (LABS-1615/1616): the expression is read
+/// through [`unparen`] at entry — outer wrappers and the property's base
+/// alike — the same depth the lowering unwraps, so `(n.p1)` and `(n).p1`
+/// are the same access and no call site can opt out by omission. The
+/// naming rule's canonical arm (matching the IR's `var_prop`/
+/// `canonical_name` vocabulary) and the search filter's property
+/// predicates read it.
+pub(crate) fn var_property(e: &Expr) -> Option<(&SmallName, &SmallName)> {
+    if let Expr::Property(pa) = unparen(e) {
+        if pa.key_expr.is_none() {
+            if let Expr::Variable(v) = unparen(&pa.expr) {
+                return Some((v, &pa.property));
+            }
+        }
     }
+    None
 }
 
 /// The four-field descent a node and a relationship element share: the
@@ -716,7 +818,7 @@ pub(crate) fn walk_expr<F>(expr: &Expr, visit: &mut F) -> Result<(), EngineError
 where
     F: FnMut(&Expr) -> Result<(), EngineError>,
 {
-    walk_expr_with(expr, visit, |_, _| true)
+    walk_expr_with(expr, visit, |_, _| true, SubqueryDescent::Opaque)
 }
 
 /// Whether any node of `expr` satisfies `admit`, searching the edges
@@ -734,8 +836,9 @@ pub(crate) fn expr_contains(
     expr: &Expr,
     enter_child: impl Fn(&Expr, &Expr) -> bool,
     admit: impl Fn(&Expr) -> bool,
+    descend: SubqueryDescent,
 ) -> bool {
-    try_expr_contains(expr, enter_child, admit)
+    try_expr_contains(expr, enter_child, admit, descend)
         .expect("the depth cap is rejected before validation")
 }
 
@@ -747,6 +850,7 @@ pub(crate) fn try_expr_contains(
     expr: &Expr,
     enter_child: impl Fn(&Expr, &Expr) -> bool,
     admit: impl Fn(&Expr) -> bool,
+    descend: SubqueryDescent,
 ) -> Result<bool, EngineError> {
     let mut found = false;
     let mut visit = |node: &Expr| {
@@ -755,7 +859,7 @@ pub(crate) fn try_expr_contains(
         }
         Ok(())
     };
-    walk_expr_with(expr, &mut visit, enter_child)?;
+    walk_expr_with(expr, &mut visit, enter_child, descend)?;
     Ok(found)
 }
 
@@ -773,6 +877,7 @@ pub(crate) fn walk_expr_with<F, G>(
     expr: &Expr,
     visit: &mut F,
     enter_child: G,
+    descend: SubqueryDescent,
 ) -> Result<(), EngineError>
 where
     F: FnMut(&Expr) -> Result<(), EngineError>,
@@ -786,7 +891,7 @@ where
         clause: &mut skip_clause,
         expr: visit,
         operand: &mut skip_operand,
-        descend: SubqueryDescent::Opaque,
+        descend,
         enter_expr_child: &enter_child,
     };
     walk_expr_at(expr, Depths::ZERO, &mut walk)

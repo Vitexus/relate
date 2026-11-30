@@ -5,7 +5,13 @@
 //!
 //! - `state.json` holds `install_id` (a random UUID v4, generated once and
 //!   reused thereafter), `notice_shown` (the one-time first-run-notice
-//!   flag) and `feedback_ask_shown` (the one-time feedback first-run ask).
+//!   flag), `feedback_ask_last` (when the feedback grant ask last ran —
+//!   one record both ask policies derive from, ADR-0588 §3 as revised),
+//!   `cli_version_last_run` (the CLI version this config directory last
+//!   ran under — the once-per-version delivery drain's trigger and
+//!   claim) and `delivery_backoff_until` (until when exits skip the
+//!   delivery drain's wait after a failed attempt — the delivery
+//!   cooldown).
 //! - `config.json` holds the persistent opt-out key `telemetry` (bool) and
 //!   the feedback consent record.
 //!
@@ -24,11 +30,8 @@
 //! drop the keys it could not parse.
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use fs4::FileExt;
 
 use crate::ids::uuid_v4;
 
@@ -44,19 +47,43 @@ const CONFIG_LOCK_FILE: &str = "config.lock";
 /// Lock filename serializing the `state.json` claim read-edit-write.
 const STATE_LOCK_FILE: &str = "state.lock";
 
-/// Process-local sequence that makes each staging name unique even within
-/// one process (two writes in the same nanosecond still differ).
-static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Contents of `state.json` (ADR-0079 §3, §6).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Contents of `state.json` (ADR-0079 §3, §6). The serde derive is the one
+/// schema statement — `save_state` and `read_state` serialize and
+/// deserialize it (plus the `install_id` shape check), never re-spelling
+/// the field list. Unknown keys (a legacy `feedback_ask_shown`) are
+/// ignored; every field but `install_id` defaults for a state file written
+/// before it existed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct State {
     /// Random UUID v4, generated once and reused thereafter.
     pub install_id: String,
     /// Whether the one-time first-run notice has been printed.
+    #[serde(default)]
     pub notice_shown: bool,
-    /// Whether the one-time feedback first-run ask has been shown.
-    pub feedback_ask_shown: bool,
+    /// When the feedback grant ask last ran — the one ask record both ask
+    /// policies derive from (ADR-0588 §3 as revised): the first-run ask
+    /// reads "ever answered" from its presence, the windowed
+    /// install/upgrade ask compares it to the grant window. A stamp is
+    /// written for every answered ask, grant or decline, so a decline
+    /// suppresses re-asks for a window, not forever.
+    #[serde(default)]
+    pub feedback_ask_last: Option<chrono::DateTime<chrono::Utc>>,
+    /// The CLI version this config directory last ran under: a run whose
+    /// version differs from the recorded one is the once-per-version
+    /// delivery drain (the spool's accumulated backlog drains at that
+    /// run's exit), and the run records its version whether or not the
+    /// delivery succeeded — attempt-once per version, so a machine that
+    /// cannot deliver yet does not pay the elevated drain budget on every
+    /// subsequent run.
+    #[serde(default)]
+    pub cli_version_last_run: Option<String>,
+    /// Until when CLI exits skip the delivery drain's wait: stamped after
+    /// a drain attempt that failed or ran out of budget, so a machine
+    /// with a pending backlog and an unreachable sink does not pay the
+    /// wait on every exit. `None` or a past stamp means exits wait again;
+    /// the drain thread itself still attempts delivery inside every run.
+    #[serde(default)]
+    pub delivery_backoff_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl State {
@@ -64,37 +91,85 @@ impl State {
     /// per install — on the first run with telemetry enabled, interactive
     /// or not — setting `notice_shown` as it does.
     pub fn claim_notice(&mut self, dir: &Path) -> io::Result<bool> {
-        self.claim(dir, |state| &mut state.notice_shown)
+        self.update_locked(dir, |current| {
+            if current.notice_shown {
+                false
+            } else {
+                current.notice_shown = true;
+                true
+            }
+        })
     }
 
-    /// The one-time feedback first-run ask (ADR-0588 §3), on the same claim
-    /// shape as [`State::claim_notice`], setting `feedback_ask_shown`.
-    pub fn claim_feedback_ask(&mut self, dir: &Path) -> io::Result<bool> {
-        self.claim(dir, |state| &mut state.feedback_ask_shown)
+    /// Stamp the ask record (`feedback_ask_last` = `now`): both ask surfaces
+    /// write the one record, on the same locked read-modify-write as the
+    /// notice claim.
+    pub fn stamp_feedback_ask(
+        &mut self,
+        dir: &Path,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> io::Result<()> {
+        self.update_locked(dir, |current| {
+            current.feedback_ask_last = Some(now);
+            true
+        })
+        .map(|_| ())
     }
 
-    /// The one claim shape both once-per-install flags use.
-    ///
-    /// The claim re-reads `state.json` under the state lock instead of
-    /// writing back the snapshot this value was loaded from: two concurrent
-    /// CLI runs each hold their own snapshot, and the second writer would
-    /// otherwise put its own flag over the first's record and the
-    /// once-per-install claim would fire twice. The lock covers the
-    /// read-edit-write, so the re-read is the record no other writer is
-    /// changing. `self` is left holding what the file now holds.
-    ///
-    /// The flag is set only when the record that makes the claim
-    /// once-per-install was written: a write failure is returned, and the
-    /// caller can tell a claimed-and-recorded notice from one that will
-    /// repeat rather than vanishing unasked.
-    fn claim(&mut self, dir: &Path, flag: fn(&mut State) -> &mut bool) -> io::Result<bool> {
+    /// Record the CLI version this config directory now runs under (the
+    /// once-per-version delivery drain's claim): writes only when the
+    /// recorded version differs, so every run after the claim compares
+    /// and writes nothing. Same locked shape as the notice claim, so
+    /// concurrent first runs of the same version claim it once.
+    pub fn stamp_cli_version(&mut self, dir: &Path, version: &str) -> io::Result<()> {
+        self.update_locked(dir, |current| {
+            if current.cli_version_last_run.as_deref() == Some(version) {
+                false
+            } else {
+                current.cli_version_last_run = Some(version.to_string());
+                true
+            }
+        })
+        .map(|_| ())
+    }
+
+    /// Stamp the delivery backoff window's end (the drain's failed-attempt
+    /// cooldown): exits inside the window skip the drain wait; the next
+    /// enabled run's drain thread still attempts delivery regardless.
+    /// Unconditional like the ask stamp — the window is the latest
+    /// failure's, and a fresh timestamp never repeats.
+    pub fn stamp_delivery_backoff(
+        &mut self,
+        dir: &Path,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> io::Result<()> {
+        self.update_locked(dir, |current| {
+            current.delivery_backoff_until = Some(until);
+            true
+        })
+        .map(|_| ())
+    }
+
+    /// The one locked read-modify-write every state mutation rides: the
+    /// re-read under the state lock instead of writing back the snapshot
+    /// this value was loaded from — two concurrent CLI runs each hold their
+    /// own snapshot, and the second writer would otherwise put its own flag
+    /// over the first's record and a once-per-install claim would fire
+    /// twice. `edit` returns whether anything changed; `false` writes
+    /// nothing. `self` is left holding what the file now holds, and the
+    /// write failure is returned so a caller can tell a recorded claim from
+    /// one that will repeat rather than vanishing unasked.
+    fn update_locked(
+        &mut self,
+        dir: &Path,
+        edit: impl FnOnce(&mut State) -> bool,
+    ) -> io::Result<bool> {
         let _lock = lock_state(dir)?;
         let mut current = read_state(dir).unwrap_or_else(fresh_state);
-        if *flag(&mut current) {
+        if !edit(&mut current) {
             *self = current;
             return Ok(false);
         }
-        *flag(&mut current) = true;
         save_state(dir, &current)?;
         *self = current;
         Ok(true)
@@ -154,18 +229,18 @@ fn fresh_state() -> State {
     State {
         install_id: uuid_v4(),
         notice_shown: false,
-        feedback_ask_shown: false,
+        feedback_ask_last: None,
+        cli_version_last_run: None,
+        delivery_backoff_until: None,
     }
 }
 
-/// Persist `state.json` (atomic-ish: staging file + rename).
+/// Persist `state.json` (atomic-ish: staging file + rename). The derive is
+/// the schema: no field list is spelled here.
 pub fn save_state(dir: &Path, state: &State) -> io::Result<()> {
-    let body = serde_json::json!({
-        "install_id": state.install_id,
-        "notice_shown": state.notice_shown,
-        "feedback_ask_shown": state.feedback_ask_shown,
-    });
-    write_atomic(&state_path(dir), body.to_string().as_bytes())
+    let body =
+        serde_json::to_string(state).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_atomic(&state_path(dir), body.as_bytes())
 }
 
 /// The parsed `config.json` object. A missing file is an empty map; an
@@ -235,7 +310,7 @@ fn lock_file(dir: &Path, name: &str) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(dir.join(name))?;
-    file.lock_exclusive()?;
+    fs4::FileExt::lock(&file)?;
     Ok(file)
 }
 
@@ -276,24 +351,11 @@ pub fn save_config_telemetry(dir: &Path, enabled: bool) -> io::Result<()> {
 
 fn read_state(dir: &Path) -> Option<State> {
     let text = fs::read_to_string(state_path(dir)).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let install_id = value.get("install_id")?.as_str()?;
-    if !is_uuid_shape(install_id) {
+    let state: State = serde_json::from_str(&text).ok()?;
+    if !is_uuid_shape(&state.install_id) {
         return None;
     }
-    let notice_shown = value
-        .get("notice_shown")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let feedback_ask_shown = value
-        .get("feedback_ask_shown")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    Some(State {
-        install_id: install_id.to_string(),
-        notice_shown,
-        feedback_ask_shown,
-    })
+    Some(state)
 }
 
 /// Loose UUID shape check: 8-4-4-4-12 hex groups with dashes. Corrupt or
@@ -308,62 +370,11 @@ fn is_uuid_shape(s: &str) -> bool {
             .all(|(p, len)| p.len() == len && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Persist `bytes` to `path` atomic-ish: a non-predictable staging file in
-/// the same directory, created exclusively with 0600 at birth (both state
-/// files hold private data — the install UUID and the opt-out choice), then
-/// renamed over the target; the parent directory is fsynced after the
-/// rename.
-///
-/// Crate-local by necessity: the CLI's staged-file kit is not callable from
-/// here (the CLI is this crate's consumer), so the state files' writer
-/// states the same hardening once in the module that owns them.
+/// Persist `bytes` to `path` through the crate's staged-write kit, created
+/// 0600 at birth: both state files hold private data — the install UUID and
+/// the opt-out choice.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("relate");
-    let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(".{name}.tmp-{}-{seq}-{nanos}", std::process::id()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp)?;
-    let staged = file.write_all(bytes).and_then(|()| file.sync_all());
-    // Close the staging file before renaming: on Windows an open handle
-    // blocks the rename.
-    drop(file);
-    let result = staged
-        .and_then(|()| fs::rename(&tmp, path))
-        .and_then(|()| sync_parent_dir(dir));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
-/// fsync the parent directory so the rename itself is durable. Non-unix
-/// platforms cannot portably open a directory for syncing.
-#[cfg(unix)]
-fn sync_parent_dir(dir: &Path) -> io::Result<()> {
-    fs::File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_parent_dir(_dir: &Path) -> io::Result<()> {
-    Ok(())
+    crate::atomic_file::write_atomic(path, bytes, 0o600)
 }
 
 #[cfg(test)]
@@ -378,7 +389,7 @@ mod tests {
         assert_eq!(persistence, Persistence::Durable);
         assert!(is_uuid_shape(&first.install_id));
         assert!(!first.notice_shown);
-        assert!(!first.feedback_ask_shown);
+        assert!(first.feedback_ask_last.is_none());
         assert!(state_path(&dir).is_file());
 
         let (second, _) = load_or_create_state(&dir);
@@ -397,16 +408,20 @@ mod tests {
         let (mut second, _) = load_or_create_state(&dir);
 
         assert!(first.claim_notice(&dir).unwrap());
-        assert!(second.claim_feedback_ask(&dir).unwrap());
+        // The ask record stamps the same locked shape the notice claims.
+        assert!(second.stamp_feedback_ask(&dir, chrono::Utc::now()).is_ok());
 
         let (recorded, _) = load_or_create_state(&dir);
         assert!(recorded.notice_shown, "{recorded:?}");
-        assert!(recorded.feedback_ask_shown, "{recorded:?}");
+        assert!(recorded.feedback_ask_last.is_some(), "{recorded:?}");
         assert_eq!(recorded.install_id, first.install_id);
 
         // A second claim of the same flag is still not a fresh claim.
         assert!(!second.claim_notice(&dir).unwrap());
-        assert!(!first.claim_feedback_ask(&dir).unwrap());
+        assert!(
+            !first.claim_notice(&dir).unwrap(),
+            "a second claim of any flag is not fresh"
+        );
     }
 
     /// A state that cannot be written is returned with the fact that it is
@@ -451,19 +466,18 @@ mod tests {
     }
 
     #[test]
-    fn claim_feedback_ask_is_true_once_and_persists() {
+    fn the_ask_stamp_persists_and_overwrites() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let (mut state, _) = load_or_create_state(dir);
-        assert!(
-            state.claim_feedback_ask(dir).unwrap(),
-            "first check asks the feedback question"
-        );
-        assert!(
-            !state.claim_feedback_ask(dir).unwrap(),
-            "second check is suppressed by the feedback_ask_shown flag"
-        );
-        assert!(load_or_create_state(dir).0.feedback_ask_shown);
+        let first = chrono::Utc::now();
+        state.stamp_feedback_ask(dir, first).unwrap();
+        // A later process (fresh load, same dir) sees the persisted stamp,
+        // and a later ask overwrites it — one record, latest ask.
+        assert_eq!(load_or_create_state(dir).0.feedback_ask_last, Some(first));
+        let second = first + chrono::Duration::hours(1);
+        state.stamp_feedback_ask(dir, second).unwrap();
+        assert_eq!(load_or_create_state(dir).0.feedback_ask_last, Some(second));
     }
 
     /// A claim whose record could not be written is an error, not a claim:
@@ -477,10 +491,73 @@ mod tests {
         let mut state = State {
             install_id: "123e4567-e89b-42d3-a456-426614174000".to_string(),
             notice_shown: false,
-            feedback_ask_shown: false,
+            feedback_ask_last: None,
+            cli_version_last_run: None,
+            delivery_backoff_until: None,
         };
         assert!(state.claim_notice(&dir).is_err());
         assert!(!state.notice_shown, "an unrecorded claim is not claimed");
+    }
+
+    #[test]
+    fn cli_version_stamp_writes_only_on_change_and_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut state, _) = load_or_create_state(dir);
+        // A fresh state has no recorded version; the first stamp writes,
+        // the second (same version) does not, and a later different
+        // version writes again — the once-per-version claim.
+        assert_eq!(state.cli_version_last_run, None);
+        state.stamp_cli_version(dir, "1.0.3").unwrap();
+        state.stamp_cli_version(dir, "1.0.3").unwrap();
+        assert_eq!(
+            load_or_create_state(dir).0.cli_version_last_run,
+            Some("1.0.3".to_string())
+        );
+        state.stamp_cli_version(dir, "1.0.4").unwrap();
+        assert_eq!(
+            load_or_create_state(dir).0.cli_version_last_run,
+            Some("1.0.4".to_string())
+        );
+    }
+
+    #[test]
+    fn delivery_backoff_stamp_persists_and_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut state, _) = load_or_create_state(dir);
+        let first = chrono::Utc::now() + chrono::Duration::minutes(15);
+        state.stamp_delivery_backoff(dir, first).unwrap();
+        assert_eq!(
+            load_or_create_state(dir).0.delivery_backoff_until,
+            Some(first)
+        );
+        // A later stamp overwrites — the window is the latest failure's.
+        let second = first + chrono::Duration::minutes(15);
+        state.stamp_delivery_backoff(dir, second).unwrap();
+        assert_eq!(
+            load_or_create_state(dir).0.delivery_backoff_until,
+            Some(second)
+        );
+    }
+
+    /// A state file written before the two delivery fields existed loads
+    /// with both absent — the schema addition is additive, and an older
+    /// binary reading a newer file ignores the keys it does not know.
+    #[test]
+    fn pre_delivery_state_files_load_with_both_fields_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            state_path(&dir),
+            r#"{"install_id": "123e4567-e89b-42d3-a456-426614174000", "notice_shown": true}"#,
+        )
+        .unwrap();
+        let (state, _) = load_or_create_state(&dir);
+        assert_eq!(state.cli_version_last_run, None);
+        assert_eq!(state.delivery_backoff_until, None);
+        assert!(state.notice_shown);
     }
 
     #[test]
@@ -635,7 +712,7 @@ mod tests {
             done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
             "the second writer waits while the lock is held"
         );
-        FileExt::unlock(&held).unwrap();
+        drop(held);
         done_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the waiting update runs once the lock is free");

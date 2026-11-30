@@ -10,13 +10,14 @@ use std::collections::{BTreeMap, HashSet};
 
 use relate_core::{Error, Result, Value};
 use relate_ir::{Expr, Projection};
+use relate_names::SmallName;
 
 use crate::eval::{eval, is_agg_expr};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
 use super::scope::is_star_item;
-use super::scope::{projection_names, projects_name, result_column, uncolliding_prefix};
+use super::scope::{projection_names, projects_name, result_column};
 
 /// Whether an `ORDER BY` key must read the projected row even when its
 /// expression is verbatim a projection item.
@@ -40,16 +41,16 @@ fn order_key_alias_scoped(expr: &Expr, items: &[Projection], explicit_grouping: 
 /// key can never overwrite — or be read back as — a user alias. The `__`
 /// namespace is where internal columns live, and a user alias is allowed to
 /// spell one (`AS __ord0`).
-fn parked_prefix(items: &[Projection]) -> String {
-    uncolliding_parked_prefix(&projection_names(items))
+fn parked_prefix(graph: &ExecGraph<'_>, items: &[Projection]) -> String {
+    uncolliding_parked_prefix(graph, &projection_names(items))
 }
 
 /// [`parked_prefix`] over a row scope's real column vocabulary: the form
 /// for the paths that order rows without projection items (the catalog
 /// `YIELD` paging, whose composed rows are their own scope), so the
 /// collision guard is decided by the columns that actually exist.
-fn uncolliding_parked_prefix(columns: &[String]) -> String {
-    uncolliding_prefix("__ord", columns.iter().map(String::as_str))
+fn uncolliding_parked_prefix(graph: &ExecGraph<'_>, columns: &[String]) -> String {
+    graph.uncolliding_prefix("__ord", columns.iter().map(String::as_str))
 }
 
 /// One projection's `ORDER BY` keys, each with its resolved scope decision
@@ -77,17 +78,41 @@ struct KeyPlan<'a> {
     parked: String,
 }
 
+/// The one per-key plan builder both column-vocabulary constructors share
+/// ([`OrderKeys::parked_only`] over projection items,
+/// [`OrderKeys::over_columns`] over a row scope's real columns): a parked
+/// name per key off the caller's freshened `prefix`, and the
+/// null-on-failure policy the caller's vocabulary decides — the two
+/// constructors differ in nothing else ([`OrderKeys::new`] layers the
+/// verbatim table on top of the parked-only plan).
+fn keyed_plan<'a>(
+    keys: impl IntoIterator<Item = &'a relate_ir::OrderItem>,
+    prefix: &str,
+    null_on_failure: impl Fn(&Expr) -> bool,
+) -> Vec<KeyPlan<'a>> {
+    keys.into_iter()
+        .enumerate()
+        .map(|(index, key)| KeyPlan {
+            key,
+            verbatim: None,
+            null_on_failure: null_on_failure(&key.expr),
+            parked: format!("{prefix}{index}"),
+        })
+        .collect()
+}
+
 impl<'a> OrderKeys<'a> {
     /// Every key's plan, verbatim resolution included — for callers that
     /// evaluate keys against a projected row. The per-key scope depends only
     /// on the key expressions and the items, never on a row, so the decision
     /// is taken once here.
     pub(crate) fn new(
+        graph: &ExecGraph<'_>,
         keys: &'a [relate_ir::OrderItem],
         items: &'a [Projection],
         explicit_grouping: bool,
     ) -> Self {
-        let mut this = Self::parked_only(keys, items);
+        let mut this = Self::parked_only(graph, keys, items);
         for (index, key) in keys.iter().enumerate() {
             if !order_key_alias_scoped(&key.expr, items, explicit_grouping) {
                 this.plan[index].verbatim = verbatim_column(items, &key.expr);
@@ -103,21 +128,15 @@ impl<'a> OrderKeys<'a> {
     /// `null_on_failure` decision for every plan it builds; [`Self::new`]
     /// inherits it rather than recomputing the same value.
     pub(crate) fn parked_only(
+        graph: &ExecGraph<'_>,
         keys: impl IntoIterator<Item = &'a relate_ir::OrderItem>,
         items: &'a [Projection],
     ) -> Self {
-        let parked_prefix = parked_prefix(items);
+        let parked_prefix = parked_prefix(graph, items);
         Self {
-            plan: keys
-                .into_iter()
-                .enumerate()
-                .map(|(index, key)| KeyPlan {
-                    key,
-                    verbatim: None,
-                    null_on_failure: reads_unprojected_name(&key.expr, items),
-                    parked: format!("{parked_prefix}{index}"),
-                })
-                .collect(),
+            plan: keyed_plan(keys, &parked_prefix, |expr| {
+                reads_unprojected_name(expr, items)
+            }),
         }
     }
 
@@ -129,19 +148,16 @@ impl<'a> OrderKeys<'a> {
     /// rows actually carry, never by a projection item list this path
     /// does not have. No verbatim table: with no projection items to
     /// answer from, every key is evaluated against the row.
-    pub(crate) fn over_columns(keys: &'a [relate_ir::OrderItem], columns: &[String]) -> Self {
-        let parked_prefix = uncolliding_parked_prefix(columns);
+    pub(crate) fn over_columns(
+        graph: &ExecGraph<'_>,
+        keys: &'a [relate_ir::OrderItem],
+        columns: &[String],
+    ) -> Self {
+        let parked_prefix = uncolliding_parked_prefix(graph, columns);
         Self {
-            plan: keys
-                .iter()
-                .enumerate()
-                .map(|(index, key)| KeyPlan {
-                    key,
-                    verbatim: None,
-                    null_on_failure: reads_name_outside(&key.expr, columns),
-                    parked: format!("{parked_prefix}{index}"),
-                })
-                .collect(),
+            plan: keyed_plan(keys, &parked_prefix, |expr| {
+                reads_name_outside(expr, columns)
+            }),
         }
     }
 
@@ -285,27 +301,57 @@ fn reads_name_outside(expr: &Expr, columns: &[String]) -> bool {
         .any(|name| !columns.iter().any(|column| column == name))
 }
 
-/// The projection item each folded `ORDER BY` key answers from, or `None`
-/// when a key needs more than the folded row. The fold keeps no input rows,
-/// so a key is answerable only when it is one of the projection's items
-/// verbatim (an aggregate item's folded value included) or a bare variable
-/// naming a projected column; any other key declines the fold and the
-/// grouping path answers it.
-pub(crate) fn folded_order_items(
-    order: &[relate_ir::OrderItem],
-    items: &[Projection],
-) -> Option<Vec<usize>> {
+/// The resolved ORDER BY of a folded shape: each key's projection item
+/// and that item's output name, the pair both consumers actually read
+/// (the fold's item lookup and the column rewrite) — so the caller never
+/// indexes back into the slice with an unchecked position.
+pub(crate) fn folded_order_names<'a>(
+    order: &'a [relate_ir::OrderItem],
+    items: &'a [Projection],
+) -> Option<Vec<(&'a relate_ir::OrderItem, String)>> {
     order
         .iter()
         .map(|key| {
-            items.iter().enumerate().position(|(index, item)| {
-                !is_star_item(item)
-                    && (item.expr == key.expr
-                        || matches!(&key.expr, Expr::Variable(name)
-                    if name == item.output_name(index).as_str()))
-            })
+            items
+                .iter()
+                .enumerate()
+                .position(|(index, item)| {
+                    !is_star_item(item)
+                        && (item.expr == key.expr
+                            || matches!(&key.expr, Expr::Variable(name)
+                        if name == item.output_name(index).as_str()))
+                })
+                .map(|item| (key, items[item].output_name(item)))
         })
         .collect()
+}
+
+/// Rewrite the ORDER BY onto output columns: each key resolves to its
+/// output column through the canonical [`folded_order_names`] (an
+/// expression equal to an output item, or a bare reference to an output
+/// name), and becomes a reference to that item's column. A key the
+/// grouped rows cannot evaluate is `None`.
+pub(crate) fn order_on_columns(
+    order: &[relate_ir::OrderItem],
+    items: &[Projection],
+    var: &SmallName,
+) -> Option<Vec<relate_ir::OrderItem>> {
+    // The rewrite's own precondition, enforced at the boundary: no output
+    // column may be named like the pattern's node variable, or a
+    // rewritten key resolves against the scan's binding, not the grouped
+    // row (the caller no longer has to remember the gate).
+    if super::scope::projects_name(items, var) {
+        return None;
+    }
+    Some(
+        folded_order_names(order, items)?
+            .into_iter()
+            .map(|(key, name)| relate_ir::OrderItem {
+                expr: Expr::Variable(SmallName::from_name(&name)),
+                ascending: key.ascending,
+            })
+            .collect(),
+    )
 }
 
 pub(crate) fn cmp_sort_keys(
@@ -324,82 +370,11 @@ pub(crate) fn cmp_sort_keys(
     ia.cmp(&ib)
 }
 
-/// Apply a catalog clause's own `YIELD` paging stages (`ORDER BY`/`SKIP`/
-/// `LIMIT`), in written order, to the composed rows. The stage interpreter
-/// is the same one ordinary projections use for their paging sub-grammar;
-/// it lives here beside those helpers so `project_catalog` stays lookup →
-/// prefill → project → filter.
-pub(crate) fn apply_yield_page_stages(
-    graph: &ExecGraph<'_>,
-    params: &BTreeMap<String, Value>,
-    stages: &[relate_parser::PageStage],
-    output: &mut Vec<Row>,
-) -> Result<()> {
-    for stage in stages {
-        match stage {
-            relate_parser::PageStage::OrderBy(items) => {
-                let order = items
-                    .iter()
-                    .map(|item| {
-                        Ok(relate_ir::OrderItem {
-                            expr: relate_front::lower_expr(&item.expr)?,
-                            ascending: !item.descending,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                // The catalog rows are their own scope: a `YIELD` key names
-                // an output column, so parking reads the row itself, and
-                // the key plan resolves its parked-prefix collision guard
-                // and null-on-failure policy from the column vocabulary
-                // the composed rows actually carry — every column any row
-                // of the cross join holds — never from a projection item
-                // list this path does not have.
-                let columns: Vec<String> = {
-                    let mut columns = HashSet::new();
-                    for row in output.iter() {
-                        columns.extend(row.keys().cloned());
-                    }
-                    columns.into_iter().collect()
-                };
-                let keys = OrderKeys::over_columns(&order, &columns);
-                for row in output.iter_mut() {
-                    park_order_keys(&keys, row, |expr, scope| eval(graph, scope, expr, params))?;
-                }
-                sort_rows_by_parked_keys(&keys, output, None)?;
-                unpark_order_keys(&keys, output);
-            }
-            relate_parser::PageStage::Skip(expr) => {
-                let count = resolve_page_bound(graph, params, &relate_front::lower_expr(expr)?)?;
-                *output = page(
-                    std::mem::take(output),
-                    PageBounds {
-                        skip: count,
-                        limit: None,
-                    },
-                );
-            }
-            relate_parser::PageStage::Limit(expr) => {
-                let count = resolve_page_bound(graph, params, &relate_front::lower_expr(expr)?)?;
-                *output = page(
-                    std::mem::take(output),
-                    PageBounds {
-                        skip: 0,
-                        limit: Some(count),
-                    },
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Reserve the row buffer, then sample RSS while those rows are still the
 /// live workspace and before the key vector is built.
 fn hold_sort_rows(rows: &[Row]) -> Result<relate_core::tokens::WorkspaceCharge> {
-    let charge = relate_core::tokens::WorkspaceCharge::retain_with(|| {
-        crate::workspace::row_buffer_bytes(rows)
-    })?;
-    relate_core::tokens::peak_hold("sort");
+    let charge = crate::workspace::charge_row_buffer(rows)?;
+    relate_core::tokens::peak_hold(relate_core::tokens::peak_families::SORT);
     Ok(charge)
 }
 
@@ -409,7 +384,7 @@ fn hold_sort_keys<'a>(
     let charge = relate_core::tokens::WorkspaceCharge::retain_with(|| {
         crate::workspace::sort_key_columns(keys)
     })?;
-    relate_core::tokens::peak_hold("sort");
+    relate_core::tokens::peak_hold(relate_core::tokens::peak_families::SORT);
     Ok(charge)
 }
 
@@ -517,6 +492,48 @@ fn take_parked_top_k(
     Ok(keyed.into_iter().map(|(_, _, row)| row).collect())
 }
 
+/// A running page over one stream — the per-row twin of
+/// [`page`]'s whole-table cut: the `SKIP`/`LIMIT` counters a landing shape
+/// consumes one row at a time, so no container re-spells the bounds pair.
+pub(crate) struct PageCursor {
+    skip_left: usize,
+    limit_left: Option<usize>,
+}
+
+impl PageCursor {
+    pub(crate) fn new(bounds: PageBounds) -> Self {
+        Self {
+            skip_left: bounds.skip,
+            limit_left: bounds.limit,
+        }
+    }
+
+    /// Whether this row takes a slot: the `SKIP` counter first, then one
+    /// `LIMIT` slot. The slot is spent even when a later stage (the
+    /// trailing `WHERE`) drops the row — the page is cut before it. A spent
+    /// page admits nothing (the funnels stop at [`Self::is_exhausted`], and
+    /// the guard keeps a stray offer from underflowing the counter).
+    pub(crate) fn admit(&mut self) -> bool {
+        if self.skip_left > 0 {
+            self.skip_left -= 1;
+            return false;
+        }
+        match self.limit_left.as_mut() {
+            Some(0) => false,
+            Some(left) => {
+                *left -= 1;
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// Whether the `LIMIT` is spent.
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.limit_left == Some(0)
+    }
+}
+
 /// The clause's page bounds: how many leading rows `SKIP` drops and how
 /// many `LIMIT` keeps. One named pair, so the feed, the merge paths, the
 /// window decision and the finish tail all read `bounds.skip` and
@@ -535,6 +552,39 @@ impl PageBounds {
     /// empty.
     pub(crate) fn answers_nothing(self) -> bool {
         self.limit == Some(0)
+    }
+
+    /// Whether this page cuts anything at all — a `SKIP`, a `LIMIT`, or
+    /// both. The one spelling of "the clause pages", so no consumer
+    /// re-spells the bounds fields.
+    pub(crate) fn is_paged(self) -> bool {
+        self.skip > 0 || self.limit.is_some()
+    }
+
+    /// A skip-only page: everything before `skip` drops, the rest is kept.
+    /// The one spelling of the one-sided bounds, so a `SKIP`- or `LIMIT`-
+    /// only stage (the catalog's YIELD paging) never re-spells the literal.
+    pub(crate) fn skip(skip: usize) -> Self {
+        Self { skip, limit: None }
+    }
+
+    /// A limit-only page from the start: the first `limit` rows are kept.
+    pub(crate) fn limit(limit: usize) -> Self {
+        Self {
+            skip: 0,
+            limit: Some(limit),
+        }
+    }
+
+    /// No page at all — the stage that already paged elsewhere reads this
+    /// third state by name, so no consumer re-spells the unpaged literal
+    /// (a near-miss `limit: Some(0)` is exactly the empty page
+    /// [`Self::answers_nothing`] names).
+    pub(crate) fn unpaged() -> Self {
+        Self {
+            skip: 0,
+            limit: None,
+        }
     }
 }
 

@@ -87,10 +87,12 @@ fn scalar_option_text(value: &Value) -> Option<String> {
 fn index_create_statement(
     detail: &IndexDetailSpec,
     name: &str,
-    entity: EntityKind,
     stored_options: &BTreeMap<String, Value>,
 ) -> Option<String> {
     let kind = detail.kind;
+    // The entity kind is the detail's own `relationship` flag — derived
+    // once here, never threaded in beside the detail that carries it.
+    let entity = EntityKind::from_relationship_flag(detail.relationship);
     let variable = entity_variable(entity);
     let name = backtick(name);
     // The EACH form ([`is_lookup`]'s one LOOKUP decision): Neo4j CE's
@@ -154,13 +156,11 @@ fn stored_options<'a>(
 /// the one [`index_create_statement`] renderer (one renderer, two callers
 /// — never a second copy). `None` is the SHOW column's NULL.
 fn index_statement(
-    facts: &IndexFacts,
     detail: Option<&IndexDetailSpec>,
     name: &str,
     options: &BTreeMap<String, Value>,
 ) -> Option<String> {
-    let entity = EntityKind::from_relationship_flag(facts.relationship);
-    detail.and_then(|d| index_create_statement(d, name, entity, options))
+    detail.and_then(|d| index_create_statement(d, name, options))
 }
 
 /// The index's CREATE statement for the checkpoint's schema mirror
@@ -184,11 +184,8 @@ pub(super) fn index_ddl_statement(
     if backing_constraint_by_name(&idx.name, constraints).is_some() {
         return None;
     }
-    let detail = details.get(&idx.name);
-    let facts = IndexFacts::resolve(idx, detail, None);
     index_statement(
-        &facts,
-        detail,
+        details.get(&idx.name),
         &idx.name,
         stored_options(index_options, &idx.name),
     )
@@ -212,12 +209,11 @@ fn index_row(
 ) -> Row {
     let options = stored_options(ctx.index_options, &idx.name);
     let entity = EntityKind::from_relationship_flag(facts.relationship);
-    let index_statement = index_statement(facts, detail, &idx.name, options);
     // A constraint's backing index shows the owning constraint's CREATE
     // CONSTRAINT (Neo4j parity); every standalone index shows its own.
     let create_statement = match backing {
         Some(def) => super::constraints::constraint_statement_for(def, ctx.current, ctx.derived),
-        None => index_statement,
+        None => index_statement(detail, &idx.name, options),
     };
     // The options column always carries an `indexConfig` entry in Neo4j's
     // shape; the stored map omits it for kinds that carry no config. The
@@ -495,21 +491,24 @@ mod tests {
     fn options_column_carries_the_empty_index_config() {
         let g = Graph::default();
         exec_autocommit(&g, "CREATE INDEX r1 FOR (n:Label) ON (n.prop)").unwrap();
-        let options = column(
-            &exec_cypher(&g, "SHOW INDEXES YIELD options"),
-            "options",
-            |value| match value {
-                relate_core::Value::Map(map) => Some(map.clone()),
-                _ => None,
-            },
-        );
-        assert!(
-            options[0]
-                .get(crate::exec::ddl_options::KEY_INDEX_CONFIG)
-                .is_some(),
-            "{:?}",
-            options[0]
-        );
+        // The unfiltered listing leads with the synthesized lookup rows, so
+        // the index under test is selected by name, never by position.
+        let result = exec_cypher(&g, "SHOW INDEXES YIELD name, options");
+        let names = column(&result, "name", string_cell);
+        let options = column(&result, "options", |value| match value {
+            relate_core::Value::Map(map) => Some(map.clone()),
+            _ => None,
+        });
+        let row = names
+            .iter()
+            .position(|name| name == "r1")
+            .expect("index r1 is listed");
+        // The whole value, not key presence: a non-empty config fails.
+        let expected = std::collections::BTreeMap::from([(
+            crate::exec::ddl_options::KEY_INDEX_CONFIG.to_string(),
+            relate_core::Value::Map(std::sync::Arc::new(std::collections::BTreeMap::new())),
+        )]);
+        assert_eq!(*options[row], expected);
     }
 
     /// A rule created inside an open transaction is not committed yet, so

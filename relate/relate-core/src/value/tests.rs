@@ -77,10 +77,7 @@ fn to_display_string_matches_neo4j_2026_09() {
         // `vector()`'s argument, never a `NOT NULL` type expression
         // (TypeConversion4 [3], StringInterpolation [1.10]).
         (
-            Value::Vector {
-                coord: VectorCoordKind::Int8,
-                values: vec![Value::Int(1), Value::Int(2)].into(),
-            },
+            Value::vector(VectorCoordKind::Int8, VectorCoords::from_int(vec![1, 2])),
             "vector([1, 2], 2, INTEGER8)",
         ),
     ];
@@ -91,51 +88,70 @@ fn to_display_string_matches_neo4j_2026_09() {
 
 #[test]
 fn vector_literal_is_a_value_constructor() {
-    let vector = |coord, values: Vec<Value>| Value::Vector {
-        coord,
-        values: values.into(),
-    };
+    let vector = |coord, values: VectorCoords| Value::vector(coord, values);
     assert_eq!(
-        vector(VectorCoordKind::Int8, vec![Value::Int(1), Value::Int(2)]).to_cypher_literal(),
+        vector(VectorCoordKind::Int8, VectorCoords::from_int(vec![1, 2])).to_cypher_literal(),
         "vector([1, 2], 2, INTEGER8)"
     );
     assert_eq!(
         vector(
             VectorCoordKind::Float32,
-            vec![Value::Float(1.0), Value::Float(2.5)]
+            VectorCoords::from_f32(vec![1.0, 2.5])
         )
         .to_cypher_literal(),
         "vector([1.0, 2.5], 2, FLOAT32)"
     );
+    // 256.0 is BFLOAT16-exact; the hand-built 257.0 this case used before
+    // ADR-0706 was a shape no engine path could produce (the `vector()`
+    // coercion narrows to the kind), and the checked constructor now
+    // refuses it.
     assert_eq!(
-        vector(VectorCoordKind::BFloat16, vec![Value::Float(257.0)]).to_cypher_literal(),
-        "vector([257.0], 1, BFLOAT16)"
+        vector(
+            VectorCoordKind::BFloat16,
+            VectorCoords::from_f32(vec![256.0])
+        )
+        .to_cypher_literal(),
+        "vector([256.0], 1, BFLOAT16)"
     );
 }
 
-/// The one float policy at the old vector-only `1e16` boundary: the
-/// scalar, literal and display forms agree, and the decimal spelling parses
-/// back to the same value (the scientific form is not needed to
-/// round-trip).
+/// The one float policy at the old vector-only `1e16` boundary: pinned
+/// through the value's own forms, so the test proves the scalar literal, the
+/// scalar display and the vector coordinate spelling all read one policy —
+/// not merely that one helper returns the expected text.
 #[test]
 fn float_literal_policy_is_shared_by_scalars_and_vector_coordinates() {
-    assert_eq!(float_literal(1.0), "1.0");
-    assert_eq!(float_literal(1.5), "1.5");
-    assert_eq!(float_literal(1.0e16), "10000000000000000.0");
-    assert_eq!(float_literal(9.007199254740992e15), "9007199254740992.0");
-    assert_eq!(float_literal(f64::NAN), "NaN");
-    assert_eq!(float_literal(f64::INFINITY), "Infinity");
-    assert_eq!(float_literal(f64::NEG_INFINITY), "-Infinity");
+    // One spelling table, both accessors: a scalar's literal and display
+    // forms must agree with each other and with the vector coordinate text.
+    let cases: [(f64, &str); 7] = [
+        (1.0, "1.0"),
+        (1.5, "1.5"),
+        (1.0e16, "10000000000000000.0"),
+        (9.007199254740992e15, "9007199254740992.0"),
+        (f64::NAN, "NaN"),
+        (f64::INFINITY, "Infinity"),
+        (f64::NEG_INFINITY, "-Infinity"),
+    ];
+    for (value, expected) in cases {
+        let scalar = Value::Float(value);
+        assert_eq!(scalar.to_cypher_literal(), expected, "{value:?}");
+        assert_eq!(scalar.to_display_string(), expected, "{value:?}");
+    }
     for value in [1.0e16, 9.007199254740992e15, 1.7976931348623157e308] {
         assert_eq!(
-            float_literal(value).parse::<f64>().expect("round-trips"),
+            Value::Float(value)
+                .to_cypher_literal()
+                .parse::<f64>()
+                .expect("round-trips"),
             value
         );
     }
-    let vector = Value::Vector {
-        coord: VectorCoordKind::Float64,
-        values: vec![Value::Float(1.0e16)].into(),
-    };
+    let vector = Value::vector(
+        VectorCoordKind::Float64,
+        VectorCoords::from_f64(vec![1.0e16]),
+    );
+    // The vector's literal embeds the very coordinate spelling the table
+    // pins above.
     assert_eq!(
         vector.to_cypher_literal(),
         "vector([10000000000000000.0], 1, FLOAT)"
@@ -259,14 +275,17 @@ fn clone_shares_arc_payloads() {
     };
     assert!(Arc::ptr_eq(a, b));
 
-    let vector = Value::Vector {
-        coord: VectorCoordKind::Float32,
-        values: vec![Value::Float(1.0), Value::Float(2.0)].into(),
-    };
-    let (Value::Vector { values: a, .. }, Value::Vector { values: b, .. }) =
+    let vector = Value::vector(
+        VectorCoordKind::Float32,
+        VectorCoords::from_f32(vec![1.0, 2.0]),
+    );
+    let (Value::Vector { coords: a, .. }, Value::Vector { coords: b, .. }) =
         (&vector, &vector.clone())
     else {
         panic!("clone changed the variant");
+    };
+    let (VectorCoords::F32(a), VectorCoords::F32(b)) = (a, b) else {
+        panic!("clone changed the family");
     };
     assert!(Arc::ptr_eq(a, b));
 }
@@ -318,36 +337,24 @@ fn vector_eq_is_elementwise_numeric() {
     // elements compare by mathematical value, so an Int element matches
     // the Float it denotes. A derived `av == bv` (the old code) was
     // variant-strict and disagreed with DISTINCT/GROUP BY.
-    let int_backed = Value::Vector {
-        coord: VectorCoordKind::Float64,
-        values: vec![Value::Int(1)].into(),
-    };
-    let float_backed = Value::Vector {
-        coord: VectorCoordKind::Float64,
-        values: vec![Value::Float(1.0)].into(),
-    };
+    let int_backed = Value::vector(VectorCoordKind::Float64, VectorCoords::from_int(vec![1]));
+    let float_backed = Value::vector(VectorCoordKind::Float64, VectorCoords::from_f64(vec![1.0]));
     assert!(int_backed.eq_non_null(&float_backed));
     assert!(float_backed.eq_non_null(&int_backed));
     // ... including the exact large-magnitude rule elementwise.
-    let big_int_backed = Value::Vector {
-        coord: VectorCoordKind::Float64,
-        values: vec![Value::Int(9_007_199_254_740_993)].into(),
-    };
-    let near_float_backed = Value::Vector {
-        coord: VectorCoordKind::Float64,
-        values: vec![Value::Float(9_007_199_254_740_992.0)].into(),
-    };
+    let big_int_backed = Value::vector(
+        VectorCoordKind::Float64,
+        VectorCoords::from_int(vec![9_007_199_254_740_993]),
+    );
+    let near_float_backed = Value::vector(
+        VectorCoordKind::Float64,
+        VectorCoords::from_f64(vec![9_007_199_254_740_992.0]),
+    );
     assert!(!big_int_backed.eq_non_null(&near_float_backed));
     // Different values and different coordinate kinds stay unequal.
-    let two = Value::Vector {
-        coord: VectorCoordKind::Float64,
-        values: vec![Value::Float(2.0)].into(),
-    };
+    let two = Value::vector(VectorCoordKind::Float64, VectorCoords::from_f64(vec![2.0]));
     assert!(!int_backed.eq_non_null(&two));
-    let other_kind = Value::Vector {
-        coord: VectorCoordKind::Int32,
-        values: vec![Value::Int(1)].into(),
-    };
+    let other_kind = Value::vector(VectorCoordKind::Int32, VectorCoords::from_int(vec![1]));
     assert!(!int_backed.eq_non_null(&other_kind));
 }
 
@@ -398,11 +405,19 @@ fn logical_bytes_cases() -> Vec<(Value, u64)> {
         ),
         (Value::Uuid(7), 16),
         (
-            Value::Vector {
-                coord: VectorCoordKind::Float64,
-                values: vec![Value::Float(1.0), Value::Float(2.0)].into(),
-            },
+            Value::vector(
+                VectorCoordKind::Float64,
+                VectorCoords::from_f64(vec![1.0, 2.0]),
+            ),
             16 + 16,
+        ),
+        // The charge is the buffer's real footprint: 4 B per FLOAT32 coord.
+        (
+            Value::vector(
+                VectorCoordKind::Float32,
+                VectorCoords::from_f32(vec![1.0, 2.0]),
+            ),
+            16 + 8,
         ),
     ]
 }
@@ -498,10 +513,7 @@ fn tagged_roundtrip() {
         Value::from_json_tagged(&point.to_json_tagged()).unwrap(),
         point
     );
-    let vector = Value::Vector {
-        coord: VectorCoordKind::Int32,
-        values: vec![Value::Int(1), Value::Int(2)].into(),
-    };
+    let vector = Value::vector(VectorCoordKind::Int32, VectorCoords::from_int(vec![1, 2]));
     assert_eq!(
         Value::from_json_tagged(&vector.to_json_tagged()).unwrap(),
         vector
@@ -899,4 +911,16 @@ fn maps_compare_by_size_then_sorted_keys_then_values() {
     );
     // Across types a map stays incomparable.
     assert_eq!(m(&[("k", Value::Int(1))]).compare(&Value::Int(1)), None);
+}
+
+// An empty path (public fields; any decoder or foreign binding can
+// produce one) renders the empty chain — never a panic: the walk's
+// pinned shape admits "nothing" beside the node-then-links alternation.
+#[test]
+fn an_empty_path_renders_the_empty_chain() {
+    let empty = Value::from_path(Path {
+        nodes: vec![],
+        rels: vec![],
+    });
+    assert_eq!(empty.to_display_string(), "");
 }

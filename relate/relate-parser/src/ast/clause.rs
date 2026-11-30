@@ -1,6 +1,7 @@
 //! The query and update clause nodes.
 
 use super::*;
+use relate_model::identifier::quote_identifier_shaped;
 
 /// CIP-135 conditional clause: `WHEN <pred> THEN { <body> } [WHEN <pred>
 /// THEN { <body> }]* [ELSE { <body> }]`. Each branch's `body`/`else_body`
@@ -10,6 +11,64 @@ use super::*;
 pub struct ConditionalClause {
     pub branches: Vec<WhenBranch>,
     pub else_body: Option<Statement>,
+}
+
+impl ConditionalClause {
+    /// The one body that stands in for the whole clause's output shape:
+    /// every branch and the ELSE body project the same shape (validated
+    /// separately), so the first WHEN branch represents them, falling back
+    /// to ELSE. `None` only for a clause with neither.
+    pub fn representative_body(&self) -> Option<&Statement> {
+        self.branches
+            .first()
+            .map(|b| &b.body)
+            .or(self.else_body.as_ref())
+    }
+}
+
+/// A statement arm's result shape, as far as the text decides it: the
+/// UNION column rules compare it across arms (see [`branch_shape`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BranchShape<'a> {
+    /// A trailing `RETURN` with these explicit items.
+    Items(&'a [ReturnItem]),
+    /// `RETURN *`, or a trailing `CALL` subquery that exports columns:
+    /// the column set is unknowable until execution.
+    Wildcard,
+    /// No result at all (`FINISH`, a write-only arm, a unit `CALL`).
+    Omitted,
+}
+
+/// The conditional a clause list consists of alone (`{ WHEN ... }`), if
+/// it is one: such an arm has no `RETURN` of its own, so its shape is its
+/// branches' ([`ConditionalClause::representative_body`]).
+pub(crate) fn sole_conditional(clauses: &[Clause]) -> Option<&ConditionalClause> {
+    match clauses {
+        [Clause::Conditional(cc)] => Some(cc),
+        _ => None,
+    }
+}
+
+/// Classifies one arm's clause list. CIP-135: a sole conditional is
+/// classified through its representative body (CIP-213: that body's own
+/// projection stage).
+pub fn branch_shape(clauses: &[Clause]) -> BranchShape<'_> {
+    if let Some(cc) = sole_conditional(clauses) {
+        return match cc.representative_body() {
+            Some(inner) => branch_shape(&inner.projection_stage().clauses),
+            None => BranchShape::Omitted,
+        };
+    }
+    match clauses.last() {
+        Some(Clause::Return(rc)) if rc.items.iter().any(|item| item.all) => BranchShape::Wildcard,
+        Some(Clause::Return(rc)) => BranchShape::Items(&rc.items),
+        // A final CALL subquery exports that body's columns (plus the
+        // in-scope names before it); a unit call leaves the arm columnless.
+        Some(Clause::CallSubquery(csq)) if csq.statement.projects_columns() => {
+            BranchShape::Wildcard
+        }
+        _ => BranchShape::Omitted,
+    }
 }
 
 /// One `WHEN <predicate> THEN <single-query>` branch of a `ConditionalClause`.
@@ -71,9 +130,67 @@ pub struct ScanHint {
     pub label: SmallName,
 }
 
-/// One `USING INDEX [SEEK] <variable>:<Label>(<property>[, …])` hint.
+/// The index kind a `USING INDEX`-family hint names: the plain
+/// `USING INDEX [SEEK]` form, the range-typed `USING RANGE INDEX` form,
+/// or the text-typed `USING TEXT INDEX` form. The kinds share one
+/// fulfillability policy — the front end validates the variable, label
+/// and WHERE predicate for every kind, exactly as it does for the plain
+/// hint — and differ in the spelling rendered back to the user and in two
+/// capabilities, [`IndexHintKind::serves_is_not_null`] and
+/// [`IndexHintKind::serves_point_seek`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexHintKind {
+    Index,
+    RangeIndex,
+    TextIndex,
+}
+
+impl IndexHintKind {
+    /// The kind as written between `USING` and the variable — `INDEX`,
+    /// `RANGE INDEX`, or `TEXT INDEX` — the one spelling the front
+    /// end's unfulfillable-hint error (42N76), the plan-time `01N31`
+    /// description and the parser's after-USING expected-list render;
+    /// every consumer reads it here, none re-stores it.
+    pub fn as_written(&self) -> &'static str {
+        match self {
+            IndexHintKind::Index => "INDEX",
+            IndexHintKind::RangeIndex => "RANGE INDEX",
+            IndexHintKind::TextIndex => "TEXT INDEX",
+        }
+    }
+
+    /// Whether an index of this kind serves an `IS NOT NULL` predicate on
+    /// the hinted property: a plain or RANGE index does, a TEXT index does
+    /// not (live Neo4j 2026.10.1: a `TEXT INDEX` hint with only `IS NOT
+    /// NULL` is 42N77/42N76). The front end's hint fulfillability rule
+    /// reads it here, the one home of the per-kind capability.
+    pub fn serves_is_not_null(&self) -> bool {
+        match self {
+            IndexHintKind::Index | IndexHintKind::RangeIndex => true,
+            IndexHintKind::TextIndex => false,
+        }
+    }
+
+    /// Whether an index of this kind serves a `point.withinBBox` seek on
+    /// the hinted property: only the plain hint can name a point index; a
+    /// RANGE or TEXT hint names an index kind that holds no spatial
+    /// ordering. The front end's hint fulfillability rule reads it here,
+    /// beside its sibling capability.
+    pub fn serves_point_seek(&self) -> bool {
+        match self {
+            IndexHintKind::Index => true,
+            IndexHintKind::RangeIndex | IndexHintKind::TextIndex => false,
+        }
+    }
+}
+
+/// One index hint — `USING INDEX`, `USING RANGE INDEX`, or `USING TEXT
+/// INDEX` — naming `<variable>:<Label>(<property>[, …])`; the `[SEEK]`
+/// modifier belongs to the plain spelling only (`USING INDEX SEEK`; the
+/// RANGE and TEXT spellings take no modifier).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexHint {
+    pub kind: IndexHintKind,
     pub variable: SmallName,
     pub label: SmallName,
     pub properties: Vec<SmallName>,
@@ -82,11 +199,15 @@ pub struct IndexHint {
 impl IndexHint {
     /// The hinted property list as one text — `name`, `name, surname` —
     /// the one spelling both the front end's unfulfillable-hint error
-    /// (42N76) and the plan-time `01N31` description render.
+    /// (42N76) and the plan-time `01N31` description render. Each name
+    /// goes through the canonical display quoting
+    /// (`quote_identifier_shaped`: bare when plain, backtick-escaped
+    /// otherwise), so an exotic name cannot break the message carrying
+    /// it.
     pub fn properties_text(&self) -> String {
         self.properties
             .iter()
-            .map(|property| property.to_string())
+            .map(|property| property.with_str(quote_identifier_shaped))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -335,6 +456,30 @@ pub struct ReturnItem {
     pub alias: Option<SmallName>,
     pub all: bool,
     pub source_text: Option<String>,
+}
+
+impl ReturnItem {
+    /// The implicit name an unaliased item carries: its bare variable, or
+    /// the variable a map projection is a view of (both paren-transparent).
+    /// The one derivation of the implicit-name vocabulary.
+    pub fn implicit_name(&self) -> Option<&SmallName> {
+        match self.expr.unparen() {
+            Expr::Variable(v) => Some(v),
+            other => other.map_projection_var(),
+        }
+    }
+
+    /// The column name the item projects: its alias, else
+    /// [`Self::implicit_name`], else its verbatim source text. `None` only
+    /// for an item that carries none of the three (never a parsed one). The
+    /// one home of the output-name rule: the parser's UNION column check and
+    /// the front's scope passes both read it.
+    pub fn output_name(&self) -> Option<SmallName> {
+        self.alias
+            .clone()
+            .or_else(|| self.implicit_name().cloned())
+            .or_else(|| self.source_text.as_deref().map(SmallName::from_name))
+    }
 }
 
 /// An item in ORDER BY.

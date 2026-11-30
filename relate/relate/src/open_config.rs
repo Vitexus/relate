@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use relate_core::{
     parse_expression_memory_limit, parse_memory_limit, parse_positive_memory_limit,
-    require_positive_memory_limit, require_traversal_depth, PreviewFeatures, MAX_TRAVERSAL_DEPTH,
+    require_positive_memory_limit, require_traversal_depth, PreviewFeatures, PreviewSources,
+    MAX_TRAVERSAL_DEPTH,
 };
 use relate_executor::PatternEngine;
 use relate_storage::{CodecOpenConfig, SnapshotCodecKind};
@@ -184,6 +185,13 @@ pub(crate) fn resolve_memory_limit(opts: &OpenOptions) -> Result<u64> {
     }
 }
 
+/// The load thread count: the option's `Some` value wins, then
+/// `RELATE_LOAD_THREADS`, then the machine's available parallelism. Zero and
+/// invalid values fail the open in the fail-before-lease preflight.
+pub(crate) fn resolve_load_threads(opts: &OpenOptions) -> Result<relate_core::LoadThreads> {
+    relate_core::resolve_load_threads(opts.load_threads)
+}
+
 /// The traversal-depth admission limit from an already-read
 /// `RELATE_MAX_TRAVERSAL_DEPTH` value (LABS-610). Unset or blank is the
 /// default ([`MAX_TRAVERSAL_DEPTH`]). A present value must parse as an
@@ -234,6 +242,47 @@ pub(crate) fn resolve_expression_memory_limit(opts: &OpenOptions) -> Result<Opti
     })
 }
 
+/// The largest memo budget (whole MiB) whose byte form fits a `u64`.
+const MAX_MEMO_BUDGET_MIB: u64 = u64::MAX >> 20;
+
+/// Resolve the executor memo budget in whole MiB (ADR-0657): an explicit
+/// [`OpenOptions`] value wins, then `RELATE_EXPRESSION_MEMO_BUDGET`, then
+/// the default. A bad value fails the open naming the setting.
+pub(crate) fn resolve_expression_memo_budget(opts: &OpenOptions) -> Result<u64> {
+    match opts.expression_memo_budget {
+        Some(mib) => require_memo_budget("expression_memo_budget", mib),
+        None => expression_memo_budget_from_setting(std::env::var("RELATE_EXPRESSION_MEMO_BUDGET")),
+    }
+}
+
+/// The memo budget from the raw `RELATE_EXPRESSION_MEMO_BUDGET` read:
+/// unset or blank is the default; otherwise a plain non-negative integer
+/// of MiB (no sign, no unit). Pure in the raw result, so tests never touch
+/// the process environment.
+pub(crate) fn expression_memo_budget_from_setting(
+    raw: std::result::Result<String, std::env::VarError>,
+) -> Result<u64> {
+    const NAME: &str = "RELATE_EXPRESSION_MEMO_BUDGET";
+    let Some(raw) = present_env_value(NAME, raw)? else {
+        return Ok(relate_executor::DEFAULT_MEMO_BUDGET_MIB);
+    };
+    let mib = raw.trim().parse::<u64>().map_err(|_| {
+        crate::Error::semantic(format!(
+            "invalid {NAME} '{raw}': expected a non-negative whole number of MiB"
+        ))
+    })?;
+    require_memo_budget(NAME, mib)
+}
+
+fn require_memo_budget(name: &str, mib: u64) -> Result<u64> {
+    if mib > MAX_MEMO_BUDGET_MIB {
+        return Err(crate::Error::semantic(format!(
+            "invalid {name} {mib}: exceeds {MAX_MEMO_BUDGET_MIB} MiB"
+        )));
+    }
+    Ok(mib)
+}
+
 /// Bytes from the raw `RELATE_EXPRESSION_MEMORY_LIMIT` read: `None`
 /// (unset or blank) leaves the engine default to the caller; `none`/`0` is
 /// the explicit no-cap opt-out. A present-but-unusable value (bad UTF-8 or a
@@ -267,6 +316,65 @@ fn positive_u64_setting(name: &str, raw: Option<&str>, default: u64) -> Result<u
             .filter(|v| *v > 0)
             .ok_or_else(|| crate::Error::semantic(format!("invalid {name} '{raw}'"))),
         None => Ok(default),
+    }
+}
+
+/// The per-commit WAL payload cap (ADR-0650): the
+/// `OpenOptions::wal_payload_limit` option with the
+/// `RELATE_WAL_PAYLOAD_LIMIT` fallback, unset keeping the 256 MiB default
+/// (`Error::WAL_PAYLOAD_CAP_BYTES`). A present-but-invalid value fails open
+/// naming the source the value came from — the same contract as every
+/// memory knob, never a silent fall-back to the default. The cap is
+/// bounded by the WAL frame format's own record-length field
+/// (`MAX_RECORD_PAYLOAD`), so a value the format cannot encode is refused
+/// at resolution.
+pub(crate) fn resolve_wal_payload_limit(opts: &OpenOptions) -> Result<u64> {
+    resolved_wal_payload_limit(
+        opts.wal_payload_limit,
+        std::env::var("RELATE_WAL_PAYLOAD_LIMIT"),
+    )
+}
+
+/// The pure core of [`resolve_wal_payload_limit`]: the option, the
+/// already-read environment value, and the default. Each source's parse
+/// failure and frame-bound refusal name that source — the field or the
+/// variable the operator actually set — and unset-everywhere keeps the
+/// 256 MiB default.
+fn resolved_wal_payload_limit(
+    option: Option<u64>,
+    setting: std::result::Result<String, std::env::VarError>,
+) -> Result<u64> {
+    match option {
+        Some(n) => bounded_wal_payload_limit(
+            require_positive_memory_limit("wal_payload_limit", n)?,
+            "wal_payload_limit",
+        ),
+        None => match wal_payload_limit_from_setting(setting)? {
+            Some(cap) => bounded_wal_payload_limit(cap, "RELATE_WAL_PAYLOAD_LIMIT"),
+            None => Ok(relate_core::Error::WAL_PAYLOAD_CAP_BYTES),
+        },
+    }
+}
+
+/// Refuse a cap the WAL frame format cannot encode (ADR-0650), through
+/// relate-storage's one check — the same comparison, bound and refusal
+/// sentence its own constructors run — so the two spellings cannot drift;
+/// the source label names where the value came from.
+fn bounded_wal_payload_limit(cap: u64, source: &str) -> Result<u64> {
+    relate_storage::check_payload_cap(cap, source).map(|()| cap)
+}
+
+/// The `RELATE_WAL_PAYLOAD_LIMIT` value: unset, blank, and whitespace are
+/// `Ok(None)` (the caller keeps the default); a present value uses
+/// [`parse_positive_memory_limit`], the same `SIZE` grammar as every memory
+/// knob, and a bad value fails naming the variable. Pure in the raw value,
+/// so tests never touch the process environment.
+fn wal_payload_limit_from_setting(
+    raw: std::result::Result<String, std::env::VarError>,
+) -> Result<Option<u64>> {
+    match present_env_value("RELATE_WAL_PAYLOAD_LIMIT", raw)? {
+        Some(raw) => parse_positive_memory_limit("RELATE_WAL_PAYLOAD_LIMIT", &raw).map(Some),
+        None => Ok(None),
     }
 }
 
@@ -344,18 +452,46 @@ pub(crate) fn resolve_token_limits(opts: &OpenOptions) -> Result<crate::token_bu
 pub(crate) fn preview_features_from_setting(
     raw: std::result::Result<String, std::env::VarError>,
 ) -> Result<PreviewFeatures> {
-    match present_env_value("RELATE_PREVIEW", raw)? {
-        Some(value) => PreviewFeatures::parse(&value),
-        // Unset and blank both enable nothing — `parse("")` is
-        // `PreviewFeatures::none()`.
-        None => Ok(PreviewFeatures::none()),
+    // Unset and blank both enable nothing: the one optional opt-in rule.
+    PreviewFeatures::parse_optional(
+        relate_core::PREVIEW_ENV_VAR,
+        present_env_value(relate_core::PREVIEW_ENV_VAR, raw)?.as_deref(),
+    )
+}
+
+/// The preview sources the preflight can see (ADR-0371, ADR-0719): the
+/// `RELATE_PREVIEW` variable and the typed `OpenOptions.preview` field,
+/// known before the store exists. The store-committed part is not a
+/// field — a [`PreviewSources`] exists only once [`Self::complete`]
+/// joins the loaded store's declaration, so no value carries a
+/// stand-in for it.
+#[derive(Clone, Copy)]
+pub(crate) struct PreflightPreview {
+    env: PreviewFeatures,
+    option: PreviewFeatures,
+}
+
+impl PreflightPreview {
+    /// The complete sources, the store's declaration joined (ADR-0719
+    /// decision 3) — the one construction of the open's resolved set.
+    pub(crate) fn complete(self, config: PreviewFeatures) -> PreviewSources {
+        PreviewSources {
+            env: self.env,
+            config,
+            option: self.option,
+        }
     }
 }
 
-/// The preview-feature opt-in (ADR-0371): `RELATE_PREVIEW`, read once
-/// at open. See [`preview_features_from_setting`] for the contract.
-pub(crate) fn resolve_preview_features() -> Result<PreviewFeatures> {
-    preview_features_from_setting(std::env::var("RELATE_PREVIEW"))
+/// Resolve the preflight's preview sources. The typed field arrives
+/// already resolved (each surface parses its own spelling once, at its
+/// own boundary); the variable parses here — see
+/// [`preview_features_from_setting`] for its contract.
+pub(crate) fn resolve_preflight_preview(opts: &OpenOptions) -> Result<PreflightPreview> {
+    Ok(PreflightPreview {
+        env: preview_features_from_setting(std::env::var(relate_core::PREVIEW_ENV_VAR))?,
+        option: opts.preview,
+    })
 }
 
 /// The diagnostic pattern-engine switch (ADR-0519) from an already-read

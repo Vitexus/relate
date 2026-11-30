@@ -4,6 +4,7 @@
 //! they pin (LABS-392); both files follow the skill_cmd dir-module
 //! pattern to stay under the repo's 1k-line file budget.
 
+use super::banner::*;
 #[cfg(feature = "mcp")]
 use super::spawn::mcp_config;
 use super::*;
@@ -22,8 +23,14 @@ fn bind_reports_the_os_assigned_port_for_port_zero() {
 
 #[test]
 fn non_loopback_warning_only_fires_off_loopback() {
+    // The predicate is `setup`'s hoisted bind-posture fact; the test
+    // derives it the same way and passes the fact, as the caller does.
+    use relate_serve::is_loopback_host;
     for host in ["127.0.0.1", "localhost", "::1", "[::1]", "127.0.1.1"] {
-        assert!(non_loopback_warning(host).is_none(), "{host}");
+        assert!(
+            non_loopback_warning(is_loopback_host(host), &format!("--host {host}")).is_none(),
+            "{host}"
+        );
     }
     // A hostname that merely STARTS with a loopback address is not
     // loopback — the parse-based predicate must not be fooled.
@@ -34,7 +41,8 @@ fn non_loopback_warning_only_fires_off_loopback() {
         "docker0",
         "127.0.0.1.evil.com",
     ] {
-        let warning = non_loopback_warning(host).expect(host);
+        let warning =
+            non_loopback_warning(is_loopback_host(host), &format!("--host {host}")).expect(host);
         assert!(warning.contains("WARNING"), "{warning}");
         assert!(warning.contains("PLAINTEXT"), "{warning}");
         assert!(warning.contains(host), "{warning}");
@@ -58,6 +66,10 @@ fn url_host_brackets_ipv6_literals_for_url_rendering() {
         format!("bolt://{}:7687", url_host("::1")),
         "bolt://[::1]:7687"
     );
+    // A literal beside a bare port needs the brackets just the same, or
+    // the Neo4j-format startup lines name no readable address (the
+    // startup-line text itself is the e2e pin's job).
+    assert_eq!(format!("{}:7687", url_host("::1")), "[::1]:7687");
 }
 
 #[cfg(feature = "http")]
@@ -251,7 +263,7 @@ fn setup_resolves_auth_only_after_the_open_and_the_binds() {
 #[cfg(feature = "mcp")]
 #[test]
 fn mcp_config_advertises_the_opened_handles_mode() {
-    // ADR-0306 §3: write-cypher is listed exactly when the store accepts
+    // ADR-0306 §3: write_cypher is listed exactly when the store accepts
     // writes — the config's read_only follows the handle.
     let auth = relate_auth::AuthConfig::None;
     let admission = crate::serve_cmd::Admission {
@@ -260,6 +272,7 @@ fn mcp_config_advertises_the_opened_handles_mode() {
         ws_max_connections: 0,
         header_deadline: relate_serve::DEFAULT_HEADER_DEADLINE,
         body_deadline: relate_serve::DEFAULT_BODY_DEADLINE,
+        statement_timeout: relate::TimeoutPolicy::SERVED,
     };
     let writable = Arc::new(relate::Database::open(":memory:").expect("memory open"));
     assert!(!mcp_config(&writable, &auth, &admission).read_only);

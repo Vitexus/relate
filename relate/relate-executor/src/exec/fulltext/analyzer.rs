@@ -5,7 +5,6 @@ use relate_core::{bare_type_name, Error, Result, Value};
 
 use super::fold::fold;
 use super::stemmer::porter_stem;
-use super::tokenize;
 
 /// EnglishAnalyzer's default stop set (Lucene `DefaultEnglishStopWordSet`)
 /// — live-verified: `FOR 'the' WITH ANALYZER 'english'` matches nothing
@@ -23,6 +22,8 @@ pub(crate) enum Analyzer {
     /// `standard-folding`: the standard tokenizer plus ASCII folding.
     StandardFolding,
     English,
+    /// `cjk`: overlapping bigrams over Han, Hiragana and Katakana runs.
+    Cjk,
 }
 
 /// The one analyzer vocabulary: every fulltext analyzer name live Neo4j
@@ -30,8 +31,9 @@ pub(crate) enum Analyzer {
 /// behaviour it selects and the description live's
 /// `db.index.fulltext.listAvailableAnalyzers` reports for it (live-verified
 /// 2026-11-16 on neo4j:2026.10-enterprise) — `english` drops English stop
-/// words and Porter-stems, `standard-folding` folds Latin diacritics, every
-/// other admitted name shares the standard tokenizer. The name admission,
+/// words and Porter-stems, `standard-folding` folds Latin diacritics, `cjk`
+/// bigrams its CJK runs, every other admitted name shares the standard
+/// tokenizer. The name admission,
 /// the rejection sentence's list, `exec::ddl_options`' `fulltext.analyzer`
 /// config validation and the `listAvailableAnalyzers` rows all read these
 /// rows; the name list, the name→behaviour and the name→description
@@ -57,7 +59,7 @@ const ANALYZERS: [(&str, Analyzer, &str); 45] = [
     ("catalan", Analyzer::Standard, "Catalan analyzer with stemming and stop word filtering."),
     (
         "cjk",
-        Analyzer::Standard,
+        Analyzer::Cjk,
         "CJK - Chinese/Japanese/Korean - analyzer. Terms are normalised and case-folded. Produces bi-grams, and filters out stop words.",
     ),
     (
@@ -162,14 +164,15 @@ const ANALYZERS: [(&str, Analyzer, &str); 45] = [
 
 impl Analyzer {
     /// Resolve one evaluated `WITH ANALYZER` value against the canonical
-    /// analyzer-name table. A NULL value is CIP-225's "no override" (live
-    /// 2026.10.1 returns the standard-analyzer hits, no error), a STRING
-    /// must name a live-admitted analyzer (live 22N27), and every other
-    /// type is live's 22NB1 string type mismatch.
-    pub(crate) fn from_value(value: &Value) -> Result<Self> {
+    /// analyzer-name table. A NULL value is no override — live 2026.10.1
+    /// probed a NULL analyzer on a default index, where the hits are the
+    /// same either way — so the query follows the index's own analyzer
+    /// (ADR-0636). A STRING must name a live-admitted analyzer (live
+    /// 22N27), and every other type is live's 22NB1 string type mismatch.
+    pub(crate) fn from_value(value: &Value) -> Result<Option<Self>> {
         match value {
-            Value::Null => Ok(Self::Standard),
-            Value::String(name) => Self::from_name(name).ok_or_else(|| {
+            Value::Null => Ok(None),
+            Value::String(name) => Self::from_name(name).map(Some).ok_or_else(|| {
                 Error::argument_error(format!(
                     "Invalid input '{name}' for analyzer name. Expected to be {}.",
                     analyzer_names()
@@ -192,16 +195,178 @@ impl Analyzer {
             .find(|(admitted, _, _)| *admitted == name.as_str())
             .map(|(_, behavior, _)| *behavior)
     }
+}
 
+/// The kind of one tokenizer segment — the runs [`tokenize`] and
+/// [`cjk_bigrams`] classify a text into.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// A run of ordinary word characters (alphanumerics and `_`).
+    Word,
+    /// A run of Katakana characters.
+    Katakana,
+    /// A run of Han ideographs and Hiragana characters — the scripts written
+    /// without spaces between words.
+    Ideographic,
+}
+
+impl Kind {
+    /// The run kind `c` continues, or `None` where `c` is a separator.
+    fn of(c: char) -> Option<Self> {
+        if is_han(c) || is_hiragana(c) {
+            Some(Self::Ideographic)
+        } else if is_katakana(c) {
+            Some(Self::Katakana)
+        } else if c.is_alphanumeric() || c == '_' {
+            Some(Self::Word)
+        } else {
+            None
+        }
+    }
+}
+
+/// A Han ideograph: the blocks the reference tokenizer emits one character
+/// at a time, since Han text is written without spaces between words.
+fn is_han(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF        // Extension A
+        | 0x4E00..=0x9FFF      // Unified Ideographs
+        | 0xF900..=0xFAFF      // Compatibility Ideographs
+        | 0x20000..=0x2A6DF    // Extension B
+        | 0x2A700..=0x2EBEF    // Extensions C–F
+        | 0x2EBF0..=0x2EE5F    // Extension I
+        | 0x2F800..=0x2FA1F    // Compatibility Ideographs Supplement
+        | 0x30000..=0x3134F    // Extension G
+        | 0x31350..=0x323AF    // Extension H
+    )
+}
+
+/// Hiragana: one token per character, like Han.
+fn is_hiragana(c: char) -> bool {
+    matches!(c as u32, 0x3041..=0x3096 | 0x309D..=0x309F)
+}
+
+/// Katakana: a run of these stays one token (UAX #29's Katakana rule). The
+/// range includes the prolonged sound mark (U+30FC) and the iteration
+/// marks, so `データベース` stays one run.
+fn is_katakana(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x30A1..=0x30FA | 0x30FC..=0x30FF | 0x31F0..=0x31FF | 0x32D0..=0x32FE
+    )
+}
+
+/// A combining kana sound mark (U+3099 voiced, U+309A semi-voiced): it stays
+/// with the kana before it, so decomposed `か` + U+3099 reads as `が`.
+fn is_kana_mark(c: char) -> bool {
+    matches!(c as u32, 0x3099 | 0x309A)
+}
+
+/// Whether `c` attaches to the open run instead of ending it: the one
+/// decomposed-kana rule, a combining sound mark after an Ideographic or
+/// Katakana run. [`clusters`] asks this same predicate for the characters
+/// inside such a run.
+fn attaches_to_run(c: char, open: Option<Kind>) -> bool {
+    is_kana_mark(c) && matches!(open, Some(Kind::Ideographic | Kind::Katakana))
+}
+
+/// The characters of an `kind` run (Ideographic or Katakana), each with any
+/// trailing combining kana sound marks attached. A run is never empty and
+/// never starts with a sound mark (see [`attaches_to_run`]).
+fn clusters(run: &str, kind: Kind) -> Vec<&str> {
+    let mut chars = run.char_indices();
+    chars.next().expect("a run is never empty");
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (at, c) in chars {
+        if !attaches_to_run(c, Some(kind)) {
+            out.push(&run[start..at]);
+            start = at;
+        }
+    }
+    out.push(&run[start..]);
+    out
+}
+
+/// Walk `text`, lowercased, as its tokenizer segments: the runs of word
+/// characters, Katakana, and Han/Hiragana; every other character separates.
+fn for_each_segment(text: &str, mut each: impl FnMut(Kind, &str)) {
+    let lower = text.to_lowercase();
+    let mut open: Option<Kind> = None;
+    let mut start = 0;
+    for (at, c) in lower.char_indices() {
+        let kind = Kind::of(c);
+        if kind == open || attaches_to_run(c, open) {
+            continue;
+        }
+        if let Some(previous) = open {
+            each(previous, &lower[start..at]);
+        }
+        open = kind;
+        start = at;
+    }
+    if let Some(previous) = open {
+        each(previous, &lower[start..]);
+    }
+}
+
+/// Lowercase and split the way the reference tokenizer does. Latin text
+/// splits on any run of non-alphanumeric characters except `_` — live-fitted:
+/// the default analyzer keeps stop words and underscores (`foo_bar` is one
+/// token; `foo` alone matches nothing) and splits hyphenated words
+/// (`wish-granting` is two tokens), which is what the length statistics of
+/// the calibrated scores require. The scripts written without spaces between
+/// words split as UAX #29 has it: one token per Han ideograph and per
+/// Hiragana character, a whole Katakana run as one token — so `中文` is
+/// searchable inside `中文搜索引擎`.
+pub(super) fn tokenize(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for_each_segment(text, |kind, run| match kind {
+        Kind::Word | Kind::Katakana => tokens.push(run.to_string()),
+        Kind::Ideographic => tokens.extend(clusters(run, kind).into_iter().map(String::from)),
+    });
+    tokens
+}
+
+/// Whether `text` holds at least one term [`tokenize`] would emit — the
+/// lexical question the suffix grammar asks, without building the terms.
+pub(super) fn has_token(text: &str) -> bool {
+    let mut found = false;
+    for_each_segment(text, |_, _| found = true);
+    found
+}
+
+/// The `cjk` analyzer's terms: the overlapping character bigrams of every run
+/// of Han, Hiragana or Katakana characters, and [`tokenize`]'s terms
+/// elsewhere. A one-character run contributes no bigram — the reference
+/// analyzer's output is the same, so a lone ideograph is not searchable
+/// under `cjk`.
+fn cjk_bigrams(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for_each_segment(text, |kind, run| match kind {
+        Kind::Word => tokens.push(run.to_string()),
+        Kind::Katakana | Kind::Ideographic => {
+            tokens.extend(clusters(run, kind).windows(2).map(|pair| pair.concat()));
+        }
+    });
+    tokens
+}
+
+impl Analyzer {
     /// The analyzer's tokens: `standard` is the tokenizer alone (the
     /// default `standard-no-stop-words` index analyzer), `english` drops
-    /// English stop words and Porter-stems what remains.
+    /// English stop words and Porter-stems what remains, `standard-folding`
+    /// folds, `cjk` bigrams the CJK runs. Both sides of one scan run this
+    /// one analysis (ADR-0636): the index's stored tokens at corpus build,
+    /// and the query's terms when no `WITH ANALYZER` overrides — the
+    /// stored/query distinction lives in the [`Analyzers`] pair alone.
     pub(super) fn analyze(self, text: &str) -> Vec<String> {
-        let tokens = tokenize(text);
         match self {
-            Self::Standard => tokens,
-            Self::StandardFolding => tokens.iter().map(|token| fold(token)).collect(),
-            Self::English => tokens
+            Self::Cjk => cjk_bigrams(text),
+            Self::Standard => tokenize(text),
+            Self::StandardFolding => tokenize(text).iter().map(|token| fold(token)).collect(),
+            Self::English => tokenize(text)
                 .into_iter()
                 .filter(|token| !self.stop_words().contains(&token.as_str()))
                 .map(|token| porter_stem(&token))
@@ -217,24 +382,6 @@ impl Analyzer {
         matches!(self, Self::StandardFolding)
     }
 
-    /// The tokens a stored value contributes under the index's own analyzer:
-    /// folded for a folding index, the plain tokenizer otherwise (stop words
-    /// and stems stay a query-side shortcut).
-    pub(super) fn stored_tokens(self, text: &str) -> Vec<String> {
-        self.query_default().analyze(text)
-    }
-
-    /// The analyzer a query without `WITH ANALYZER` uses against an index
-    /// configured with `self`: the index's folding carries over, its stemming
-    /// does not (stored tokens are unstemmed).
-    pub(crate) fn query_default(self) -> Self {
-        if self.folds() {
-            self
-        } else {
-            Self::Standard
-        }
-    }
-
     /// The stop-word set this analyzer filters: `english`'s Lucene default
     /// set, empty for the analyzers that filter none. The one home for the
     /// variant→set mapping, read by [`Self::analyze`] and by the
@@ -242,7 +389,7 @@ impl Analyzer {
     pub(crate) fn stop_words(self) -> &'static [&'static str] {
         match self {
             Self::English => &ENGLISH_STOP_WORDS,
-            Self::Standard | Self::StandardFolding => &[],
+            Self::Standard | Self::StandardFolding | Self::Cjk => &[],
         }
     }
 }
@@ -257,11 +404,12 @@ pub(crate) struct Analyzers {
 
 impl Analyzers {
     /// `query_override` is the evaluated `WITH ANALYZER`; absent, the query
-    /// follows the index ([`Analyzer::query_default`]).
+    /// is analyzed by the index's own analyzer, exactly as its stored
+    /// tokens were (ADR-0636).
     pub(crate) fn new(index: Analyzer, query_override: Option<Analyzer>) -> Self {
         Self {
             index,
-            query: query_override.unwrap_or_else(|| index.query_default()),
+            query: query_override.unwrap_or(index),
         }
     }
 }
@@ -293,4 +441,167 @@ pub(crate) fn analyzer_catalog() -> impl Iterator<Item = AnalyzerCatalogEntry> {
             description,
             stopwords: behavior.stop_words(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenizer_splits_hyphens_and_lowercases() {
+        assert_eq!(
+            tokenize("A wish-granting GENIE."),
+            ["a", "wish", "granting", "genie"]
+        );
+        // Live 2026.10.1: `foo_bar` is one token, and `foo` alone does not
+        // match a document holding it.
+        assert_eq!(tokenize("foo_bar baz"), ["foo_bar", "baz"]);
+    }
+
+    #[test]
+    fn decomposed_kana_tokenizes_like_composed() {
+        // か + U+3099 is が; the mark is not a separator and not a term.
+        let decomposed = "か\u{3099}き\u{309A}";
+        assert_eq!(tokenize(decomposed), ["か\u{3099}", "き\u{309A}"]);
+        assert_eq!(tokenize("ハ\u{309A}ン"), ["ハ\u{309A}ン"]);
+        assert_eq!(
+            cjk_bigrams("あか\u{3099}い"),
+            ["あか\u{3099}", "か\u{3099}い"]
+        );
+        // The decomposed form emits the same number of terms as the composed
+        // one, each the composed term's base kana plus its sound mark.
+        assert_eq!(tokenize("がぎ"), ["が", "ぎ"]);
+        for (term, base) in tokenize(decomposed).iter().zip(["か", "き"]) {
+            assert!(term.starts_with(base));
+            assert_eq!(term.chars().count(), 2);
+        }
+        // A mark after a non-kana character is still a separator.
+        assert_eq!(tokenize("a\u{3099}b"), ["a", "b"]);
+    }
+
+    #[test]
+    fn tokenizer_splits_the_scripts_written_without_spaces() {
+        // One token per Han ideograph and per Hiragana character, a whole
+        // Katakana run as one token (live's UAX #29 shape) — the prolonged
+        // sound mark included, so `データベース` is one run.
+        assert_eq!(
+            tokenize("中文搜索引擎"),
+            ["中", "文", "搜", "索", "引", "擎"]
+        );
+        assert_eq!(
+            tokenize("日本語のテキスト"),
+            ["日", "本", "語", "の", "テキスト"]
+        );
+        assert_eq!(tokenize("graph データベース"), ["graph", "データベース"]);
+        // The prolonged sound mark (U+30FC) belongs to the run, not a
+        // separator: `データベース` is one token, never `デ` + `タベ` + `ス`.
+        assert_eq!(tokenize("データベース"), ["データベース"]);
+        assert_eq!(tokenize("テ\u{30FC}"), ["テ\u{30FC}"]);
+        // Space-separated Korean stays one token per word.
+        assert_eq!(tokenize("한국어 검색"), ["한국어", "검색"]);
+        // The cjk analyzer bigrams each run and yields nothing for a
+        // one-character run.
+        assert_eq!(
+            cjk_bigrams("中文搜索引擎"),
+            ["中文", "文搜", "搜索", "索引", "引擎"]
+        );
+        assert_eq!(
+            cjk_bigrams("graph データベース"),
+            ["graph", "デー", "ータ", "タベ", "ベー", "ース"]
+        );
+        assert_eq!(cjk_bigrams("图"), Vec::<String>::new());
+        assert_eq!(cjk_bigrams("한국어"), ["한국어"]);
+    }
+
+    #[test]
+    fn a_folding_analyzer_folds_diacritics_and_ligatures() {
+        assert_eq!(
+            Analyzer::StandardFolding.analyze("Eifr\u{e9}m Stra\u{df}e"),
+            ["eifrem", "strasse"]
+        );
+    }
+
+    /// ADR-0636: without `WITH ANALYZER` the query runs the index's own
+    /// analyzer; an override replaces the query side alone.
+    #[test]
+    fn the_query_without_an_override_follows_the_index_analyzer() {
+        assert_eq!(
+            Analyzers::new(Analyzer::StandardFolding, None).query,
+            Analyzer::StandardFolding
+        );
+        assert_eq!(
+            Analyzers::new(Analyzer::English, None).query,
+            Analyzer::English
+        );
+        let overridden = Analyzers::new(Analyzer::StandardFolding, Some(Analyzer::English));
+        assert_eq!(
+            (overridden.index, overridden.query),
+            (Analyzer::StandardFolding, Analyzer::English)
+        );
+    }
+
+    #[test]
+    fn analyzers_differ_on_stop_words_and_stemming() {
+        assert_eq!(
+            Analyzer::Standard.analyze("The princesses"),
+            ["the", "princesses"]
+        );
+        assert_eq!(Analyzer::English.analyze("The princesses"), ["princess"]);
+    }
+
+    #[test]
+    fn the_index_analyzer_reads_its_stored_config() {
+        use std::collections::BTreeMap;
+        let config = |analyzer: Value| {
+            BTreeMap::from([(
+                "indexConfig".to_string(),
+                Value::Map(std::sync::Arc::new(BTreeMap::from([(
+                    crate::exec::ddl_options::KEY_FULLTEXT_ANALYZER.to_string(),
+                    analyzer,
+                )]))),
+            )])
+        };
+        assert_eq!(
+            crate::exec::ddl_options::index_analyzer(&BTreeMap::new(), "i").unwrap(),
+            Analyzer::Standard
+        );
+        assert_eq!(
+            crate::exec::ddl_options::index_analyzer(
+                &config(Value::String("standard-folding".into())),
+                "i"
+            )
+            .unwrap(),
+            Analyzer::StandardFolding
+        );
+        assert!(crate::exec::ddl_options::index_analyzer(
+            &config(Value::String("nope".into())),
+            "i"
+        )
+        .is_err());
+        assert!(crate::exec::ddl_options::index_analyzer(&config(Value::Int(1)), "i").is_err());
+    }
+
+    #[test]
+    fn analyzer_values_are_validated_like_live() {
+        // Live 2026.10.1: a NULL analyzer is no override — probed on a
+        // default index, where the hits are the same either way; the query
+        // follows the index's analyzer (ADR-0636). An unknown name is
+        // 22N27, a non-STRING value is 22NB1.
+        assert_eq!(Analyzer::from_value(&Value::Null).unwrap(), None);
+        assert_eq!(
+            Analyzer::from_value(&Value::String("ENGLISH".into())).unwrap(),
+            Some(Analyzer::English)
+        );
+        assert_eq!(
+            Analyzer::from_value(&Value::String("not-a-real-analyzer".into())).unwrap_err(),
+            Error::argument_error(format!(
+                "Invalid input 'not-a-real-analyzer' for analyzer name. Expected to be {}.",
+                analyzer_names()
+            ))
+        );
+        assert_eq!(
+            Analyzer::from_value(&Value::Int(42)).unwrap_err(),
+            Error::ty("Type mismatch: expected to be STRING but was 'INTEGER'.")
+        );
+    }
 }

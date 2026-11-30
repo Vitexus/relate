@@ -1,5 +1,11 @@
 use std::borrow::Cow;
 
+// The token-fact vocabulary (REL8-1423): the generic kind classification
+// (`ends_expression` / `introduces_operand`) the bracket classification
+// derives from — a submodule of the token module with the other kind
+// predicates (its file lives at `token/facts.rs`).
+mod facts;
+
 /// Token types for the Cypher lexer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenType {
@@ -22,6 +28,10 @@ pub enum TokenType {
     /// gate the run lexes as ordinary `*` tokens and the query fails with
     /// the parser's own syntax error, Neo4j's disabled-form behavior.
     ObfuscatedLiteral,
+    /// The CIP-281 annotation introducer `@`, lexed only under the
+    /// `cypher-annotations` preview gate. Without the gate `@` is the
+    /// ordinary `unexpected character: @` error token.
+    At,
     Parameter, // $param
 
     // Punctuation
@@ -132,6 +142,86 @@ pub enum TokenType {
 }
 
 impl TokenType {
+    /// A relationship pattern's start after a node pattern's `)`: the `-`
+    /// of `-[…]`/`--` or the `<-` of an incoming edge — the token pair
+    /// that tells a pattern (a predicate, a comprehension) from a
+    /// parenthesized expression. Consulted by the node-pattern lookahead
+    /// gate and the schema reader's FOR-target discrimination; the
+    /// pattern-body element loops spell the pair inside their wider
+    /// element-alternations, where a standalone predicate does not fit.
+    ///
+    /// Three consumer classes, one deliberate split:
+    ///
+    /// - the expression-context gates (the pattern-predicate and
+    ///   comprehension lookaheads) consult this fused pair only: there a
+    ///   `<` after a `)` keeps its comparison meaning (`RETURN (a) < -1`
+    ///   is a comparison against a negated operand), so the spaced left
+    ///   head is never claimed in an expression;
+    /// - the schema DDL FOR-target lookaheads are deliberately fused-only
+    ///   too — a deferred acceptance, not an expression context: no
+    ///   verified behavior exists yet for a spaced `< -` head in
+    ///   `CREATE INDEX/CONSTRAINT … FOR () < - [r:R] - ()`, so they keep
+    ///   rejecting it until one does;
+    /// - the pattern-body element loops admit the full set through
+    ///   [`Self::is_pattern_body_relationship_start`], the documented
+    ///   superset.
+    pub(crate) fn is_relationship_start(self) -> bool {
+        matches!(self, Self::Dash | Self::ArrowLeft)
+    }
+
+    /// The pattern-body superset of [`Self::is_relationship_start`]:
+    /// every token that opens a relationship element arm inside a
+    /// pattern body -- the fused pair (derived, so the superset holds by
+    /// construction), the spaced left head `< -` (a LessThan whose head
+    /// dash follows), and the stranded `->` of the single-dash form,
+    /// which the loop routes into the relationship head error instead of
+    /// a generic clause error. Consulted by the pattern-body element
+    /// loops and the unquantified-group juxtaposition rejection; never
+    /// by an expression-context gate or a DDL lookahead (see
+    /// [`Self::is_relationship_start`] for the split).
+    pub(crate) fn is_pattern_body_relationship_start(self) -> bool {
+        matches!(self, Self::LessThan | Self::ArrowRight) || self.is_relationship_start()
+    }
+
+    /// The tokens that continue a pattern body after an element: a new
+    /// node or group's `(`, or any relationship head (derived). Consulted
+    /// by the pattern-body element loop's continuation guard and the
+    /// unquantified-group juxtaposition rejection, so "an element
+    /// follows" has one home instead of two token lists.
+    pub(crate) fn starts_pattern_element(self) -> bool {
+        self == Self::LeftParen || self.is_pattern_body_relationship_start()
+    }
+
+    /// The tokens that can begin a CIP-28 quantifier (`*`, `+`, `{m,n}`):
+    /// consulted by the two pattern-body guards that look ahead for one
+    /// (the parenthesized-subpath group and the relationship pattern's
+    /// postfix quantifier), and named by the quantifier reader's
+    /// contract (`Parser::parse_quantifier`).
+    pub(crate) fn is_quantifier_start(self) -> bool {
+        matches!(self, Self::Star | Self::Plus | Self::LeftBrace)
+    }
+
+    /// The equality comparison's spelling — the one comparison with a
+    /// build site that has no token to read the table from: simple-CASE's
+    /// plain-value default (`parse_when_operand_element`). The table's
+    /// own `Equals` row reads this constant, so the text has one owner.
+    pub(crate) const EQUALS: &str = "=";
+
+    /// The dialect's comparison operators and their ADR-0505 §2 spellings,
+    /// ONE table at the lowest shared module (the token layer owns text
+    /// policy — `quote_identifier`, `is_field_terminator_word`): the set
+    /// and the spelling of every comparison variant live together. Its
+    /// readers: `Parser::take_comparison_spelling` (the cursor's
+    /// consuming read), the tokenless simple-CASE default
+    /// ([`Self::EQUALS`]), and the token-fact pin, which iterates
+    /// [`COMPARISON_SPELLINGS`].
+    pub(crate) fn comparison_spelling(self) -> Option<&'static str> {
+        COMPARISON_SPELLINGS
+            .iter()
+            .find(|(ty, _)| *ty == self)
+            .map(|(_, spelling)| *spelling)
+    }
+
     /// Returns true if this token type is a keyword (MATCH..PROFILE range).
     pub fn is_keyword(self) -> bool {
         matches!(
@@ -226,11 +316,27 @@ impl TokenType {
     /// narrower thing this crate also calls a schema name: the
     /// index/constraint name `ast::SchemaName` that
     /// `parse_optional_schema_name` / `parse_required_schema_name` read
-    /// (`Identifier`, `INDEX`, `CONSTRAINT` or a `$param` only).
+    /// (the command-name readers' admissible set — see
+    /// `Parser::parse_optional_schema_name` — plus a `$param`).
     pub fn is_schema_name(self) -> bool {
         self == TokenType::Identifier || self.is_keyword()
     }
 }
+
+/// The comparison family's variants and their ADR-0505 §2 spellings — the
+/// one enumerable home of the set: [`TokenType::comparison_spelling`]
+/// consults it, and the token-fact pin iterates it, so "every variant
+/// with a spelling introduces an operand" is asserted over the table
+/// itself, never over a hand-copied list.
+pub(crate) const COMPARISON_SPELLINGS: [(TokenType, &str); 7] = [
+    (TokenType::Equals, TokenType::EQUALS),
+    (TokenType::NotEquals, "<>"),
+    (TokenType::LessThan, "<"),
+    (TokenType::GreaterThan, ">"),
+    (TokenType::LessEqual, "<="),
+    (TokenType::GreaterEqual, ">="),
+    (TokenType::RegexMatch, "=~"),
+];
 
 /// The clause keywords: keyword tokens that start or continue a clause
 /// (`MATCH`, `ORDER BY`, `AS`, `DISTINCT`, ...). `is_ident_like()` rejects
@@ -393,6 +499,21 @@ pub struct Token<'a> {
 }
 
 impl<'a> Token<'a> {
+    /// The `$(expr)` dynamic-opener sentinel: a Parameter token with the
+    /// empty literal — the reserved encoding the lexer emits for the `(`
+    /// glued to the `$`, the parser expands
+    /// (`dynamic_label_quantifier_at`'s Default arm) and the normalizer
+    /// declines to render (the empty literal is an encoding, never a
+    /// name — see `cache_insert_eligible` for the separate
+    /// dynamic-operand uncacheability rule). The one home of the
+    /// encoding: no call site re-tests the raw literal. `pub(crate)`: both
+    /// consumers are in-crate (the normalizer, the parser's quantifier) —
+    /// widen only when a crate outside `relate-parser` must decode the
+    /// sentinel.
+    pub(crate) fn is_dynamic_opener_sentinel(&self) -> bool {
+        matches!(self.ty, TokenType::Parameter) && self.literal.is_empty()
+    }
+
     /// Build a token whose text is borrowed (`&'a str` / `&'static str`) or
     /// owned (`String`), per the ADR-0505 literal rule — `Into<Cow>` accepts
     /// all three without a hidden copy.
@@ -427,8 +548,9 @@ impl<'a> Token<'a> {
 /// The one declaration of the keyword vocabulary [`lookup_keyword`]
 /// accepts: each `spelling => variant` pair (aliases included) generates
 /// the stack-buffer match cascade, the derived [`LONGEST_KEYWORD_BYTES`]
-/// bound and the test's spelling table, so the cascade, the bound and the
-/// test can never drift apart — a spelling added here is classified,
+/// bound, the test's spelling table and the [`keyword_spellings`]
+/// iterator over it, so the cascade, the bound, the table and the
+/// iterator can never drift apart — a spelling added here is classified,
 /// bounded and exercised in the same change, and a spelling forgotten
 /// cannot exist (there is no second list to forget it from).
 macro_rules! declare_keywords {
@@ -478,9 +600,30 @@ macro_rules! declare_keywords {
         /// Every `(spelling, variant)` pair of the vocabulary, aliases
         /// included — generated from the same declaration as the cascade,
         /// so the test below pins the cascade itself, not a hand-copied
-        /// twin of it.
+        /// twin of it. The tests' one spelling iterator
+        /// ([`keyword_spellings`], directly below) derives from this same
+        /// single vocabulary home; the const itself stays private to the
+        /// module, so every consumer goes through the iterator and no
+        /// site decodes the byte-literal table inline.
         #[cfg(test)]
         const KEYWORD_SPELLINGS: &[(&[u8], TokenType)] = &[$(($spelling, $variant)),+];
+
+        /// [`KEYWORD_SPELLINGS`] as `&'static str` spellings — the one
+        /// decode of the byte-literal table, kept beside the table it
+        /// iterates so no test site converts inline. The declaration's
+        /// match patterns force byte-literal spellings, so every one is
+        /// ASCII by construction and the conversion is infallible.
+        /// `pub(crate)`: the token module's own tests and the parser's
+        /// schema tests share it.
+        #[cfg(test)]
+        pub(crate) fn keyword_spellings() -> impl Iterator<Item = (&'static str, TokenType)> {
+            KEYWORD_SPELLINGS.iter().map(|&(spelling, ty)| {
+                (
+                    std::str::from_utf8(spelling).expect("keyword spellings are ASCII"),
+                    ty,
+                )
+            })
+        }
     };
 }
 
@@ -621,230 +764,5 @@ pub(crate) fn token_start_byte(
 }
 
 #[cfg(test)]
-mod tests {
-    use relate_model::identifier::{quote_identifier_always, quote_identifier_shaped};
-
-    use super::*;
-
-    #[test]
-    fn test_lookup_keyword() {
-        assert_eq!(lookup_keyword("MATCH"), TokenType::MATCH);
-        assert_eq!(lookup_keyword("match"), TokenType::MATCH);
-        assert_eq!(lookup_keyword("Match"), TokenType::MATCH);
-        assert_eq!(lookup_keyword("RETURN"), TokenType::RETURN);
-        assert_eq!(lookup_keyword("foo"), TokenType::Identifier);
-        assert_eq!(lookup_keyword("ASCENDING"), TokenType::ASC);
-        assert_eq!(lookup_keyword("DESCENDING"), TokenType::DESC);
-    }
-
-    /// ADR-0505's stack-buffer lookup: the length short-circuit and the
-    /// untouched non-ASCII bytes keep every classification identical to the
-    /// old `to_ascii_uppercase` cascade.
-    #[test]
-    fn test_lookup_keyword_stack_buffer_paths() {
-        // The longest keywords still classify at exactly the bound.
-        assert_eq!(lookup_keyword("constraint"), TokenType::CONSTRAINT);
-        assert_eq!(lookup_keyword("descending"), TokenType::DESC);
-        // One byte past the bound short-circuits, keyword or not.
-        assert_eq!(lookup_keyword("constraints"), TokenType::Identifier);
-        assert_eq!(lookup_keyword("descendingx"), TokenType::Identifier);
-        // A full-width buffer that is not a keyword.
-        assert_eq!(lookup_keyword("abcdefghij"), TokenType::Identifier);
-        // Non-ASCII bytes are uppercased never, so a Unicode identifier
-        // (ADR-0182) cannot collide with an ASCII keyword spelling.
-        assert_eq!(lookup_keyword("mätch"), TokenType::Identifier);
-        assert_eq!(lookup_keyword("ÖR"), TokenType::Identifier);
-    }
-
-    /// Every keyword spelling of the one vocabulary declaration, aliases
-    /// included: each must classify to its variant and stay
-    /// case-insensitive. The table is generated from the same declaration
-    /// as `lookup_keyword`'s cascade (and `LONGEST_KEYWORD_BYTES` is
-    /// derived from it), so this pins the cascade itself — a spelling added
-    /// to the declaration is exercised here in the same change, and a
-    /// longer keyword raises the derived bound instead of silently
-    /// short-circuiting to `Identifier` in the lexer.
-    #[test]
-    fn test_every_keyword_spelling_classifies_case_insensitively() {
-        for &(spelling, ty) in KEYWORD_SPELLINGS {
-            // The declaration is byte-literal — the cascade's own arm form;
-            // every spelling is ASCII by construction.
-            let spelling = std::str::from_utf8(spelling).expect("keyword spellings are ASCII");
-            assert!(ty.is_keyword(), "{spelling}");
-            assert_eq!(lookup_keyword(spelling), ty, "{spelling}");
-            // The cascade is case-insensitive; the lowercase spelling
-            // classifies identically.
-            assert_eq!(
-                lookup_keyword(&spelling.to_ascii_lowercase()),
-                ty,
-                "{spelling}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_is_ident_like() {
-        assert!(TokenType::Identifier.is_ident_like());
-        // `RETURN` is a
-        // non-reserved word usable as an ordinary variable/alias name.
-        for ty in [
-            TokenType::RETURN,
-            TokenType::NODE,
-            TokenType::COUNT,
-            TokenType::ALL,
-            TokenType::NOT,
-            TokenType::IN,
-            TokenType::IS,
-            TokenType::NULL,
-            TokenType::TRUE,
-            TokenType::INFINITY,
-        ] {
-            assert!(ty.is_ident_like(), "{ty:?}");
-        }
-        for ty in CLAUSE_KEYWORDS {
-            assert!(ty.is_keyword() && !ty.is_ident_like(), "{ty:?}");
-        }
-        assert!(!TokenType::LeftParen.is_ident_like());
-    }
-
-    #[test]
-    fn test_is_schema_name() {
-        // ADR-0169: every clause keyword is a label name.
-        for ty in CLAUSE_KEYWORDS {
-            assert!(ty.is_schema_name(), "{ty:?}");
-        }
-        assert!(TokenType::Identifier.is_schema_name());
-        assert!(TokenType::RETURN.is_schema_name());
-        for ty in [
-            TokenType::LeftParen,
-            TokenType::Colon,
-            TokenType::Pipe,
-            TokenType::Parameter,
-            TokenType::String,
-            TokenType::Integer,
-        ] {
-            assert!(!ty.is_schema_name(), "{ty:?}");
-        }
-    }
-
-    #[test]
-    fn test_is_keyword() {
-        assert!(TokenType::MATCH.is_keyword());
-        assert!(TokenType::RETURN.is_keyword());
-        assert!(TokenType::PROFILE.is_keyword());
-        assert!(!TokenType::Identifier.is_keyword());
-        assert!(!TokenType::LeftParen.is_keyword());
-    }
-
-    #[test]
-    fn test_identifier_needs_quotes_shape() {
-        for bare in ["a", "_", "_a1", "Person", "ship_date", "x9"] {
-            assert!(
-                !identifier_needs_quotes(bare),
-                "{bare} is a bare identifier"
-            );
-            assert_eq!(quote_identifier(bare), bare);
-        }
-        for quoted in ["", "1abc", "a-b", "a b", "n.prop", "Ünïcode", "a`b"] {
-            assert!(
-                identifier_needs_quotes(quoted),
-                "{quoted:?} must be backtick-quoted"
-            );
-        }
-        assert_eq!(
-            quote_identifier("we`ird"),
-            "`we``ird`",
-            "an embedded backtick is doubled"
-        );
-    }
-
-    /// The display policy is shape-only: a keyword spelling renders bare (the
-    /// CIP-257 display corpus writes `when :: STRING`), while a name that
-    /// fails the plain identifier shape keeps its backticks. The DDL/canonical
-    /// policy stays keyword-aware: `quote_identifier("when")` is `` `when` ``,
-    /// which is what a generated statement needs in variable/alias positions.
-    #[test]
-    fn test_quote_identifier_shaped_is_shape_only() {
-        assert_eq!(quote_identifier_shaped("when"), "when");
-        assert_eq!(quote_identifier_shaped("order"), "order");
-        assert_eq!(quote_identifier_shaped("prop-3"), "`prop-3`");
-        assert_eq!(quote_identifier_shaped("a b"), "`a b`");
-        assert_eq!(quote_identifier_shaped(""), "``");
-        assert_eq!(
-            quote_identifier_shaped("we`ird"),
-            "`we``ird`",
-            "the display quoter reuses the one escape"
-        );
-        assert_eq!(
-            quote_identifier_shaped("prop-3"),
-            quote_identifier_always("prop-3")
-        );
-        assert_eq!(
-            quote_identifier("when"),
-            "`when`",
-            "the DDL/canonical policy stays keyword-aware"
-        );
-    }
-
-    /// The forced-quoted constructor always quotes, and shares the one
-    /// escape rule with [`quote_identifier`]'s quoting arm: an embedded
-    /// backtick is doubled in both spellings.
-    #[test]
-    fn test_quote_identifier_always_forces_the_quoting_arm() {
-        assert_eq!(quote_identifier_always("Person"), "`Person`");
-        assert_eq!(quote_identifier_always("ship_date"), "`ship_date`");
-        assert_eq!(quote_identifier_always("we`ird"), "`we``ird`");
-        assert_eq!(
-            quote_identifier_always("we`ird"),
-            quote_identifier("we`ird")
-        );
-    }
-
-    /// The rendering gate is ASCII-only even though the lexer accepts Unicode
-    /// identifiers (ADR-0182): a non-ASCII name that parses bare still renders
-    /// backticked, keeping generated Cypher ASCII and independent of the
-    /// pinned Unicode table version. The quoted form round-trips exactly.
-    #[test]
-    fn test_identifier_needs_quotes_is_ascii_only() {
-        for name in ["café", "Ünïcode", "名前"] {
-            assert_eq!(one_identifier(name), name, "{name} lexes bare");
-            assert!(identifier_needs_quotes(name), "{name} must render quoted");
-            let rendered = quote_identifier(name);
-            assert_eq!(rendered, format!("`{name}`"));
-            assert_eq!(one_identifier(&rendered), name);
-        }
-    }
-
-    /// The policy is keyword-aware: a keyword spelling is quoted even where
-    /// the grammar would take it bare (a property key after `.`, a label per
-    /// ADR-0169), because `CREATE INDEX ... ON (n.<prop>)` reads the property
-    /// through `is_ident_like()` and rejects a clause keyword. Every quoted
-    /// form lexes back to one `Identifier` token with the original spelling.
-    #[test]
-    fn test_identifier_quoting_is_keyword_aware_and_round_trips() {
-        for name in ["order", "Order", "match", "WHERE", "return", "count"] {
-            let rendered = quote_identifier(name);
-            assert_eq!(rendered, format!("`{name}`"), "keyword names are quoted");
-            assert_eq!(one_identifier(&rendered), name);
-        }
-        for ty in CLAUSE_KEYWORDS {
-            let spelling = format!("{ty:?}");
-            assert!(
-                identifier_needs_quotes(&spelling),
-                "{spelling} is a clause keyword"
-            );
-            assert_eq!(one_identifier(&quote_identifier(&spelling)), spelling);
-        }
-    }
-
-    /// The single `Identifier` token a rendered name lexes to, with its
-    /// literal as written — the round-trip half of the quoting policy.
-    fn one_identifier(rendered: &str) -> String {
-        let tokens = crate::lexer::tokenize(rendered);
-        let [token] = tokens.as_slice() else {
-            panic!("{rendered} must lex to one identifier token, got {tokens:?}");
-        };
-        assert_eq!(token.ty, TokenType::Identifier, "{rendered}");
-        token.literal.to_string()
-    }
-}
+#[path = "token_tests.rs"]
+mod tests;

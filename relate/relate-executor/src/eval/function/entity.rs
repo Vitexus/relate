@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use relate_core::{is_virtual_id, ElementIdRef, Error, PropertyMap, Result, Value};
+use relate_core::{is_virtual_id, temporal, ElementIdRef, Error, PropertyMap, Result, Value};
 
 use crate::overlay::ExecGraph;
 
@@ -45,6 +45,13 @@ pub(crate) fn backing_properties(
     stored: Option<Arc<PropertyMap>>,
 ) -> Option<Arc<PropertyMap>> {
     stored.or_else(|| is_virtual_id(id).then(|| Arc::clone(own)))
+}
+
+/// [`backing_properties`]' single-key sibling for a property read, which
+/// must not materialize the whole map: the own-map fallback applies only to
+/// a virtual entity, so a real id reads the store alone.
+pub(crate) fn virtual_own_prop(id: i64, own: &PropertyMap, key: &str) -> Option<Value> {
+    is_virtual_id(id).then(|| own.get(key).cloned()).flatten()
 }
 
 pub(super) fn bi_uuid(_graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
@@ -137,16 +144,19 @@ pub(super) fn bi_db_namefromelementid(
     Ok(match vals.first() {
         Some(Value::Null) | None => Value::Null,
         Some(Value::String(id)) => {
-            let parsed = ElementIdRef::parse(id);
-            if !parsed.is_some_and(|p| p.has_known_kind() && !p.id.is_empty()) {
-                return Err(Error::execution(
-                    "ElementIdUnexpectedFormat: Element ID has an unexpected format",
-                ));
-            }
-            let Some(namespace) = parsed.and_then(|p| p.namespace()) else {
-                return Err(Error::execution(
-                    "ElementIdUnexpectedFormat: No database corresponds to the given element id",
-                ));
+            let Some(parsed) =
+                ElementIdRef::parse(id).filter(|p| p.has_known_kind() && !p.id.is_empty())
+            else {
+                return Err(Error::execution(format!(
+                    "ElementIdUnexpectedFormat: Element ID {id} has an unexpected format."
+                )));
+            };
+            let Some(namespace) = parsed.namespace() else {
+                // A well-formed id naming no database is live's
+                // `EntityNotFound`, not the malformed-id condition above.
+                return Err(Error::execution(format!(
+                    "EntityNotFound: Database corresponding to element id not found: {id}"
+                )));
             };
             Value::String(namespace.as_str().into())
         }
@@ -228,10 +238,7 @@ pub(in crate::eval) fn entity_backing_map(
 
 pub(super) fn bi_properties(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
     Ok(match vals.first() {
-        Some(v @ Value::Node(_)) => {
-            properties_value(entity_backing_map(graph, v, "properties()")?.as_ref())
-        }
-        Some(v @ Value::Relationship(_)) => {
+        Some(v @ (Value::Node(_) | Value::Relationship(_))) => {
             properties_value(entity_backing_map(graph, v, "properties()")?.as_ref())
         }
         Some(Value::Map(m)) => Value::Map(m.clone()),
@@ -247,14 +254,12 @@ pub(super) fn bi_keys(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Resu
     Ok(match vals.first() {
         // `keys()` reads the keys of the very map `properties()` returns —
         // the one resolver, never a second spelling of the entity read.
-        Some(v @ Value::Node(_)) => {
-            key_list(entity_backing_map(graph, v, "keys()")?.keys().cloned())
-        }
-        Some(v @ Value::Relationship(_)) => {
+        Some(v @ (Value::Node(_) | Value::Relationship(_))) => {
             key_list(entity_backing_map(graph, v, "keys()")?.keys().cloned())
         }
         Some(Value::Map(m)) => key_list(m.keys().cloned()),
-        Some(Value::Null) | None => Value::Null,
+        // NULL (and any other non-entity argument) answers NULL: the
+        // historical `keys()` contract, kept as the one wildcard.
         _ => Value::Null,
     })
 }
@@ -310,16 +315,14 @@ fn next_entropy() -> u64 {
 /// overlapping one u64. The version is an implementation detail, not a
 /// guarantee (CIP-246).
 fn generate_uuid_v7() -> u128 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    // `next_entropy` samples from the rand crate (ThreadRng/ChaCha12) —
-    // already uniform, so mask directly; mixing through xorshift would be
-    // a no-op on uniform input (round-6 review).
+    // `next_entropy` is already uniform, so mask directly.
     let rand_a = (next_entropy() & 0x0fff) as u128;
     let rand_b = (next_entropy() & 0x3fff_ffff_ffff_ffff) as u128;
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+    // The statement-pinned instant `timestamp()` reads: engine-owned clock
+    // (JS `Date.now()` on wasm32, where `std::time::SystemTime::now`
+    // panics), so one statement's UUIDs share one timestamp prefix.
+    let ms = u128::try_from(temporal::now_epoch_millis())
+        .expect("the statement clock reads after the unix epoch")
         & 0xffff_ffff_ffff;
     (ms << 80) | (0x7 << 76) | (rand_a << 64) | (0b10 << 62) | rand_b
 }
@@ -333,6 +336,14 @@ mod tests {
     use relate_core::Namespace;
     use relate_ir::Expr;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn uuid_v7_carries_the_statement_clock_reading() {
+        let _clock = relate_core::QueryClockGuard::new();
+        let u = generate_uuid_v7();
+        let ms = u128::try_from(temporal::now_epoch_millis()).unwrap();
+        assert_eq!(u >> 80, ms);
+    }
 
     #[test]
     fn uuid_v7_sequential_calls_differ() {
@@ -501,7 +512,21 @@ mod tests {
         .unwrap_err();
         assert!(
             err.to_string()
-                .contains("No database corresponds to the given element id"),
+                .contains("Database corresponding to element id not found: 4:memorydb:n7"),
+            "{err}"
+        );
+        // A malformed id stays the unexpected-format condition.
+        let err = element_id_fn(
+            &graph,
+            &row,
+            &params,
+            "db.nameFromElementId",
+            Expr::String("nope".to_string()),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Element ID nope has an unexpected format."),
             "{err}"
         );
     }

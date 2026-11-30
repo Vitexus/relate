@@ -12,24 +12,29 @@
 //!
 //! The analysis is exact for expressions it can see through. It declines —
 //! [`SeedPlan::Whole`], an explicit typed mode, never a silent fallback —
-//! and keeps the whole first row for the two shapes whose reads it cannot
-//! enumerate:
+//! and keeps the whole first row for the one shape whose reads it cannot
+//! enumerate: a `*` projection item (or key), which carries every in-scope
+//! variable through to the output row.
 //!
-//! * a `*` projection item (or key), which carries every in-scope variable
-//!   through to the output row;
-//! * a pattern predicate, pattern comprehension, `shortestPath`, or
-//!   `EXISTS`/`COUNT`/`COLLECT` subquery in any finish-time expression: it
-//!   opens its own scope that can capture outer variables by name.
+//! A nested scope in a finish-time expression narrows instead of declining:
+//! an `EXISTS`/`COUNT`/`COLLECT` body keeps its *correlated* reads — the
+//! names it reads and does not bind ([`relate_ir::correlated_reads`]) — so a
+//! body that re-uses a projection-dropped name binds it fresh (REL8-2023
+//! issue 64) while one that reads an enclosing name still finds it in the
+//! seed row; a pattern-led scope (pattern predicate, pattern comprehension,
+//! `shortestPath`) keeps the whole row, its reads not being enumerated.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use relate_core::{Error, Node, Result, Value};
-use relate_ir::{classify_aggregate, Expr, MapProjectionItem, Projection};
+use relate_ir::{is_agg_call, map_projection_shorthand_names, Expr, Projection};
 
 use crate::eval::is_agg_expr;
 use crate::row::{Row, RowNames};
+use crate::workspace::{buffer_growth, owned_heap, row_entry_bytes};
 
 use super::super::scope::is_star_item;
 use super::key::KeyValues;
@@ -99,7 +104,7 @@ impl Kept {
         } else {
             0
         };
-        boxed + crate::workspace::owned_heap(value)
+        boxed + owned_heap(value)
     }
 }
 
@@ -138,31 +143,44 @@ impl Reads {
             // The one `*` decline: the item carries every in-scope variable
             // through to the output row.
             Expr::Star => self.whole = true,
-            Expr::CountStar => {}
-            Expr::Function { name, args, .. } => {
-                if name.with_str(classify_aggregate).is_none() {
-                    args.iter().for_each(|arg| self.leaves(arg));
-                }
-            }
+            // An aggregate call's operands were folded while the rows
+            // streamed; every other call rides the one child walk below.
+            call if is_agg_call(call) => {}
             Expr::Variable(name) => {
                 self.names.insert(name.to_string());
             }
-            Expr::MapProjection { expr, items } => {
-                for item in items {
-                    if let MapProjectionItem::Variable { name } = item {
-                        self.names.insert(name.to_string());
-                    }
+            // The shorthand items are reads no child holds; the base
+            // expression and every `KeyValue` value ride the one child walk.
+            mp @ Expr::MapProjection { items, .. } => {
+                for name in map_projection_shorthand_names(items) {
+                    self.names.insert(name.to_string());
                 }
-                self.leaves(expr);
-                for item in items {
-                    if let MapProjectionItem::KeyValue { value, .. } = item {
-                        self.leaves(value);
-                    }
+                mp.each_child(&mut |child| self.leaves(child));
+            }
+            // A nested scope's *correlated* reads are this row's: an
+            // aggregating projection ends its input names' scope, and the
+            // body of a subquery expression is executed against the emitted
+            // row, so it needs the enclosing names it reads seeded. A name
+            // the body's own patterns bind is not seeded — the body binds it
+            // fresh instead of matching the group's first-row value
+            // (Neo4j-verified, REL8-2023 issue 64), which a seeded column
+            // would turn into a pre-bound match. The pattern-less scopes
+            // (a pattern predicate, a pattern comprehension, a shortest
+            // path) keep the whole row: their reads are not enumerated here.
+            scoped if scoped.is_scope_bearing() => match scoped.subquery_body() {
+                Some(query) => {
+                    // The one IR derivation: the body's reads minus the
+                    // names its own patterns bind, so a body that re-uses a
+                    // projection-dropped name binds it fresh (issue 64)
+                    // while one that reads an enclosing name still finds it.
+                    let mut reads = HashSet::new();
+                    relate_ir::correlated_reads(query, &mut reads);
+                    self.names.extend(reads);
                 }
-            }
-            scoped if scoped.is_scope_bearing() => {
-                self.whole = true;
-            }
+                // The pattern-led scopes keep the whole row: their reads are
+                // not enumerated.
+                _ => self.whole = true,
+            },
             other => other.each_child(&mut |child| self.leaves(child)),
         }
     }
@@ -213,9 +231,28 @@ pub(super) enum ItemRole {
 
 /// The columns a narrowed seed keeps, fixed by the first row that lands.
 pub(super) struct Resolved {
+    /// The kept columns, in the first row's column order.
     names: RowNames,
+}
+
+impl Resolved {
+    /// Resolve the kept columns from a group's first row.
+    fn from_first_row(wanted: &HashSet<String>, row: &Row) -> Self {
+        Self {
+            names: RowNames::new(&kept_columns(wanted, row)),
+        }
+    }
+
     /// The kept column names, in the first row's column order.
-    columns: Vec<String>,
+    fn columns(&self) -> &[String] {
+        self.names.names()
+    }
+}
+
+/// The invariant error: every input row carries the columns its first row
+/// had.
+fn lost_column() -> Error {
+    Error::internal("an aggregation input row lost a column its first row had")
 }
 
 /// Every group's seed, flat: one `Kept` buffer of `stride` slots per group —
@@ -226,7 +263,9 @@ pub(super) enum SeedStore {
     Whole(Vec<Row>),
     Columns {
         wanted: HashSet<String>,
-        resolved: Option<Resolved>,
+        /// Resolved once, by whichever of the landing bill or the landing
+        /// sees the first row first.
+        resolved: OnceCell<Resolved>,
         /// The key positions whose first-seen values a group keeps, one per
         /// kept slot — the dedup the classification builds as items
         /// restate keys.
@@ -260,6 +299,18 @@ fn key_position(key_exprs: &[Cow<'_, Expr>], expr: &Expr) -> Option<usize> {
     key_exprs.iter().position(|key| **key == *expr)
 }
 
+/// The columns of a group's first row the seed keeps — those of `wanted`
+/// the row has, in its column order. The one selection both the landing
+/// bill and the landing itself read, so what is billed and what is kept
+/// cannot disagree.
+fn kept_columns(wanted: &HashSet<String>, first_row: &Row) -> Vec<String> {
+    first_row
+        .keys()
+        .filter(|name| wanted.contains(*name))
+        .cloned()
+        .collect()
+}
+
 impl SeedStore {
     /// Plan the seed of one aggregation and classify its items — each role
     /// built once with its final meaning. A grouping key an item restates
@@ -285,7 +336,7 @@ impl SeedStore {
                 .filter(|expr| key_position(key_exprs, expr).is_none())
                 .chain(consumers),
         );
-        let SeedPlan::Columns(wanted) = plan else {
+        let SeedPlan::Columns(mut wanted) = plan else {
             // The whole row answers: no item reads a kept key value, so no
             // item is answered by one.
             let roles = items
@@ -294,6 +345,19 @@ impl SeedStore {
                 .collect();
             return (Self::Whole(Vec::new()), roles);
         };
+        // A bare-variable grouping key is in scope *by its own name* inside a
+        // nested body of the projection's expressions (`RETURN a, COUNT {
+        // RETURN a.p + 1 + count(a) }` — GroupByAcceptance 696), which the
+        // item's own evaluation scope supplies and a sibling item's does not,
+        // so the group keeps it whatever the consumers read. A property key
+        // (`WITH n.g AS g, count(*)`) exposes no such name: `n` is out of
+        // scope there, and a body that re-uses it binds it fresh
+        // (REL8-2023 issue 64).
+        for key in key_exprs {
+            if let Expr::Variable(name) = &**key {
+                wanted.insert(name.to_string());
+            }
+        }
         // Two items restating one key share its kept slot; the slot is
         // assigned here, in the classification, and read nowhere else.
         let mut key_slots: Vec<usize> = Vec::new();
@@ -316,7 +380,7 @@ impl SeedStore {
             .collect();
         let store = Self::Columns {
             wanted,
-            resolved: None,
+            resolved: OnceCell::new(),
             key_slots,
             values: Vec::new(),
         };
@@ -328,7 +392,6 @@ impl SeedStore {
     /// is offered to the accumulators, while it still solely owns its
     /// payload (the same order the old whole-row charge used).
     pub(super) fn landing_bytes(&self, groups: usize, keys: &KeyValues, row: &Row) -> Result<u64> {
-        use crate::workspace::{buffer_growth, row_entry_bytes};
         match self {
             Self::Whole(_) => Ok(row_entry_bytes(row.values())),
             Self::Columns {
@@ -337,24 +400,14 @@ impl SeedStore {
                 key_slots,
                 ..
             } => {
-                let cols: Vec<&Value> = match resolved {
-                    Some(resolved) => resolved
-                        .columns
-                        .iter()
-                        .map(|name| {
-                            row.get(name).ok_or_else(|| {
-                                Error::internal(
-                                    "an aggregation input row lost a column its first row had",
-                                )
-                            })
-                        })
-                        .collect::<Result<_>>()?,
-                    None => row
-                        .iter()
-                        .filter(|(name, _)| wanted.contains(*name))
-                        .map(|(_, value)| value)
-                        .collect(),
-                };
+                // The first row resolves the columns once; `land` and every
+                // later row read the fixed set.
+                let resolved = resolved.get_or_init(|| Resolved::from_first_row(wanted, row));
+                let cols: Vec<&Value> = resolved
+                    .columns()
+                    .iter()
+                    .map(|name| row.get(name).ok_or_else(lost_column))
+                    .collect::<Result<_>>()?;
                 let stride = slot_stride(key_slots, cols.len());
                 Ok(buffer_growth(
                     groups * stride,
@@ -380,25 +433,18 @@ impl SeedStore {
                 key_slots,
                 values,
             } => {
-                let resolved = resolved.get_or_insert_with(|| {
-                    let columns: Vec<String> = row
-                        .keys()
-                        .filter(|name| wanted.contains(*name))
-                        .cloned()
-                        .collect();
-                    Resolved {
-                        names: RowNames::new(&columns),
-                        columns,
-                    }
-                });
+                let resolved = resolved.get_or_init(|| Resolved::from_first_row(wanted, &row));
+                // Materialize the whole slot run first, then push: a missing
+                // column leaves the buffer at a whole number of strides.
+                let mut slots =
+                    Vec::with_capacity(slot_stride(key_slots, resolved.columns().len()));
                 for slot in key_slots.iter() {
-                    values.push(Kept::new(keys.take(*slot)));
+                    slots.push(Kept::new(keys.take(*slot)));
                 }
-                for name in &resolved.columns {
-                    values.push(Kept::new(row.take_value(name).ok_or_else(|| {
-                        Error::internal("an aggregation input row lost a column its first row had")
-                    })?));
+                for name in resolved.columns() {
+                    slots.push(Kept::new(row.take_value(name).ok_or_else(lost_column)?));
                 }
+                values.extend(slots);
             }
         }
         Ok(())
@@ -419,13 +465,13 @@ impl SeedStore {
                 values,
                 ..
             } => {
-                let Some(resolved) = resolved.as_ref() else {
+                let Some(resolved) = resolved.get() else {
                     return Taken {
                         row: None,
                         keys: Vec::new(),
                     };
                 };
-                let stride = slot_stride(key_slots, resolved.columns.len());
+                let stride = slot_stride(key_slots, resolved.columns().len());
                 let mut slots = values[group * stride..(group + 1) * stride]
                     .iter_mut()
                     .map(|kept| std::mem::take(kept).into_value());
@@ -474,16 +520,32 @@ mod tests {
         assert_eq!(columns(SeedPlan::plan([&mixed])), ["tax"]);
     }
 
-    /// The two shapes the analysis declines.
+    /// The `*` item declines the narrowing; a subquery expression keeps its
+    /// *correlated* reads and drops the names its own patterns bind (a body
+    /// that re-uses a projection-dropped name binds it fresh, REL8-2023
+    /// issue 64); a pattern-only scope keeps the whole row.
     #[test]
-    fn star_and_captured_scopes_decline() {
+    fn star_declines_and_captured_scopes_narrow_to_their_row_reads() {
         assert!(matches!(SeedPlan::plan([&Expr::Star]), SeedPlan::Whole));
+        // A body whose only names are its own pattern's binds nothing from
+        // the row: `a` must bind fresh, not match the first row's value.
         let query =
             relate_front::parse_and_lower("RETURN EXISTS { (a)-[:E]->() } AS x").expect("parses");
         let Some(relate_ir::Clause::Return { items, .. }) = query.parts[0].clauses.last() else {
             panic!("a RETURN")
         };
-        assert!(matches!(SeedPlan::plan([&items[0].expr]), SeedPlan::Whole));
+        assert!(columns(SeedPlan::plan([&items[0].expr])).is_empty());
+        // The subquery body's correlated read `k` is the group row's; the
+        // name its own pattern binds (`a`) is not seeded, so the body binds
+        // it fresh instead of matching the first row's value.
+        let query = relate_front::parse_and_lower(
+            "WITH 1 AS k RETURN COUNT { MATCH (a) WHERE a.p = k RETURN a } AS x",
+        )
+        .expect("parses");
+        let Some(relate_ir::Clause::Return { items, .. }) = query.parts[0].clauses.last() else {
+            panic!("a RETURN")
+        };
+        assert_eq!(columns(SeedPlan::plan([&items[0].expr])), ["k"]);
     }
 
     /// The one partition: a value is billed a box exactly when it is kept
@@ -507,5 +569,30 @@ mod tests {
                 "boxing disagrees with the billing partition"
             );
         }
+    }
+
+    /// A landing that finds a column missing fails whole: the flat buffer
+    /// stays at a whole number of strides, key slots included.
+    #[test]
+    fn a_failed_landing_leaves_the_buffer_whole() {
+        let mut store = SeedStore::Columns {
+            wanted: ["a", "b"].map(String::from).into_iter().collect(),
+            resolved: OnceCell::new(),
+            key_slots: vec![0],
+            values: Vec::new(),
+        };
+        let mut first = Row::new();
+        first.insert("a".into(), Value::Int(1));
+        first.insert("b".into(), Value::Int(2));
+        store
+            .land(KeyValues::One(Value::Int(9)), first)
+            .expect("first");
+        let mut short = Row::new();
+        short.insert("a".into(), Value::Int(3));
+        assert!(store.land(KeyValues::One(Value::Int(9)), short).is_err());
+        let SeedStore::Columns { values, .. } = &store else {
+            panic!("a narrowed store")
+        };
+        assert_eq!(values.len(), 3);
     }
 }

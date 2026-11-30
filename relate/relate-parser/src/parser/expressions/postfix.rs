@@ -1,6 +1,7 @@
 //! Arithmetic precedence levels, unary operators and the postfix chain (property access, subscripts, calls).
 
 use super::*;
+use crate::parser::operators::{CONCAT, DIV, MINUS, MOD, MUL, PLUS, POW};
 
 impl<'a> Parser<'a> {
     pub(in crate::parser) fn parse_add_sub(&mut self) -> ParseResult<Expr> {
@@ -190,6 +191,34 @@ impl<'a> Parser<'a> {
         (pos, false)
     }
 
+    /// With `PATH [ first` consumed, whether the bracket opens the path
+    /// constructor rather than a subscript. A comma can never follow a
+    /// subscript index, so `PATH [a, r, b]` is the constructor. A
+    /// one-element `PATH [x]` is the constructor only under
+    /// `path-construction` and when `path` is bound nowhere in the statement
+    /// (the subscript reading could only have been an undefined variable).
+    fn path_constructor_follows(&self) -> bool {
+        match self.peek_type() {
+            TokenType::Comma => true,
+            TokenType::RightBracket => {
+                self.options.path_construction && self.path_ident_never_bound()
+            }
+            _ => false,
+        }
+    }
+
+    /// The element list of a path constructor whose `first` element is
+    /// parsed, through the closing `]` (ADR-0637).
+    fn parse_path_constructor_rest(&mut self, first: Expr) -> ParseResult<Vec<Expr>> {
+        let mut elements = vec![first];
+        while self.peek_type() == TokenType::Comma {
+            self.next_token(); // consume ,
+            elements.push(self.parse_expression()?);
+        }
+        self.expect(TokenType::RightBracket)?;
+        Ok(elements)
+    }
+
     pub(in crate::parser) fn parse_postfix(&mut self) -> ParseResult<Expr> {
         let primary = self.parse_primary()?;
         let ns = Self::extract_namespace(&primary);
@@ -312,6 +341,11 @@ impl<'a> Parser<'a> {
                             "a call-bound dot-chain only continues at '.' or '('",
                         ));
                     };
+                    // The constructor's `[` directly follows a bare `PATH`
+                    // variable: `x.PATH [`, `(PATH) [` and a second bracket
+                    // all fail one of the two tests.
+                    let is_path_open =
+                        matches!(expr, Expr::Variable(_)) && self.is_path_opener_at(self.pos - 1);
                     self.next_token(); // consume [
                                        // Check for [..to]
                     if self.peek_type() == TokenType::DotDot {
@@ -331,6 +365,11 @@ impl<'a> Parser<'a> {
                         continue;
                     }
                     let first = self.parse_expression()?;
+                    if is_path_open && self.path_constructor_follows() {
+                        let elements = self.parse_path_constructor_rest(first)?;
+                        base = PostfixBase::Built(Expr::PathConstruct(elements), None);
+                        continue;
+                    }
                     if self.peek_type() == TokenType::DotDot {
                         self.next_token(); // consume ..
                         let to = if self.peek_type() != TokenType::RightBracket {

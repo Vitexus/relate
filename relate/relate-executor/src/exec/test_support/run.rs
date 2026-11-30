@@ -8,11 +8,12 @@ use relate_core::tokens::{workspace_meter, LedgerGuard, TokenLedger};
 use relate_core::{Result, Value};
 use relate_front::parse_and_lower;
 use relate_ir::Query;
-use relate_planner::{plan, plan_with_tokens, NoPatternStats};
+use relate_planner::{plan, plan_with_tokens, LogicalPlan, NoPatternStats};
 
 use crate::graph::Graph;
-use crate::metrics::{ClauseMetricsRecord, PlanMetricsSink};
+use crate::metrics::{ClauseMetricsRecord, PlanMetricsSink, StatementMemoRecord};
 use crate::overlay::ExecGraph;
+use crate::pattern_engine::PatternEngine;
 use crate::test_support::PeakPoolDouble;
 
 use super::super::{execute, execute_read_at, ExecRequest, QueryResult, ReadAdmission};
@@ -42,29 +43,24 @@ fn try_exec_lowered(
     cypher: &str,
     params: &BTreeMap<String, Value>,
 ) -> Result<QueryResult> {
-    try_exec_lowered_with_metrics(g, q, cypher, params, None, false)
+    run_planned(g, &plan(q, &mut |_| false)?, cypher, params, None)
 }
 
-/// The canonical run scaffold with a plan-metrics sink attached — the
-/// one spelling [`try_exec_lowered`] reads with `None` and [`profiled`]
-/// with its recorder, so the scaffold (plan, pin, schema, admission) is
-/// never re-spelled beside it.
-fn try_exec_lowered_with_metrics(
+/// The canonical run scaffold over an already-planned query, with a
+/// plan-metrics sink attached — the one spelling [`try_exec_lowered`]
+/// reads with `None` and [`profiled`] with its recorder, so the scaffold
+/// (pin, schema, admission) is never re-spelled beside it. The caller
+/// plans: plain ([`plan`]) or token-resolved ([`plan_with_tokens`]).
+pub(crate) fn run_planned(
     g: &Graph,
-    q: Query,
+    p: &LogicalPlan,
     cypher: &str,
     params: &BTreeMap<String, Value>,
     plan_metrics: Option<&dyn PlanMetricsSink>,
-    resolve_tokens: bool,
 ) -> Result<QueryResult> {
-    let p = if resolve_tokens {
-        plan_with_tokens(q, &mut |_| false, &NoPatternStats, g)?
-    } else {
-        plan(q, &mut |_| false)?
-    };
     let pin = g.pin_now()?;
     let schema = g.schema_snapshot();
-    let mut request = ExecRequest::new(&p, params, cypher);
+    let mut request = ExecRequest::new(p, params, cypher);
     request.plan_metrics = plan_metrics;
     execute_read_at(&ReadAdmission {
         graph: g,
@@ -84,15 +80,14 @@ pub(crate) fn exec_cypher(g: &Graph, cypher: &str) -> QueryResult {
 /// (ADR-0541), the way the facade plans — the run the id-consuming reads
 /// are tested under.
 pub(crate) fn exec_cypher_resolved(g: &Graph, cypher: &str) -> QueryResult {
-    try_exec_lowered_with_metrics(
-        g,
+    let planned = plan_with_tokens(
         parse_and_lower(cypher).unwrap(),
-        cypher,
-        &BTreeMap::new(),
-        None,
-        true,
+        &mut |_| false,
+        &NoPatternStats,
+        g,
     )
-    .unwrap()
+    .unwrap();
+    run_planned(g, &planned, cypher, &BTreeMap::new(), None).unwrap()
 }
 
 /// The fallible form of [`exec_cypher`] (ADR-0175's integer-argument-site
@@ -149,27 +144,97 @@ pub(crate) fn with_flag_disabled<R>(
     f()
 }
 
+/// Run `cypher` — PROFILEd when a sink is given — through the one
+/// plan-and-run spelling the metered and PROFILEd harnesses share.
+fn run_cypher_with(
+    g: &Graph,
+    cypher: &str,
+    params: &BTreeMap<String, Value>,
+    sink: Option<&dyn PlanMetricsSink>,
+) -> QueryResult {
+    let planned = plan(parse_and_lower(cypher).unwrap(), &mut |_| false).unwrap();
+    run_planned(g, &planned, cypher, params, sink).unwrap()
+}
+
 /// Run `cypher` PROFILEd, collecting the clause records the dispatch
 /// emits — the one PROFILE harness the exec tests read (the frontier
 /// rider's engagement pins, the store-read arm's save/restore pin).
 pub(crate) fn profiled(g: &Graph, cypher: &str) -> Vec<ClauseMetricsRecord> {
-    struct Recorder(RefCell<Vec<ClauseMetricsRecord>>);
-    impl PlanMetricsSink for Recorder {
-        fn record_clause(&self, record: ClauseMetricsRecord) {
-            self.0.borrow_mut().push(record);
-        }
-    }
-    let recorder = Recorder(RefCell::new(Vec::new()));
-    try_exec_lowered_with_metrics(
-        g,
-        parse_and_lower(cypher).unwrap(),
-        cypher,
-        &BTreeMap::new(),
-        Some(&recorder),
-        false,
-    )
-    .unwrap();
+    profiled_params(g, cypher, &BTreeMap::new())
+}
+
+/// Run `cypher` PROFILEd with statement parameters.
+pub(crate) fn profiled_params(
+    g: &Graph,
+    cypher: &str,
+    params: &BTreeMap<String, Value>,
+) -> Vec<ClauseMetricsRecord> {
+    let recorder = super::ClauseRecords(RefCell::new(Vec::new()));
+    run_cypher_with(g, cypher, params, Some(&recorder));
     recorder.0.take()
+}
+
+/// A PROFILE sink that keeps the clause records and the statement-level
+/// memo facts (ADR-0654 §3): the harness the memo PROFILE pins read.
+struct MemoSink {
+    clauses: RefCell<Vec<ClauseMetricsRecord>>,
+    statement: Cell<StatementMemoRecord>,
+}
+
+impl PlanMetricsSink for MemoSink {
+    fn record_clause(&self, record: ClauseMetricsRecord) {
+        self.clauses.borrow_mut().push(record);
+    }
+
+    fn record_statement_memos(&self, record: StatementMemoRecord) {
+        self.statement.set(record);
+    }
+}
+
+/// Run `cypher` PROFILEd, returning the rows, the clause records, and the
+/// statement-level (constructor) memo record the sink received.
+pub(crate) fn profiled_memos(
+    g: &Graph,
+    cypher: &str,
+) -> (
+    Vec<Vec<Value>>,
+    Vec<ClauseMetricsRecord>,
+    StatementMemoRecord,
+) {
+    let sink = MemoSink {
+        clauses: RefCell::new(Vec::new()),
+        statement: Cell::new(StatementMemoRecord::default()),
+    };
+    let result = run_cypher_with(g, cypher, &BTreeMap::new(), Some(&sink));
+    (result.rows, sink.clauses.take(), sink.statement.get())
+}
+
+/// Run `cypher` under a workspace ledger — PROFILEd when a sink is given —
+/// returning the statement's result and the peak workspace bytes charged
+/// while it ran: the memory-independence tests' one meter, with and
+/// without the PROFILE sink the PROFILE-shape variants read. PROFILE must
+/// stream what the plain path streams, so its peak is bounded by the same
+/// tests.
+fn run_metered_with(
+    g: &Graph,
+    cypher: &str,
+    sink: Option<&dyn PlanMetricsSink>,
+) -> (QueryResult, u64) {
+    let pool = Arc::new(PeakPoolDouble::new(u64::MAX / 4));
+    assert!(relate_core::tokens::PeakPool::try_grow(pool.as_ref(), 1));
+    let mut ledger = TokenLedger::new(u64::MAX / 4, 1, pool);
+    let _guard = LedgerGuard::install(&mut ledger);
+    let result = run_cypher_with(g, cypher, &BTreeMap::new(), sink);
+    let (_, peak, _) = workspace_meter().expect("ledger installed");
+    (result, peak)
+}
+
+/// Run `cypher` PROFILEd under the same workspace ledger: the result
+/// rows and the peak — the PROFILE memory-shape tests' meter.
+pub(crate) fn profiled_metered(g: &Graph, cypher: &str) -> (Vec<Vec<Value>>, u64) {
+    let recorder = super::ClauseRecords(RefCell::new(Vec::new()));
+    let (result, peak) = run_metered_with(g, cypher, Some(&recorder));
+    (result.rows, peak)
 }
 
 /// Run `cypher` on an existing view through `execute`, so the test can
@@ -193,6 +258,17 @@ pub(crate) fn sort_rows(rows: &mut [Vec<Value>]) {
     rows.sort_by_cached_key(|row| format!("{row:?}"));
 }
 
+/// The scan oracle every shortcut suite shares: the statement's `RETURN`
+/// gains a `WITH n` stage, a shape no shortcut recognizer takes, so the
+/// rewritten statement's answer is the scan's — the differential the
+/// shortcut's answer is compared against. Asserts the rewrite applied
+/// and the shortcut declines the oracle.
+pub(crate) fn with_n_stage(cypher: &str) -> String {
+    let scan = cypher.replacen(") RETURN", ") WITH n RETURN", 1);
+    assert_ne!(scan, cypher, "the oracle rewrite must apply: {cypher}");
+    scan
+}
+
 /// The multiset row comparison (the kernels' own differential idiom): the
 /// columns agree and the rows agree as multisets ([`sort_rows`]). The one
 /// spelling — the frontier rider suite and the statement differential
@@ -208,17 +284,90 @@ pub(crate) fn same_rows(a: &QueryResult, b: &QueryResult) -> bool {
     a == b
 }
 
+/// The single-statement assembler: the statement as written (`matched`
+/// plus what follows it) — the one base spelling the pair below and any
+/// caller needing one statement alone read.
+pub(crate) fn written(matched: &str, rest: &str) -> String {
+    format!("{matched} {rest}")
+}
+
+/// The statement differential's pair: the statement as written (matched
+/// plus what follows it) and its held twin — a `WITH *` barrier between
+/// the match and the aggregation defeating the fold, so the general path
+/// answers. Derived from [`written`]; a barrier elsewhere (between two
+/// `MATCH` clauses) is a different shape and stays with its suite.
+pub(crate) fn written_and_held(matched: &str, rest: &str) -> (String, String) {
+    (written(matched, rest), format!("{matched} WITH * {rest}"))
+}
+
+/// A graph with the pattern engine forced to the per-row walker
+/// (`RELATE_PATTERN_ENGINE=walk`'s in-process spelling): the differential
+/// tests' walker-only side.
+pub(crate) fn walk_only(mut graph: Graph) -> Graph {
+    graph.configure_pattern_engine(PatternEngine::Walk);
+    graph
+}
+
+/// The three-way differential the streaming-fold tests share: `written`
+/// (the statement as the planner sees it) must answer like `expected`
+/// (the oracle statement — typically the same statement with a barrier
+/// clause defeating the stream, but any statement answering the same
+/// rows serves) on a graph from `fixture`, and on the walker-only twin
+/// of it. `side` names what `written` exercised in the failure message.
+/// The answer set may be empty — [`same_rows`] compares unconditionally.
+/// The oracle's result is returned, so a guarded caller
+/// ([`assert_agrees_with_held`]) asserts the fixture matched without
+/// re-running `expected`.
+pub(crate) fn assert_written_agrees_with_held(
+    fixture: impl Fn() -> Graph,
+    side: &str,
+    written: &str,
+    expected: &str,
+) -> QueryResult {
+    let auto = fixture();
+    let walk = walk_only(fixture());
+    let oracle = exec_cypher(&auto, expected);
+    let got = exec_cypher(&auto, written);
+    assert!(same_rows(&got, &oracle), "{written}: {side} vs expected");
+    let walked = exec_cypher(&walk, written);
+    assert!(same_rows(&walked, &oracle), "{written}: walk vs expected");
+    oracle
+}
+
+/// [`assert_written_agrees_with_held`] with the fixture-matches guard
+/// folded in: the three ways must agree and the oracle's answer set is
+/// non-empty, so an empty differential is a broken fixture, not a pass.
+/// `side` names what `written` exercised in the failure message. A suite
+/// whose fixture legitimately answers empty reads the unguarded
+/// [`assert_written_agrees_with_held`] directly (its comparison admits an
+/// empty answer set).
+pub(crate) fn assert_agrees_with_held(
+    fixture: impl Fn() -> Graph,
+    side: &str,
+    written: &str,
+    expected: &str,
+) {
+    let oracle = assert_written_agrees_with_held(fixture, side, written, expected);
+    assert!(!oracle.rows.is_empty(), "{written}: the fixture matches");
+}
+
 /// Run `cypher` under a workspace ledger; the result's rows and the peak
 /// workspace bytes charged while it ran (the memory-independence tests'
 /// one meter).
 pub(crate) fn run_metered(g: &Graph, cypher: &str) -> (Vec<Vec<Value>>, u64) {
-    let pool = Arc::new(PeakPoolDouble::new(u64::MAX / 4));
-    assert!(relate_core::tokens::PeakPool::try_grow(pool.as_ref(), 1));
-    let mut ledger = TokenLedger::new(u64::MAX / 4, 1, pool);
-    let _guard = LedgerGuard::install(&mut ledger);
-    let rows = exec_cypher(g, cypher).rows;
-    let (_, peak, _) = workspace_meter().expect("ledger installed");
-    (rows, peak)
+    let (result, peak) = run_metered_with(g, cypher, None);
+    (result.rows, peak)
+}
+
+/// The record for one clause position, found by the field rather than by
+/// list order — a streamed run emits its stage records before the
+/// dispatcher writes the head clause, so position in the list is not the
+/// clause.
+pub(crate) fn record_for(records: &[ClauseMetricsRecord], clause: usize) -> &ClauseMetricsRecord {
+    records
+        .iter()
+        .find(|record| record.clause == clause)
+        .unwrap_or_else(|| panic!("a record for clause {clause} of {}", records.len()))
 }
 
 /// The one record whose `MATCH` clause a rung served — the ladder's own

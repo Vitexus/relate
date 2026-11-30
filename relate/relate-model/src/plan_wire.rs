@@ -6,7 +6,15 @@
 //! own module (`plan_keys.rs`), and the typed warning vocabulary beside it
 //! (LABS-461: `plan_warning.rs`), parsed here by the node accessor.
 
+use super::plan_args::{
+    metric_group_ints, metric_set_ints, optional_bool, optional_fraction, optional_int,
+};
 use super::plan_keys;
+use super::plan_metrics_wire::{
+    KernelRungWire, PlanExpandIntoWire, PlanFrontierWire, PlanHashJoinWire, PlanInTxWire,
+    PlanMetricsWire, PlanPhasesWire, PlanProfiledFacts, PlanReadsWire, PlanStartWire,
+    PlanVectorScanWire,
+};
 use super::plan_warning::PlanWarning;
 use crate::CypherValue;
 
@@ -19,200 +27,12 @@ use crate::CypherValue;
 /// table layout) so "column not produced" renders identically everywhere.
 pub const PLAN_UNAVAILABLE: &str = "-";
 
-/// The traversal rung a PROFILE node reports (LABS-1117), typed from the
-/// wire vocabulary: the chain carries its hop count, so a chain without
-/// one — the half-state the parser rejects — is unrepresentable. [`Self::as_str`]
-/// is the vocabulary's one spelling; `plan_keys::KERNEL_RUNGS` is derived
-/// from it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KernelRungWire {
-    /// The unrolled fixed-k chain kernel, `hops` hops.
-    Chain { hops: i64 },
-    /// The hub-star candidate-intersection kernel.
-    HubStar,
-    /// The frontier-NFA rung over the BFS.
-    FrontierNfa,
-    /// The per-row walker — every gate's decline.
-    Walker,
-}
-
-impl KernelRungWire {
-    /// The chain rung's wire name — a name, never a variant value, so no
-    /// hop count is fabricated to reach it.
-    pub const CHAIN: &'static str = "chain";
-    /// The hub-star rung's wire name.
-    pub const HUB_STAR: &'static str = "hub-star";
-    /// The frontier-NFA rung's wire name.
-    pub const FRONTIER_NFA: &'static str = "frontier-nfa";
-    /// The per-row walker's wire name.
-    pub const WALKER: &'static str = "walker";
-    /// Every rung name, in vocabulary order — the wire table's one
-    /// spelling. `plan_keys::KERNEL_RUNGS` is this list; the executor's
-    /// `KernelRung::as_str` reads the same constants.
-    pub const NAMES: [&'static str; 4] = [
-        Self::CHAIN,
-        Self::HUB_STAR,
-        Self::FRONTIER_NFA,
-        Self::WALKER,
-    ];
-
-    /// The rung's wire name (`const` so the table derives from this match
-    /// instead of repeating it).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            KernelRungWire::Chain { .. } => Self::CHAIN,
-            KernelRungWire::HubStar => Self::HUB_STAR,
-            KernelRungWire::FrontierNfa => Self::FRONTIER_NFA,
-            KernelRungWire::Walker => Self::WALKER,
-        }
-    }
-
-    /// The chain rung's hop count — `None` for every other rung.
-    pub const fn hops(self) -> Option<i64> {
-        match self {
-            KernelRungWire::Chain { hops } => Some(hops),
-            KernelRungWire::HubStar | KernelRungWire::FrontierNfa | KernelRungWire::Walker => None,
-        }
-    }
-}
-
-// The typed warning vocabulary lives in its own module beside this one
-// (LABS-461: one warning type — the enum, its estimate policy, and its
-// wire-shape serializer in `plan_warning.rs`, re-exported through
-// `wire`); the node wire form below reads it here.
-
-/// The PROFILE metric set (ADR-0344 phase 2 + metric fields) as named
-/// fields: which number is rows, nanoseconds, store accesses, or
-/// row-materialization bytes is stated by the names, not by a position
-/// convention.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PlanMetricsWire {
-    pub rows: i64,
-    pub time_ns: i64,
-    pub db_hits: i64,
-    pub memory_bytes: i64,
-    /// Expression allocation bytes charged by the operator's clause
-    /// (ADR-0463), beside the row-materialization `memory_bytes`.
-    pub expression_built_bytes: i64,
-    /// The store-read mix behind `db_hits` (LABS-369).
-    pub reads: PlanReadsWire,
-    /// The phase times behind the read kinds (LABS-448): the seek's and
-    /// the walk's elapsed nanoseconds — emitted with the metric block,
-    /// like the kinds, so a half-present pair is a wire-contract break.
-    pub phases: PlanPhasesWire,
-    /// The walk's chosen start, when the clause walked one (LABS-369).
-    pub start: Option<PlanStartWire>,
-    /// Which rung served the clause's `MATCH` walk (LABS-1117), typed: the
-    /// chain carries its hop count, so the half-state the wire rejects (a
-    /// chain rung without one) is unrepresentable here. `None` when the
-    /// producer emitted no key (a non-`MATCH` clause, a folded or `SEARCH`
-    /// `MATCH`, or a batch-chain `MATCH`).
-    pub kernel: Option<KernelRungWire>,
-    /// Whether the clause ran ADR-0468's batch scan/filter/project chain
-    /// (LABS-359) — `false` on the wire means absent, the producer emits
-    /// the key only when true.
-    pub batched: bool,
-    /// The batch filter's zone skips (LABS-645): conjunct-batch
-    /// evaluations the chunk's derived min/max zone metadata provably
-    /// replaced with the correct empty survivor set — `0` on the wire
-    /// means absent, the producer emits the key only when nonzero.
-    pub zone_skips: i64,
-    /// The frontier family's run counters (ADR-0478), `Default` = the
-    /// family declined the clause: the producer emits the whole set —
-    /// the run counters, the NFA rung's facts, and the budget fraction —
-    /// only when it ran (`levels > 0`), all together like the start
-    /// trio.
-    pub frontier: PlanFrontierWire,
-    /// Why the frontier rung did not serve the clause: a run-time decline
-    /// (ADR-0516) or a plan-time gate (ADR-0478), one of the
-    /// `plan_keys::DECLINE_REASONS` vocabulary — `None` on every clause
-    /// the rung served or never considered, present only on a PROFILE node.
-    pub frontier_decline: Option<&'static str>,
-}
-
-/// The frontier family's run counters a PROFILE node reports (ADR-0478):
-/// the BFS's edge visits (the work its walk budget caps), its completed
-/// levels, and its accepted endpoints — the `[frontier …]` operator
-/// marker's own trio — beside the NFA rung's own facts: the
-/// (node, state) cells the runs created, the re-arrival rule memo's
-/// hits and misses, the admission asks by verdict, and the budget
-/// fraction the rule's work spent.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PlanFrontierWire {
-    pub edge_visits: i64,
-    pub levels: i64,
-    pub endpoints: i64,
-    /// (node, state) cells the runs created — the pairs that occupied
-    /// the span×states tables.
-    pub cells: i64,
-    /// Re-arrival rule memo hits: asks the verdict table answered
-    /// without a search.
-    pub memo_hits: i64,
-    /// Re-arrival rule memo misses: asks that ran the bounded search.
-    pub memo_misses: i64,
-    /// Admission asks the representative-chain proof settled.
-    pub representative_proofs: i64,
-    /// Admission asks the bounded search proved.
-    pub search_proven: i64,
-    /// Admission asks the bounded search disproved within its bounds.
-    pub search_disproven: i64,
-    /// Admission asks the shared work budget cut (ADR-0516).
-    pub declined_exhausted: i64,
-    /// The re-arrival work fraction the runs spent — one run's budget as
-    /// the denominator, so `1.0` is a drained (declined) run and a
-    /// multi-seed clause reads as run-equivalents.
-    pub budget_fraction: f64,
-}
-
-/// A metrics-carrying node's presentation bundle (cumulative vs self):
-/// the PROFILE metric set and its subtree total — the derived total
-/// travels with the metrics it sums, present together or not at all, so
-/// no presentation can render a total beside unavailable metrics or a
-/// metric set without one.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PlanProfiledFacts {
-    /// The node's PROFILE metric set.
-    pub metrics: PlanMetricsWire,
-    /// The subtree total of the node's elapsed time: its own `time_ns`
-    /// plus every descendant's — the one fact the `Total (ms)` cell and
-    /// the document's `total_time_ms` render.
-    pub total_time_ns: i64,
-}
-
-/// The store-read mix a PROFILE node reports (LABS-369): the kinds the
-/// one `Db Hits` total blends — relationship hops, neighbor walks, and
-/// node-store reads.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PlanReadsWire {
-    pub hops: i64,
-    pub neighbor_walks: i64,
-    pub node_reads: i64,
-}
-
-/// The phase times a PROFILE node reports (LABS-448): the elapsed time
-/// the read kinds' store work spent — the seek (candidate resolution and
-/// admission, the `Nodes` kind's work) and the walk (relationship
-/// traversal, the `Rels`/`Degree` kinds' work), inclusive of a
-/// multi-element pattern's nested phases.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PlanPhasesWire {
-    /// The seek phase's nanoseconds.
-    pub seek_ns: i64,
-    /// The walk phase's nanoseconds.
-    pub walk_ns: i64,
-}
-
-/// How a PROFILE node's walk chose its start (LABS-369): the pattern
-/// element index, the direction, and the reason class the executor
-/// recorded (`bound-pivot`, `cheapest`, `seek-anchored`, `index-0`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlanStartWire {
-    pub element: i64,
-    pub backward: bool,
-    /// The reason class, one of the `plan_keys::REASONS` vocabulary — a
-    /// borrowed static, like the warning names.
-    pub reason: &'static str,
-}
+// The PROFILE metric-wire family — the rung enum, the metric set, the
+// read-kind/phase/start/frontier/IN-TRANSACTIONS shapes it composes, and
+// the profiled-facts presentation bundle — lives in its own module
+// beside this one (`plan_metrics_wire.rs`, REL8-2047's split), like the
+// fused-child, memo and warning shapes; the node wire form below reads
+// it here.
 
 /// The typed view of one structured-plan wire node (ADR-0344/0345): the
 /// producer (`relate`'s `PlanNode::to_value`) emits exactly this
@@ -224,6 +44,9 @@ pub struct PlanNodeWire<'a> {
     pub id: i64,
     pub details: &'a str,
     pub estimated_rows: Option<i64>,
+    /// The ladder level behind `estimated_rows` (ADR-0708); present
+    /// exactly when the estimate is.
+    pub estimate_provenance: Option<crate::wire::EstimateProvenance>,
     /// PROFILE metrics (ADR-0344 phase 2 + metric fields): rows
     /// produced, elapsed time, store accesses, and row-materialization
     /// bytes — present only on PROFILE trees: the producer always emits
@@ -250,6 +73,20 @@ pub struct PlanNodeWire<'a> {
     /// break that fails loudly at the accessor, never a silently
     /// dropped warning.
     pub warnings: Vec<PlanWarning>,
+    /// The fused virtual child fact (virtual plan operators): `Some` on
+    /// a display-only breakdown step of its fused parent operator, never
+    /// an executed one — the parent link and the step's own measured
+    /// pair (the seek step's seek-phase time and node reads; `None` on a
+    /// hop step, which no real per-hop counter measures) travel
+    /// together, so the half-states are unrepresentable. Never the
+    /// parent's rows, time or memory.
+    pub fused: Option<super::plan_fused::FusedChildWire>,
+    /// The batched `CALL { … } IN TRANSACTIONS` body role marker
+    /// (REL8-2047): the `CallSubquery` parent's id on the root of a body
+    /// subtree, `None` on every node of the statement's own pipeline —
+    /// the role fact [`Self::input_rows`] and [`Self::executed_children`]
+    /// read so a body operator is never taken for the data-flow child.
+    pub body_of: Option<i64>,
 }
 
 impl PlanNodeWire<'_> {
@@ -275,6 +112,29 @@ pub const NEO4J_PLANNER_IMPL: &str = "relate";
 /// Neo4j-shaped `version` arg says `5` — the language version, not a
 /// product version.
 pub const CYPHER_VERSION: &str = "5";
+
+/// One all-or-none counter group of a PROFILE node, decoded: absent →
+/// the default (no such work ran), present on a PROFILE node → `build` over
+/// the values in the group's wire order, present anywhere else (or
+/// partial, which [`metric_group_ints`] rejects) → the wire-contract
+/// break, kept loud. One decoder for every group; a new group is a table
+/// row, not another copy of this match.
+fn decode_metric_group<const N: usize, T: Default>(
+    args: &crate::IndexMap<String, CypherValue>,
+    has_metrics: bool,
+    keys: [&'static str; N],
+    build: impl FnOnce([i64; N]) -> T,
+) -> T {
+    match (has_metrics, metric_group_ints(args, keys)) {
+        (_, None) => T::default(),
+        (true, Some(ints)) => build(ints),
+        (has_metrics, ints) => panic!(
+            "plan wire {}..{} are non-negative integers emitted together, only on a PROFILE node, got metrics={has_metrics} ints={ints:?}",
+            keys[0],
+            keys[N - 1]
+        ),
+    }
+}
 
 /// Read one plan wire node (ADR-0344/0345). Panics on a malformed node —
 /// the wire form is engine-produced and invariant-bound, so a deviation
@@ -312,49 +172,92 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
         ),
     };
     let estimated_rows = optional_int(args, plan_keys::ESTIMATED_ROWS);
-    // The five scalar metrics ride the module's one all-or-none,
-    // non-negative group policy; their presence *is* the metric-set fact.
-    let scalars = metric_group_ints(
-        args,
-        &[
-            plan_keys::ROWS,
-            plan_keys::TIME_NS,
-            plan_keys::DB_HITS,
-            plan_keys::MEMORY_BYTES,
-            plan_keys::EXPRESSION_BUILT_BYTES,
-        ],
-    );
+    let estimate_provenance = match (estimated_rows, args.get(plan_keys::ESTIMATE_PROVENANCE)) {
+        (None, None) => None,
+        (Some(rows), None) => panic!(
+            "plan wire node carries {} only with {} (ADR-0708), got {rows} alone",
+            plan_keys::ESTIMATED_ROWS,
+            plan_keys::ESTIMATE_PROVENANCE
+        ),
+        (Some(_), Some(CypherValue::Str(name))) => Some(
+            crate::wire::EstimateProvenance::from_name(name.as_str()).unwrap_or_else(|| {
+                panic!(
+                    "plan wire node carries a known {} (ADR-0708), got {name:?}",
+                    plan_keys::ESTIMATE_PROVENANCE
+                )
+            }),
+        ),
+        (estimate, other) => panic!(
+            "plan wire node carries {} only with {} as a string (ADR-0708), got {other:?} beside {estimate:?}",
+            plan_keys::ESTIMATE_PROVENANCE,
+            plan_keys::ESTIMATED_ROWS
+        ),
+    };
+    // Virtual plan operators: the fused fact gates the metric groups — a
+    // fused child carries only the step's own measured pair, so the
+    // ride-along groups (the phase times, the read kinds) stay the fused
+    // parent's and never parse here.
+    let fused = super::plan_fused::fused_child(args);
+    // REL8-2047: the body role marker, the fused fact's optional-int
+    // shape — its presence is the whole "this node is a batched body's
+    // operator" fact. Like a fused child, a body operator runs inside its
+    // parent's batch, so it never carries the PROFILE metric block
+    // (ADR-0681): a half-state here is rejected loudly, never silently
+    // summed into the parent's subtree total.
+    let body_of = optional_int(args, plan_keys::BODY_OF);
+    if body_of.is_some() {
+        for key in plan_keys::METRIC_BLOCK_KEYS.iter() {
+            if args.contains_key(*key) {
+                panic!(
+                    "plan wire node carries {} beside {} (REL8-2047): a batched \
+                     body operator's work is its CallSubquery parent's batch \
+                     record, so it never carries the metric block",
+                    key,
+                    plan_keys::BODY_OF
+                );
+            }
+        }
+    }
+    // The metric block's five scalar keys ride the module's one all-or-none
+    // group policy ([`plan_keys::METRIC_BLOCK_KEYS`]); their presence *is*
+    // the metric-set fact. A fused child's parser already rejected them.
+    let scalars = metric_group_ints(args, plan_keys::METRIC_BLOCK_KEYS);
     let has_metrics = scalars.is_some();
     // LABS-448: the phase times ride the metric set with the kinds,
     // through the one group policy.
-    let phases = metric_set_ints(
-        args,
-        &[plan_keys::SEEK_TIME_NS, plan_keys::WALK_TIME_NS],
-        has_metrics,
-    )
-    .map(|values| PlanPhasesWire {
-        seek_ns: values[0],
-        walk_ns: values[1],
-    })
-    .unwrap_or_default();
+    let phases = if fused.is_some() {
+        PlanPhasesWire::default()
+    } else {
+        metric_set_ints(
+            args,
+            [plan_keys::SEEK_TIME_NS, plan_keys::WALK_TIME_NS],
+            has_metrics,
+        )
+        .map(|[seek_ns, walk_ns]| PlanPhasesWire { seek_ns, walk_ns })
+        .unwrap_or_default()
+    };
     // LABS-369: the read-kind mix rides the metric set, through the one
     // group policy the phase times share — one spelling, never a
     // hand-rolled copy per field family.
-    let reads = metric_set_ints(
-        args,
-        &[
-            plan_keys::HOPS,
-            plan_keys::NEIGHBOR_WALKS,
-            plan_keys::NODE_READS,
-        ],
-        has_metrics,
-    )
-    .map(|values| PlanReadsWire {
-        hops: values[0],
-        neighbor_walks: values[1],
-        node_reads: values[2],
-    })
-    .unwrap_or_default();
+    let reads = if fused.is_some() {
+        PlanReadsWire::default()
+    } else {
+        metric_set_ints(
+            args,
+            [
+                plan_keys::HOPS,
+                plan_keys::NEIGHBOR_WALKS,
+                plan_keys::NODE_READS,
+            ],
+            has_metrics,
+        )
+        .map(|[hops, neighbor_walks, node_reads]| PlanReadsWire {
+            hops,
+            neighbor_walks,
+            node_reads,
+        })
+        .unwrap_or_default()
+    };
     // The walk's chosen start (LABS-369): the element, direction and
     // reason class, present only when the clause walked a pattern —
     // emitted together, like the metric set.
@@ -380,13 +283,11 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
         };
         match (has_metrics, element, backward, reason) {
             (_, None, None, None) => None,
-            (true, Some(element), Some(backward), Some(reason)) if element >= 0 => {
-                Some(PlanStartWire {
-                    element,
-                    backward,
-                    reason,
-                })
-            }
+            (true, Some(element), Some(backward), Some(reason)) => Some(PlanStartWire {
+                element,
+                backward,
+                reason,
+            }),
             (has_metrics, element, backward, reason) => panic!(
                 "plan wire {}, {} and {} are emitted together, only on a \
                  PROFILE node (LABS-369), got metrics={has_metrics} \
@@ -432,7 +333,7 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
             };
             match name.as_str() {
                 KernelRungWire::CHAIN => match optional_int(args, plan_keys::KERNEL_HOPS) {
-                    Some(hops) if hops >= 0 => Some(KernelRungWire::Chain { hops }),
+                    Some(hops) => Some(KernelRungWire::Chain { hops }),
                     other => panic!(
                         "plan wire {} is a non-negative integer when {} is {} \
                          (LABS-1117), got {other:?}",
@@ -441,7 +342,6 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
                         KernelRungWire::CHAIN
                     ),
                 },
-                KernelRungWire::HUB_STAR => payload_free(KernelRungWire::HubStar),
                 KernelRungWire::FRONTIER_NFA => payload_free(KernelRungWire::FrontierNfa),
                 KernelRungWire::WALKER => payload_free(KernelRungWire::Walker),
                 other => panic!(
@@ -473,49 +373,69 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
     // and only on a PROFILE node.
     let zone_skips = match (has_metrics, optional_int(args, plan_keys::ZONE_SKIPS)) {
         (_, None) => 0,
-        (true, Some(skips)) if skips >= 0 => skips,
+        (true, Some(skips)) => skips,
         (has_metrics, other) => panic!(
             "plan wire {} is a non-negative integer, only on a PROFILE \
              node (LABS-645), got metrics={has_metrics} value={other:?}",
             plan_keys::ZONE_SKIPS
         ),
     };
+    let expand_into = decode_metric_group(
+        args,
+        has_metrics,
+        plan_keys::EXPAND_INTO_GROUP_KEYS,
+        |[probes, reversed]| PlanExpandIntoWire {
+            probes: metric_u64(probes),
+            reversed: metric_u64(reversed),
+        },
+    );
+    let hash_join = decode_metric_group(
+        args,
+        has_metrics,
+        plan_keys::HASH_JOIN_GROUP_KEYS,
+        |[build_rows, probe_rows, semi_mask_rejected]| PlanHashJoinWire {
+            build_rows: metric_u64(build_rows),
+            probe_rows: metric_u64(probe_rows),
+            semi_mask_rejected: metric_u64(semi_mask_rejected),
+        },
+    );
+    let vector_scan = decode_metric_group(
+        args,
+        has_metrics,
+        plan_keys::VECTOR_SCAN_GROUP_KEYS,
+        |[matrix, value_scan]| PlanVectorScanWire {
+            matrix: metric_u64(matrix),
+            value_scan: metric_u64(value_scan),
+        },
+    );
     // The frontier family's run counters (ADR-0478) with the NFA rung's
     // own facts: the producer emits the ten integers and the budget
     // fraction together, only when the family ran the clause, and only
     // on a PROFILE node — anything else is a wire-contract break, kept
     // loud like the batched flag's and the start trio's half-states.
     let frontier = {
-        let ints = metric_group_ints(
-            args,
-            &[
-                plan_keys::FRONTIER_EDGES,
-                plan_keys::FRONTIER_LEVELS,
-                plan_keys::FRONTIER_ENDPOINTS,
-                plan_keys::FRONTIER_CELLS,
-                plan_keys::FRONTIER_MEMO_HITS,
-                plan_keys::FRONTIER_MEMO_MISSES,
-                plan_keys::FRONTIER_REPRESENTATIVE_PROOFS,
-                plan_keys::FRONTIER_SEARCH_PROVEN,
-                plan_keys::FRONTIER_SEARCH_DISPROVEN,
-                plan_keys::FRONTIER_DECLINED_EXHAUSTED,
-            ],
-        );
+        let ints = metric_group_ints(args, plan_keys::FRONTIER_GROUP_KEYS);
         let fraction = optional_fraction(args, plan_keys::FRONTIER_BUDGET_FRACTION);
         match (has_metrics, ints, fraction) {
             (_, None, None) => PlanFrontierWire::default(),
-            (true, Some(values), Some(fraction)) => PlanFrontierWire {
-                edge_visits: values[0],
-                levels: values[1],
-                endpoints: values[2],
-                cells: values[3],
-                memo_hits: values[4],
-                memo_misses: values[5],
-                representative_proofs: values[6],
-                search_proven: values[7],
-                search_disproven: values[8],
-                declined_exhausted: values[9],
-                budget_fraction: fraction,
+            (
+                true,
+                Some(
+                    [edge_visits, levels, endpoints, cells, memo_hits, memo_misses, representative_proofs, search_proven, search_disproven, declined_exhausted],
+                ),
+                Some(budget_fraction),
+            ) => PlanFrontierWire {
+                edge_visits,
+                levels,
+                endpoints,
+                cells,
+                memo_hits,
+                memo_misses,
+                representative_proofs,
+                search_proven,
+                search_disproven,
+                declined_exhausted,
+                budget_fraction,
             },
             (has_metrics, ints, fraction) => panic!(
                 "plan wire {}..{} are non-negative integers emitted \
@@ -553,23 +473,53 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
             plan_keys::FRONTIER_DECLINE_REASON
         ),
     };
+    // The expression-memo group (ADR-0654), read and validated by its
+    // own module.
+    let memo = super::plan_memo::memo_group(args, has_metrics);
+    // The `IN TRANSACTIONS` batch facts (REL8-2047): the producer emits
+    // the seven integers together, only when the arm ran batches and only
+    // on a PROFILE node — the all-or-none group read, kept loud like the
+    // frontier family's.
+    let intx = decode_metric_group(
+        args,
+        has_metrics,
+        plan_keys::IN_TX_GROUP_KEYS,
+        |[batches, committed, rolled_back, peak_input_rows_bytes, peak_output_rows_bytes, peak_scratch_bytes, peak_wal_bytes]| {
+            PlanInTxWire {
+                batches,
+                committed,
+                rolled_back,
+                peak_input_rows_bytes,
+                peak_output_rows_bytes,
+                peak_scratch_bytes,
+                peak_wal_bytes,
+            }
+        },
+    );
     // The scalar group already enforced all-or-none and non-negative; the
     // wire form has one shape here, derived from the group read above.
-    let metrics = scalars.map(|values| PlanMetricsWire {
-        rows: values[0],
-        time_ns: values[1],
-        db_hits: values[2],
-        memory_bytes: values[3],
-        expression_built_bytes: values[4],
-        reads,
-        phases,
-        start,
-        kernel,
-        batched,
-        zone_skips,
-        frontier,
-        frontier_decline,
-    });
+    let metrics = scalars.map(
+        |[rows, time_ns, db_hits, memory_bytes, expression_built_bytes]| PlanMetricsWire {
+            rows,
+            time_ns,
+            db_hits,
+            memory_bytes,
+            expression_built_bytes,
+            reads,
+            phases,
+            start,
+            kernel,
+            batched,
+            zone_skips,
+            frontier,
+            frontier_decline,
+            memo,
+            intx,
+            expand_into,
+            hash_join,
+            vector_scan,
+        },
+    );
     let children = match node.get(plan_keys::CHILDREN) {
         None => &[],
         Some(CypherValue::List(children)) => children.as_slice(),
@@ -650,11 +600,14 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
         id,
         details,
         estimated_rows,
+        estimate_provenance,
         metrics,
         args,
         identifiers,
         children,
         warnings,
+        fused,
+        body_of,
     }
 }
 
@@ -731,120 +684,49 @@ pub fn profiled_facts(
     }
 }
 
-/// The rides-the-metric-set group policy (one loud spelling, never a
-/// hand-rolled copy per field family): the keys' values are an
-/// all-or-none group of non-negative integers, present only when the
-/// metric set is — a partial group, a group without metrics, or a
-/// negative value is a wire-contract break kept loud. `None` when the
-/// whole group is absent (an EXPLAIN node).
-fn metric_set_ints(
-    args: &crate::IndexMap<String, CypherValue>,
-    keys: &[&str],
-    has_metrics: bool,
-) -> Option<Vec<i64>> {
-    match (has_metrics, metric_group_ints(args, keys)) {
-        (false, None) => None,
-        (true, Some(values)) => Some(values),
-        (false, Some(_)) => panic!(
-            "plan wire {keys:?} are present without the metric fields \
-             (all-or-none group policy)"
-        ),
-        (true, None) => panic!(
-            "plan wire {keys:?} are absent from the metric fields \
-             (all-or-none group policy)"
-        ),
-    }
-}
-
-/// The all-or-none, non-negative group read — `metric_set_ints` minus its
-/// metric-set gate, so the scalar metric block and the riding families
-/// (read kinds, phase times) share one extraction policy. A partial group
-/// or a negative value is a wire-contract break kept loud; `None` when
-/// every key is absent.
-fn metric_group_ints(
-    args: &crate::IndexMap<String, CypherValue>,
-    keys: &[&str],
-) -> Option<Vec<i64>> {
-    let values: Vec<Option<i64>> = keys.iter().map(|k| optional_int(args, k)).collect();
-    let any_present = values.iter().any(Option::is_some);
-    let all_present = values.iter().all(Option::is_some);
-    match (any_present, all_present) {
-        (false, _) => None,
-        (true, false) => panic!(
-            "plan wire {keys:?} are an all-or-none group, got a partial group: \
-             values={values:?}"
-        ),
-        (true, true) => {
-            if let Some((key, value)) = keys
-                .iter()
-                .zip(&values)
-                .find_map(|(key, value)| value.filter(|n| *n < 0).map(|n| (*key, n)))
-            {
-                panic!(
-                    "plan wire {key} is non-negative when present, got {value} \
-                     (all-or-none non-negative group)"
-                );
-            }
-            Some(
-                values
-                    .into_iter()
-                    .map(|v| v.expect("the group is all-present"))
-                    .collect(),
-            )
-        }
-    }
-}
-
-impl PlanNodeWire<'_> {
+impl<'a> PlanNodeWire<'a> {
     /// The node's input-row count (LABS-343's structural fact): the first
     /// child's produced rows — the bottom-up nesting puts each earlier
     /// clause under the one it feeds — `None` when the node has no input
     /// child (the statement's one seed row). The one spelling, read by
     /// the plan walk and the flag fold alike.
     pub fn input_rows(&self) -> Option<u64> {
+        // The data-flow child is the first executed child
+        // ([`Self::is_executed_child`]): a `CALL { … } IN TRANSACTIONS`
+        // as the clause with no preceding clause carries only a body
+        // child, whose rows are not this operator's input.
+        self.executed_children()
+            .next()
+            .and_then(|child| child.metrics.map(|m| metric_u64(m.rows)))
+    }
+
+    /// Whether this node is an executed child of its parent — the one
+    /// child-role rule both walks read. Two child roles are skipped: a
+    /// display-only fused breakdown step (ADR-0622), whose measured pair
+    /// is a phase of the fused parent's clause totals, and a batched
+    /// `CALL { … } IN TRANSACTIONS` body's operator root (REL8-2047),
+    /// whose work is the `CallSubquery` operator's batch record.
+    pub fn is_executed_child(&self) -> bool {
+        self.fused.is_none() && self.body_of.is_none()
+    }
+
+    /// The node's executed children: every child
+    /// [`Self::is_executed_child`] admits — the one skip policy, so a
+    /// walk reading executed operators or their PROFILE metrics never
+    /// counts a display-only fused step or a batched body's operators a
+    /// second time.
+    pub fn executed_children(&self) -> impl Iterator<Item = PlanNodeWire<'a>> + 'a {
         self.children
-            .first()
-            .and_then(|first| plan_node_wire(first).metrics.map(|m| metric_u64(m.rows)))
-    }
-}
-
-/// The optional-integer arg — one extraction policy for every optional
-/// metric key: absent or an integer, a malformed value fails loudly.
-fn optional_int(args: &crate::IndexMap<String, CypherValue>, key: &str) -> Option<i64> {
-    match args.get(key) {
-        None => None,
-        Some(CypherValue::Int(n)) => Some(*n),
-        other => panic!("plan wire {key} is an integer when present (ADR-0345), got {other:?}"),
-    }
-}
-
-/// The optional-boolean arg — the same policy as [`optional_int`] for the
-/// one boolean fact (LABS-369's walk direction).
-fn optional_bool(args: &crate::IndexMap<String, CypherValue>, key: &str) -> Option<bool> {
-    match args.get(key) {
-        None => None,
-        Some(CypherValue::Bool(flag)) => Some(*flag),
-        other => panic!("plan wire {key} is a boolean when present (LABS-369), got {other:?}"),
-    }
-}
-
-/// The optional-fraction arg — [`optional_int`]'s policy for the one
-/// float metric (the frontier budget fraction, ADR-0516): absent or a
-/// non-negative float, a malformed value fails loudly.
-fn optional_fraction(args: &crate::IndexMap<String, CypherValue>, key: &str) -> Option<f64> {
-    match args.get(key) {
-        None => None,
-        Some(CypherValue::Float(fraction)) if *fraction >= 0.0 => Some(*fraction),
-        other => {
-            panic!("plan wire {key} is a non-negative float when present (ADR-0516), got {other:?}")
-        }
+            .iter()
+            .map(plan_node_wire)
+            .filter(|child| child.is_executed_child())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::plan_test_fixtures::{plan_seek_wire_node, plan_wire_node};
+    use crate::wire::plan_test_fixtures::{args_mut, plan_seek_wire_node, plan_wire_node};
 
     /// LABS-1117: a chain rung without its hop count is the same
     /// half-state the start trio rejects — the strict parse fails loudly
@@ -855,15 +737,49 @@ mod tests {
     )]
     fn a_chain_rung_without_its_hop_count_fails_the_parse() {
         let mut node = plan_wire_node("Match", 0, Some(1), vec![]);
-        let CypherValue::Map(entries) = &mut node else {
-            unreachable!("the fixture builds a map")
-        };
-        let Some(CypherValue::Map(args)) = entries.get_mut(plan_keys::ARGS) else {
-            unreachable!("the fixture builds an args map")
-        };
-        args.insert(
+        args_mut(&mut node).insert(
             plan_keys::KERNEL_RUNG.to_string(),
             CypherValue::Str("chain".into()),
+        );
+        let _ = plan_node_wire(&node);
+    }
+
+    /// ADR-0705: the vector-scan group decodes to the typed pair on a
+    /// PROFILE node, the group's two keys in the vocabulary's wire order.
+    #[test]
+    fn the_vector_scan_group_decodes_to_the_typed_pair() {
+        let mut node = plan_wire_node("Match", 0, Some(1), vec![]);
+        for (key, count) in plan_keys::VECTOR_SCAN_GROUP_KEYS.into_iter().zip([2, 0]) {
+            args_mut(&mut node).insert(key.to_string(), CypherValue::Int(count));
+        }
+        let wire = plan_node_wire(&node);
+        let scans = wire.metrics.expect("a PROFILE node").vector_scan;
+        assert_eq!((scans.matrix, scans.value_scan), (2, 0));
+    }
+
+    /// A node with no vector scan decodes to the default pair, and the
+    /// group's two keys are distinct names (a copied key would alias them).
+    #[test]
+    fn a_node_without_the_vector_scan_group_decodes_to_zeros() {
+        let node = plan_wire_node("Match", 0, Some(1), vec![]);
+        let scans = plan_node_wire(&node)
+            .metrics
+            .expect("a PROFILE node")
+            .vector_scan;
+        assert_eq!((scans.matrix, scans.value_scan), (0, 0));
+        let [matrix, value] = plan_keys::VECTOR_SCAN_GROUP_KEYS;
+        assert_ne!(matrix, value);
+    }
+
+    /// Half the group is the wire-contract break every other group keeps
+    /// loud: the producer emits the pair together.
+    #[test]
+    #[should_panic(expected = "are an all-or-none group")]
+    fn half_a_vector_scan_group_fails_the_parse() {
+        let mut node = plan_wire_node("Match", 0, Some(1), vec![]);
+        args_mut(&mut node).insert(
+            plan_keys::VECTOR_SCAN_MATRIX.to_string(),
+            CypherValue::Int(1),
         );
         let _ = plan_node_wire(&node);
     }

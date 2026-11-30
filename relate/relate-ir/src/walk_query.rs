@@ -13,15 +13,21 @@ use relate_names::SmallName;
 
 use crate::search::SearchSpec;
 use crate::walk::each_label_expr_child;
+use crate::Bearing;
 use crate::{
     Clause, Expr, LabelExpr, OrderItem, PathPattern, Projection, Query, RemoveItem, SetItem,
 };
 
 mod pattern;
 
+mod clause;
+
+pub(crate) use clause::clause_patterns;
+pub use clause::clause_read_vars;
+use pattern::for_each_payload_field;
 pub use pattern::{
     any_pattern_payload, pattern_anchor_variables, pattern_node_anchor_variables,
-    walk_pattern_payloads, PatternPayload,
+    patterns_share_an_anchor, walk_pattern_elements, walk_pattern_payloads, PatternPayload,
 };
 
 /// The syntactic role an expression occupies for a consumer that must tell
@@ -138,6 +144,14 @@ fn walk_clauses_at<'a>(
                     walk_expr(where_clause, ExprRole::Read, on_clause, on_expr);
                 }
                 if let Some(search) = search {
+                    // The window split's score half rides the SEARCH
+                    // clause and reads exactly like the entity half
+                    // (ADR-0678): every whole-tree walk — traversal
+                    // bounds, variable collection, notifications — sees
+                    // both, never the entity side alone.
+                    if let Some(post_where) = &search.post_where {
+                        walk_expr(post_where, ExprRole::Read, on_clause, on_expr);
+                    }
                     walk_search_spec(&search.spec, on_clause, on_expr);
                 }
             }
@@ -281,35 +295,21 @@ pub(crate) fn walk_expr<'a>(
     // An expression-subquery body is walked as a nested query instead of
     // the generic child descent — the one accessor decides which
     // expressions open one (a new variant extends it, not every walk).
-    if let Some(query) = expr.subquery_body() {
-        walk_query_at(query, true, on_clause, on_expr);
-        return;
-    }
-    match expr {
-        Expr::PatternPred { path } | Expr::ShortestPath { path, .. } => {
+    match expr.bearing() {
+        Some(Bearing::Subquery(query)) => {
+            walk_query_at(query, true, on_clause, on_expr);
+            return;
+        }
+        Some(Bearing::Pattern(path)) => {
             walk_pattern(path, role, on_clause, on_expr);
+            return;
         }
-        Expr::PatternComp {
-            path,
-            predicate,
-            projection,
-        } => {
-            walk_pattern(path, role, on_clause, on_expr);
-            if let Some(predicate) = predicate.as_deref() {
-                walk_expr(predicate, role, on_clause, on_expr);
-            }
-            walk_expr(projection, role, on_clause, on_expr);
-        }
-        // Every scope-bearing variant is matched above; a new one must be
-        // added there, not silently fall through to the flat child walk.
-        other => {
-            debug_assert!(
-                !other.is_scope_bearing(),
-                "scope-bearing variant {other:?} fell through to each_child"
-            );
-            other.each_child(&mut |child| walk_expr(child, role, &mut *on_clause, &mut *on_expr));
-        }
+        None => {}
     }
+    // Every scope-bearing variant is matched above (the classification
+    // and the match read the same `bearing` answer), so what remains is
+    // the flat child walk.
+    expr.each_child(&mut |child| walk_expr(child, role, &mut *on_clause, &mut *on_expr));
 }
 
 /// The shared projection shape of `WITH` and `RETURN`; every position is a
@@ -403,70 +403,20 @@ fn walk_pattern_full<'a>(
     on_expr: &mut impl FnMut(&'a Expr, ExprRole),
     on_binding: &mut impl FnMut(&'a SmallName),
 ) {
-    if let Some(variable) = &pattern.variable {
-        on_binding(variable);
+    // The pattern's own names: the path variable and a named subpath — the
+    // one enumeration (`path_names`), the same the executor's bound-name
+    // walk reads.
+    for name in pattern.path_names() {
+        on_binding(name);
     }
-    walk_pattern_payloads(pattern, &mut |payload| match payload {
-        PatternPayload::Node(node) => walk_node_pattern(node, role, on_clause, on_expr, on_binding),
-        PatternPayload::Relationship(rel) => {
-            walk_rel_pattern(rel, role, on_clause, on_expr, on_binding)
-        }
-        PatternPayload::Quantified(quantified) => {
-            if let Some(variable) = &quantified.subpath_variable {
-                on_binding(variable);
-            }
-            if let Some(where_clause) = &quantified.where_clause {
-                walk_expr(where_clause, role, on_clause, on_expr);
-            }
-        }
+    walk_pattern_payloads(pattern, &mut |payload| {
+        for_each_payload_field(
+            payload,
+            &mut |expr| walk_expr(expr, role, on_clause, on_expr),
+            on_binding,
+        );
     });
     if let Some(where_clause) = pattern.where_clause.as_deref() {
-        walk_expr(where_clause, role, on_clause, on_expr);
-    }
-}
-
-/// The one enumeration of a node pattern's payload — binding, label
-/// expression, property map, element predicate — consulted by both the
-/// compact view and the elements sequence.
-fn walk_node_pattern<'a>(
-    node: &'a crate::NodePattern,
-    role: ExprRole,
-    on_clause: &mut impl FnMut(&'a Clause, bool),
-    on_expr: &mut impl FnMut(&'a Expr, ExprRole),
-    on_binding: &mut impl FnMut(&'a SmallName),
-) {
-    if let Some(variable) = &node.variable {
-        on_binding(variable);
-    }
-    if let Some(label_expr) = &node.label_expr {
-        walk_label_expr(label_expr, role, on_clause, on_expr);
-    }
-    if let Some(properties) = &node.properties {
-        walk_expr(properties, role, on_clause, on_expr);
-    }
-    if let Some(where_clause) = &node.where_clause {
-        walk_expr(where_clause, role, on_clause, on_expr);
-    }
-}
-
-/// The relationship counterpart of [`walk_node_pattern`].
-fn walk_rel_pattern<'a>(
-    rel: &'a crate::RelPattern,
-    role: ExprRole,
-    on_clause: &mut impl FnMut(&'a Clause, bool),
-    on_expr: &mut impl FnMut(&'a Expr, ExprRole),
-    on_binding: &mut impl FnMut(&'a SmallName),
-) {
-    if let Some(variable) = &rel.variable {
-        on_binding(variable);
-    }
-    if let Some(type_expr) = &rel.type_expr {
-        walk_label_expr(type_expr, role, on_clause, on_expr);
-    }
-    if let Some(properties) = &rel.properties {
-        walk_expr(properties, role, on_clause, on_expr);
-    }
-    if let Some(where_clause) = &rel.where_clause {
         walk_expr(where_clause, role, on_clause, on_expr);
     }
 }
@@ -485,7 +435,7 @@ pub fn path_pattern_mentions(path: &PathPattern, out: &mut HashSet<String>) {
         path,
         ExprRole::Read,
         &mut |_, _| {},
-        &mut |expr, _role| crate::walk::expr_vars(expr, out),
+        &mut |expr, _role| crate::expr_vars(expr, out),
         &mut |name| {
             bindings.insert(name.to_string());
         },
@@ -620,6 +570,7 @@ mod tests {
                     max_hops: None,
                     where_clause: None,
                     quantified: false,
+                    legacy_type_separator: false,
                 }),
                 PatternElement::Quantified(QuantifiedPathPattern {
                     subpath_variable: None,
@@ -749,6 +700,7 @@ mod tests {
             max_hops: None,
             where_clause,
             quantified: false,
+            legacy_type_separator: false,
         };
         let node = |variable: Option<&str>,
                     label_expr: Option<LabelExpr>,

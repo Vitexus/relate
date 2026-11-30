@@ -7,10 +7,11 @@
 //! Two system-database rules share one routing predicate
 //! ([`show_targets_system`]): the per-database graph-schema catalogs
 //! (`SHOW INDEXES`/`SHOW CONSTRAINTS`) are rejected when the statement
-//! routes to `system`, and any graph-reading expression (`COUNT`/`EXISTS`/
-//! `COLLECT` subquery, pattern predicate, pattern comprehension) is
-//! rejected there. The graph-read rule is evaluated per UNION arm, so an
-//! arm's routing never reaches a sibling arm's expressions.
+//! routes to `system` ([`validate_system_database_commands`]), and any
+//! graph-reading expression (`COUNT`/`EXISTS`/`COLLECT` subquery, pattern
+//! predicate, pattern comprehension) is rejected there. The graph-read
+//! rule is evaluated per UNION arm, so an arm's routing never reaches a
+//! sibling arm's expressions.
 //!
 //! The SHOW column tables themselves live in [`crate::show_columns`] (the
 //! canonical registry shared with the planner and executor).
@@ -22,20 +23,22 @@ use relate_core::Namespace;
 use relate_error::{EngineError, ErrorKind};
 use relate_parser::{Clause, Expr, Statement, YieldList, YieldMode};
 
-use crate::ast::collect::{check_expr_vars_defined, clause_introduced_names, projected_names};
+use super::static_literal::is_list_by_construction;
+use crate::ast::collect::{check_expr_vars_defined, union_chain};
 
-/// Every explicitly YIELD'd column must be one the command actually
-/// projects: the one validity guard the SHOW validator family shares.
+/// Every explicitly YIELD'd column must be one the command accepts in a
+/// `YIELD`: the one validity guard the SHOW validator family shares. The
+/// accepted set is the command's `YIELD *` columns.
 fn check_yield_column_names(
     yields: &YieldList,
-    full: &[String],
+    accepted: &[String],
     command: &str,
 ) -> Result<(), EngineError> {
     if yields.mode() == YieldMode::Star {
         return Ok(());
     }
     for y in yields.names() {
-        if !full.iter().any(|c| c.as_str() == y) {
+        if !accepted.iter().any(|c| c.as_str() == y) {
             return Err(EngineError::semantic(
                 ErrorKind::InvalidShowColumn,
                 format!("'{y}' is not a valid {command} column"),
@@ -129,12 +132,7 @@ pub fn validate_show_column_names(stmt: &Statement) -> Result<(), EngineError> {
                 validate_show_row_expressions(&info, &outer_scope)?;
             }
         }
-        // A WITH replaces the scope; every other clause extends it.
-        if let Clause::With(wc) = clause {
-            outer_scope = projected_names(&wc.items, &outer_scope);
-        } else {
-            outer_scope.extend(clause_introduced_names(clause));
-        }
+        crate::call_scope::advance_scope(&mut outer_scope, clause);
     }
     Ok(())
 }
@@ -160,14 +158,6 @@ fn is_show_or_terminate(clause: &Clause) -> bool {
     crate::show_columns::catalog_info(clause).is_some_and(|info| info.composable)
 }
 
-/// True for the two graph-schema catalogs (`SHOW INDEXES`/`SHOW
-/// CONSTRAINTS`): the commands that belong to an individual graph database
-/// rather than the `system` database, which CIP-123's composability rule
-/// singles out. The one home of that two-command classification.
-fn is_graph_schema_catalog(clause: &Clause) -> bool {
-    crate::show_columns::catalog_info(clause).is_some_and(|info| info.graph_schema_catalog)
-}
-
 /// Whether the clauses route the statement to the `system` database: the
 /// leading run of `USE` clauses — the routing prefix, ending at the first
 /// catalog command — names `system`, and nothing but `USE` precedes that
@@ -186,6 +176,57 @@ fn show_targets_system(clauses: &[Clause]) -> bool {
         && routing
             .iter()
             .any(|clause| matches!(clause, Clause::Use(uc) if use_targets_system(uc)))
+}
+
+/// The statement body: the clauses after any leading run of `USE` — a
+/// `USE <graph>` routes the statement, it is not composition. The one
+/// derivation the canonical-standalone leniency and the system-database
+/// composition rule both read.
+fn body_after_use(clauses: &[Clause]) -> &[Clause] {
+    let start = clauses
+        .iter()
+        .position(|clause| !matches!(clause, Clause::Use(_)))
+        .unwrap_or(clauses.len());
+    &clauses[start..]
+}
+
+/// The `NotAllowedOnSystemDatabase` composition rejection: the one
+/// constructor carrying the class for every system-database rule in this
+/// file; the token's own spelling is `relate_core::ce_messages`'s, shared
+/// with the plan gate's graph-type rejection.
+fn not_allowed_on_system_database(reason: &str) -> EngineError {
+    EngineError::semantic(
+        ErrorKind::InvalidClauseComposition,
+        relate_core::ce_messages::not_allowed_on_system_database_text(reason),
+    )
+}
+
+/// The `system`-database command rule: a graph-schema catalog (`SHOW
+/// INDEXES`/`SHOW CONSTRAINTS`) is per-database and rejected outright,
+/// composed or not (live corpus: `ShowConstraintCommands` Part2's `USE
+/// system SHOW CONSTRAINTS YIELD name RETURN name`; the composed scenarios
+/// [8]/[9] raise the same code for the same reason). Composed SHOW in
+/// general is fine on `system` (verified live: `USE system SHOW PROCEDURES
+/// ... SHOW FUNCTIONS ... SHOW SETTINGS ...` succeeds). The rules that
+/// need the routed namespace rather than a `USE` clause — `SHOW CURRENT
+/// GRAPH TYPE` beside another command, a `CALL` beside a schema catalog —
+/// live in the planner's `composed_system_offence`, which runs for
+/// a `USE system` statement and a `system` session alike.
+///
+/// Placed before the composability gate so the rejection outranks the
+/// gate's yield-mode errors.
+fn validate_system_database_commands(clauses: &[Clause]) -> Result<(), EngineError> {
+    if show_targets_system(clauses)
+        && clauses
+            .iter()
+            .any(crate::show_columns::is_graph_schema_catalog)
+    {
+        return Err(not_allowed_on_system_database(
+            "SHOW INDEXES and SHOW CONSTRAINTS are per-database catalogs and are \
+             not available on the system database",
+        ));
+    }
+    Ok(())
 }
 
 /// The typed yield mode of a SHOW/TERMINATE clause, uniformly across every
@@ -225,11 +266,9 @@ pub fn validate_show_composability(stmt: &Statement) -> Result<(), EngineError> 
     // shape (live 2026.10: `SHOW CONSTRAINTS YIELD * RETURN name UNION …`
     // reports 22N94), so the leniency is off for the whole chain.
     let has_union = stmt.union.is_some();
-    validate_show_composability_clauses(&stmt.clauses, stmt.brace_wrapped || has_union)?;
-    let mut current = stmt;
-    while let Some(union) = &current.union {
-        validate_show_composability_clauses(&union.statement.clauses, true)?;
-        current = &union.statement;
+    for (index, arm) in union_chain(stmt).enumerate() {
+        let brace_wrapped = index > 0 || stmt.brace_wrapped || has_union;
+        validate_show_composability_clauses(&arm.clauses, brace_wrapped)?;
     }
     Ok(())
 }
@@ -242,14 +281,7 @@ pub fn validate_show_composability(stmt: &Statement) -> Result<(), EngineError> 
 /// `YIELD *` is the 22N94 invalid star — live-verified 2026.10. The body's
 /// own UNION arms are checked like top-level arms.
 pub(crate) fn validate_nested_show_composability(stmt: &Statement) -> Result<(), EngineError> {
-    let mut current = stmt;
-    loop {
-        validate_show_composability_clauses(&current.clauses, true)?;
-        match &current.union {
-            Some(union) => current = &union.statement,
-            None => return Ok(()),
-        }
-    }
+    union_chain(stmt).try_for_each(|arm| validate_show_composability_clauses(&arm.clauses, true))
 }
 
 /// Any `SHOW`/`TERMINATE` clause followed by a `RETURN` must carry an
@@ -261,13 +293,8 @@ pub(crate) fn validate_nested_show_composability(stmt: &Statement) -> Result<(),
 /// `SHOW TRANSACTIONS` alike. Applied to `stmt`'s own clause list and each
 /// union arm, same recursion shape as `validate_show_composability`.
 pub fn validate_show_requires_yield_before_return(stmt: &Statement) -> Result<(), EngineError> {
-    validate_show_requires_yield_before_return_clauses(&stmt.clauses)?;
-    let mut current = stmt;
-    while let Some(union) = &current.union {
-        validate_show_requires_yield_before_return_clauses(&union.statement.clauses)?;
-        current = &union.statement;
-    }
-    Ok(())
+    union_chain(stmt)
+        .try_for_each(|arm| validate_show_requires_yield_before_return_clauses(&arm.clauses))
 }
 
 fn validate_show_requires_yield_before_return_clauses(
@@ -295,25 +322,10 @@ fn validate_show_composability_clauses(
     clauses: &[Clause],
     brace_wrapped: bool,
 ) -> Result<(), EngineError> {
+    validate_system_database_commands(clauses)?;
+
     if !clauses.iter().any(is_show_or_terminate) {
         return Ok(());
-    }
-
-    // The graph-schema catalogs (`SHOW INDEXES`,
-    // `SHOW CONSTRAINTS`) are per-database, so `USE system` rejects them
-    // outright -- composed or not (live corpus: `ShowConstraintCommands`
-    // Part2's `USE system SHOW CONSTRAINTS YIELD name RETURN name`; the
-    // composed scenarios [8]/[9] raise the same code for the same reason).
-    // Composed SHOW on `system` in general is fine (verified live: `USE
-    // system SHOW PROCEDURES ... SHOW FUNCTIONS ... SHOW SETTINGS ...`
-    // succeeds).
-    if show_targets_system(clauses) && clauses.iter().any(is_graph_schema_catalog) {
-        return Err(EngineError::semantic(
-            ErrorKind::InvalidClauseComposition,
-            "NotAllowedOnSystemDatabase: SHOW INDEXES and SHOW CONSTRAINTS are \
-             per-database catalogs and are not available on the system database"
-                .to_string(),
-        ));
     }
 
     // Once any SHOW/TERMINATE clause is present, a
@@ -335,10 +347,7 @@ fn validate_show_composability_clauses(
     // `USE system SHOW PROCEDURES YIELD * ... RETURN ...` exactly like the
     // unprefixed canonical standalone forms, so the leniency below is
     // evaluated on the clauses after any leading run of `USE`.
-    let body: Vec<&Clause> = clauses
-        .iter()
-        .skip_while(|clause| matches!(clause, Clause::Use(_)))
-        .collect();
+    let body = body_after_use(clauses);
 
     // Explicit top-level braces (`{ SHOW INDEXES }`) mark
     // the body as a `SingleQuery` known to be composed/embedded per CIP-146,
@@ -346,7 +355,7 @@ fn validate_show_composability_clauses(
     // lenient "canonical standalone" leniency below -- so a brace-wrapped
     // bare SHOW/TERMINATE still needs its own explicit YIELD.
     let canonical_standalone = !brace_wrapped
-        && match body.as_slice() {
+        && match body {
             [_] => true,
             [show, Clause::Return(_)] => is_show_or_terminate(show),
             _ => false,
@@ -357,7 +366,7 @@ fn validate_show_composability_clauses(
 
     // Composed: every SHOW/TERMINATE clause needs its own explicit,
     // non-`*` YIELD.
-    for clause in &body {
+    for clause in body {
         match show_yield_state(clause) {
             Some(YieldMode::Default) => {
                 return Err(EngineError::semantic(
@@ -414,7 +423,7 @@ fn system_graph_read_phrase(expr: &Expr) -> Option<&'static str> {
     match expr {
         Expr::ExistsSubquery(_) | Expr::PatternPredicate(_) => Some("an EXISTS expression"),
         Expr::CountSubquery(_) => Some("a COUNT expression"),
-        Expr::CollectSubquery(_) | Expr::PatternComprehension(_) => Some("a COLLECT expression"),
+        _ if is_list_by_construction(expr) => Some("a COLLECT expression"),
         _ => None,
     }
 }
@@ -433,13 +442,7 @@ fn system_graph_read_phrase(expr: &Expr) -> Option<&'static str> {
 /// graph read in a later arm is rejected on that arm's own routing and a
 /// sibling arm's expressions are never judged by it.
 pub fn validate_show_system_graph_reads(stmt: &Statement) -> Result<(), EngineError> {
-    validate_show_system_graph_reads_clauses(&stmt.clauses)?;
-    let mut current = stmt;
-    while let Some(union) = &current.union {
-        validate_show_system_graph_reads_clauses(&union.statement.clauses)?;
-        current = &union.statement;
-    }
-    Ok(())
+    union_chain(stmt).try_for_each(|arm| validate_show_system_graph_reads_clauses(&arm.clauses))
 }
 
 /// One arm's half of [`validate_show_system_graph_reads`]: when the arm
@@ -608,6 +611,17 @@ mod tests {
         assert!(lower(
             "USE neo4j SHOW PROCEDURES YIELD name RETURN COUNT { () } AS c \
              UNION USE system SHOW PROCEDURES YIELD name RETURN 1 AS c",
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_composed_show_where_sees_a_preceding_call_subquerys_exports() {
+        // The one scope-lifecycle fold (`advance_scope`) gives a `CALL { }`
+        // its exports for a later SHOW's own WHERE, as it does for SEARCH.
+        assert!(lower(
+            "CALL { RETURN 'db.' AS pfx } \
+             SHOW PROCEDURES YIELD name WHERE name STARTS WITH pfx RETURN name"
         )
         .is_ok());
     }

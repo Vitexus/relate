@@ -102,8 +102,15 @@
 //! # Response envelope ([`response_envelope`] / [`error_envelope`])
 //!
 //! ```json
-//! { "columns": [ … ], "columnTypes": [ … ], "rows": [ { … }, … ], "stats": { … }, "notifications": [ … ], "elapsed_ms": 1.25, "parse_ms": 0.4, "plan_ms": 1.1, "execute_ms": 10.8, "plan": { … } | null, "error": null }
+//! { "columns": [ … ], "columnTypes": [ … ], "rows": [ { … }, … ], "stats": { … }, "notifications": [ … ], "elapsed_ms": 1.25, "parse_ms": 0.4, "plan_ms": 1.1, "execute_ms": 10.8, "plan_cache": "<outcome>", "error": null, "plan": { … } | null }
 //! ```
+//!
+//! Object members serialize in the construction order shown here
+//! (ADR-0634): a row object's keys follow the statement's column order,
+//! and every wire object follows its documented order. JSON objects are
+//! formally unordered — consumers match by key name, and `columns`
+//! stays the authoritative column order — but the byte stream no longer
+//! contradicts the documented shapes.
 //!
 //! `notifications` is always present and empty on a plain run (ADR-0363
 //! decision 9); its entries are the engine-native notification objects
@@ -135,6 +142,7 @@ use serde_json::{Map, Value};
 
 use crate::point::{is_geographic, point_axis_keys};
 use crate::value::{CypherValue, GeometryValue, PointValue};
+use crate::vector::coords::Coord;
 
 /// The `kind` discriminator of a wire node object (ADR-0223). Decoder sides
 /// match on these constants instead of re-typing the literals.
@@ -223,16 +231,26 @@ pub fn value_to_wire_json(val: &CypherValue) -> Value {
         | CypherValue::Duration(_) => Value::String(val.to_string()),
         CypherValue::Point(p) => point_to_wire_json(p),
         CypherValue::Geometry(g) => geometry_to_wire_json(g),
-        CypherValue::Vector { coord, dim, values } => {
+        CypherValue::Vector { coord, coords } => {
             let mut obj = Map::new();
             obj.insert(
                 "type".into(),
                 Value::String(coord.canonical_name().to_string()),
             );
-            obj.insert("dim".into(), Value::Number((*dim as u64).into()));
+            obj.insert("dim".into(), Value::Number((coords.len() as u64).into()));
             obj.insert(
                 "values".into(),
-                Value::Array(values.iter().map(value_to_wire_json).collect()),
+                Value::Array(
+                    // The packed read (ADR-0706): each coordinate encodes
+                    // exactly as the `Int`/`Float` value it replaced.
+                    coords
+                        .iter()
+                        .map(|c| match c {
+                            Coord::I(n) => Value::Number(n.into()),
+                            Coord::F(f) => json_f64(f),
+                        })
+                        .collect(),
+                ),
             );
             Value::Object(obj)
         }
@@ -698,8 +716,34 @@ pub(crate) mod plan_test_fixtures;
 // `wire`.
 // ---------------------------------------------------------------------------
 
+// The plan args' scalar readers (the optional extraction policies and
+// the all-or-none group read) — their own module below the node accessor
+// and the fused-child parser, so both read it and neither reads the
+// other.
+
+#[path = "plan_args.rs"]
+mod plan_args;
+
 #[path = "plan_wire.rs"]
 mod plan_wire;
+
+// The PROFILE metric-wire family (ADR-0344 phase 2 + metric fields): the
+// metric set and every shape it composes — its own module beside the node
+// wire form that reads it, mirroring the fused-child and memo shapes'
+// placement; `wire::PlanMetricsWire` stays the one public path.
+
+#[path = "plan_metrics_wire.rs"]
+mod plan_metrics_wire;
+
+// The fused virtual child's wire shape (virtual plan operators) — its
+// own module beside the node accessor that reads it, mirroring the key
+// vocabulary's placement.
+
+#[path = "plan_fused.rs"]
+mod plan_fused;
+
+#[path = "plan_memo.rs"]
+mod plan_memo;
 
 // The plan wire form's key vocabulary, its own module beside the types and
 // decoder it names (`plan_keys.rs`); `wire::plan_keys` stays the one public
@@ -707,10 +751,15 @@ mod plan_wire;
 #[path = "plan_keys.rs"]
 pub mod plan_keys;
 
+pub use plan_fused::{FusedChildWire, PlanFusedMetricsWire};
+pub use plan_memo::{MemoKindWire, MemoKindsWire, PlanMemoWire};
+pub use plan_metrics_wire::{
+    EstimateProvenance, KernelRungWire, PlanExpandIntoWire, PlanHashJoinWire, PlanInTxWire,
+    PlanMetricsWire, PlanPhasesWire, PlanProfiledFacts, PlanReadsWire, PlanVectorScanWire,
+};
 pub use plan_wire::{
     metric_i64, metric_u64, plan_node_wire, plan_subtree_totals, profiled_facts, time_ns_ms,
-    KernelRungWire, PlanMetricsWire, PlanNodeWire, PlanPhasesWire, PlanProfiledFacts,
-    PlanReadsWire, CYPHER_VERSION, NEO4J_PLANNER_IMPL, PLAN_UNAVAILABLE,
+    PlanNodeWire, CYPHER_VERSION, NEO4J_PLANNER_IMPL, PLAN_UNAVAILABLE,
 };
 
 // The typed plan-warning vocabulary (LABS-461: one warning type) — its

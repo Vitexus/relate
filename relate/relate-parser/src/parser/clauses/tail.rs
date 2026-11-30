@@ -1,5 +1,13 @@
 use super::*;
 
+/// Which page stage a paging introducer starts (CIP-168).
+#[derive(Clone, Copy)]
+pub(in crate::parser) enum PageStageStart {
+    OrderBy,
+    Skip,
+    Limit,
+}
+
 impl<'a> Parser<'a> {
     /// `USE <graph-expr>` (CIP-141 feature-interaction scenarios). `USE`
     /// is not a reserved keyword -- recognized by spelling at clause
@@ -94,6 +102,35 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    /// CIP-168: `OFFSET` is a synonym for `SKIP`, usable everywhere SKIP
+    /// is (standalone paging clause, WITH, RETURN, YIELD). Not a reserved
+    /// keyword -- recognized by spelling, same technique as `SHOW`/`USE`,
+    /// so existing uses like the property access `d.offset` (TCK
+    /// Temporal5) keep working.
+    pub(in crate::parser) fn peek_is_offset(&self) -> bool {
+        self.peek_is_ident("offset")
+    }
+
+    /// The paging-offset word: `SKIP` or its `OFFSET` synonym (CIP-168).
+    pub(in crate::parser) fn peek_is_skip_or_offset(&self) -> bool {
+        self.peek_type() == TokenType::SKIP || self.peek_is_offset()
+    }
+
+    /// An optional `<introducer> <expression>` slot: when `present` (the
+    /// caller's own peek of the introducer token), consumes the introducer
+    /// and parses the expression. The one primitive behind the fixed-order
+    /// `SKIP`/`LIMIT` slots and the SEARCH offset.
+    pub(in crate::parser) fn parse_optional_keyword_expr(
+        &mut self,
+        present: bool,
+    ) -> ParseResult<Option<Expr>> {
+        if !present {
+            return Ok(None);
+        }
+        self.next_token();
+        Ok(Some(self.parse_expression()?))
+    }
+
     /// The `ORDER BY`/`SKIP`/`LIMIT` paging sub-grammar: loops consuming
     /// one stage per iteration until none of the three introducer tokens
     /// are next, so `LIMIT 3 OFFSET 1` and `ORDER BY x SKIP 1 LIMIT 2`
@@ -103,25 +140,38 @@ impl<'a> Parser<'a> {
     /// `parse_standalone_order_by_page`) and the SHOW family's YIELD
     /// paging (CIP-46/CIP-74) -- the one place
     /// the SKIP/OFFSET policy is decided: OFFSET is accepted everywhere
-    /// SKIP is (`peek_is_offset`, CIP-168), including inside SHOW paging.
+    /// SKIP is (`peek_is_skip_or_offset`, CIP-168), including inside SHOW paging.
     pub(in crate::parser) fn parse_page_stages(&mut self) -> ParseResult<Vec<PageStage>> {
         let mut stages = Vec::new();
-        loop {
-            if self.peek_type() == TokenType::ORDER {
-                self.next_token();
-                self.expect(TokenType::BY)?;
-                stages.push(PageStage::OrderBy(self.parse_order_by()?));
-            } else if self.peek_type() == TokenType::SKIP || self.peek_is_offset() {
-                self.next_token();
-                stages.push(PageStage::Skip(self.parse_expression()?));
-            } else if self.peek_type() == TokenType::LIMIT {
-                self.next_token();
-                stages.push(PageStage::Limit(self.parse_expression()?));
-            } else {
-                break;
-            }
+        while let Some(start) = self.peek_page_stage_start() {
+            self.next_token();
+            stages.push(match start {
+                PageStageStart::OrderBy => {
+                    self.expect(TokenType::BY)?;
+                    PageStage::OrderBy(self.parse_order_by()?)
+                }
+                PageStageStart::Skip => PageStage::Skip(self.parse_expression()?),
+                PageStageStart::Limit => PageStage::Limit(self.parse_expression()?),
+            });
         }
         Ok(stages)
+    }
+
+    /// The page stage the next token introduces (`ORDER BY`, `SKIP`/`OFFSET`,
+    /// `LIMIT`): the one classifier of paging introducers, read by
+    /// `parse_page_stages`, the standalone-paging clause dispatch and the
+    /// annotation placement check. `parse_order_page` is the fixed-order
+    /// WITH/RETURN tail and matches the same tokens by position.
+    pub(in crate::parser) fn peek_page_stage_start(&self) -> Option<PageStageStart> {
+        if self.peek_type() == TokenType::ORDER {
+            Some(PageStageStart::OrderBy)
+        } else if self.peek_is_skip_or_offset() {
+            Some(PageStageStart::Skip)
+        } else if self.peek_type() == TokenType::LIMIT {
+            Some(PageStageStart::Limit)
+        } else {
+            None
+        }
     }
 
     /// CIP-168: a standalone `<order by and page statement>` at clause

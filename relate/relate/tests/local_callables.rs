@@ -4,6 +4,8 @@
 //! expected table was recomputed by running these fixtures through
 //! this engine.
 
+#[path = "local_callables/call_sites.rs"]
+mod call_sites;
 mod common;
 
 use relate::Value;
@@ -184,11 +186,12 @@ fn union_arms_with_diverging_column_names_fail_with_a_typed_error() {
 }
 
 #[test]
-fn implicit_args_call_walls_pay_the_clone_budget() {
-    // Security round 11: each `CALL f` site (implicit args, a >=1-param
-    // procedure) deep-clones the callable body at the lookup; the charge
-    // runs at clone time (the lookup site), so a wall of fall-through
-    // call sites cannot accumulate un-budgeted clones.
+fn an_implicit_args_call_wall_is_rejected_before_any_clone() {
+    // Security round 11: a wall of `CALL p` sites (implicit args, a
+    // >=1-param procedure) must not accumulate un-budgeted body clones. The
+    // in-query implicit form is a call-site error (the parentheses are
+    // mandatory), judged on the written call before the lookup clones a
+    // body, so the wall is refused at its first site instead of expanding.
     let mut wall = String::from("DEFINE PROCEDURE p(x) :: (v INTEGER) { RETURN x AS v } ");
     for _ in 0..40_000 {
         wall.push_str("CALL p YIELD v WITH v AS keep ");
@@ -196,10 +199,7 @@ fn implicit_args_call_walls_pay_the_clone_budget() {
     wall.push_str("RETURN 1");
     let mut c = gated_connection();
     let err = c.query(&wall).unwrap_err().to_string();
-    assert!(
-        err.contains("expansion exceeds"),
-        "expected the expansion-budget error, got: {err}"
-    );
+    assert!(err.contains("missing parentheses"), "{err}");
 }
 
 #[test]
@@ -227,32 +227,6 @@ fn wide_definition_body_hits_the_expansion_budget() {
         err.contains("expansion exceeds"),
         "expected the expansion-budget error, got: {err}"
     );
-}
-
-/// The LABS-416 residue, closed by ADR-0395: one call site per level
-/// keeps the compile-side clone weight linear, so `MAX_CLONED_NODES`
-/// never fires — but each level's `UNWIND` doubles the nested
-/// statement-engine passes per level at execution. Depth 19 is the
-/// measured case (524 288 leaf-body executions, 16.3 s in release before
-/// the budget); the per-statement nested-evaluation budget turns it into
-/// the typed error at the 100 000th pass, long before the fan completes.
-#[test]
-fn chained_definition_bombs_hit_the_nested_evaluation_budget() {
-    let mut bomb = String::from("DEFINE PROCEDURE p0() { RETURN 1 AS v } ");
-    for k in 1..=19 {
-        bomb.push_str(&format!(
-            "DEFINE PROCEDURE p{k}() {{ UNWIND [0, 1] AS u{k} \
-             CALL p{}() YIELD v RETURN v }} ",
-            k - 1
-        ));
-    }
-    bomb.push_str("CALL p19() YIELD v RETURN count(v) AS c");
-    let mut c = gated_connection();
-    let err = c.query(&bomb).unwrap_err().to_string();
-    // The one shared budget-error assertion (test-support): the exact
-    // authored message, single-sourced from NESTED_EVAL_BUDGET, and the
-    // kind's parse-back to the ADR-0395 row.
-    relate_test_support::nested_eval::assert_nested_eval_budget_error(&err);
 }
 
 #[test]
@@ -607,4 +581,52 @@ fn unit_output_conditional_procedure_body_stays_callable() {
         )
         .unwrap();
     assert_eq!(ints(&result), vec![1]);
+}
+
+/// ADR-0699 precedence, end to end behind the gate: a user `DEFINE` of a
+/// compat-callables name wins over the table entry — the user's body runs
+/// (a different label than the table's `SET nodes:$(labels)` would set),
+/// and the resolver's unit-wide name registry never sees the injected
+/// duplicate.
+#[test]
+fn a_user_define_of_a_compat_callable_name_wins() {
+    let mut c = gated_connection();
+    c.query("CREATE (n:Base)").unwrap();
+    let result = c
+        .query(
+            "DEFINE PROCEDURE apoc.create.addLabels(nodes, labels) { \
+               SET nodes:UserDefined \
+               RETURN nodes AS node \
+             } \
+             MATCH (n:Base) \
+             CALL apoc.create.addLabels(n, ['IgnoredByUserBody']) YIELD node \
+             RETURN labels(node) AS l",
+        )
+        .unwrap();
+    let labels = common::ontology::string_list(&result.rows[0][0]);
+    assert_eq!(labels, vec!["Base", "UserDefined"]);
+}
+
+/// Kind scoping, end to end behind the gate (ADR-0699 + ADR-0382): a user
+/// `DEFINE FUNCTION` carrying a compat procedure's name never suppresses
+/// the procedure's injection — the call answers the injected Cypher body,
+/// and the void shadow case the kind-agnostic mask once allowed (a bare
+/// CALL resolving as a silent no-op) cannot occur.
+#[test]
+fn a_user_function_of_a_compat_procedure_name_does_not_shadow_the_procedure() {
+    let mut c = gated_connection();
+    c.query("CREATE (n:Base)").unwrap();
+    let result = c
+        .query(
+            "DEFINE FUNCTION apoc.create.addLabels(nodes, labels) = labels \
+             MATCH (n:Base) WITH n, [\"UserFn\"] AS ls \
+             CALL apoc.create.addLabels(n, ls) YIELD node \
+             RETURN labels(node) AS l",
+        )
+        .unwrap();
+    let labels = common::ontology::string_list(&result.rows[0][0]);
+    assert_eq!(
+        labels.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["Base", "UserFn"]
+    );
 }

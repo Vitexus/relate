@@ -3,15 +3,18 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use relate_core::{integer_args, temporal, Error, ErrorKind, Result, Value};
+use relate_core::{integer_args, temporal, Error, Result, Value};
 use relate_ir::{BinaryOp, Expr, UnaryOp};
-use relate_names::{NamedToken, SmallName, Token};
+use relate_names::{NamedToken, SmallName};
 
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
 use super::arithmetic::{add, concat, div, mod_op, mul, pow, sub};
+use super::function::entity::virtual_own_prop;
+use super::regex_cache::regex_is_match;
 use super::string::char_range;
 use super::{bool_operand, eval, predicate_value_holds};
 
@@ -30,33 +33,40 @@ pub(crate) fn reject_deleted_access(graph: &ExecGraph<'_>, v: &Value) -> Result<
 /// `key` is the property name beside its plan-resolved token;
 /// `Token::Unresolved` for a key the plan never saw (a dynamic or
 /// projected key).
+///
+/// The one entry for every property read — including a runtime key,
+/// which arrives as [`relate_names::unresolved`] — so the deleted-entity
+/// policy below cannot be missed by a caller that only picks a subset of
+/// the dispatch (the subscript string arm used to answer `null` for a
+/// deleted node).
 pub(crate) fn prop(graph: &ExecGraph<'_>, v: &Value, key: &NamedToken) -> Result<Value> {
-    Ok(match v {
-        Value::Node(n) => graph
-            .node_prop_resolved(n.id, key)
-            .or_else(|| key.0.with_str(|text| n.properties.get(text).cloned()))
-            .unwrap_or(Value::Null),
-        Value::Relationship(r) => graph
-            .rel_prop_resolved(r.id, key)
-            .or_else(|| key.0.with_str(|text| r.properties.get(text).cloned()))
-            .unwrap_or(Value::Null),
-        Value::Map(m) => key
-            .0
-            .with_str(|text| m.get(text).cloned())
-            .unwrap_or(Value::Null),
-        Value::Temporal(t) => key.0.with_str(|text| t.component(text))?,
-        // The point accessor vocabulary is the data model's, beside the
-        // temporal one, so the executor only dispatches — and both answer
-        // the same typed rejection for a component their value lacks.
-        Value::Point(p) => key
-            .0
-            .with_str(|text| relate_core::point_component(p, text))?,
-        Value::Null => Value::Null,
-        _ => {
-            return Err(Error::invalid_argument_type(
-                "property access requires a map, node, relationship, temporal, or point value",
-            ))
-        }
+    reject_deleted_access(graph, v)?;
+    key.0.with_str(|text| {
+        Ok(match v {
+            // The own-map fallback is the virtual-entity half of the
+            // `properties()`/`keys()` policy (`backing_properties`), read
+            // through its single-key sibling — the map is never materialized.
+            Value::Node(n) => graph
+                .node_prop_resolved(n.id, key)
+                .or_else(|| virtual_own_prop(n.id, &n.properties, text))
+                .unwrap_or(Value::Null),
+            Value::Relationship(r) => graph
+                .rel_prop_resolved(r.id, key)
+                .or_else(|| virtual_own_prop(r.id, &r.properties, text))
+                .unwrap_or(Value::Null),
+            Value::Map(m) => m.get(text).cloned().unwrap_or(Value::Null),
+            Value::Temporal(t) => t.component(text)?,
+            // The point accessor vocabulary is the data model's, beside the
+            // temporal one, so the executor only dispatches — and both answer
+            // the same typed rejection for a component their value lacks.
+            Value::Point(p) => relate_core::point_component(p, text)?,
+            Value::Null => Value::Null,
+            _ => {
+                return Err(Error::invalid_argument_type(
+                    "property access requires a map, node, relationship, temporal, or point value",
+                ))
+            }
+        })
     })
 }
 
@@ -117,9 +127,9 @@ fn binary_inner(charge: Option<&ExecGraph<'_>>, op: BinaryOp, l: Value, r: Value
         // ordering arm in `Value::compare`, so `<=`/`>=` keep working for
         // equal vectors through the equality fallback.
         BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Lte | BinaryOp::Gte => {
-            let (equality_allowed, pred) =
+            let ordering =
                 ordering_operator(op).expect("`op` matched one of the four ordering operators");
-            cmp_bool(&l, &r, equality_allowed, pred)
+            cmp_bool(&l, &r, ordering.equality_allowed, ordering.pred)
         }
         // The boolean connectives name their operand contexts with the
         // operator's own token — the one spelling `BinaryOp::as_str` owns,
@@ -168,17 +178,15 @@ fn binary_inner(charge: Option<&ExecGraph<'_>>, op: BinaryOp, l: Value, r: Value
                 ))
             }
         },
-        BinaryOp::In => in_op(l, r)?,
+        BinaryOp::In => in_op(&l, &r)?,
         BinaryOp::StartsWith => str_pred(l, r, |a, b| a.starts_with(b)),
         BinaryOp::EndsWith => str_pred(l, r, |a, b| a.ends_with(b)),
         BinaryOp::Contains => str_pred(l, r, |a, b| a.contains(b)),
         BinaryOp::Regex => match (&l, &r) {
             (Value::Null, _) | (_, Value::Null) => Value::Null,
-            (Value::String(a), Value::String(b)) => match regex_is_match(a, b) {
-                Ok(m) => Value::Bool(m),
-                // 22N11 is an invalid-argument (data exception) rejection.
-                Err(_) => return Err(Error::argument_error("invalid regular expression")),
-            },
+            // 22N11 is an invalid-argument (data exception) rejection,
+            // mapped where the cache module's seam ends.
+            (Value::String(a), Value::String(b)) => Value::Bool(regex_is_match(a, b)?),
             // A non-null non-string operand is 22NB1, a type mismatch
             // (Neo4j), not a null result.
             _ => {
@@ -190,29 +198,61 @@ fn binary_inner(charge: Option<&ExecGraph<'_>>, op: BinaryOp, l: Value, r: Value
     })
 }
 
-pub(crate) fn regex_is_match(text: &str, pattern: &str) -> std::result::Result<bool, regex::Error> {
-    // `=~` is a whole-string match (Neo4j's `Pattern.matches`), not a
-    // substring search: `'21_val' =~ '1_.*'` is false. The non-capturing
-    // group keeps an alternation (`a|b`) inside the anchors.
-    regex::Regex::new(&format!("^(?:{pattern})$")).map(|re| re.is_match(text))
+/// The side a comparison operator orders its operands on — the direction
+/// the expression evaluator and the index range seek both read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderingSide {
+    Greater,
+    Less,
 }
 
-/// One ordering operator: whether an incomparable-but-equal pair satisfies it
-/// (the `<=`/`>=` disjunct `a = b`), and the predicate over `Value::compare`.
-pub(crate) type OrderingOperator = (bool, fn(Ordering) -> bool);
+impl OrderingSide {
+    /// Whether this side is the greater-than direction.
+    pub(crate) fn is_greater(self) -> bool {
+        self == OrderingSide::Greater
+    }
+}
+
+/// One ordering operator: the direction it orders on, whether an
+/// incomparable-but-equal pair satisfies it (the `<=`/`>=` disjunct
+/// `a = b`), and the predicate over `Value::compare` that pair determines.
+pub(crate) struct OrderingOperator {
+    pub(crate) side: OrderingSide,
+    pub(crate) equality_allowed: bool,
+    pub(crate) pred: fn(Ordering) -> bool,
+}
+
+impl OrderingOperator {
+    /// The one construction: the predicate follows from the side and the
+    /// equality tolerance, so a row cannot name a combination the two
+    /// fields do not determine.
+    const fn new(side: OrderingSide, equality_allowed: bool) -> Self {
+        let pred: fn(Ordering) -> bool = match (side, equality_allowed) {
+            (OrderingSide::Less, false) => Ordering::is_lt,
+            (OrderingSide::Less, true) => Ordering::is_le,
+            (OrderingSide::Greater, false) => Ordering::is_gt,
+            (OrderingSide::Greater, true) => Ordering::is_ge,
+        };
+        Self {
+            side,
+            equality_allowed,
+            pred,
+        }
+    }
+}
 
 /// The four ordering operators' [`OrderingOperator`]s: `<=`/`>=` also hold
 /// when the operands are equal, which is what makes them true for values
 /// `Value::compare` cannot order (durations, UUIDs, points) where `<`/`>` are
-/// null. The shared table keeps `binary`'s evaluation and the index range
-/// filter (`graph::declared::order::cmp_holds`) on one definition; `None` for
-/// every other operator.
+/// null. One row per operator keeps `binary`'s evaluation and the index
+/// range seek (`graph::declared::order`) on one definition; `None` for every
+/// other operator.
 pub(crate) fn ordering_operator(op: BinaryOp) -> Option<OrderingOperator> {
     Some(match op {
-        BinaryOp::Lt => (false, Ordering::is_lt),
-        BinaryOp::Gt => (false, Ordering::is_gt),
-        BinaryOp::Lte => (true, Ordering::is_le),
-        BinaryOp::Gte => (true, Ordering::is_ge),
+        BinaryOp::Lt => OrderingOperator::new(OrderingSide::Less, false),
+        BinaryOp::Gt => OrderingOperator::new(OrderingSide::Greater, false),
+        BinaryOp::Lte => OrderingOperator::new(OrderingSide::Less, true),
+        BinaryOp::Gte => OrderingOperator::new(OrderingSide::Greater, true),
         _ => return None,
     })
 }
@@ -247,27 +287,88 @@ pub(crate) fn cmp_bool(
     }
 }
 
-/// The one `IN`-operand policy: `None` for a null operand (`x IN null` is
-/// null) and the member list otherwise; a non-list is the typed shape
-/// error. Every `IN` consumer -- the membership operator, the CIP-240
-/// property-in-set filter, and the entity-set filter -- reads its operand
-/// through here, so the three cannot disagree about null.
-pub(crate) fn in_rhs(value: &Value) -> Result<Option<&[Value]>> {
-    if value.is_null() {
-        return Ok(None);
-    }
-    match value {
-        Value::List(xs) => Ok(Some(xs)),
-        _ => Err(Error::invalid_argument_type(
-            "IN requires a list on the right-hand side",
-        )),
+/// The one `IN`-operand classification. Every `IN` consumer — the
+/// membership operator, the CIP-240 property-in-set filter, and the
+/// entity-set filter — reads its policy off the named variant, so the
+/// three cannot disagree about null: the operator answers a scalar as
+/// the one-element list holding it (ADR-0711) and rejects a container,
+/// while the filter forms reject both, each stated at its own match.
+pub(crate) enum InOperand<'a> {
+    /// A null operand: `x IN null` is null.
+    Null,
+    /// The member list — the list's shared allocation, which the
+    /// membership index is keyed on.
+    List(&'a Arc<Vec<Value>>),
+    /// A membership scalar ([`is_membership_scalar`]'s one kind-set):
+    /// answers as the one-element list holding it.
+    Scalar,
+    /// Any other value — a map, a vector, an entity, a path, a point:
+    /// the typed rejection the list rule always was.
+    Container,
+}
+
+impl<'a> InOperand<'a> {
+    /// The filter forms' half of the operand policy, stated once on the
+    /// classification itself: a null operand is the empty member set
+    /// (`x IN null` matches nothing, so an empty set carries the same
+    /// outcome), a list is its members, and a scalar or container is no
+    /// member set at all — the caller's own typed rejection.
+    pub(crate) fn filter_members(self) -> Option<&'a [Value]> {
+        match self {
+            InOperand::Null => Some(&[]),
+            InOperand::List(members) => Some(members),
+            InOperand::Scalar | InOperand::Container => None,
+        }
     }
 }
 
-pub(crate) fn in_op(l: Value, r: Value) -> Result<Value> {
-    Ok(match in_rhs(&r)? {
-        Some(members) => super::membership(&l, members),
-        None => Value::Null,
+/// The one membership-scalar vocabulary: the value kinds that answer
+/// membership questions as themselves — booleans, numbers, strings,
+/// temporals. The `IN` right-operand policy (a scalar coerces to the
+/// one-element list, ADR-0711) and the search filters' member policy
+/// (an allowed scalar member never matches) read the same kind-set
+/// here, so the two cannot drift.
+pub(crate) fn is_membership_scalar(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Temporal(_)
+    )
+}
+
+/// Classify an `IN` right operand — the one entry point every consumer
+/// shares ([`InOperand`] is the policy vocabulary).
+pub(crate) fn in_rhs(value: &Value) -> InOperand<'_> {
+    match value {
+        Value::Null => InOperand::Null,
+        Value::List(xs) => InOperand::List(xs),
+        value if is_membership_scalar(value) => InOperand::Scalar,
+        _ => InOperand::Container,
+    }
+}
+
+pub(crate) fn in_op(l: &Value, r: &Value) -> Result<Value> {
+    // The operand policy is [`InOperand`]'s; the one fact this fold adds
+    // is that a one-member list's membership is exactly equality — both
+    // null rules included — so the scalar arm is `cypher_eq` itself:
+    // nothing allocates, and the pure-operator contract the compiled
+    // predicate gate evaluates this under stays intact.
+    Ok(match in_rhs(r) {
+        // The one production membership entry: a long list bound once per
+        // statement answers an exact same-typed probe from its once-built
+        // index; everything the index cannot decide exactly takes the scan.
+        InOperand::List(list) => super::member_of(l, list),
+        // A scalar — and a null operand, whose `x IN null is null` rides
+        // the same equality fold (`cypher_eq` answers null whenever
+        // either side is null).
+        InOperand::Null | InOperand::Scalar => l.cypher_eq(r),
+        // A container that is not a list — a map, a vector, an entity, a
+        // path — is the typed rejection the list rule always was; the
+        // corpus pins the vector and map forms.
+        InOperand::Container => {
+            return Err(Error::invalid_argument_type(
+                "IN requires a list on the right-hand side",
+            ))
+        }
     })
 }
 
@@ -304,7 +405,11 @@ pub(crate) fn subscript(graph: &ExecGraph<'_>, v: &Value, index: Value) -> Resul
         // A string key rides the same dispatch as `n.k` (property access),
         // so the two paths cannot drift (the Map/Node/Relationship arms used
         // to be a hand-copied, subtly divergent subset of prop).
-        (_, Value::String(k)) => prop(graph, v, &(SmallName::from_name(&k), Token::Unresolved))?,
+        (_, Value::String(k)) => prop(
+            graph,
+            v,
+            &relate_names::unresolved(SmallName::from_name(&k)),
+        )?,
         (Value::Vector { .. }, _) => {
             return Err(Error::invalid_argument_type(
                 "vector indexing is not supported",
@@ -349,10 +454,15 @@ pub(crate) fn slice(v: &Value, start: Option<Value>, end: Option<Value>) -> Resu
 /// ADR-0175: an INTEGER bound is a long — it clamps to the sequence across
 /// the whole i64 range (the harness pins 2147483648, Long.MAX and Long.MIN;
 /// only a literal that does not fit an i64 is rejected, at parse time).
-/// A FLOAT bound converts like Neo4j's `asIntExact`: truncate toward zero
-/// (NaN → 0) and then require the int32 range — beyond it (±Infinity
-/// included) raises NumberOutOfRange. A non-numeric bound keeps the
-/// historical bare `what` type error.
+/// A FLOAT bound converts like Neo4j dev's dynamic slice bounds
+/// (ADR-0631, superseding ADR-0175's `asIntExact` image): the shared
+/// `(long)` cast, then saturation into the int32 range — a bound beyond
+/// it (±Infinity, `2147483648.0`, `9.3e18`) reads as past-the-end or
+/// before-the-start, never a range fault, so a dynamic slice bound no
+/// longer raises NumberOutOfRange (the float *literal* still fails at
+/// plan time, and `substring()` / `left()` / `right()` and list indexing
+/// keep the rejection). A non-numeric bound keeps the historical bare
+/// `what` type error.
 fn slice_bounds(
     len: usize,
     start: Option<&Value>,
@@ -365,23 +475,16 @@ fn slice_bounds(
     let bound = |b: Option<&Value>, missing: i64, what: &str| -> Result<usize> {
         let i = match b {
             None => missing,
-            Some(v) => {
-                let i = super::numeric::int_arg(v).ok_or_else(|| Error::ty(what))?;
-                // Only the FLOAT coercion is int32-exact; an INTEGER bound
-                // is a long that clamps.
-                if matches!(v, Value::Float(_))
-                    && !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&i)
-                {
-                    // ADR-0175's 22N03 mapping: NumberOutOfRange is the
-                    // ArgumentError class (live 2026.10.1:
-                    // Neo.ClientError.Statement.ArgumentError).
-                    return Err(Error::argument_value_kind(
-                        ErrorKind::NumberOutOfRange,
-                        what,
-                    ));
-                }
-                i
+            // A FLOAT bound saturates into the int32 range (ADR-0631):
+            // the shared Java `(long)` cast, then the clamp — never a
+            // range fault. An INTEGER bound is a long that clamps at the
+            // end. The variants are matched, never re-derived from a
+            // coerced value.
+            Some(Value::Float(f)) => {
+                super::numeric::float_to_i64(*f).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
             }
+            Some(Value::Int(i)) => *i,
+            Some(_) => return Err(Error::ty(what)),
         };
         Ok((if i < 0 { i + n } else { i }).clamp(0, n) as usize)
     };

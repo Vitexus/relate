@@ -43,8 +43,8 @@ hide them (ADR-0200).
 | `--format MODE` | Alias of `--mode` (ADR-0239). `--output`/`-o` are errors whose did-you-mean names `--format` |
 | `--param N=V` | Bind a Cypher parameter (repeatable) |
 | `--fetch-params N=SRC` | Fetch an `http(s)` URL or read a file, parse it as JSON, and bind it as the parameter `N` (repeatable; ADR-0267). Parses in every build; the fetch needs the `fetch-params` Cargo feature (`full` and `agent`, not `minimal`) and fails closed at resolution without it (ADR-0270) |
-| `--snapshot-format parquet\|json\|markdown` | Snapshot codec for an **empty** directory (default parquet; json in builds without the `parquet` feature). `parquet` requires the `parquet` Cargo feature (in the `full` bundle, not `agent` or `minimal`); without it the open fails with `parquet snapshot codec is not compiled into this build (enable the "parquet" feature)`. `markdown` turns the empty directory into a vault of `Label/name.md` notes with engine state under `.cypherlite/` (ADR-0406 — see the [storage formats reference](storage-formats.md) and the [Obsidian vault guide](../guides/obsidian-vault.md)). Stored in `manifest.json` (the markdown codec in the `.cypherlite/` sidecar); do not mix codecs. `RELATE_SNAPSHOT_FORMAT` for empty URIs. |
-| `--markdown-body-properties LIST` | Body properties of a **markdown** vault (ADR-0460): an ordered default list plus `Label=LIST` per-label entries; entries separated by `;`, names by `,`. The list's first entry renders as the note body (bare), each subsequent one as a `## <property>` section — the heading's first word is a case-insensitive marker (`## Notes` and `## notes Title of the notes` both open the `notes` section, the trailing text becoming its first line with its heading kept: `## Title of the notes`), readable and editable in Obsidian; a listed property that is absent or non-text stays frontmatter. Unconfigured, the body is the single `body` property (ADR-0406). Recorded in the vault's `.cypherlite/manifest.json` at every checkpoint, so later opens need no flag; `RELATE_MARKDOWN_BODY_PROPERTIES` for opens without it. A set configuration on a non-markdown store fails the open. |
+| `--snapshot-format parquet\|json\|markdown` | Snapshot codec for an **empty** directory (default parquet; json in builds without the `parquet` feature). `parquet` requires the `parquet` Cargo feature (in the `full` bundle, not `agent` or `minimal`); without it the open fails with `parquet snapshot codec is not compiled into this build (enable the "parquet" feature)`. `markdown` turns the empty directory into a vault of `Label/name.md` notes with engine state under `.relate/` (ADR-0406 — see the [storage formats reference](storage-formats.md) and the [Obsidian vault guide](../guides/obsidian-vault.md)). Stored in `manifest.json` (the markdown codec in the `.relate/` sidecar); do not mix codecs. `RELATE_SNAPSHOT_FORMAT` for empty URIs. |
+| `--markdown-body-properties LIST` | Body properties of a **markdown** vault (ADR-0460): an ordered default list plus `Label=LIST` per-label entries; entries separated by `;`, names by `,`. The list's first entry renders as the note body (bare), each subsequent one as a `## <property>` section — the heading's first word is a case-insensitive marker (`## Notes` and `## notes Title of the notes` both open the `notes` section, the trailing text becoming its first line with its heading kept: `## Title of the notes`), readable and editable in Obsidian; a listed property that is absent or non-text stays frontmatter. Unconfigured, the body is the single `body` property (ADR-0406). Recorded in the vault's `.relate/manifest.json` at every checkpoint, so later opens need no flag; `RELATE_MARKDOWN_BODY_PROPERTIES` for opens without it. A set configuration on a non-markdown store fails the open. |
 | `--wal-dir DIR` | WAL directory (default `<DATABASE>/wal`) |
 | `--checkpoint-interval-secs N` | Timed checkpoint period; `0` disables. Persistent URIs only |
 | `--durability-mode full\|everysecond\|snapshot` | WAL durability policy (default `full`; `RELATE_DURABILITY_MODE`) |
@@ -204,6 +204,13 @@ with no `version:` line). **Installed = Owned ∪ Legacy.**
   one `relate skill install --agent <name>` per non-foreign agent (no
   `--force`), so a forced clobber never reaches the Foreign dir.
 
+A package-managed install is never replaced: a package manager writes
+`.relate-package-managed` (JSON `{"manager": …, "upgrade": …}`) beside the
+real binary, and `upgrade` reads it first — a plain run exits 1 naming the
+package's own `upgrade` command, and `--check` advises that command instead
+of `relate upgrade`. `distribution/install.sh` and `distribution/install.ps1`
+refuse an existing package-managed target the same way.
+
 The upgrade exit code stays 0 on every post-replace path. `skill install`
 adopts a recognizable relate bundle on its own, so the refresh spawns no
 `--force`; `skill remove` keeps the strict marker refusal above.
@@ -357,11 +364,11 @@ the binary — never the license text:
 
 ```bash
 $ relate -version
-Relate v1.0.3
+Relate v1.4.1
 License: Apache 2.0 (binary)
 
 $ relate --version --json
-{"arch":"aarch64","license":"Apache 2.0 (binary)","name":"relate","os":"macos","version":"1.0.3"}
+{"arch":"aarch64","license":"Apache 2.0 (binary)","name":"relate","os":"macos","version":"1.4.1"}
 ```
 
 ### Output safety

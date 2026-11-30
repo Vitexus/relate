@@ -15,7 +15,7 @@ use indexmap::IndexMap;
 use relate_error::{nested_error_class, NestedErrorClass};
 use relate_model::serde_value::try_json_to_param_value;
 use relate_model::wire;
-use relate_storage::{cypher_to_value, value_to_cypher};
+use relate_storage::{cypher_to_value, plan_value_to_cypher, value_to_cypher};
 
 use crate::{ArithmeticFailure, Connection, Error, QueryResult, QueryStats, Value};
 
@@ -137,14 +137,57 @@ pub fn params_from_value(value: &serde_json::Value) -> Result<BTreeMap<String, V
 pub fn params_from_map(
     map: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<BTreeMap<String, Value>, String> {
+    params_from_map_with(map, plain_param_value)
+}
+
+/// The plain fold's one value decoder: a JSON value to the engine value the
+/// plain (and typed) parameter dialects bind — every nested object, even one
+/// with a `__type` key, is an ordinary map, and typed values are built in
+/// Cypher. [`params_from_map`] and a dialect that decodes its own non-JSON
+/// shapes (the HTTP typed fold uses it for every leaf it does not special-
+/// case) share it, so the two cannot bind different values.
+///
+/// ```
+/// use relate::{plain_param_value, Value};
+///
+/// let map = serde_json::json!({"__type": "point", "x": 1});
+/// assert!(matches!(plain_param_value(&map).unwrap(), Value::Map(_)));
+/// ```
+pub fn plain_param_value(value: &serde_json::Value) -> Result<Value, String> {
+    try_json_to_param_value(value)
+        .map(|cypher| cypher_to_value(&cypher))
+        .map_err(|e| e.to_string())
+}
+
+/// The per-entry walk both parameter folds share: `decode` turns one JSON
+/// value into an engine value, then the entry gets the `parameter <name>:
+/// <error>` prefix and ADR-0462's depth check (every JSON parameter entry —
+/// HTTP plain/typed, MCP, FFI, Rust API — passes one of the two folds, so
+/// this covers them all; Bolt and Python reject deeper nesting at their own
+/// 128 limits first). [`params_from_map`] passes the plain fold's decoder; a
+/// dialect whose values cannot ride JSON — the HTTP typed fold, whose
+/// non-finite `Float` has no JSON number — passes its own.
+///
+/// ```
+/// use relate::{params_from_map_with, params_from_map, Value};
+///
+/// let map = serde_json::json!({"n": 1.0});
+/// let params = params_from_map(map.as_object().unwrap()).unwrap();
+/// assert_eq!(params["n"], Value::Float(1.0));
+/// // A custom decoder is an ordinary closure over one JSON value.
+/// let doubled = params_from_map_with(map.as_object().unwrap(), |v| {
+///     v.as_f64().map(|f| Value::Float(f * 2.0)).ok_or_else(|| "not a float".to_string())
+/// })
+/// .unwrap();
+/// assert_eq!(doubled["n"], Value::Float(2.0));
+/// ```
+pub fn params_from_map_with(
+    map: &serde_json::Map<String, serde_json::Value>,
+    decode: impl Fn(&serde_json::Value) -> Result<Value, String>,
+) -> Result<BTreeMap<String, Value>, String> {
     map.iter()
         .map(|(k, v)| {
-            let value = try_json_to_param_value(v).map_err(|e| format!("parameter {k}: {e}"))?;
-            let value = cypher_to_value(&value);
-            // ADR-0462: every JSON parameter entry (HTTP plain/typed, MCP,
-            // FFI, Rust API) passes this one fold, so the value-depth check
-            // here covers them all. Bolt and Python reject deeper nesting at
-            // their own 128 limits before reaching it.
+            let value = decode(v).map_err(|e| format!("parameter {k}: {e}"))?;
             value
                 .check_depth()
                 .map_err(|e| format!("parameter {k}: {e}"))?;
@@ -190,10 +233,13 @@ fn optional_params(
     }
 }
 
-/// A statement's wire envelope: its result, or an error envelope.
+/// A statement's wire envelope: its result, or an error envelope. A plan
+/// past the plan-wire budget (ADR-0628) lands in the error-envelope arm —
+/// its text states the scope: the statement itself executed; only its
+/// plan document is refused.
 fn statement_envelope(result: Result<QueryResult, Error>) -> serde_json::Value {
-    match result {
-        Ok(result) => query_result_to_wire(&result),
+    match result.and_then(|result| query_result_to_wire(&result)) {
+        Ok(envelope) => envelope,
         Err(e) => wire::error_envelope(&e.to_string()),
     }
 }
@@ -251,23 +297,26 @@ pub fn run_script_wire(
 /// per-phase timing split (`parse_ms`/`plan_ms`/`execute_ms`) beside
 /// `elapsed_ms`, fed from the header's phase timing through the
 /// `QueryResult` phase accessors.
-pub fn query_result_to_wire(result: &QueryResult) -> serde_json::Value {
+pub fn query_result_to_wire(result: &QueryResult) -> crate::Result<serde_json::Value> {
     let rows = query_result_to_cypher_rows(result);
     let wire_rows = relate_model::wire::rows_for_result(&result.header.columns, &rows);
     let stats = relate_model::wire::stats_to_wire_json(&query_stats_to_wire(&result.stats));
     // The structured plan document (LABS-418, ADR-0381) rides the envelope
     // as `plan` — null on a plain run — so a wire consumer (the WASM surface,
     // any C-ABI envelope reader) gets the plan beside the metadata. The
-    // canonical builder owns the key.
-    relate_model::wire::response_envelope(
+    // canonical builder owns the key. A plan past the plan-wire budget
+    // (ADR-0628) fails the whole envelope with the typed refusal: the error
+    // text states the scope — the statement itself executed; only its plan
+    // document is refused.
+    Ok(relate_model::wire::response_envelope(
         &result.header.columns,
         &result.header.column_types,
         wire_rows,
         stats,
         result.notifications(),
         timing_stamp_ms(result),
-        plan_wire_json(result),
-    )
+        plan_wire_json(result)?,
+    ))
 }
 
 /// The statement's timing stamp for the canonical wire envelope (ADR-0491,
@@ -298,13 +347,28 @@ pub fn timing_stamp_ms(result: &QueryResult) -> relate_model::wire::TimingStampM
 /// no plan. The one projection the surfaces hand out: the model's
 /// [`relate_model::wire::plan_document`] over the engine's plan root,
 /// with the result's remedy-bearing notifications joined per operator.
-pub fn plan_wire_json(result: &QueryResult) -> Option<serde_json::Value> {
-    let root = result.plan_root()?;
-    Some(relate_model::wire::plan_document(
-        &value_to_cypher(&root.to_value()),
+///
+/// # Errors
+///
+/// A plan nesting past [`crate::MAX_PLAN_WIRE_DEPTH`] container levels —
+/// ADR-0628's stack-safe budget — fails with the typed capacity refusal
+/// whose text states the scope: the statement itself executed; only its
+/// plan document is refused.
+pub fn plan_wire_json(result: &QueryResult) -> crate::Result<Option<serde_json::Value>> {
+    let Some(root) = result.plan_root() else {
+        return Ok(None);
+    };
+    // The budget fires BEFORE the recursive producer build (the security
+    // round's closure): the probe walks the typed tree iteratively, so a
+    // past-budget plan refuses here — the typed error, its text stating
+    // the scope — without `to_value` ever building the engine `Value`
+    // tree on the caller's thread.
+    root.ensure_plan_wire_budget()?;
+    Ok(Some(relate_model::wire::plan_document(
+        &plan_value_to_cypher(&root.to_value())?,
         root.statement_echo_opt(),
         result.notifications(),
-    ))
+    )))
 }
 
 /// Stable error metadata for Python's DB-API exception adapter.
@@ -353,6 +417,10 @@ pub fn binding_error_metadata(error: &Error) -> (&'static str, &'static str) {
         Error::Arithmetic(ArithmeticFailure::RoundingNecessary) | Error::Cancelled => {
             ("SemanticError", "SemanticError")
         }
+        // The statement deadline (ADR-0692) keeps the cancellation's TCK
+        // class but names its own kind, so the DB-API surfaces can raise
+        // their operational error for it.
+        Error::TimedOut { .. } => ("StatementTimeout", "SemanticError"),
         Error::DatabaseNotFound { .. } => ("DatabaseNotFound", "DatabaseNotFound"),
         Error::Conflict => ("WriteConflict", "SemanticError"),
         // The capacity family — the graph cap, the expression cap and the
@@ -366,6 +434,10 @@ pub fn binding_error_metadata(error: &Error) -> (&'static str, &'static str) {
         // the `ProcedureError` TCK class live Neo4j reports for an
         // unregistered procedure (ADR-0565); its Bolt code is unchanged.
         Error::ProcedureNotFound { .. } => ("ProcedureNotFound", "ProcedureError"),
+        // A registered call failing its own signature at runtime carries
+        // live's `ProcedureCallFailed` kind and the `ProcedureError` TCK
+        // class live reports for it (probed 2026-11-20 on 2026.10.1).
+        Error::ProcedureCall(_) => ("ProcedureCallFailed", "ProcedureError"),
         // The typed creation condition (ADR-0116 §9) keeps the legacy
         // constraint-verification class every creation over violating data
         // has always reported; only its GQLSTATUS moves.
@@ -402,7 +474,7 @@ mod tests {
         let db = Database::open(":memory:").unwrap();
         let mut c = db.connect().unwrap();
         let result = c.query("CREATE (:N {v: 1}) RETURN 7 AS n").unwrap();
-        let wire = query_result_to_wire(&result);
+        let wire = query_result_to_wire(&result).unwrap();
         assert_eq!(wire["columns"], serde_json::json!(["n"]));
         assert_eq!(wire["rows"][0]["n"], 7);
         assert_eq!(wire["stats"]["nodes_created"], 1);
@@ -484,6 +556,16 @@ mod tests {
         assert_eq!(
             binding_error_metadata(&Error::procedure_not_found("dbms.noSuchProc")),
             ("ProcedureNotFound", "ProcedureError")
+        );
+        // A registered call failing its own signature at runtime carries
+        // live's `ProcedureCallFailed` kind under the same class (probed
+        // 2026-11-20 on 2026.10.1).
+        assert_eq!(
+            binding_error_metadata(&Error::procedure_call(
+                "Invalid call signature for Between: Provided input was \
+                 [String(\"abc\"), String(\"def\")]"
+            )),
+            ("ProcedureCallFailed", "ProcedureError")
         );
         assert_eq!(
             binding_error_metadata(&Error::execution("ConstraintVerificationFailed: duplicate")),
@@ -585,6 +667,11 @@ mod tests {
                 "ConstraintVerificationFailed"
             )
         );
+        // A well-formed reference to an absent entity reports live's class.
+        assert_eq!(
+            binding_error_metadata(&Error::execution("EntityNotFound: no such database")),
+            ("EntityNotFound", "EntityNotFound")
+        );
         // The typed type-error/parameter classes classify from the variant,
         // wherever the detail text goes.
         assert_eq!(
@@ -667,6 +754,9 @@ mod tests {
             (ce::use_clause_with_administration_command(), "SyntaxError"),
             (ce::system_ontologies_not_queryable(), "SemanticError"),
             (ce::read_only_write(), "WriteOnReadOnlyAccessDatabase"),
+            // ADR-0649's committed-source write policy: a statement-level
+            // semantic rejection, the read-only twin's class.
+            (ce::committed_ontology_immutable(), "SemanticError"),
             (ce::alter_unknown_database("movies"), "DatabaseNotFound"),
             (ce::database_does_not_exist("movies"), "DatabaseNotFound"),
             (ce::namespace_change_in_transaction(), "TransactionError"),

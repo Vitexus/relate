@@ -11,7 +11,7 @@
 use std::io::Write;
 
 use relate_model::wire::{
-    estimation_miss, metric_u64, profiled_facts, ratio_defined, time_ns_ms, KernelRungWire,
+    estimation_miss, metric_u64, profiled_facts, ratio_defined, time_ns_ms, PlanMemoWire,
     PlanMetricsWire, PlanProfiledFacts, PlanWarning, PLAN_UNAVAILABLE,
 };
 use relate_model::CypherValue;
@@ -133,6 +133,11 @@ pub(crate) enum PlanColumn {
     /// The expression allocation bytes (ADR-0463): the metric group's
     /// closer, reported separately from the row bytes beside it.
     ExpressionBuiltBytes,
+    /// The expression-memo `hits/probes` (ADR-0654), `*`-suffixed when any
+    /// memo of the operator gave up: renders only when the statement used
+    /// a memo (some operator or the root carries the group), empty where
+    /// the operator has none.
+    Memo,
     /// The estimated-vs-actual ratio: renders where the metric group and
     /// the estimate column both render.
     Ratio,
@@ -147,7 +152,7 @@ impl PlanColumn {
     /// (the all-off and widest bundles assert the exact headers), so a
     /// variant added without a render-list entry fails there — not the
     /// compiler.
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Operator,
         Self::Id,
         Self::Details,
@@ -162,6 +167,7 @@ impl PlanColumn {
         Self::Degree,
         Self::MemoryBytes,
         Self::ExpressionBuiltBytes,
+        Self::Memo,
         Self::Ratio,
         Self::Warnings,
     ];
@@ -184,6 +190,7 @@ impl PlanColumn {
             Self::Degree => "Degree",
             Self::MemoryBytes => "Memory (Bytes)",
             Self::ExpressionBuiltBytes => "Expression Built (Bytes)",
+            Self::Memo => "Memo",
             Self::Ratio => "Est/Actual",
             Self::Warnings => "Warnings",
         }
@@ -210,6 +217,7 @@ impl PlanColumn {
             Self::Nodes => flags.metrics.is_some_and(|k| k.nodes),
             Self::Rels => flags.metrics.is_some_and(|k| k.rels),
             Self::Degree => flags.metrics.is_some_and(|k| k.degree),
+            Self::Memo => flags.metrics.is_some_and(|k| k.memo),
             Self::Ratio => flags.metrics.is_some() && flags.estimate,
             Self::Warnings => flags.warnings,
         }
@@ -261,6 +269,7 @@ impl PlanColumn {
             Self::ExpressionBuiltBytes => {
                 metric_cell(row, |f| f.metrics.expression_built_bytes.to_string())
             }
+            Self::Memo => metric_cell(row, |f| memo_cell(f.metrics.memo)),
             Self::Ratio => match (metrics.as_ref(), *estimated) {
                 (Some(f), Some(estimated)) => {
                     ratio_cell(metric_u64(estimated), metric_u64(f.metrics.rows))
@@ -292,49 +301,77 @@ fn details_cell(details: &str, metrics: Option<&PlanMetricsWire>) -> String {
     cell
 }
 
-/// The PROFILE marks one operator's metrics carry, in render order.
-/// LABS-369: the walk's chosen start — the fact an opaque `Expand` hid,
-/// right beside the pattern it walked. ADR-0468 (LABS-359): the batch
-/// chain's mark, the scan/filter/project interior the clause ran; LABS-645
-/// its zone-skip count, the conjunct-batch evaluations the chunk's derived
-/// min/max zone metadata provably replaced with the correct empty
-/// survivor set. ADR-0478: the frontier family's mark, the BFS operator
-/// the clause ran with its run counters; ADR-0516 the NFA rung's own facts
-/// (the re-arrival rule's budget fraction, memo, and admission verdicts)
-/// beside it, both only when the family ran (`levels > 0`), and the
-/// run-time decline's typed reason — the gate that kept the DFS, named on
-/// the row it declined.
+/// The `Details` cell's marks: one projection per metric family, in the
+/// order they render — the walk start, the traversal rung, the batch
+/// chain, the frontier family and the `IN TRANSACTIONS` batch facts.
+/// Each family's presence rule and provenance live on its own helper.
 fn details_marks(metrics: &PlanMetricsWire) -> Vec<String> {
+    let mut marks = start_marks(metrics);
+    marks.extend(kernel_mark(metrics));
+    marks.extend(batch_marks(metrics));
+    marks.extend(frontier_marks(metrics));
+    marks.extend(in_tx_marks(metrics));
+    marks
+}
+
+/// LABS-369: the walk's chosen start — present only when the operator
+/// walked a pattern.
+fn start_marks(metrics: &PlanMetricsWire) -> Vec<String> {
+    let Some(start) = &metrics.start else {
+        return Vec::new();
+    };
+    let direction = if start.backward {
+        "backward"
+    } else {
+        "forward"
+    };
+    vec![format!(
+        "start #{}, {direction}, {}",
+        start.element, start.reason
+    )]
+}
+
+/// LABS-1117: the traversal rung that served the clause's MATCH — the
+/// chain (with its hop count), the hub-star, the frontier-NFA rung, or
+/// the per-row walker. The typed value carries the pairing, so no string
+/// comparison can silently drop the hop count. `None` when no rung
+/// served the clause (an empty mark list when none did, the siblings'
+/// shape).
+fn kernel_mark(metrics: &PlanMetricsWire) -> Vec<String> {
+    metrics
+        .kernel
+        .map(|rung| {
+            let name = rung.as_str();
+            match rung.hops() {
+                Some(hops) => format!("kernel {name} hops={hops}"),
+                None => format!("kernel {name}"),
+            }
+        })
+        .into_iter()
+        .collect()
+}
+
+/// ADR-0468 (LABS-359) and LABS-645: the batch scan/filter/project
+/// chain's engagement and the zone skips its filter's min/max metadata
+/// provably replaced.
+fn batch_marks(metrics: &PlanMetricsWire) -> Vec<String> {
     let mut marks = Vec::new();
-    if let Some(start) = &metrics.start {
-        let direction = if start.backward {
-            "backward"
-        } else {
-            "forward"
-        };
-        marks.push(format!(
-            "start #{}, {direction}, {}",
-            start.element, start.reason
-        ));
-    }
-    // LABS-1117: the traversal rung that served the clause's MATCH —
-    // the chain (with its hop count), the hub-star, the frontier-NFA
-    // rung, or the per-row walker. The typed value carries the pairing,
-    // so no string comparison can silently drop the hop count.
-    if let Some(rung) = metrics.kernel {
-        let name = rung.as_str();
-        marks.push(match rung {
-            KernelRungWire::Chain { hops } => format!("kernel {name} hops={hops}"),
-            _ => format!("kernel {name}"),
-        });
-    }
     if metrics.batched {
         marks.push("batched".to_string());
     }
     if metrics.zone_skips > 0 {
         marks.push(format!("zone-skips {}", metrics.zone_skips));
     }
+    marks
+}
+
+/// ADR-0478's frontier family: the run counters and the NFA rung's own
+/// facts, emitted only when the family ran the clause (`levels > 0`),
+/// and ADR-0516's typed run-time decline reason, emitted precisely when
+/// the rung fell through — two presence rules, one per mark.
+fn frontier_marks(metrics: &PlanMetricsWire) -> Vec<String> {
     let frontier = &metrics.frontier;
+    let mut marks = Vec::new();
     if frontier.levels > 0 {
         marks.push(format!(
             "frontier edges={} levels={} endpoints={} cells={}",
@@ -357,6 +394,29 @@ fn details_marks(metrics: &PlanMetricsWire) -> Vec<String> {
         marks.push(format!("frontier-declined {reason}"));
     }
     marks
+}
+
+/// REL8-2047: the `CALL { … } IN TRANSACTIONS` batch facts — the
+/// counters on one mark, the per-batch maxima on the one beside it, both
+/// only when the arm ran batches.
+fn in_tx_marks(metrics: &PlanMetricsWire) -> Vec<String> {
+    let intx = &metrics.intx;
+    if !intx.ran() {
+        return Vec::new();
+    }
+    vec![
+        format!(
+            "in-tx batches={} committed={} rolled-back={}",
+            intx.batches, intx.committed, intx.rolled_back
+        ),
+        format!(
+            "in-tx-peak input-rows={} output-rows={} scratch={} wal={}",
+            intx.peak_input_rows_bytes,
+            intx.peak_output_rows_bytes,
+            intx.peak_scratch_bytes,
+            intx.peak_wal_bytes
+        ),
+    ]
 }
 
 /// One metric-state column's cell triad — the one match over the three
@@ -397,6 +457,22 @@ fn read_kind_cell(value: i64) -> String {
         String::new()
     } else {
         value.to_string()
+    }
+}
+
+/// The `Memo` cell (ADR-0654 §5): `hits/probes` of the operator's memos,
+/// suffixed `*` when any of them gave up at its hit-rate review, empty
+/// where the operator has no memo group — absence, like the kind columns'
+/// zero, so the operators that used one stand out.
+pub(crate) fn memo_cell(memo: Option<PlanMemoWire>) -> String {
+    match memo {
+        None => String::new(),
+        Some(memo) => format!(
+            "{}/{}{}",
+            memo.hits,
+            memo.probes,
+            if memo.disabled_count > 0 { "*" } else { "" }
+        ),
     }
 }
 
@@ -549,6 +625,9 @@ pub(crate) struct MetricKinds {
     /// `Degree` — adjacency enumerations, one per neighbor a walk read
     /// (the wire's `neighbor_walks` kind).
     pub(crate) degree: bool,
+    /// `Memo` — some operator or the root carries the expression-memo
+    /// group (ADR-0654), so the column is never an always-empty one.
+    pub(crate) memo: bool,
 }
 
 impl PlanColumnFlags {
@@ -557,13 +636,14 @@ impl PlanColumnFlags {
     /// rows the walk already builds, through the one per-node contract
     /// the cell assembly reads, never a second traversal of the tree or
     /// a re-split into positionals.
-    fn fold_row(&mut self, row: &PlanRow) {
+    pub(crate) fn fold_row(&mut self, row: &PlanRow) {
         self.estimate |= row.estimated.is_some();
         if let Some(metrics) = row.metrics.as_ref() {
             let kinds = MetricKinds {
                 nodes: metrics.metrics.reads.node_reads > 0,
                 rels: metrics.metrics.reads.hops > 0,
                 degree: metrics.metrics.reads.neighbor_walks > 0,
+                memo: metrics.metrics.memo.is_some(),
             };
             // The kinds fold into the group the first metrics-carrying
             // node opened — a kind cannot exist without the metric set
@@ -574,6 +654,7 @@ impl PlanColumnFlags {
                     nodes: k.nodes || kinds.nodes,
                     rels: k.rels || kinds.rels,
                     degree: k.degree || kinds.degree,
+                    memo: k.memo || kinds.memo,
                 },
             });
             self.executed |= never_executed_metrics(&metrics.metrics, row.input_rows, row.is_root);
@@ -699,35 +780,12 @@ impl PlanWalk {
     }
 }
 
-/// The boundary's plan presentation for one result (ADR-0359): the engine's
-/// Neo4j-facing value with the plan text rendered through the one layout
-/// inside it — the composition every surface (CLI, Bolt, HTTP) calls, so
-/// the rendering and the decoration cannot drift. The summary KEY stays
-/// surface-specific (`plan`/`profile` for Bolt, `queryPlan`/
-/// `profiledQueryPlan` for HTTP, the formatter's own modes for the CLI),
-/// read off `tree.is_profiled()` at the caller. A caller needing the text
-/// itself (a header) reads [`plan_header_lines`], not this return.
-///
-/// Unlike [`plan_text_lines`], this takes the engine's `PlanNode`: it must
-/// call the engine's decorator, and the wire value alone cannot produce the
-/// decorated form. ADR-0359's rejected alternative was the *renderer*
-/// taking `PlanNode`; the renderer still takes the wire value.
-pub fn plan_presentation(tree: &relate::PlanNode) -> relate::Value {
-    // The echo is a plain accessor (empty on a hand-built tree): a public
-    // helper never panics on a tree the engine did not stamp.
-    let text = plan_text_lines(
-        &relate::value_to_cypher(&tree.to_value()),
-        tree.statement_echo(),
-    )
-    .join("\n");
-    tree.to_neo4j_value(&text)
-}
-
 /// The plan's text lines (ADR-0359): the `Query:` echo header and the
 /// boxed operator table, rendered through this module's one layout — the
-/// boundary's rendering, called by the CLI, Bolt's `string-representation`
-/// and the HTTP plan text. `tree` is the engine's own wire form
-/// ([`relate::PlanNode::to_value`] converted), `echo` the
+/// boundary's rendering, run by the plan-wire composition
+/// ([`crate::plan_wire`]) and by the header/text entries re-exported from
+/// the crate root. `tree` is the engine's own wire form
+/// ([`relate::PlanNode::to_value`] crossed to the model value), `echo` the
 /// engine-stamped statement echo (ADR-0359).
 pub fn plan_text_lines(tree: &CypherValue, echo: &str) -> Vec<String> {
     let header = plan_header_lines(echo);

@@ -20,7 +20,7 @@ use relate::StatementEffect;
 use relate_formatter::{Formatter, PlanPresentation, StatementMeta};
 use relate_model::CypherValue;
 
-use crate::{errors, row_cap, timeout, write_error, write_report};
+use crate::{errors, row_cap, write_error, write_report};
 
 /// The per-statement render/execution controls of [`exec_relate_query`]
 /// (keeps it under the clippy argument limit). Every field defaults to the
@@ -52,19 +52,24 @@ pub(crate) struct RenderOpts {
 /// the bundle in one place, and `.info` — the one other caller — reads only
 /// `code`.
 pub(crate) struct StatementRun {
+    /// The agent-feedback hint's prefill fact for a failed run: the
+    /// classified code name, recorded by the arm that classified it.
+    pub(crate) hint_code: Option<&'static str>,
     pub(crate) code: i32,
     pub(crate) effect: StatementEffect,
     pub(crate) plan_produced: bool,
 }
 
 impl StatementRun {
-    /// A run that executed nothing: the failure already reported, so there
-    /// are no effect facts to carry.
-    fn failed(code: i32) -> Self {
+    /// A failure that carries the agent-feedback hint's prefill fact (the
+    /// classified code name) out to the process-stderr wrapper — the
+    /// injected-writer report itself stays hint-free.
+    fn failed_with_code(hint_code: Option<&'static str>, code: i32) -> Self {
         Self {
             code,
             effect: StatementEffect::None,
             plan_produced: false,
+            hint_code,
         }
     }
 }
@@ -89,7 +94,7 @@ pub(crate) fn exec_relate_query(
     formatter: &Formatter,
     opts: RenderOpts,
 ) -> StatementRun {
-    exec_relate_query_to(
+    let run = exec_relate_query_to(
         conn,
         query,
         params,
@@ -97,7 +102,15 @@ pub(crate) fn exec_relate_query(
         opts,
         &mut io::stdout(),
         &mut io::stderr(),
-    )
+    );
+    // LABS-1736: the statement path's process-stderr binding carries the
+    // agent feedback pointer — a failed statement is the diagnostic the
+    // pointer exists for. The injected-writer form stays hint-free, so a
+    // test's captured sinks are clean.
+    if run.code != 0 {
+        crate::agent_feedback_cmd::write_hint(&mut io::stderr(), run.hint_code);
+    }
+    run
 }
 
 /// [`exec_relate_query`] with its output and diagnostic writers passed
@@ -122,30 +135,17 @@ fn exec_relate_query_to(
         progress,
         timer,
     } = opts;
-    // ADR-0241: a timeout runs the cancellable entry point under a watchdog
-    // (ADR-0111); the engine checks the token at row-production points and
-    // in its long loops. `Bounded::TimedOut` is the structural
-    // classification — no token-state guessing here.
-    let result = match timeout {
-        None => conn.query_with_params(query, params.clone()),
-        Some(limit) => {
-            let token = relate::CancelToken::new();
-            match timeout::run_bounded(limit, &token, || {
-                conn.query_with_params_cancellable(query, params.clone(), token.clone())
-            }) {
-                timeout::Bounded::Completed(result) => result,
-                timeout::Bounded::TimedOut => {
-                    return StatementRun::failed(errors::report_timeout_to(
-                        &formatter.mode,
-                        limit,
-                        progress,
-                        out,
-                        diagnostics,
-                    ));
-                }
-            }
-        }
-    };
+    // ADR-0241, ADR-0692: the statement deadline is the engine's — the
+    // connection carries the budget and answers `Error::TimedOut`, the
+    // structural classification (no token-state guessing here).
+    conn.set_statement_timeout(timeout.filter(|limit| !limit.is_zero()));
+    let result = conn.query_with_params(query, params.clone());
+    if let (Err(relate::Error::TimedOut { .. }), Some(limit)) = (&result, timeout) {
+        return StatementRun::failed_with_code(
+            Some(errors::timeout_code_name()),
+            errors::report_timeout_to(&formatter.mode, limit, progress, out, diagnostics),
+        );
+    }
     match result {
         Ok(r) => {
             // The cap is decided from the row count, before any row is
@@ -192,9 +192,27 @@ fn exec_relate_query_to(
             // notification block that follows it) to the diagnostic writer,
             // while every other mode ignores that writer and keeps its
             // payload on the output stream.
-            let presentation = r
+            let mut plan_refused = false;
+            let presentation = match r
                 .plan_root()
-                .map(|tree| PlanPresentation::of(tree, r.notifications()));
+                .map(|tree| PlanPresentation::of(tree, r.notifications()))
+            {
+                Some(Ok(presentation)) => Some(presentation),
+                // ADR-0628's plan-wire budget: the statement executed; only
+                // its plan document is refused — the typed error goes to the
+                // diagnostic writer and the data rows still render, the
+                // effect stays, and the run exits 1: for an EXPLAIN the plan
+                // IS the payload, so a script reading the exit status can
+                // tell a refused plan from a rendered one (the
+                // render-failure arm's contract below).
+                Some(Err(e)) => {
+                    write_error(diagnostics, e);
+                    plan_refused = true;
+                    None
+                }
+                // A plain run carries no plan (and no presentation).
+                None => None,
+            };
             // One read of the plan fact for both `StatementRun` arms below.
             let plan_produced = presentation.is_some();
             let plan = presentation
@@ -228,6 +246,7 @@ fn exec_relate_query_to(
                     code: 1,
                     effect: r.effect,
                     plan_produced,
+                    hint_code: None,
                 };
             }
 
@@ -245,7 +264,12 @@ fn exec_relate_query_to(
             // and keeps its effect for the transaction ledger while its plan
             // table is the run's own report.
             StatementRun {
-                code: 0,
+                hint_code: None,
+                // Exit 1 when the render failed OR the plan was refused
+                // (ADR-0628: for an EXPLAIN the plan IS the payload) — the
+                // effect is the execution's fact either way and still
+                // rides below.
+                code: if plan_refused { 1 } else { 0 },
                 effect: r.effect,
                 plan_produced,
             }
@@ -253,17 +277,24 @@ fn exec_relate_query_to(
         // ADR-0230: strictly a fallback after the failed parse — the
         // suggestion line renders only for a syntax error whose first word
         // is a near-miss of a command; the envelope is unchanged.
-        Err(e) => StatementRun::failed(errors::report_query_error_to(
-            "",
-            &e,
-            &formatter.mode,
-            errors::ReportCtx {
-                progress,
-                suggestion: crate::suggest::command_suggestion_line(&e, query),
-            },
-            out,
-            diagnostics,
-        )),
+        Err(e) => StatementRun::failed_with_code(
+            // The hint's prefill fact: this error's classified code name
+            // (the exit table's own). The injected-writer report below
+            // never writes the hint — the process-stderr wrapper above
+            // does, once this arm has returned, with this code.
+            Some(errors::classified_code_name(&e)),
+            errors::report_query_error_to(
+                "",
+                &e,
+                &formatter.mode,
+                errors::ReportCtx {
+                    progress,
+                    suggestion: crate::suggest::command_suggestion_line(&e, query),
+                },
+                out,
+                diagnostics,
+            ),
+        ),
     }
 }
 
@@ -349,6 +380,53 @@ mod render_failure_tests {
                 ledger
             ),
             "a commit over the persisted write never says it changed nothing"
+        );
+    }
+
+    /// ADR-0628's plan-wire budget: a plan past it is refused loudly — the
+    /// typed error to the diagnostic sink, the data rows still rendered,
+    /// the effect kept — and the run exits 1: for an EXPLAIN the plan IS
+    /// the payload, so a script reading the exit status can tell a refused
+    /// plan from a rendered one (this module's render-failure contract).
+    #[test]
+    fn a_refused_plan_document_exits_one_with_the_effect_kept() {
+        let db = relate::Database::open(":memory:").unwrap();
+        let mut conn = db.connect_typed(relate::Namespace::Neo4j).unwrap();
+        let formatter = Formatter::new(Mode::Jsonl);
+        let mut out = Vec::new();
+        let mut diagnostics = Vec::new();
+        // A chain past the plan-wire budget (~4 container levels per chain
+        // node — the shared deep-plan fixture's builder).
+        let nodes = relate::MAX_PLAN_WIRE_DEPTH as usize / 4 + 50;
+        let statement = format!(
+            "EXPLAIN {}",
+            relate_test_support::deep_plan::create_chain(nodes)
+        );
+        let run = exec_relate_query_to(
+            &mut conn,
+            &statement,
+            &std::collections::BTreeMap::new(),
+            &formatter,
+            RenderOpts::default(),
+            &mut out,
+            &mut diagnostics,
+        );
+
+        assert_eq!(
+            run.code, 1,
+            "the refused plan is a failed run for a script reading the exit status"
+        );
+        assert!(!run.plan_produced, "no plan artifact rode the run");
+        assert_eq!(
+            run.effect,
+            StatementEffect::None,
+            "an EXPLAIN never executed: its effect is None either way"
+        );
+        let diagnostics = String::from_utf8(diagnostics).expect("diagnostics are text");
+        assert!(
+            diagnostics.contains("plan-wire budget")
+                && diagnostics.contains("only its plan document is refused"),
+            "the typed refusal's scope text reaches the caller's sink: {diagnostics:?}"
         );
     }
 

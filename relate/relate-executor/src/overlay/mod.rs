@@ -1,19 +1,31 @@
 //! Private write overlay for optimistic execute (ADR-0016).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
-use relate_core::{CancelToken, Namespace, NodeId, RelId, Result, Value};
+use relate_core::{CancelToken, Namespace, NodeId, RelId, Result, TransactionClock, Value};
+use relate_planner::LogicalPlan;
 
 use crate::csv::CsvReader;
+use crate::exec::kernels::construct_memo::ConstructMemos;
 use crate::graph::{Graph, Procedure, QueryStats, SchemaSnapshot};
+use crate::row::Row;
 
 mod budget;
 mod idlists;
+mod spelled;
 
+pub(crate) use spelled::is_internal_column;
+
+#[cfg(test)]
+pub(crate) use budget::memo_table_ceiling;
 pub use budget::NESTED_EVAL_BUDGET;
-pub(crate) use budget::{ExpressionBudgetCounter, NestedEvalCounter, RetainedTotal, SeatShape};
+pub(crate) use budget::{
+    ExpressionBudgetCounter, MemoLive, NestedEvalCounter, RetainedTotal, SeatShape,
+};
 pub(crate) use idlists::{intersect_ids, union_ids};
+use spelled::SpelledNames;
 
 /// The distinct labels of `labels`, in first-occurrence order — the one
 /// dedup every label-accounting walk rides (live-label bumps, net
@@ -63,19 +75,47 @@ pub struct ExecGraph<'a> {
     /// inherited from the store's configured limit. `None` is the explicit
     /// opt-out; otherwise one built value over this many bytes is refused.
     expression_limit: Option<u64>,
+    /// Live bytes of every stage memo in this statement (LABS-1478): one
+    /// shared counter the memos reserve from and return on drop, so the
+    /// query's memo footprint is bounded as a whole.
+    memo_live: MemoLive,
+    /// The statement's hashed-value memos over `datetime(text)`
+    /// (ADR-0640): a pure parse, so it carries across the statement's stages.
+    construct_memos: ConstructMemos,
     /// The store's ontology document as the calling transaction sees it
     /// (ADR-0121 §3, ADR-0227): per-admission state attached like the
     /// cancel token ([`Self::with_ontology_document`]), read by the
     /// `db.ontology.get` / `db.ontology.apply` procedure arms.
     /// `None` = no ontology set (also every test/diagnostic view).
     ontology_document: Option<&'a str>,
+    /// The instant the calling explicit transaction began at, so every
+    /// statement's clock pin reads one `<kind>.transaction()` instant
+    /// ([`Self::with_transaction_clock`]); `None` = autocommit.
+    transaction_clock: Option<TransactionClock>,
     pub(crate) csv: CsvReader<'a>,
+    /// The `__`-prefixed names this statement declares itself, so the
+    /// executor's synthetic columns can be told from a user's binding
+    /// that spells the same prefix (REL8-1732).
+    spelled: SpelledNames,
+    /// The attached property store resolved for this statement (ADR-0665
+    /// A/B, the per-read chain's one resolution): filled by the first
+    /// property read and reused for the statement's lifetime — the
+    /// statement's read guard pins the publication epoch, so the store's
+    /// answers cannot move while the statement runs (ADR-0508's placement
+    /// argument). `None` inside the cell = no store serves this snapshot,
+    /// and the compact records answer as before. A cell like its
+    /// neighbours: single-threaded executor access.
+    serving_store: std::cell::OnceCell<Option<std::sync::Arc<dyn crate::graph::PropStore>>>,
 }
 
 /// Sampling mask for cooperative cancellation checks on hot per-row loops
 /// (ADR-0111). `ticks & CANCEL_SAMPLE_MASK == 0` checks the token roughly
 /// once per 1024 iterations, so the atomic load is not paid on every row.
 const CANCEL_SAMPLE_MASK: usize = 1023;
+
+/// Ticks between two token reads: the sampling interval the mask encodes.
+#[cfg(test)]
+pub(crate) const CANCEL_SAMPLE_INTERVAL: usize = CANCEL_SAMPLE_MASK + 1;
 
 impl<'a> ExecGraph<'a> {
     /// Schema-less read view of the committed graph. `show_schema` falls back
@@ -95,8 +135,10 @@ impl<'a> ExecGraph<'a> {
     /// The count-only statistics short-circuit's exactness precondition
     /// (LABS-370 v1 follow-up): this view reads the base's latest
     /// published state with nothing the base stats cannot see — no
-    /// scratch overlay (an explicit transaction's or write statement's
-    /// own writes live there and the base stats cannot see them), no
+    /// scratch overlay carrying changes (an explicit transaction's or write
+    /// statement's own writes live there and the base stats cannot see
+    /// them; a scratch that has logged nothing yet is invisible to them
+    /// and passes, ADR-0689), no
     /// in-flight base write window (`apply_redo` bumps the stats before
     /// it publishes), and no pinned older snapshot (a concurrent apply
     /// advances the base stats past an older pin). Any other view
@@ -108,9 +150,19 @@ impl<'a> ExecGraph<'a> {
     /// two checks is closed by the under-lock re-check, so no
     /// out-of-snapshot write leaks into the count.
     pub(crate) fn sees_exact_base_stats(&self) -> bool {
-        self.scratch.is_none()
+        self.has_no_pending_writes()
             && !self.base.in_write_window()
             && self.pinned_ts == self.base.commit_ts()
+    }
+
+    /// Whether this view reads its committed snapshot unchanged: no write
+    /// scratch, or one with no changes yet (an explicit transaction always
+    /// carries a scratch, even when it only reads). The vector matrix
+    /// (ADR-0705) serves only such views; a view with its own uncommitted
+    /// writes scans `Value`s, which read those writes.
+    pub(crate) fn has_no_pending_writes(&self) -> bool {
+        self.scratch
+            .is_none_or(|scratch| scratch.borrow().has_no_changes())
     }
 
     /// The store's `RELATE_PREVIEW`-resolved set (ADR-0371), the
@@ -118,6 +170,37 @@ impl<'a> ExecGraph<'a> {
     /// stored-state half of the graph-type trio's gates.
     pub(crate) fn preview(&self) -> relate_core::PreviewFeatures {
         self.base.preview()
+    }
+
+    /// The store's advertised serving address (ADR-0729), `None` when
+    /// embedded.
+    pub(crate) fn advertised_address(&self) -> Option<&str> {
+        self.base.advertised_address()
+    }
+
+    /// The store's resolved preview sources (ADR-0719) — the parts
+    /// behind the derived union, for the provenance `SHOW SETTINGS`
+    /// reports.
+    pub(crate) fn preview_sources(&self) -> relate_core::PreviewSources {
+        self.base.preview_sources()
+    }
+
+    /// Whether `name`'s index was created inside the current write
+    /// scratch — an explicit transaction's or a write statement's own
+    /// uncommitted `CREATE INDEX`. A SEARCH over such an index is the
+    /// still-populating rejection (ADR-0678): the index becomes part of a
+    /// committed, scannable state only when the transaction commits. An
+    /// `IF NOT EXISTS` create over an already-committed index records no
+    /// create op, so it stays searchable.
+    pub(crate) fn index_created_in_scratch(&self, name: &str) -> bool {
+        self.scratch.is_some_and(|scratch| {
+            scratch.borrow().redo.catalog_ops().any(|op| {
+                matches!(
+                    op,
+                    crate::redo::RedoOp::CreateIndex { name: created, .. } if created == name
+                )
+            })
+        })
     }
 
     /// The scratch-aware property-defaults gate (CIP-262, ADR-0388
@@ -183,6 +266,7 @@ impl<'a> ExecGraph<'a> {
         pinned_ts: u64,
         scratch: Option<&'a RefCell<WriteScratch>>,
     ) -> Self {
+        let memo_live = MemoLive::new(base.memo_budget_bytes());
         Self {
             base,
             schema: None,
@@ -190,11 +274,16 @@ impl<'a> ExecGraph<'a> {
             pinned_ts,
             cancel: None,
             cancel_ticks: Cell::new(0),
-            nested_evals: NestedEvalCounter::default(),
+            nested_evals: NestedEvalCounter::new(base.nested_eval_budget()),
             expression_budget: ExpressionBudgetCounter::default(),
             expression_limit: base.expression_memory_limit(),
+            construct_memos: ConstructMemos::new(memo_live.clone()),
+            memo_live,
             ontology_document: None,
+            transaction_clock: None,
             csv: CsvReader::new(base.csv_policy()),
+            spelled: SpelledNames::default(),
+            serving_store: std::cell::OnceCell::new(),
         }
     }
 
@@ -218,16 +307,48 @@ impl<'a> ExecGraph<'a> {
     /// transactions. Per-admission state on the view, like
     /// [`Self::with_cancel`] (ADR-0111); the `db.ontology.get` /
     /// `db.ontology.apply` procedure arms read it through
-    /// [`Self::ontology_document`]. A view without one behaves as if the
-    /// store holds no ontology, which preserves test/diagnostic behavior.
+    /// [`Self::effective_ontology_document`], which overlays the write
+    /// log's pending ontology op on it. A view without one behaves as if
+    /// the store holds no ontology, which preserves test/diagnostic
+    /// behavior.
     pub fn with_ontology_document(mut self, document: Option<&'a str>) -> Self {
         self.ontology_document = document;
         self
     }
 
-    /// The ontology document attached by [`Self::with_ontology_document`].
-    pub(crate) fn ontology_document(&self) -> Option<&'a str> {
-        self.ontology_document
+    /// Attach the explicit transaction's begin-time clock: per-admission
+    /// state like [`Self::with_cancel`]. A view without one is an autocommit
+    /// statement, whose own instant is its transaction's.
+    pub fn with_transaction_clock(mut self, clock: TransactionClock) -> Self {
+        self.transaction_clock = Some(clock);
+        self
+    }
+
+    /// The transaction clock attached by [`Self::with_transaction_clock`].
+    pub(crate) fn transaction_clock(&self) -> Option<TransactionClock> {
+        self.transaction_clock
+    }
+
+    /// The ontology document this view's readers must serve (ADR-0667):
+    /// the write overlay's pending state when the statement or transaction
+    /// pushed an ontology op — the log's last op wins, exactly as the
+    /// commit pipeline's own last-op-wins rule — else the attached capture.
+    /// This is the read-own-writes fact: a `get` after a `set` in the same
+    /// transaction sees the pending document, and a rollback (the scratch
+    /// discarded) returns every later read to the committed capture.
+    pub(crate) fn effective_ontology_document(&self) -> Option<Cow<'a, str>> {
+        if let Some(cell) = self.scratch {
+            let scratch = cell.borrow();
+            match scratch.redo.last_ontology_op() {
+                Some(crate::redo::OntologyOp::Set(spec)) => {
+                    return Some(Cow::Owned(spec.to_string()));
+                }
+                // A pending drop hides the committed document.
+                Some(crate::redo::OntologyOp::Drop) => return None,
+                None => {}
+            }
+        }
+        self.ontology_document.map(Cow::Borrowed)
     }
 
     /// Check the attached [`CancelToken`], returning
@@ -287,10 +408,22 @@ impl<'a> ExecGraph<'a> {
             .is_some_and(|cell| cell.borrow().changes_node_membership())
     }
 
-    fn snapshot_ts(&self) -> u64 {
+    pub(crate) fn snapshot_ts(&self) -> u64 {
         self.scratch
             .map(|s| s.borrow().snapshot_ts())
             .unwrap_or(self.pinned_ts)
+    }
+
+    /// The attached property store serving this statement's snapshot,
+    /// resolved once per statement (ADR-0665 A/B): every property read
+    /// below the overlay dispatches through this handle instead of
+    /// re-resolving per read. `None` when no store is attached or the
+    /// attached one serves a different snapshot — the compact records
+    /// answer, exactly the per-read gate's own decline.
+    pub(crate) fn resolved_store(&self) -> Option<&std::sync::Arc<dyn crate::graph::PropStore>> {
+        self.serving_store
+            .get_or_init(|| self.base.serving_store_handle(self.snapshot_ts()))
+            .as_ref()
     }
 
     fn scratch_mut(&self) -> std::cell::RefMut<'_, WriteScratch> {
@@ -311,16 +444,61 @@ impl<'a> ExecGraph<'a> {
         }
     }
 
-    /// One statement's entry reset: the CSV memo, the statement-spanning
-    /// scratch state (the ADR-0309 counters and the ADR-0402 applied count in
-    /// one scratch reset), the ADR-0395 nested-evaluation budget and the
-    /// ADR-0463 expression-build meter restart together. Every statement
-    /// entry calls this and nothing else.
-    pub(crate) fn begin_statement(&self) {
+    /// One statement's entry: the CSV memo, the statement-spanning scratch
+    /// state (the ADR-0309 counters and the ADR-0402 applied count in one
+    /// scratch reset), the ADR-0395 nested-evaluation budget, the
+    /// ADR-0463 expression-build meter and the declared-name set restart
+    /// together, and the declared-name set is re-seeded from `plan` in the
+    /// same call — so no entry can produce a reset-but-undeclared
+    /// statement. Every statement entry calls this and nothing else; the
+    /// budget tests call it with an empty plan for the reset alone.
+    ///
+    /// The returned row is the statement's single root seed — the row its
+    /// driving operator starts from, minted here so both entries take it from
+    /// one home instead of fabricating it inline. A statement root drives
+    /// exactly one row (ADR-0687 decision 6), which is why the plan grade
+    /// measures store reads per execution and divides by no input count.
+    pub(crate) fn begin_statement(&self, plan: &LogicalPlan) -> Row {
         self.csv.begin_statement();
         self.reset_statement();
         self.nested_evals().reset();
         self.expression_budget.reset();
+        self.spelled.reset();
+        crate::exec::declare_plan_names(self, plan);
+        Row::new()
+    }
+
+    /// Record names the statement declares: the `__`-prefixed ones are the
+    /// statement's own, not the executor's. Called only by the statement-entry
+    /// plan walk ([`crate::exec::scope::declare_plan_names`]).
+    pub(crate) fn declare_names<'n>(&self, names: impl IntoIterator<Item = &'n str>) {
+        for name in names {
+            self.spelled.declare(name);
+        }
+    }
+
+    /// Whether `key` is a column the executor synthesized: in the `__`
+    /// namespace and not declared by this statement. The one typed
+    /// internality test every row-scanning consumer asks.
+    pub(crate) fn is_internal_key(&self, key: &str) -> bool {
+        spelled::is_internal_column(key) && !self.spelled.contains(key)
+    }
+
+    /// The statement's anonymous-seat prefixes, resolved once per
+    /// statement and cached (see [`SpelledNames`]) — the data the
+    /// pattern-walk schema builders take instead of the live view.
+    pub(crate) fn seat_prefixes(&self) -> std::sync::Arc<crate::pattern_walk::SeatPrefixes> {
+        self.spelled.seat_prefixes()
+    }
+
+    /// The statement's synthetic `__` prefix for `base`, lengthened past
+    /// `names` and every declared name (see [`SpelledNames`]).
+    pub(crate) fn uncolliding_prefix<'n>(
+        &self,
+        base: &str,
+        names: impl IntoIterator<Item = &'n str>,
+    ) -> String {
+        self.spelled.uncolliding_prefix(base, names)
     }
 
     pub fn stats(&self) -> QueryStats {
@@ -339,6 +517,25 @@ impl<'a> ExecGraph<'a> {
 
     pub(crate) fn scratch_snapshot(&self) -> Option<ScratchCheckpoint> {
         self.scratch.map(|scratch| scratch.borrow().checkpoint())
+    }
+
+    /// The current batch's created bytes for PROFILE (REL8-2047): the
+    /// `IN TRANSACTIONS` arm's per-batch scratch figure, read before the
+    /// batch commits or rolls back. A read view reads zero — the same
+    /// fold every sibling read on this graph makes.
+    pub(crate) fn scratch_created_bytes(&self) -> u64 {
+        self.scratch
+            .map(|scratch| scratch.borrow().scratch_created_bytes())
+            .unwrap_or(0)
+    }
+
+    /// The current batch's redo-log bytes for PROFILE (REL8-2047) — the
+    /// WAL payload its commit writes, the arm's per-batch WAL figure. A
+    /// read view reads zero.
+    pub(crate) fn redo_reserved_bytes(&self) -> u64 {
+        self.scratch
+            .map(|scratch| scratch.borrow().redo_reserved_bytes())
+            .unwrap_or(0)
     }
 
     /// Roll the scratch back to a captured [`Self::scratch_snapshot`]:
@@ -419,6 +616,27 @@ impl<'a> ExecGraph<'a> {
             .unwrap_or(false)
     }
 
+    /// One past the largest node id this view can show: committed ids are
+    /// below the graph's counter, and a write view's scratch-created ids
+    /// come from the scratch's own counter (seeded from the graph's, then
+    /// advanced independently), so the bound is the larger of the two. A
+    /// dense per-node table sized to it never misses a node.
+    pub(crate) fn node_id_bound(&self) -> NodeId {
+        let committed = self.base.next_node_id();
+        match self.scratch {
+            None => committed,
+            Some(cell) => {
+                let scratch = cell
+                    .borrow()
+                    .node_id_alloc
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                committed.max(
+                    NodeId::try_from(scratch).expect("the scratch id counter stops at i64::MAX"),
+                )
+            }
+        }
+    }
+
     /// Every live node id, ascending: the snapshot's ids minus the scratch's
     /// deletions plus its creations (ADR-0173). A copy-on-write entry was
     /// read from the snapshot, so it is a snapshot id already, and a delete
@@ -470,8 +688,7 @@ pub(crate) use reads::ScanNode;
 pub(crate) use redo_log::ValidatedCatalog;
 pub(crate) use virtual_nodes::{lookup_virtual_node, register_virtual_node};
 
-use scratch::ScratchCheckpoint;
-pub use scratch::WriteScratch;
+pub use scratch::{ScratchCheckpoint, StatementMark, WriteScratch};
 
 #[cfg(test)]
 mod adjacency_tests;

@@ -14,42 +14,56 @@
 //! them. Every rejection here rides the front-end boundary, which reports the
 //! SyntaxError class.
 
-use relate_core::{builtin_arity, Value};
+use relate_core::{builtin_arity, LiteralValueKind, Value};
 use relate_error::{EngineError, ErrorKind};
 use relate_model::VectorCoordToken;
 use relate_parser::{Clause, Concurrency, Expr, FunctionCallExpr, PathCount, PathSelector};
 
-use crate::ast::tree::{unparen, walk_clause_list_tree, SubqueryDescent};
+use crate::ast::tree::{unparen, walk_clause_list_tree_with_clauses, SubqueryDescent};
 
 use super::static_arithmetic::expr_is_bare_var;
 use super::static_literal::{
-    non_numeric_leaf_class, require_integer_argument, require_static_type, static_int_value,
-    static_literal_type, static_string_value, StaticLitType, INTEGER_ONLY, INTEGER_OR_NULL,
+    boolean_operand_check, list_returning_builtin_error, non_numeric_leaf_class,
+    require_integer_argument, require_static_type, static_int_value, static_literal_type,
+    static_string_value, BooleanOperandCheck, INTEGER_ONLY, INTEGER_OR_NULL, LIST_OR_NULL,
+    MAP_OR_NULL, STRING_OR_NULL,
 };
-use super::static_types::is_statically_non_boolean;
 
 /// Apply this module's static argument checks to one statement node's
 /// clauses (the module contract above).
 pub fn validate_static_call_types(clauses: &[Clause]) -> Result<(), EngineError> {
-    // Every expression of this node's clause shapes (the CIP-168 page stages
-    // included). Nested statement bodies are opaque here: the validation
-    // battery already visits each as its own node, so entering them would
-    // re-check every body once per ancestor.
-    walk_clause_list_tree(clauses, SubqueryDescent::Opaque, &mut check_static_call)?;
-    for clause in clauses {
-        match clause {
-            Clause::Match(mc) => {
-                for path in &mc.pattern {
-                    check_path_selector(path.selector.as_ref())?;
-                }
+    // Every expression of this node's clause shapes (the page stages
+    // included) and the two clause-shaped checks (path selectors, `IN
+    // TRANSACTIONS` concurrency) — one walk, one traversal. Nested
+    // statement bodies are opaque here: the validation battery already
+    // visits each as its own node, so entering them would re-check every
+    // body once per ancestor.
+    walk_clause_list_tree_with_clauses(
+        clauses,
+        SubqueryDescent::Opaque,
+        &mut check_static_call,
+        &mut check_clause_static_call,
+    )
+}
+
+/// The clause-shaped static checks — the two decided per clause rather
+/// than per expression: a MATCH pattern's path selectors and a subquery
+/// call's `IN TRANSACTIONS` concurrency.
+fn check_clause_static_call(clause: &Clause) -> Result<(), EngineError> {
+    match clause {
+        Clause::Match(mc) => {
+            for path in &mc.pattern {
+                check_path_selector(path.selector.as_ref())?;
             }
-            Clause::CallSubquery(cs) => {
-                if let Some(in_tx) = &cs.in_transactions {
-                    check_concurrency(&in_tx.concurrency)?;
-                }
-            }
-            _ => {}
         }
+        Clause::CallSubquery(cs) => {
+            if let Some(in_tx) = &cs.in_transactions {
+                check_concurrency(&in_tx.concurrency)?;
+            }
+        }
+        // Every other clause shape carries no clause-level static check;
+        // its expressions were the expression visitor's.
+        _ => {}
     }
     Ok(())
 }
@@ -82,14 +96,14 @@ fn check_path_selector(selector: Option<&PathSelector>) -> Result<(), EngineErro
     }
 }
 
-/// CIP-34's concurrency value is an integer; a statically-known value of any
-/// other type (`IN null CONCURRENT TRANSACTIONS`) is a compile-time type
-/// error.
+/// The `IN TRANSACTIONS` concurrency value is an integer; a statically-known
+/// value of any other type (`IN null CONCURRENT TRANSACTIONS`) is a
+/// compile-time type error.
 fn check_concurrency(concurrency: &Concurrency) -> Result<(), EngineError> {
     let Concurrency::Value(expr) = concurrency else {
         return Ok(());
     };
-    // A null concurrency is rejected here too: CIP-34's value is an integer.
+    // A null concurrency is rejected here too: the value is an integer.
     require_integer_argument(expr, "concurrency", INTEGER_ONLY)
 }
 
@@ -108,26 +122,77 @@ fn check_static_function_call(fc: &FunctionCallExpr) -> Result<(), EngineError> 
     check_builtin_arity(&name, &fc.args)?;
     match name.as_str() {
         "vector" => check_vector_call(&fc.args),
-        // Both take two vector-shaped operands. A missing/extra argument is
-        // the runtime arity rejection (a dynamic shape, not a type fault).
-        "vector.similarity.cosine" | "vector.similarity.euclidean" if fc.args.len() == 2 => {
-            require_vector_operand(&fc.args[0], &name)?;
-            require_vector_operand(&fc.args[1], &name)
+        "vector.similarity.cosine" | "vector.similarity.euclidean" => {
+            check_vector_similarity_call(&fc.args, &name)
         }
         "char_length" | "character_length" => check_string_argument(&fc.args, &format!("{name}()")),
-        // Arity alone: the contract above owns the count and its message.
-        "nullif" | "format" => Ok(()),
+        "properties" => check_properties_argument(&fc.args),
+        "keys" => check_keys_argument(&fc.args),
         "replace" => check_replace_limit(&fc.args),
         n if relate_core::temporal::is_constructor(n) => check_temporal_call(&fc.args),
         _ => Ok(()),
     }
 }
 
+/// `vector.similarity.cosine`/`vector.similarity.euclidean` take two
+/// vector-shaped operands. A missing/extra argument is the runtime arity
+/// rejection (a dynamic shape, not a type fault), so only the two-argument
+/// form is checked here — the slice pattern states that shape once, the
+/// same idiom as the sibling checks.
+fn check_vector_similarity_call(args: &[Expr], name: &str) -> Result<(), EngineError> {
+    let [a, b] = args else {
+        return Ok(());
+    };
+    require_vector_operand(a, name)?;
+    require_vector_operand(b, name)
+}
+
+/// `properties(x)` requires a node, relationship or map; a statically known
+/// literal of another kind is the compile-time rejection (Graph9 5-7).
+fn check_properties_argument(args: &[Expr]) -> Result<(), EngineError> {
+    check_map_like_argument(args, |ty| {
+        format!(
+            "properties() requires a node, relationship, or map, got {}",
+            ty.camel_name()
+        )
+    })
+}
+
+/// `keys()` reads the same operand family as `properties()`: a node, a
+/// relationship or a map. Live 2026.10.1 rejects a literal of any other
+/// kind at compile time (SyntaxError 22G03, `Type mismatch: expected Map,
+/// Node or Relationship but was String`); `keys(null)` stays null and a
+/// runtime-typed operand stays runtime-decided.
+fn check_keys_argument(args: &[Expr]) -> Result<(), EngineError> {
+    check_map_like_argument(args, |ty| {
+        format!(
+            "Type mismatch: expected Map, Node or Relationship but was {}",
+            ty.camel_name()
+        )
+    })
+}
+
+/// The one map-like-operand gate `properties()` and `keys()` share: the
+/// single-argument shape check (every other arity defers to the runtime
+/// arity rule), statically gated against the map-or-null family — each
+/// caller supplies only its authored mismatch `detail`.
+fn check_map_like_argument(
+    args: &[Expr],
+    detail: impl FnOnce(&LiteralValueKind) -> String,
+) -> Result<(), EngineError> {
+    let [arg] = args else {
+        return Ok(());
+    };
+    require_static_type(arg, MAP_OR_NULL, detail)
+}
+
 /// The cross-layer arity contract `relate-core` owns for `name`: a call with
 /// the wrong argument count is the compile-phase
 /// `InvalidNumberOfArguments` rejection. One table feeds this check and the
 /// planner's rule dispatch, so the count and the authored message have one
-/// home.
+/// home. Names with an arity contract and no further static argument check
+/// (`nullif()`, `format()`) are this contract's alone — the dispatcher's
+/// match lists only the names with a check behind them.
 fn check_builtin_arity(name: &str, args: &[Expr]) -> Result<(), EngineError> {
     let Some(contract) = builtin_arity(name) else {
         return Ok(());
@@ -172,7 +237,7 @@ fn check_vector_call(args: &[Expr]) -> Result<(), EngineError> {
         }
     }
     match static_literal_type(list) {
-        Some(StaticLitType::String) => {
+        Some(LiteralValueKind::String) => {
             if let Some(text) = static_string_value(list) {
                 if coordinate_text_is_malformed(&text) {
                     return Err(EngineError::semantic(
@@ -183,8 +248,8 @@ fn check_vector_call(args: &[Expr]) -> Result<(), EngineError> {
             }
             Ok(())
         }
-        Some(StaticLitType::List) => require_numeric_list_elements(list, "vector()"),
-        None | Some(StaticLitType::Null) => Ok(()),
+        Some(LiteralValueKind::List) => require_numeric_list_elements(list, "vector()"),
+        None | Some(LiteralValueKind::Null) => Ok(()),
         Some(ty) => Err(EngineError::semantic(
             ErrorKind::InvalidArgumentType,
             format!("vector() requires a numeric list, got {}", ty.name()),
@@ -211,10 +276,9 @@ fn coordinate_text_is_malformed(text: &str) -> bool {
 /// null. A literal list element of any other static type makes the list a
 /// compile-time type error.
 fn require_vector_operand(arg: &Expr, what: &str) -> Result<(), EngineError> {
-    if static_literal_type(arg) == Some(StaticLitType::List) {
-        return require_numeric_list_elements(arg, what);
-    }
-    require_static_type(arg, &[StaticLitType::List, StaticLitType::Null], |ty| {
+    // A no-op for a non-list; a list literal passes the type gate below.
+    require_numeric_list_elements(arg, what)?;
+    require_static_type(arg, LIST_OR_NULL, |ty| {
         format!(
             "Type mismatch: expected Vector, List<Float>, List<Integer> or \
                  List<Number> but was {}",
@@ -246,12 +310,12 @@ fn check_string_argument(args: &[Expr], what: &str) -> Result<(), EngineError> {
     let Some(arg) = args.first() else {
         return Ok(());
     };
-    require_static_type(arg, &[StaticLitType::String, StaticLitType::Null], |ty| {
+    require_static_type(arg, STRING_OR_NULL, |ty| {
         format!("{what} needs a string but was {}", ty.name())
     })
 }
 
-/// CIP-215's `replace(source, search, replace [, limit])`: a statically
+/// `replace(source, search, replace [, limit])`: a statically
 /// negative limit is a compile-time value rejection. A limit of a *wrong
 /// type* stays the runtime `TypeError`: the corpus pins that class for
 /// `replace(…, '3')` / `replace(…, 3.0)` / `replace(…, true)` even as
@@ -270,7 +334,7 @@ fn check_replace_limit(args: &[Expr]) -> Result<(), EngineError> {
     Ok(())
 }
 
-/// A temporal constructor: the CIP-228 `(value, pattern)` form's pattern must
+/// A temporal constructor: the `(value, pattern)` form's pattern must
 /// be a STRING. (A literal that cannot construct is the planner's rejection:
 /// its class depends on the construction error, which the front-end boundary
 /// would flatten to SyntaxError.)
@@ -284,11 +348,9 @@ fn check_temporal_call(args: &[Expr]) -> Result<(), EngineError> {
     let Some(pattern) = args.get(1) else {
         return Ok(());
     };
-    require_static_type(
-        pattern,
-        &[StaticLitType::String, StaticLitType::Null],
-        |ty| format!("Type mismatch: expected String but was {}", ty.name()),
-    )
+    require_static_type(pattern, STRING_OR_NULL, |ty| {
+        format!("Type mismatch: expected String but was {}", ty.name())
+    })
 }
 
 /// `allReduce(acc = <init>, x IN <list> | <expr>, <predicate>)`: a static
@@ -299,25 +361,29 @@ fn check_all_reduce(r: &relate_parser::AllReduceExpr) -> Result<(), EngineError>
     require_list_operand(&r.list_expr, "allReduce()")?;
     // A predicate that is the accumulator itself has the init expression's
     // static type: resolve the effective predicate once.
-    let predicate_is_accumulator = r
-        .accumulator
-        .with_str(|name| expr_is_bare_var(&r.predicate, name));
+    let predicate_is_accumulator = expr_is_bare_var(&r.predicate, &r.accumulator);
     let effective_predicate = if predicate_is_accumulator {
         &r.init_expr
     } else {
         &r.predicate
     };
-    if is_statically_non_boolean(effective_predicate) {
-        return Err(EngineError::semantic(
+    // The boolean-position policy, the same classifier the operator arms
+    // and the predicate roots read; a gated name defers to the admission
+    // gate. Each rule keeps its sentence: the literal rule this
+    // position's own, the list rule ADR-0715's shared coercion
+    // rejection — one sentence per rule across every boolean position.
+    match boolean_operand_check(effective_predicate) {
+        BooleanOperandCheck::NonBooleanLiteral(_) => Err(EngineError::semantic(
             ErrorKind::InvalidArgumentType,
             "allReduce() predicate must be boolean".to_string(),
-        ));
+        )),
+        BooleanOperandCheck::ListReturning => Err(list_returning_builtin_error()),
+        BooleanOperandCheck::DeferredToAdmission | BooleanOperandCheck::Admitted => Ok(()),
     }
-    Ok(())
 }
 
 fn require_list_operand(expr: &Expr, what: &str) -> Result<(), EngineError> {
-    require_static_type(expr, &[StaticLitType::List, StaticLitType::Null], |ty| {
+    require_static_type(expr, LIST_OR_NULL, |ty| {
         format!("{what} needs a list, got {}", ty.name())
     })
 }
@@ -487,6 +553,10 @@ mod tests {
             // The predicate is the accumulator itself, whose static type is
             // the integer init expression.
             "RETURN allReduce(acc = 0, x IN [1, 2, 3] | acc + x, acc) AS result",
+            // ADR-0715's builtin rule reaches this position too: a
+            // list-returning call as the predicate is the same knowable
+            // violation, under this position's own sentence.
+            "RETURN allReduce(acc = true, x IN [1, 2] | acc, tail([1])) AS result",
         ]);
         assert_accepted(&[
             "RETURN any(x IN [1, 2] WHERE x > 0) AS result",
@@ -495,9 +565,109 @@ mod tests {
         ]);
     }
 
+    /// The boolean-position rules' sentences at this position: the
+    /// literal rule keeps `allReduce()`'s own rejection, the list rule
+    /// reads ADR-0715's shared coercion sentence — one sentence per rule
+    /// across every boolean position.
+    #[test]
+    fn all_reduce_predicate_sentences_split_per_rule() {
+        let literal = parse_and_check_static_calls(
+            "RETURN allReduce(acc = 0, x IN [1, 2, 3] | acc + x, acc) AS result",
+        )
+        .expect_err("a statically non-boolean predicate is rejected");
+        let text = literal.to_string();
+        assert!(
+            text.contains("allReduce() predicate must be boolean"),
+            "{text}"
+        );
+        let list = parse_and_check_static_calls(
+            "RETURN allReduce(acc = true, x IN [1, 2] | acc, tail([1])) AS result",
+        )
+        .expect_err("a list-returning builtin predicate is rejected");
+        let text = list.to_string();
+        assert!(text.contains("Cannot coerce LIST to BOOLEAN"), "{text}");
+    }
+
     #[test]
     fn in_transactions_concurrency_is_statically_typed() {
         assert_rejected(&["CALL { CREATE (n) } IN null CONCURRENT TRANSACTIONS"]);
         assert_accepted(&["CALL { CREATE (n) } IN 2 CONCURRENT TRANSACTIONS"]);
+    }
+
+    // ---- ADR-0688: toString() renders every list — no static rejection ----
+
+    #[test]
+    fn tostring_accepts_every_list_literal_and_the_ornull_spelling() {
+        // Every list spelling plans statically — homogeneous literals
+        // included (ADR-0688: the value layer renders them; the old
+        // static homogeneous-`LIST<T>` rejection is retired) —
+        // and `toStringOrNull()` never raises here.
+        assert_accepted(&[
+            "RETURN toString([1, 2]) AS result",
+            "RETURN toString(['a', 'b']) AS result",
+            "RETURN toString([true, false]) AS result",
+            "RETURN toString([1, 2.0]) AS result",
+            "RETURN toString([[1]]) AS result",
+            "RETURN toString([{a: 1}]) AS result",
+            "RETURN toString([1 + 1, 2]) AS result",
+            "CYPHER 25 RETURN toString([1, 2]) AS result",
+            "RETURN toString([]) AS result",
+            "RETURN toString([1, 'a']) AS result",
+            "RETURN toString([1, null, 'a']) AS result",
+            "RETURN toString([true, null]) AS result",
+            "RETURN toString($p) AS result",
+            "UNWIND [[1, 2]] AS xs RETURN toString(xs) AS result",
+            "MATCH (n) RETURN toString(n.ids) AS result",
+            "RETURN toString(1) AS result",
+            "RETURN toString({a: 1}) AS result",
+            "RETURN toStringOrNull([1, 2]) AS result",
+            "RETURN toStringOrNull(['a', 'b']) AS result",
+        ]);
+    }
+
+    /// REL8-2289: `keys()` statically rejects a literal of the wrong kind
+    /// with live's full 22G03 sentence — one row per statically-typed
+    /// kind outside the map-or-null family.
+    #[test]
+    fn keys_rejects_a_wrong_kind_literal_with_lives_text() {
+        for (query, kind) in [
+            ("RETURN keys('HELLO')", "String"),
+            ("RETURN keys(1)", "Integer"),
+            ("RETURN keys(true)", "Boolean"),
+            ("RETURN keys([1, 2])", "List"),
+            ("RETURN keys(1.5)", "Float"),
+        ] {
+            let err = parse_and_check_static_calls(query)
+                .expect_err(&format!("`{query}` must be rejected at compile time"));
+            let want = format!("Type mismatch: expected Map, Node or Relationship but was {kind}");
+            assert!(
+                err.to_string().contains(&want),
+                "`{query}` must carry `{want}`, got {err}"
+            );
+        }
+    }
+
+    /// `properties()` renders its rejected kind through the same
+    /// CamelCase mapping `keys()` uses — pinned so the shared rendering
+    /// cannot drift between the two texts.
+    #[test]
+    fn properties_rejects_a_wrong_kind_literal_with_the_shared_rendering() {
+        let err = parse_and_check_static_calls("RETURN properties('x')")
+            .expect_err("properties('x') must be rejected at compile time");
+        assert!(
+            err.to_string()
+                .contains("properties() requires a node, relationship, or map, got String"),
+            "properties() must render the kind through camel_name, got {err}"
+        );
+    }
+
+    #[test]
+    fn keys_null_map_and_runtime_operands_stay_green() {
+        assert_accepted(&[
+            "RETURN keys(null) AS k",
+            "RETURN keys({a: 1}) AS k",
+            "MATCH (n) RETURN keys(n) AS k",
+            "WITH 's' AS x RETURN keys(x) AS k",
+        ]);
     }
 }

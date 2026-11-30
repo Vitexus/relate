@@ -7,9 +7,13 @@
 
 use relate_core::Value;
 
+use crate::graph::Graph;
 use crate::pattern_engine::PatternEngine;
 
-use super::test_support::{build, exec_cypher, profiled, same_rows, sort_rows, walk_only, Built};
+use super::test_support::{
+    assert_agrees_with_held, build, exec_cypher, profiled, record_for, same_rows, sort_rows,
+    written_and_held, Built,
+};
 
 /// A hub (node 0) over `fan` children, each with two grandchildren, plus a
 /// back edge from the first grandchild to the hub so paths revisit it.
@@ -28,19 +32,12 @@ fn hub(fan: usize) -> Built {
     build(&labels, &rels)
 }
 
-/// `matched` is the `MATCH` text, `rest` the aggregating `RETURN`: folded as
-/// written, held with a `WITH *` between them.
+/// `matched` is the `MATCH` text, `rest` the aggregating `RETURN`: folded
+/// as written, held with a `WITH *` between them, and walked, with the
+/// shared fixture-matches guard (the hub always matches).
 fn assert_agrees(matched: &str, rest: &str) {
-    let folded = format!("{matched} {rest}");
-    let held = format!("{matched} WITH * {rest}");
-    let auto = hub(6);
-    let walk = walk_only(hub(6));
-    let expected = exec_cypher(&auto.graph, &held);
-    assert!(!expected.rows.is_empty(), "{folded}: the fixture matches");
-    let got = exec_cypher(&auto.graph, &folded);
-    assert!(same_rows(&got, &expected), "{folded}: folded vs held");
-    let walked = exec_cypher(&walk.graph, &folded);
-    assert!(same_rows(&walked, &expected), "{folded}: walk vs held");
+    let (written, held) = written_and_held(matched, rest);
+    assert_agrees_with_held(|| hub(6).graph, "folded", &written, &held);
 }
 
 #[test]
@@ -106,20 +103,52 @@ fn an_empty_match_still_yields_the_keyless_group() {
     assert_eq!(r.rows, vec![vec![Value::Int(0)]]);
 }
 
-/// PROFILE reports the folded clause's row count as the rows it emitted —
-/// the count the held clause reports — while holding none of them.
+/// PROFILE reports a streamed clause's row count as the rows its walk
+/// emitted — folded into the aggregation directly or fed through the run
+/// of stages after it — while holding none of them. A genuinely held
+/// clause (a limit cap stops the stream) still reports its retained rows
+/// and bytes: the record says which of the two shapes ran. Records are
+/// selected by their clause position, never by list order — the run's
+/// stage records are emitted before the dispatcher writes the head.
 #[test]
-fn profile_counts_the_rows_the_fold_took() {
+fn profile_counts_the_rows_the_stream_took() {
     let built = hub(6);
     let matched = "MATCH (h:N {id: 0})-[:E*1..2]->(e)";
     let folded = profiled(&built.graph, &format!("{matched} RETURN count(*) AS c"));
-    let held = profiled(
+    let staged = profiled(
         &built.graph,
         &format!("{matched} WITH * RETURN count(*) AS c"),
     );
-    assert!(held[0].rows > 0 && held[0].memory_bytes > 0);
-    assert_eq!(folded[0].rows, held[0].rows, "the clause's emitted rows");
-    assert_eq!(folded[0].memory_bytes, 0, "the fold holds no rows");
+    let held = profiled(
+        &built.graph,
+        &format!("{matched} WITH h, e LIMIT 999999 RETURN count(*) AS c"),
+    );
+    let held_head = record_for(&held, 0);
+    assert!(
+        held_head.rows > 0 && held_head.memory_bytes > 0,
+        "the capped control holds its rows"
+    );
+    let folded_head = record_for(&folded, 0);
+    assert_eq!(
+        folded_head.rows, held_head.rows,
+        "the walk emits the same rows"
+    );
+    assert_eq!(folded_head.memory_bytes, 0, "the fold holds no rows");
+    let staged_head = record_for(&staged, 0);
+    let staged_with = record_for(&staged, 1);
+    assert_eq!(
+        staged_head.rows, folded_head.rows,
+        "the head clause's walk emits the same rows"
+    );
+    assert_eq!(
+        staged_head.memory_bytes, 0,
+        "the run leaves the head clause holding nothing"
+    );
+    assert_eq!(
+        staged_with.rows, staged_head.rows,
+        "the `WITH *` stage passes every row through"
+    );
+    assert_eq!(staged_with.memory_bytes, 0, "the stage holds no rows");
 }
 
 /// An `OPTIONAL MATCH` is never folded: its null-bound row for an input
@@ -296,8 +325,8 @@ fn a_declining_frontier_rung_offers_the_fold_nothing() {
     use relate_front::parse_and_lower;
     use relate_ir::Clause;
 
-    use super::kernels::frontier_run::try_frontier_rows;
-    use super::kernels::with_frontier_table_budget;
+    use super::frontier::frontier_run::try_frontier_rows;
+    use super::frontier::with_frontier_table_budget;
     use super::pattern_policies::RowFold;
     use crate::ctx::ExecCtx;
     use crate::overlay::ExecGraph;
@@ -363,7 +392,7 @@ fn parked_fold_pairs_are_charged_against_the_expression_limit() {
     use relate_front::parse_and_lower;
     use relate_ir::Clause;
 
-    use super::kernels::frontier_run::try_frontier_rows;
+    use super::frontier::frontier_run::try_frontier_rows;
     use super::pattern_policies::RowFold;
     use crate::ctx::ExecCtx;
     use crate::overlay::ExecGraph;
@@ -420,4 +449,77 @@ fn parked_fold_pairs_are_charged_against_the_expression_limit() {
         ),
         "{err}"
     );
+}
+
+fn person_graph() -> Graph {
+    let g = Graph::default();
+    super::test_support::exec_autocommit(
+        &g,
+        "CREATE (a:Person {name: 'Alice'}),
+               (b1:Person {name: 'Bob', age: 25, score: 2, min_score: 5}),
+               (b2:Person {name: 'Charlie', age: 15, score: 3, min_score: 1}),
+               (b3:Person {name: 'Dave', age: 30, score: 10, min_score: 8}),
+               (b4:Person {name: 'Eve', age: 18, score: 8, min_score: 12}),
+               (a)-[:KNOWS]->(b1),
+               (a)-[:KNOWS]->(b2),
+               (a)-[:KNOWS]->(b3),
+               (a)-[:KNOWS]->(b4)",
+    )
+    .unwrap();
+    g
+}
+
+#[test]
+fn single_node_boolean_bytecode_predicate_in_path_fold() {
+    let g = person_graph();
+    for (matched, rest, expected) in [
+        // OR
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE b.age > 20 OR b.score < 5",
+            "RETURN count(b) AS c",
+            3,
+        ),
+        // NOT
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE NOT (b.age <= 20)",
+            "RETURN count(b) AS c",
+            2,
+        ),
+        // Mirrored comparison
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE 20 < b.age",
+            "RETURN count(b) AS c",
+            2,
+        ),
+        // Two-property comparison
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE b.score > b.min_score",
+            "RETURN count(b) AS c",
+            2,
+        ),
+    ] {
+        let (written, held) = written_and_held(matched, rest);
+        assert_agrees_with_held(person_graph, "folded", &written, &held);
+        let records = profiled(&g, &written);
+        assert_eq!(
+            records.len(),
+            1,
+            "path fold must consume the aggregating RETURN into clause 0 for {written}"
+        );
+        let head = record_for(&records, 0);
+        assert_eq!(
+            head.rows, 1,
+            "path fold emits the single aggregated group row directly for {written}"
+        );
+        assert_eq!(
+            head.kernel, None,
+            "path fold runs try_match_folds, not the walker"
+        );
+        let got = exec_cypher(&g, &written);
+        assert_eq!(
+            got.rows,
+            vec![vec![Value::Int(expected)]],
+            "count for {written}"
+        );
+    }
 }

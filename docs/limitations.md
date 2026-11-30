@@ -1,6 +1,6 @@
 # Limitations
 
-Relate is `1.0.3`. It is a lightweight, embeddable, **single-process**
+Relate is `1.4.1`. It is a lightweight, embeddable, **single-process**
 graph database — closer to SQLite than to a clustered graph server or a
 columnar warehouse. Several of these are scope choices, not bugs.
 
@@ -153,7 +153,8 @@ accumulator that wraps itself in a new list each iteration — fails with the
 typed `ValueDepthExceeded` error instead of building a value that overflows
 a later recursive walk. Exactly 500 levels are accepted. A statement that
 nests evaluations (nested `CALL`/`EXISTS`/`FOREACH`) is additionally bounded
-by the fixed 100 000-pass per-statement budget (ADR-0395). All three limits
+by the fixed 1 000 000-pass per-statement budget (ADR-0395, raised
+from 100 000 by ADR-0670). All three limits
 are fixed: no option or environment override.
 
 ## Traversal depth
@@ -191,7 +192,7 @@ so one statement cannot exhaust the process.
 |---|---|---|---|---|
 | **Graph capacity** ([ADR-0042](https://github.com/relatedb/relate/blob/main/docs/adr/0042-graph-memory-limit.md)) | The live graph + index bytes held in RAM (a growing write is refused at WAL append) | `--logical-graph-size-limit SIZE` / `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` | unset = unlimited | Delete data, or raise the knob; `0` is unlimited |
 | **Retained workspace** ([ADR-0452](https://github.com/relatedb/relate/blob/main/docs/adr/0452-workspace-limit-enables-admission.md)) | The shared pool of logical workspace held by concurrently executing queries (opt-in admission) | `--concurrent-logical-workspace-limit SIZE` / `RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT` | unset = admission off | Retry when fewer queries run, reduce concurrency, or raise the pool. The refusal reads: *this query needs more shared workspace than the concurrent-workspace limit allows — this is a safety limit protecting the server from memory exhaustion (not a database limit); retry when fewer queries run, or raise it with `--concurrent-logical-workspace-limit`* |
-| **Expression build** ([ADR-0463](https://github.com/relatedb/relate/blob/main/docs/adr/0463-expression-allocation-budget.md)) | One value an expression builds (`range`, concatenation, `join`, `split`, a comprehension output, an accumulator, a materialized `UNWIND`, a `collect` buffer) | `--expression-memory-limit SIZE` / `RELATE_EXPRESSION_MEMORY_LIMIT` (also `OpenOptions::expression_memory_limit`) | **256 MiB** | Build the value in smaller pieces (batch the `UNWIND`, `range`, or join), or raise the knob; `none`/`0` disables the cap for known bulk pipelines. A refused statement reads: *This statement tried to build a single value of 24 GB. This is a safety limit protecting against memory exhaustion (not a database limit) — build the value in smaller pieces, or raise it with `--expression-memory-limit`.* |
+| **Expression build** ([ADR-0463](https://github.com/relatedb/relate/blob/main/docs/adr/0463-expression-allocation-budget.md)) | One value an expression builds (`range`, concatenation, `join`, `split`, a comprehension output, an accumulator, a materialized `UNWIND`, a `collect` buffer), and the *expanded* size of each result cell — shared payloads counted once per reference ([ADR-0691](https://github.com/relatedb/relate/blob/main/docs/adr/0691-result-expansion-budget.md)), so `reduce(acc = [1], x IN range(1, 60) \| [acc, acc])` is refused instead of expanding to 2^60 leaves | `--expression-memory-limit SIZE` / `RELATE_EXPRESSION_MEMORY_LIMIT` (also `OpenOptions::expression_memory_limit`) | **256 MiB** | Build the value in smaller pieces (batch the `UNWIND`, `range`, or join), or raise the knob; `none`/`0` disables the cap for known bulk pipelines. A refused statement reads: *This statement tried to build a single value of 24 GB. This is a safety limit protecting against memory exhaustion (not a database limit) — build the value in smaller pieces, or raise it with `--expression-memory-limit`.* |
 
 The expression cap is **per allocation**, not a per-statement total: a long
 streaming load that builds many small values never accumulates against it
@@ -239,10 +240,12 @@ call the engine in-process.
 
 ## openCypher TCK: the retired in-repo pin
 
-Language coverage is measured by the spec harness (ADR-0482, ADR-0520): the
+Language coverage is measured by the spec harness (ADR-0482, ADR-0520,
+ADR-0661): the
 openCypher TCK synced from Neo4j's compatibility-spec-suite plus Neo4j's other
 Cypher suites, run against the engine's Python wheel and reported per ready PR
-— reporting-only, never a merge gate. The engine no longer runs the TCK in CI.
+— and gated: a PR that fails a scenario main does not already carry as
+failing is red (ADR-0661). The engine no longer runs the TCK in CI.
 
 Until 2026-11-05 the engine ran openCypher TCK **2024.3** under a strict
 in-repo Rust harness (it checked error class, error phase, and side effects,
@@ -269,8 +272,9 @@ instead of the 2024.3 expectation (ADR-0002, ADR-0472):
 The CIP-derived evaluation suite (Neo4j Cypher beyond the TCK) moved to the
 spec harness with the same change (`features/cip-eval`). It is a stretch
 tracker, not a floor: its landing run reports 4942 passed / 924 left failing /
-51 skipped of 5917 scenarios under the harness's strict TCK grammar,
-reporting-only (ADR-0482 §4).
+51 skipped of 5917 scenarios under the harness's strict TCK grammar — the
+failing backlog never blocks a PR, while a currently-passing scenario newly
+failing is a red ADR-0661 regression like any other.
 
 ## Not in scope for the embedded engine
 

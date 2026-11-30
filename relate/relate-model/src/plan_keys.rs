@@ -13,6 +13,38 @@ pub const CHILDREN: &str = "children";
 pub const ID: &str = "Id";
 pub const DETAILS: &str = "Details";
 pub const ESTIMATED_ROWS: &str = "EstimatedRows";
+/// Which planner ladder level produced `EstimatedRows` (ADR-0708): one of
+/// [`EstimateProvenance::NAMES`](crate::wire::EstimateProvenance::NAMES). Emitted exactly when `EstimatedRows` is, never
+/// alone. The one place the key (and its siblings in ADR-0708) are named.
+pub const ESTIMATE_PROVENANCE: &str = "EstimateProvenance";
+/// The fused parent operator's `Id` (virtual plan operators) — present
+/// exactly on a fused virtual child: a display-only breakdown step of its
+/// fused parent operator, never an executed one. The key's presence IS
+/// the fused fact (the `Batched` flag's presence-only shape); there is no
+/// separate flag. A fused child never carries the PROFILE metric block:
+/// rows, time and memory stay the fused parent's clause totals.
+pub const FUSED_INTO: &str = "FusedInto";
+/// The plan's peak logical workspace bytes (ADR-0463's receipt): the
+/// root's one admission figure, emitted when admission is on.
+pub const PEAK_LOGICAL_BYTES: &str = "PeakLogicalBytes";
+/// The batched `CALL { … } IN TRANSACTIONS` body role marker
+/// (REL8-2047): the `CallSubquery` parent operator's non-negative id on
+/// the root of a body subtree the plan renders as children, so a walk can
+/// tell a body operator from the pipeline's data-flow child — the
+/// `FusedInto` shape for the display-only steps. Absent on every node of
+/// the statement's own pipeline.
+pub const BODY_OF: &str = "BodyOf";
+/// The walk-side keys a fused virtual child never carries (virtual plan
+/// operators): the walk's read kinds and its phase time stay the fused
+/// parent's. The fused-child parser rejects these together with
+/// [`METRIC_BLOCK_KEYS`] at one site — never a hand-listed subset there.
+pub const FUSED_CHILD_NEVER: [&str; 3] = [HOPS, NEIGHBOR_WALKS, WALK_TIME_NS];
+/// The PROFILE metric block's five scalar keys (ADR-0344 phase 2) — one
+/// table for the accessor's scalar read, the fused-child parser's
+/// rejection set and the fixtures, so a sixth scalar metric extends one
+/// list instead of every hand-listed copy.
+pub const METRIC_BLOCK_KEYS: [&str; 5] =
+    [ROWS, TIME_NS, DB_HITS, MEMORY_BYTES, EXPRESSION_BUILT_BYTES];
 /// PROFILE metrics (ADR-0344 phase 2).
 pub const ROWS: &str = "Rows";
 pub const TIME_NS: &str = "TimeNs";
@@ -59,7 +91,7 @@ pub const PATTERN_ENGINE: &str = "PatternEngine";
 /// constants, and the mapping is pinned by `relate`'s
 /// `decline_and_start_reason_names_match_the_wire_tables`, like the start
 /// reasons and the run-time declines.
-pub const KERNEL_RUNGS: [&str; 4] = KernelRungWire::NAMES;
+pub const KERNEL_RUNGS: [&str; 3] = KernelRungWire::NAMES;
 /// Whether the clause ran ADR-0468's batch scan/filter/project chain
 /// over `Chunk` (LABS-359) — emitted only when true (like the start
 /// trio's presence-only-when-walked), with the metric set.
@@ -69,6 +101,35 @@ pub const BATCHED: &str = "Batched";
 /// replaced with the correct empty survivor set — emitted only when
 /// nonzero (a count's presence-only shape), with the metric set.
 pub const ZONE_SKIPS: &str = "ZoneSkips";
+/// Bound-both-ends ExpandInto probe attempts. Emitted with the ExpandInto
+/// group only when nonzero.
+pub const EXPAND_INTO_PROBES: &str = "ExpandIntoProbes";
+/// ExpandInto probes that scanned from the smaller-degree destination side.
+/// Emitted as part of the ExpandInto group whenever `ExpandIntoProbes > 0`
+/// (including when 0).
+pub const EXPAND_INTO_REVERSED: &str = "ExpandIntoReversed";
+/// The ExpandInto group keys, in canonical wire order (probes, reversed).
+pub const EXPAND_INTO_GROUP_KEYS: [&str; 2] = [EXPAND_INTO_PROBES, EXPAND_INTO_REVERSED];
+/// Hash-join build table rows. Emitted with the HashJoin group only when nonzero.
+pub const HASH_JOIN_BUILD_ROWS: &str = "HashJoinBuildRows";
+/// Hash-join probe stream rows examined.
+pub const HASH_JOIN_PROBE_ROWS: &str = "HashJoinProbeRows";
+/// Candidates rejected by the semi-masker SIP bitset/set.
+pub const SEMI_MASK_REJECTED: &str = "SemiMaskRejected";
+/// The HashJoin group keys, in canonical wire order (build, probe, rejected).
+pub const HASH_JOIN_GROUP_KEYS: [&str; 3] = [
+    HASH_JOIN_BUILD_ROWS,
+    HASH_JOIN_PROBE_ROWS,
+    SEMI_MASK_REJECTED,
+];
+/// Vector scans the packed matrix answered (ADR-0705). Emitted with the
+/// vector-scan group only when a scan ran on the clause.
+pub const VECTOR_SCAN_MATRIX: &str = "VectorScanMatrix";
+/// Vector scans the `Value` sweep answered (the matrix declined). Emitted
+/// with the group whenever a scan ran (including when 0).
+pub const VECTOR_SCAN_VALUE: &str = "VectorScanValue";
+/// The vector-scan group keys, in canonical wire order (matrix, value).
+pub const VECTOR_SCAN_GROUP_KEYS: [&str; 2] = [VECTOR_SCAN_MATRIX, VECTOR_SCAN_VALUE];
 /// The frontier family's run counters (ADR-0478): the BFS's edge
 /// visits, completed levels, and accepted endpoints — emitted only
 /// when the family ran the clause (`levels > 0`), the three together
@@ -93,6 +154,76 @@ pub const FRONTIER_SEARCH_PROVEN: &str = "FrontierSearchProven";
 pub const FRONTIER_SEARCH_DISPROVEN: &str = "FrontierSearchDisproven";
 pub const FRONTIER_DECLINED_EXHAUSTED: &str = "FrontierDeclinedExhausted";
 pub const FRONTIER_BUDGET_FRACTION: &str = "FrontierBudgetFraction";
+/// The group's ten integer keys in the order of `PlanFrontierWire`'s
+/// fields (edges, levels, endpoints, cells, memo hits, memo misses,
+/// representative proofs, search proven, search disproven, declined
+/// exhausted): the one table the decoder, the producer and any consumer
+/// iterate.
+pub const FRONTIER_GROUP_KEYS: [&str; 10] = [
+    FRONTIER_EDGES,
+    FRONTIER_LEVELS,
+    FRONTIER_ENDPOINTS,
+    FRONTIER_CELLS,
+    FRONTIER_MEMO_HITS,
+    FRONTIER_MEMO_MISSES,
+    FRONTIER_REPRESENTATIVE_PROOFS,
+    FRONTIER_SEARCH_PROVEN,
+    FRONTIER_SEARCH_DISPROVEN,
+    FRONTIER_DECLINED_EXHAUSTED,
+];
+/// The expression-memo group (ADR-0654): the probes, hits, inserts,
+/// refused inserts, table bytes and disabled-memo count the operator's
+/// memos reported, emitted together only on a PROFILE node whose memos
+/// were probed at least once (`MemoProbes > 0`) — absent means no memo
+/// was used. `MemoBytes` is never part of `MemoryBytes` (ADR-0654 §2).
+pub const MEMO_PROBES: &str = "MemoProbes";
+pub const MEMO_HITS: &str = "MemoHits";
+pub const MEMO_INSERTS: &str = "MemoInserts";
+pub const MEMO_REFUSED: &str = "MemoRefused";
+pub const MEMO_BYTES: &str = "MemoBytes";
+pub const MEMO_DISABLED_COUNT: &str = "MemoDisabledCount";
+/// The group's six integer keys in the order of `PlanMemoWire`'s fields
+/// (probes, hits, inserts, refused, bytes, disabled count): the one table
+/// the decoder, the producer and any consumer iterate.
+pub const MEMO_GROUP_KEYS: [&str; 6] = [
+    MEMO_PROBES,
+    MEMO_HITS,
+    MEMO_INSERTS,
+    MEMO_REFUSED,
+    MEMO_BYTES,
+    MEMO_DISABLED_COUNT,
+];
+/// The `CALL { … } IN TRANSACTIONS` batch facts (REL8-2047): the batch
+/// counters — run, committed, rolled back — and the per-batch maxima (the
+/// input batch's and the installed output's retained row bytes, the
+/// scratch the batch created, the redo log's reserved bytes at commit —
+/// the WAL payload it wrote), emitted together only on a PROFILE node
+/// whose arm ran batches (`InTxBatches > 0`), with the metric set — a
+/// half-present set is a wire-contract break.
+pub const IN_TX_BATCHES: &str = "InTxBatches";
+pub const IN_TX_COMMITTED: &str = "InTxCommitted";
+pub const IN_TX_ROLLED_BACK: &str = "InTxRolledBack";
+pub const IN_TX_PEAK_INPUT_ROWS_BYTES: &str = "InTxPeakInputRowsBytes";
+pub const IN_TX_PEAK_OUTPUT_ROWS_BYTES: &str = "InTxPeakOutputRowsBytes";
+pub const IN_TX_PEAK_SCRATCH_BYTES: &str = "InTxPeakScratchBytes";
+pub const IN_TX_PEAK_WAL_BYTES: &str = "InTxPeakWalBytes";
+/// The group's seven integer keys in the order of `PlanInTxWire`'s fields
+/// (batches, committed, rolled back, peak input bytes, peak output bytes,
+/// peak scratch bytes, peak WAL bytes): the one table the decoder, the
+/// producer and any consumer iterate.
+pub const IN_TX_GROUP_KEYS: [&str; 7] = [
+    IN_TX_BATCHES,
+    IN_TX_COMMITTED,
+    IN_TX_ROLLED_BACK,
+    IN_TX_PEAK_INPUT_ROWS_BYTES,
+    IN_TX_PEAK_OUTPUT_ROWS_BYTES,
+    IN_TX_PEAK_SCRATCH_BYTES,
+    IN_TX_PEAK_WAL_BYTES,
+];
+/// The memo types behind the group, one name each from
+/// [`MemoKindWire::NAMES`](crate::wire::MemoKindWire::NAMES) — emitted
+/// only on the plan root, beside the group (ADR-0654 §3).
+pub const MEMO_KINDS: &str = "MemoKinds";
 /// Why the frontier rung did not serve the clause, one of the
 /// `DECLINE_REASONS` vocabulary — emitted with the metric set when the
 /// rung declined at plan time (counters absent: it never ran) or engaged,
@@ -106,6 +237,7 @@ pub const FRONTIER_DECLINE_REASON: &str = "FrontierDeclineReason";
 /// vocabulary macros and by the table below.
 pub const DECLINE_REARRIVAL_BUDGET: &str = "rearrival-budget";
 pub const DECLINE_TABLE_BUDGET: &str = "table-budget";
+pub const DECLINE_SHORT_CAP: &str = "short-cap";
 pub const DECLINE_MULTIPLE_PATTERNS: &str = "multiple-patterns";
 pub const DECLINE_CARRYING_ROW: &str = "carrying-row";
 pub const DECLINE_MODE: &str = "mode";
@@ -121,9 +253,10 @@ pub const DECLINE_PATH_COUNT: &str = "path-count";
 pub const DECLINE_PATH_CONSUMER: &str = "path-consumer";
 pub const DECLINE_COST: &str = "cost";
 /// The decline names, in the vocabulary's own order.
-pub const DECLINE_REASONS: [&str; 16] = [
+pub const DECLINE_REASONS: [&str; 17] = [
     DECLINE_REARRIVAL_BUDGET,
     DECLINE_TABLE_BUDGET,
+    DECLINE_SHORT_CAP,
     DECLINE_MULTIPLE_PATTERNS,
     DECLINE_CARRYING_ROW,
     DECLINE_MODE,
