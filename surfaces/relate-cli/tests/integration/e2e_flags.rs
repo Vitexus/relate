@@ -255,13 +255,33 @@ fn test_output_spelling_suggests_format() {
 fn test_skill_bundle_advertises_only_real_jsonl_spellings() {
     // SKILL.md once advertised a `-jsonl` shortcut the CLI never implemented
     // (only `--mode jsonl` existed). The CLI now ships `-jsonl`/`--jsonl`
-    // (LABS-107), so both spellings are real; guard against the bundle
-    // documenting a jsonl spelling the CLI does not accept.
+    // (LABS-107), so three spellings are real; every jsonl flag spelling the
+    // bundle mentions must be one of them, and it must mention at least one.
+    const ACCEPTED: [&str; 3] = ["-jsonl", "--jsonl", "--mode jsonl"];
     let skill = include_str!("../../src/skill/bundle/SKILL.md");
+    let spellings: Vec<&str> = skill
+        .match_indices("jsonl")
+        .filter_map(|(at, _)| {
+            let before = &skill[..at];
+            // Longest flag prefix first: `--mode jsonl`, then `--jsonl`,
+            // then `-jsonl`. A bare word (`JSONL` prose, `.jsonl` file
+            // names) carries no flag prefix and is not a spelling.
+            ["--mode ", "--", "-"]
+                .iter()
+                .find(|prefix| before.ends_with(**prefix))
+                .map(|prefix| &skill[at - prefix.len()..at + "jsonl".len()])
+        })
+        .collect();
     assert!(
-        skill.contains("-jsonl") || skill.contains("--mode jsonl"),
-        "SKILL.md should document a real jsonl spelling:\n{skill}"
+        !spellings.is_empty(),
+        "SKILL.md should document a jsonl spelling:\n{skill}"
     );
+    for spelling in &spellings {
+        assert!(
+            ACCEPTED.contains(spelling),
+            "SKILL.md documents `{spelling}`, which the CLI does not accept (accepted: {ACCEPTED:?})"
+        );
+    }
 }
 
 #[test]
@@ -662,7 +682,7 @@ fn test_safe_mode_flag_env_ladder_and_bad_env() {
         run_cli(Opts::new(&["RETURN 1 AS n"]).with_envs(&[("RELATE_SAFE_MODE", "2")]));
     assert_eq!(bad_status.code(), Some(2), "{bad_stderr}");
     assert!(
-        bad_stderr.contains("Error: invalid RELATE_SAFE_MODE: '2' is not 1 or 0"),
+        bad_stderr.contains("Error: invalid RELATE_SAFE_MODE: '2' is neither 1 nor 0"),
         "{bad_stderr}"
     );
     assert!(!bad_stderr.contains("Usage:"), "{bad_stderr}");
@@ -692,5 +712,21 @@ fn test_extension_usage_error_keeps_the_multi_line_usage_block() {
     assert!(
         stderr.lines().any(|l| l.starts_with("       ")),
         "usage block lost its continuation lines: {stderr}"
+    );
+}
+
+/// REL8-2959's ordering, the `--version` half: a pending version exit
+/// is a no-side-effect exit the caller owns, so no rider conflict may
+/// precede it — `--version -d x clone …` prints the version and exits
+/// 0 (the conflict-first shape exited 2 about a flag the version line
+/// never runs).
+#[test]
+fn test_a_pending_version_exit_wins_over_the_rider_conflict() {
+    let (status, stdout, stderr) = run_cli(Opts::new(&["--version", "-d", "x", "clone", "a", "b"]));
+    assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+    assert!(stdout.starts_with("Relate v"), "the version line: {stdout}");
+    assert!(
+        !stderr.contains("clone"),
+        "no conflict may precede the version exit: {stderr}"
     );
 }

@@ -10,8 +10,11 @@
 //! binder ([`super::named_path::bind_named_path`]) lives beside its one
 //! caller in `named_path`, so this driver's reads stay strictly downward.
 
+use std::cell::Cell;
+
 use relate_core::Result;
 use relate_ir::{Clause, Expr, MatchMode, PathPattern};
+use relate_names::SmallName;
 use relate_planner::MatchStrategy;
 
 use crate::ctx::ExecCtx;
@@ -25,12 +28,14 @@ use crate::UsedSet;
 use super::batch::try_scan_filter_batch;
 use super::expr_safety::is_bare_node_scan_of;
 use super::frontier::frontier_run::{try_frontier_rows, FrontierRows};
+use super::frontier::ms_bfs::BatchExistsOutcome;
 use super::hash_join::hash_join_answer;
 use super::kernels;
+use super::match_stage_cache::{MatchStageCache, ScopeCache};
 use super::one_path::{match_one_path, ResolvedPatterns};
 use super::pattern_policies::binds_a_null_in_any;
 use super::pattern_policies::{MatchReduce, MatchTail, ReduceSink, RowFold};
-use super::pushdown::{flatten_and_owned, match_scope, MatchCap, Residual};
+use super::pushdown::{flatten_and_owned, MatchCap, Residual};
 use super::rider::Rider;
 use super::sink::{finish_match_row, SinkProjection};
 
@@ -151,6 +156,7 @@ pub(crate) fn run_match_operator_ladder(
     suffix: &[Clause],
     fold: Option<&dyn RowFold>,
     planned_strategy: Option<MatchStrategy>,
+    cache: Option<&MatchStageCache<'_>>,
 ) -> Result<LadderRun> {
     let MatchClauseInputs {
         optional,
@@ -168,10 +174,10 @@ pub(crate) fn run_match_operator_ladder(
         rows.retain(|row| !binds_a_null_in_any(patterns, row));
     }
 
-    // ADR-0737: partition hash-join candidates once from the planner's strategy
-    // into pre-frontier (when cost-based selection chose a join ahead of
+    // ADR-0737 / ADR-0749: partition join candidates once from the planner's strategy
+    // into pre-frontier (when cost-based selection chose a join/WCOJ ahead of
     // FrontierNfa/kernels) and post-kernel fallback.
-    let (pre_joins, post_joins) = hash_join_schedule(planned_strategy);
+    let (pre_joins, post_joins) = join_schedule(planned_strategy);
     if !pre_joins.is_empty() {
         let reduce = build_match_reduce(
             ctx.params,
@@ -182,7 +188,7 @@ pub(crate) fn run_match_operator_ladder(
             projection,
             fold,
         );
-        if let Some(rows) = try_hash_join_ladder(
+        if let Some(rows) = try_join_ladder(
             pre_joins,
             ctx,
             &rows,
@@ -206,28 +212,81 @@ pub(crate) fn run_match_operator_ladder(
     // distinct-endpoint answer — over the BFS that collapses the trail
     // enumeration. Every decline falls through to the ladder below with
     // the cap and projection untouched.
-    let frontier_decline = match try_frontier_rows(
-        ctx,
-        &rows,
-        optional,
-        match_mode,
-        patterns,
-        where_clause,
-        suffix,
-        projection,
-        fold,
-    )? {
-        FrontierRows::Served(rows) => {
-            return Ok(LadderRun {
-                rows,
-                facts: LadderFacts {
-                    operator: MatchOperator::Rung(KernelRung::FrontierNfa),
-                    frontier_decline: None,
-                },
-            })
+    let frontier_stood_down = super::frontier::frontier_stood_down(ctx.graph.base());
+    let frontier_decline = if let Some(reason) =
+        cache.and_then(|c| c.declines.frontier.declined(frontier_stood_down))
+    {
+        reason
+    } else {
+        match try_frontier_rows(
+            ctx,
+            &rows,
+            optional,
+            match_mode,
+            patterns,
+            where_clause,
+            suffix,
+            projection,
+            fold,
+        )? {
+            FrontierRows::Served(rows) => {
+                return Ok(LadderRun {
+                    rows,
+                    facts: LadderFacts {
+                        operator: MatchOperator::Rung(KernelRung::FrontierNfa),
+                        frontier_decline: None,
+                    },
+                })
+            }
+            FrontierRows::Declined { reason, structural } => {
+                if let Some(c) = cache {
+                    c.declines
+                        .frontier
+                        .record(frontier_stood_down, structural, reason);
+                }
+                reason
+            }
         }
-        FrontierRows::Declined(reason) => reason,
     };
+    // Batched correlated `EXISTS` / `NOT EXISTS` over a single-node `MATCH`
+    // via 64-lane MS-BFS, streaming directly into `projection` / `fold`.
+    let ms_bfs_stood_down = super::frontier::frontier_family_stood_down(ctx.graph.base());
+    if !cache.is_some_and(|c| c.declines.ms_bfs_match.is_declined(ms_bfs_stood_down)) {
+        let mut batched_out = Vec::new();
+        let mut batched_retained = ctx.graph.retain_bytes(0)?;
+        match super::frontier::ms_bfs::try_match_exists_batch(
+            ctx,
+            &rows,
+            optional,
+            patterns,
+            where_clause,
+            cap.is_some(),
+            projection,
+            fold,
+            |landed| {
+                batched_retained.add_row(ctx.graph, landed.values())?;
+                batched_out.push(landed);
+                Ok(())
+            },
+        )? {
+            BatchExistsOutcome::Served => {
+                Row::share_schemas(&mut batched_out);
+                return Ok(LadderRun {
+                    rows: batched_out,
+                    facts: LadderFacts {
+                        operator: MatchOperator::Rung(KernelRung::FrontierNfa),
+                        frontier_decline,
+                    },
+                });
+            }
+            BatchExistsOutcome::StructuralDecline => {
+                if let Some(c) = cache {
+                    c.declines.ms_bfs_match.record(ms_bfs_stood_down, true, ());
+                }
+            }
+            BatchExistsOutcome::RowDecline => {}
+        }
+    }
     // The one cap classification both rungs below read: the plain cap's
     // want, `Some` only for a plain cap. The gate admits the clause on
     // it and the kernel rung passes it as the rows mode's halt — one
@@ -301,7 +360,7 @@ pub(crate) fn run_match_operator_ladder(
         projection,
         fold,
     );
-    if let Some(rows) = try_hash_join_ladder(
+    if let Some(rows) = try_join_ladder(
         post_joins,
         ctx,
         &rows,
@@ -332,6 +391,7 @@ pub(crate) fn run_match_operator_ladder(
             cap.as_mut(),
             projection,
             fold,
+            cache,
         )?,
         facts: LadderFacts {
             operator: MatchOperator::Rung(KernelRung::Walker),
@@ -341,23 +401,23 @@ pub(crate) fn run_match_operator_ladder(
 }
 
 #[derive(Clone, Copy)]
-enum HashJoinCandidate {
+enum JoinCandidate {
     CrossClause,
     JunctionSplit,
+    WcojIntersect,
 }
 
-fn hash_join_schedule(
+fn join_schedule(
     planned: Option<MatchStrategy>,
-) -> (&'static [HashJoinCandidate], &'static [HashJoinCandidate]) {
-    const CROSS: &[HashJoinCandidate] = &[HashJoinCandidate::CrossClause];
-    const JUNCTION: &[HashJoinCandidate] = &[HashJoinCandidate::JunctionSplit];
-    const BOTH: &[HashJoinCandidate] = &[
-        HashJoinCandidate::CrossClause,
-        HashJoinCandidate::JunctionSplit,
-    ];
+) -> (&'static [JoinCandidate], &'static [JoinCandidate]) {
+    const CROSS: &[JoinCandidate] = &[JoinCandidate::CrossClause];
+    const JUNCTION: &[JoinCandidate] = &[JoinCandidate::JunctionSplit];
+    const WCOJ: &[JoinCandidate] = &[JoinCandidate::WcojIntersect];
+    const BOTH: &[JoinCandidate] = &[JoinCandidate::CrossClause, JoinCandidate::JunctionSplit];
     match planned {
         Some(MatchStrategy::HashJoinJunctionSplit) => (JUNCTION, CROSS),
         Some(MatchStrategy::HashJoinCrossClause) => (CROSS, JUNCTION),
+        Some(MatchStrategy::WcojIntersect) => (WCOJ, BOTH),
         _ => (&[], BOTH),
     }
 }
@@ -382,8 +442,8 @@ fn build_match_reduce<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_hash_join_ladder(
-    candidates: &[HashJoinCandidate],
+fn try_join_ladder(
+    candidates: &[JoinCandidate],
     ctx: ExecCtx<'_>,
     rows: &[Row],
     clause: MatchClauseInputs<'_>,
@@ -394,7 +454,7 @@ fn try_hash_join_ladder(
 ) -> Result<Option<Vec<Row>>> {
     for &candidate in candidates {
         let hit = match candidate {
-            HashJoinCandidate::CrossClause => super::hash_join_cross::try_cross_clause_hash_join(
+            JoinCandidate::CrossClause => super::hash_join_cross::try_cross_clause_hash_join(
                 ctx,
                 rows,
                 clause,
@@ -403,16 +463,32 @@ fn try_hash_join_ladder(
                 reduce,
                 planned_strategy,
             )?,
-            HashJoinCandidate::JunctionSplit => {
-                super::hash_join_varlen::try_junction_split_hash_join(
+            JoinCandidate::JunctionSplit => super::hash_join_varlen::try_junction_split_hash_join(
+                ctx,
+                rows,
+                clause,
+                cap.as_deref_mut(),
+                projection,
+                reduce,
+                planned_strategy,
+            )?,
+            JoinCandidate::WcojIntersect => {
+                let mut out = Vec::new();
+                let mut charge = ctx.graph.retain_bytes(0)?;
+                let engaged = super::join::wcoj_entry::try_wcoj_intersect(
                     ctx,
                     rows,
                     clause,
                     cap.as_deref_mut(),
-                    projection,
                     reduce,
                     planned_strategy,
-                )?
+                    |finished| {
+                        charge.add_row(ctx.graph, finished.values())?;
+                        out.push(finished);
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    },
+                )?;
+                engaged.then_some(out)
             }
         };
         if let Some(out) = hit {
@@ -476,6 +552,30 @@ pub(crate) fn charge_and_fold(
     rows.into_iter().try_for_each(|row| fold.offer(graph, row))
 }
 
+/// Per-driving-row emission tracker for streaming `OPTIONAL MATCH`: wraps
+/// `fold` so the walker knows whether the current driving row emitted at
+/// least one matched row into the consumer, and pads with pattern nulls
+/// when `optional && !emitted`.
+struct TrackedFold<'a> {
+    inner: &'a dyn RowFold,
+    emitted: Cell<bool>,
+}
+
+impl RowFold for TrackedFold<'_> {
+    fn offer(&self, graph: &ExecGraph<'_>, row: Row) -> Result<()> {
+        self.emitted.set(true);
+        self.inner.offer(graph, row)
+    }
+
+    fn is_id_ordered_window(&self, var: &SmallName) -> bool {
+        self.inner.is_id_ordered_window(var)
+    }
+
+    fn id_order_saturated(&self, var: &SmallName) -> bool {
+        self.inner.id_order_saturated(var)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn match_clause(
     ctx: ExecCtx<'_>,
@@ -487,65 +587,84 @@ pub(crate) fn match_clause(
     mut cap: Option<&mut MatchCap<'_>>,
     projection: Option<&SinkProjection<'_>>,
     fold: Option<&dyn RowFold>,
+    cache: Option<&MatchStageCache<'_>>,
 ) -> Result<Vec<Row>> {
     let ExecCtx { graph, params, .. } = ctx;
     let mut out = Vec::new();
-    // ADR-0463 (LABS-781, OPLANE_REQ-00345609): the walker's output
-    // container is a retaining container — each row charges the
-    // expression budget through the one `add_row` spelling as it
-    // lands, ahead of the landing. The frontier row rung charges its
-    // own emission points the same way (frontier_run.rs); the batch
-    // chain and the contracted kernels hand the dispatch layer a
-    // finished container, which charges there (see dispatch.rs).
     let mut out_retained = graph.retain_bytes(0)?;
-    let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
-    // The clause filter runs in the walk's sink — once per row, ahead
-    // of any cap's count — when the sink projects, and when a cap rides
-    // a `WHERE`-bearing walk (LABS-853). The placement is the cap
-    // module's one policy (`sink_filters_clause`), not a local boolean:
-    // the plain cap's count is exact only because the two ends agree.
+    let owned_conjuncts;
+    let conjuncts: &[Expr] = match cache {
+        Some(c) => &c.conjuncts,
+        None => {
+            owned_conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
+            &owned_conjuncts
+        }
+    };
     let sink_filters =
         super::match_cap::sink_filters_clause(projection, cap.as_deref(), where_clause);
-    // A fold takes the rows after the same checks, so it rides the reduce
-    // whether or not the sink projects.
-    let reduce = (sink_filters || fold.is_some()).then_some(MatchReduce {
-        sink: ReduceSink::select(projection, fold),
+    let tracked = fold.map(|inner| TrackedFold {
+        inner,
+        emitted: Cell::new(false),
+    });
+    let active_fold: Option<&dyn RowFold> = tracked.as_ref().map(|t| t as &dyn RowFold);
+
+    let reduce = (sink_filters || active_fold.is_some()).then_some(MatchReduce {
+        sink: ReduceSink::select(projection, active_fold),
         patterns,
         where_clause,
         params,
         single_input: rows.len() == 1,
     });
-    // LABS-801: the patterns' resolved filters, built once per clause
-    // evaluation, not per row — each pattern carries its tier state too,
-    // which the shortest-path route shares between rows (its reach cache).
-    // The graph is read-only for the whole loop.
-    let resolved = ResolvedPatterns::resolve(graph, patterns, match_mode);
+    let owned_resolved;
+    let resolved: &ResolvedPatterns<'_> = match cache {
+        Some(c) => &c.resolved,
+        None => {
+            owned_resolved = ResolvedPatterns::resolve(graph, patterns, match_mode);
+            &owned_resolved
+        }
+    };
+    let local_scopes;
+    let scopes: &ScopeCache = match cache {
+        Some(c) => &c.scopes,
+        None => {
+            local_scopes = ScopeCache::default();
+            &local_scopes
+        }
+    };
+    let ms_bfs_stood_down = super::frontier::frontier_family_stood_down(graph.base());
+    let batch_exists = if reduce.is_some()
+        || cache.is_some_and(|c| c.declines.batch_exists.is_declined(ms_bfs_stood_down))
+    {
+        None
+    } else {
+        let prepared = super::frontier::ms_bfs::prepare_batch_exists(ctx, where_clause);
+        if let Some(c) = cache {
+            c.declines
+                .batch_exists
+                .record(ms_bfs_stood_down, prepared.is_none(), ());
+        }
+        prepared
+    };
 
     for row in rows {
         graph.cancel_tick()?;
         if cap.as_ref().is_some_and(|c| c.full()) {
             break;
         }
-        let scope = match_scope(graph, &row, patterns);
+        if let Some(tracked) = &tracked {
+            tracked.emitted.set(false);
+        }
+        let scope = scopes.get_or_insert(graph, &row, patterns);
         let residual = Residual {
-            conjuncts: &conjuncts,
+            conjuncts,
             scope: &scope,
         };
-        // A name an earlier clause bound to null matches nothing
-        // (REL8-2023 issue 34; `pattern_policies::binds_a_null`): the row is
-        // answered with no match here, at the walker's own per-row entry —
-        // where a clause-produced row is the only thing in hand — so the
-        // `OPTIONAL` pad below emits its null-extended row and a plain
-        // clause drops it. Deliberately not in the per-path fork: an
-        // enclosing quantification's predicate hands that fork a row that
-        // already carries its own element names as null placeholders
-        // (ADR-0335 §5), which are not clause bindings.
         let mut matched = if binds_a_null_in_any(patterns, &row) {
             Vec::new()
         } else {
             match_paths(
                 ctx,
-                &resolved,
+                resolved,
                 match_mode,
                 row.clone(),
                 &residual,
@@ -556,13 +675,44 @@ pub(crate) fn match_clause(
         // A reduce already applied the inline predicates, the WHERE, and
         // any projection in the sink.
         if reduce.is_none() {
-            let mut filtered = Vec::with_capacity(matched.len());
-            for candidate in matched {
-                if candidate_passes(graph, patterns, where_clause, &candidate, params)? {
-                    filtered.push(candidate);
+            let mut filtered = Vec::new();
+            let used_batch = match batch_exists.as_ref() {
+                Some(prepared) => super::frontier::ms_bfs::try_filter_rows_exists_batch(
+                    ctx,
+                    patterns,
+                    prepared,
+                    &mut matched,
+                    |candidate| {
+                        filtered.push(candidate);
+                        Ok(())
+                    },
+                )?,
+                None => false,
+            };
+            if !used_batch {
+                filtered.reserve(matched.len());
+                for candidate in matched {
+                    if candidate_passes(graph, patterns, where_clause, &candidate, params)? {
+                        filtered.push(candidate);
+                    }
                 }
             }
             matched = filtered;
+        }
+        // When streaming into a fold, matched rows were already offered inside
+        // `match_paths` (without sink projection); an unmatched OPTIONAL row is
+        // null-bound and offered directly here so no row is held.
+        if let Some(tracked) = &tracked {
+            debug_assert!(
+                projection.is_none(),
+                "folded MATCH/OPTIONAL MATCH offers raw rows without a sink projection"
+            );
+            if optional && !tracked.emitted.get() {
+                let mut r = row;
+                bind_pattern_nulls(&mut r, patterns);
+                tracked.inner.offer(graph, r)?;
+            }
+            continue;
         }
         // Pick the rows first, land them once: the unmatched OPTIONAL
         // row (null-bound, projected when the clause carries a

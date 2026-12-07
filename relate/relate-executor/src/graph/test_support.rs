@@ -22,6 +22,77 @@ pub(crate) fn labelled_node(g: &Graph, labels: &[&str]) -> NodeId {
     .unwrap()
 }
 
+/// Seed nodes carrying `labels`, an `id` property for each item in `ids`, and
+/// any `extra` properties inside the caller's open write.
+pub(crate) fn seed_id_nodes(
+    g: &Graph,
+    labels: &[&str],
+    ids: impl IntoIterator<Item = i64>,
+    extra: &[(&str, Value)],
+) {
+    let label_vec: Vec<String> = labels.iter().map(|l| (*l).into()).collect();
+    for id in ids {
+        let mut props = crate::test_support::map(extra);
+        props.insert("id".into(), Value::Int(id));
+        g.create_node(label_vec.clone(), props).unwrap();
+    }
+}
+
+/// Shared mixed-crossover disjunction fixture: 500 `:Person` (`id` `0..500`) +
+/// 1,300 `:Post` (`id` `0..1300`) with range indexes on both `id` properties.
+/// For `n.id < 300`, `Person` (60%) exceeds ADR-0493's 25% crossover gate while
+/// `Post` (23.1%) stays index-served.
+pub(crate) struct MixedCrossoverStore {
+    pub(crate) graph: Graph,
+    pub(crate) far_person: NodeId,
+    pub(crate) far_post: NodeId,
+}
+
+pub(crate) fn mixed_crossover_store() -> MixedCrossoverStore {
+    let graph = Graph::default();
+    graph.begin_write().unwrap();
+    seed_id_nodes(&graph, &["Person"], 0..499, &[]);
+    let far_person = graph
+        .create_node(
+            vec!["Person".into()],
+            BTreeMap::from([("id".into(), Value::Int(499))]),
+        )
+        .unwrap();
+    seed_id_nodes(&graph, &["Post"], 0..1299, &[]);
+    let far_post = graph
+        .create_node(
+            vec!["Post".into()],
+            BTreeMap::from([("id".into(), Value::Int(1299))]),
+        )
+        .unwrap();
+    graph.commit_write();
+    range_index(&graph, "Person", "id");
+    range_index(&graph, "Post", "id");
+    MixedCrossoverStore {
+        graph,
+        far_person,
+        far_post,
+    }
+}
+
+/// One `label` node carrying a `dim`-length `key` vector of `f32`-exact
+/// values, inside the caller's open write — the vector tests' one seeding
+/// helper, so every cache test seeds the same kind of row. Each test indexes
+/// its own label: the served counter keys on the name.
+pub(crate) fn vector_doc(g: &Graph, label: &str, key: &str, dim: usize, seed: f64) -> NodeId {
+    let value = Value::List(
+        (0..dim)
+            .map(|i| Value::Float(f64::from((seed + i as f64) as f32)))
+            .collect::<Vec<_>>()
+            .into(),
+    );
+    g.create_node(
+        vec![label.into()],
+        BTreeMap::from([(key.to_string(), value)]),
+    )
+    .unwrap()
+}
+
 /// Two committed `:N` endpoint nodes, shared by the relationship tests.
 pub(crate) fn endpoints(g: &Graph) -> (NodeId, NodeId) {
     g.begin_write().unwrap();

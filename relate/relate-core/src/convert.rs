@@ -6,7 +6,6 @@
 //! holds the walk's two public front ends, the reverse crossing, and the
 //! temporal arm of the mapping.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{FixedOffset, TimeZone};
@@ -18,7 +17,7 @@ use crate::convert_walk::{value_to_cypher_walk, DepthPolicy};
 // The budget const's one public path runs through this module (the plan
 // front end below is its consumer); the walk owns its definition.
 pub use crate::convert_walk::MAX_PLAN_WIRE_DEPTH;
-use crate::temporal::Temporal;
+use crate::temporal::{canonical_stored_zone, Temporal};
 use crate::value::{Node, Path, Relationship, Value};
 
 pub fn value_to_cypher(v: &Value) -> CypherValue {
@@ -79,10 +78,9 @@ pub fn plan_value_to_cypher(v: &Value) -> crate::Result<CypherValue> {
 /// classifying into the same single-sourced [`ColumnTypeKind`] set.
 ///
 /// `Value` has no `Geometry` variant (that is a `CypherValue`-only kind,
-/// `Point` on this side). `Value::Uuid` has no `CypherValue` counterpart —
-/// `value_to_cypher` crosses it as `Str` — so it classifies `String`: the
-/// wire taxonomy cannot distinguish it, and the `Uuid` kind stays reserved
-/// per ADR-0224. `Value::Bytes` stamps ADR-0224's `BINARY`: the column type
+/// `Point` on this side). `Value::Uuid` crosses as `CypherValue::Uuid`
+/// (ADR-0747) and classifies the reserved-then-live `Uuid` kind.
+/// `Value::Bytes` stamps ADR-0224's `BINARY`: the column type
 /// names the engine value, which the Bolt surface sends as PackStream Bytes
 /// (ADR-0327).
 pub fn column_type_kind(value: &Value) -> ColumnTypeKind {
@@ -91,7 +89,8 @@ pub fn column_type_kind(value: &Value) -> ColumnTypeKind {
         Value::Bool(_) => ColumnTypeKind::Boolean,
         Value::Int(_) => ColumnTypeKind::Integer,
         Value::Float(_) => ColumnTypeKind::Float,
-        Value::String(_) | Value::Uuid(_) => ColumnTypeKind::String,
+        Value::String(_) => ColumnTypeKind::String,
+        Value::Uuid(_) => ColumnTypeKind::Uuid,
         Value::Bytes(_) => ColumnTypeKind::Binary,
         Value::List(_) => ColumnTypeKind::List,
         Value::Map(_) => ColumnTypeKind::Map,
@@ -126,14 +125,14 @@ pub fn cypher_to_value(v: &CypherValue) -> Value {
         CypherValue::Int(i) => Value::Int(*i),
         CypherValue::Float(f) => Value::Float(*f),
         CypherValue::Str(s) => Value::String(s.as_str().into()),
+        CypherValue::Uuid(u) => Value::Uuid(*u),
         CypherValue::List(xs) => {
             Value::List(xs.iter().map(cypher_to_value).collect::<Vec<_>>().into())
         }
-        CypherValue::Map(m) => Value::Map(
+        CypherValue::Map(m) => Value::map(
             m.iter()
                 .map(|(k, v)| (k.clone(), cypher_to_value(v)))
-                .collect::<BTreeMap<_, _>>()
-                .into(),
+                .collect::<crate::ValueMap>(),
         ),
         CypherValue::Node {
             id,
@@ -184,10 +183,14 @@ pub fn cypher_to_value(v: &CypherValue) -> Value {
         CypherValue::DateTime(dt, zone) => {
             let offset = dt.offset().local_minus_utc();
             let utc = dt.naive_utc();
+            // The model side carries whatever spelling a wire, a reader or
+            // a JSON document held — the engine's own canonical id is what
+            // the value keeps (`canonical_stored_zone`), so the id renders,
+            // compares and re-encodes as the engine's constructors keep it.
             Value::Temporal(Temporal::DateTime {
                 utc,
                 offset,
-                zone: zone.clone(),
+                zone: zone.as_deref().map(canonical_stored_zone),
             })
         }
         CypherValue::Duration(d) => Value::Temporal(Temporal::Duration {
@@ -199,11 +202,11 @@ pub fn cypher_to_value(v: &CypherValue) -> Value {
         // The packed form crosses as one Arc clone (ADR-0706) — the
         // per-coordinate `cypher_to_value` walk is gone.
         CypherValue::Vector { coord, coords, .. } => Value::vector(*coord, coords.clone()),
-        // Documented deviation (mirrors the Uuid arm in `value_to_cypher`):
-        // the core `Value` has no Geometry variant, so a Geometry crossing
-        // the model -> core bridge degrades to Null. Persisted properties
-        // never take this path: the storage codec rejects Geometry before
-        // conversion (`reject_geometry` in relate-storage).
+        // Documented deviation: the core `Value` has no Geometry variant,
+        // so a Geometry crossing the model -> core bridge degrades to
+        // Null. Persisted properties never take this path: the storage
+        // codec rejects Geometry before conversion (`reject_geometry` in
+        // relate-storage).
         CypherValue::Geometry(_) => Value::Null,
     }
 }
@@ -323,10 +326,10 @@ pub(crate) fn temporal_to_cypher(t: &Temporal) -> CypherValue {
                 return CypherValue::Str(t.iso_string());
             };
             let dt = off.from_utc_datetime(utc);
-            // The model's second field is the IANA region name it brackets
-            // in `Display`; a fixed-offset spelling (`Z`, `+01:00`,
-            // `GMT+03:00`) is already carried by the offset and must not
-            // render as a second zone suffix.
+            // The model's second field is the named-zone id it brackets in
+            // `Display` (an IANA region or a `UTC`/`GMT`-prefixed zone); a
+            // fixed-offset spelling (`Z`, `+01:00`) is already carried by
+            // the offset and must not render as a second zone suffix.
             CypherValue::DateTime(
                 dt,
                 crate::temporal::zone_region(zone.as_deref()).map(String::from),
@@ -367,6 +370,7 @@ fn civil_naive_date(year: i64, month: u32, day: u32) -> Option<chrono::NaiveDate
 mod tests {
     use super::*;
     use crate::Error;
+    use std::collections::BTreeMap;
     fn node(id: i64) -> Node {
         Node {
             id,
@@ -420,12 +424,41 @@ mod tests {
         );
     }
 
+    // ADR-0747: the UUID crossing is lossless in both directions, and the
+    // engine-side classifier stamps the live `UUID` kind (both directions
+    // of the bridge agree with the model-side table).
+    #[test]
+    fn a_uuid_crosses_losslessly_and_classifies_uuid() {
+        let u: u128 = 0x550e8400_e29b_41d4_a716_446655440000;
+        assert_eq!(value_to_cypher(&Value::Uuid(u)), CypherValue::Uuid(u));
+        assert_eq!(cypher_to_value(&CypherValue::Uuid(u)), Value::Uuid(u));
+        assert_eq!(column_type_kind(&Value::Uuid(u)), ColumnTypeKind::Uuid);
+        assert_eq!(column_type_name(&Value::Uuid(u)), "UUID");
+        // The kind is distinct from a string's, on both classifiers.
+        assert_eq!(
+            column_type_kind(&Value::String("x".into())),
+            ColumnTypeKind::String
+        );
+        assert_eq!(
+            relate_model::wire::column_type_kind(&CypherValue::Uuid(u)),
+            ColumnTypeKind::Uuid
+        );
+    }
+
     // B1: an extreme civil year must not wrap into a plausible-looking one —
     // `*year as i32` turned `4294967397` into year 101 and answered a wrong
-    // LocalDateTime instead of the ISO-string fallback.
+    // LocalDateTime instead of the ISO-string fallback. Built directly, like
+    // the C6 twin below: a year that wide is past the nine-digit bound the
+    // literal parse caps, but the bridge must stay honest should any seam
+    // hand it one.
     #[test]
     fn a_civil_year_past_i32_keeps_its_iso_string() {
-        let t = crate::temporal::parse_iso("localdatetime", "4294967397-01-01T12:00").unwrap();
+        let t = Temporal::CivilDateTime {
+            year: 4_294_967_397,
+            month: 1,
+            day: 1,
+            time: chrono::NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
+        };
         match value_to_cypher(&Value::Temporal(t)) {
             CypherValue::Str(s) => {
                 assert!(s.contains("4294967397"), "{s}");

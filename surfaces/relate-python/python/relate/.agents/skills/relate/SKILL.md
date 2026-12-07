@@ -23,8 +23,8 @@ db.close()
 ```
 
 Parameters are `$name`, passed as a plain dict with string keys
-(ADR-0219): `uuid.UUID` crosses as its canonical string,
-`bytes`/`bytearray` as a list of byte values 0–255, tuples as lists, and
+(ADR-0219; ADR-0747): `uuid.UUID` binds the UUID kind and results return
+`uuid.UUID`; `bytes`/`bytearray` as a list of byte values 0–255, tuples as lists, and
 dicts are always maps — a `{"srid": …, "x": …, "y": …}` dict is NOT
 silently turned into a point; pass `relate.Point(srid, x, y)` or use
 `point($coords)` in Cypher. Non-dict params or non-string keys raise
@@ -76,7 +76,13 @@ whether the operator ran the batch scan/filter/project chain, and
 provably replaced with the correct empty survivor set via the chunk's
 derived per-column min/max zone, and — only when a memo was probed —
 `memo`: `{probes, hits, inserts, refused, bytes, disabled_count}`, the
-expression-memo counters, `kinds` on the root) and the
+expression-memo counters, `kinds` on the root; and, each only when its
+operator ran, `vector_scan` — `{value_scan, companion}`, which path served a
+vector search, so `value_scan: 1` means the companion declined to the exact
+sweep and `companion: 1` the binary companion (on by default for a
+BINARY-quantized index; `RELATE_VECTOR_COMPANION=off` sends it back to the
+exact paths) —
+`expand_into` and `hash_join`) and the
 operator's remedy-bearing warnings. Reach for `summary.plan` when a query is slow:
 the `actual` numbers and the warnings name the operator to fix.
 `cursor.description` type codes come from the engine-reported column
@@ -113,6 +119,18 @@ plus `namespace` / `query_type` / `bookmark` / `column_types` /
 Everything ergonomic lives on the DB-API side; see
 `references/native-api.md` for the comparison.
 
+## Classification without execution (ADR-0773)
+
+`conn.classify(statement, parameters=None)` plans a statement **as
+sent** — parameters bound, nothing executed — and returns a
+`ResultSummary` carrying the plan-derived `query_type`, the structured
+`plan` and the plan-time `notifications`: the access gate's classifier.
+`classify("PROFILE CREATE (n)")` answers `"w"` and creates nothing; a
+syntax error raises the same mapped exception text `execute` reports (the
+caller's own statement, no `EXPLAIN` prefix); classification never opens
+a transaction. The native twin is `relate.Database.classify(query,
+params=None)`, mirroring `execute`.
+
 ## Gotchas
 
 - `:memory:` vanishes on close — use a path for durable work.
@@ -134,7 +152,9 @@ Everything ergonomic lives on the DB-API side; see
   or an IANA zone name comes back as `relate.Temporal` — read `.text` (the
   engine's canonical ISO text, also `str()`), `.nanosecond`, `.zone_name`,
   `.offset_seconds`, or `.to_native()` for the lossy stdlib value. Nodes come
-  back as rich `Node` objects, not dicts.
+  back as rich `Node` objects, not dicts. A date or datetime with a year
+  outside 1..=9999 (e.g. `date('+10000-01-01')`) comes back as its canonical
+  ISO `str` (`"+10000-01-01"`), never a stdlib object.
 - Durations are always `relate.Duration` (`.months`, `.days`,
   `.seconds`, `.nanoseconds`; `str()` is the ISO text) — never a
   `timedelta`, so `PT36H != P1DT12H`. `.to_timedelta()` is the explicit
@@ -149,3 +169,4 @@ Everything ergonomic lives on the DB-API side; see
 
 Full spec: https://github.com/relatedb/relate — `docs/api/python/`.
 - **Statement timeout (ADR-0692):** `conn.statement_timeout = seconds` bounds each statement on the connection (`None`/`0` clears; the default is none). A statement past it raises `OperationalError` (`query timed out after …`); the connection stays usable.
+- **Memory charge (ADR-0042):** `conn.memory_usage()` returns `relate.MemoryUsage(used, limit)` — the logical graph+index bytes the `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` cap is enforced on (a vector is `16 + 2|4|8·dim`), not RSS; `limit` is `None` when unlimited.

@@ -22,8 +22,6 @@
 //! tokens are kept verbatim — only the class changes (the ADR-0489
 //! vocabulary).
 
-use std::collections::BTreeMap;
-
 use relate_core::{ArgumentFault, Error, ErrorKind, Result, Value};
 
 /// `point()` argument handling (ADR-0167, LABS-169). Nodes and relationships
@@ -86,7 +84,7 @@ impl Family {
 /// else the error — every key set and the error text derive from the two
 /// families' own key tables, so a renamed axis cannot leave the probe or
 /// the message spelling the old vocabulary.
-fn family_from_map(map: &BTreeMap<String, Value>) -> Result<Family> {
+fn family_from_map(map: &relate_core::ValueMap) -> Result<Family> {
     let cartesian = Family::Cartesian.keys();
     let geographic = Family::Geographic.keys();
     for (family, keys) in [
@@ -240,17 +238,17 @@ const COORDINATE_KEYS: [&str; 6] = {
 /// "If any argument … is null, null will be returned"). Checked before the
 /// family and type rules, so `point({x: 1, y: null})` is null, not a type
 /// error — the same rule the node predicates already apply to null points.
-fn null_coordinate(map: &BTreeMap<String, Value>) -> bool {
+fn null_coordinate(map: &relate_core::ValueMap) -> bool {
     COORDINATE_KEYS
         .iter()
-        .any(|key| matches!(map.get(*key), Some(Value::Null)))
+        .any(|key| matches!(map.get(key), Some(Value::Null)))
 }
 
 /// Neo4j-verified construction rules: cartesian iff both `x` and `y` are
 /// present, else geographic iff both `latitude` and `longitude` are present,
 /// else an error. `crs` names the CRS (the name spelling of `srid`); other
 /// extra properties are ignored.
-fn point_from_map(map: &BTreeMap<String, Value>) -> Result<Value> {
+fn point_from_map(map: &relate_core::ValueMap) -> Result<Value> {
     if null_coordinate(map) {
         return Ok(Value::Null);
     }
@@ -298,7 +296,7 @@ fn point_from_map(map: &BTreeMap<String, Value>) -> Result<Value> {
 /// present when they agree. Absent picks the family/dimension default; a
 /// present value must match the coordinate dimension (3D srid iff `z` is
 /// present), and geographic coordinates reject cartesian srids.
-fn resolve_srid(map: &BTreeMap<String, Value>, family: Family, z: Option<f64>) -> Result<Srid> {
+fn resolve_srid(map: &relate_core::ValueMap, family: Family, z: Option<f64>) -> Result<Srid> {
     // The named srid carries its own spelling, so the conflict error below
     // reads it from the pair instead of re-deriving it behind an invariant.
     let named: Option<(Srid, &str)> = match map.get("crs") {
@@ -356,7 +354,7 @@ fn resolve_srid(map: &BTreeMap<String, Value>, family: Family, z: Option<f64>) -
 /// A coordinate key that may be absent; present values must be finite
 /// numbers. Neo4j-verified (22N24): NaN and ±Infinity are rejected for
 /// every coordinate key.
-fn coordinate(map: &BTreeMap<String, Value>, key: &str) -> Result<Option<f64>> {
+fn coordinate(map: &relate_core::ValueMap, key: &str) -> Result<Option<f64>> {
     let value = match map.get(key) {
         None => return Ok(None),
         Some(Value::Int(i)) => *i as f64,
@@ -388,7 +386,7 @@ fn coordinate_type_error(key: &str) -> Error {
 /// (`family_from_map` returns a family only when both its leading keys
 /// are in the map, and `null_coordinate` has already run); a present
 /// value that is not a number is the one reachable error.
-fn required_coordinate(map: &BTreeMap<String, Value>, key: &str) -> Result<f64> {
+fn required_coordinate(map: &relate_core::ValueMap, key: &str) -> Result<f64> {
     coordinate(map, key)?.ok_or_else(|| coordinate_type_error(key))
 }
 
@@ -482,7 +480,19 @@ fn pythagoras<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
 pub(crate) const EARTH_RADIUS_METERS: f64 = 6_378_140.0;
 
 /// Great-circle central angle in radians over two `[longitude, latitude]`
-/// pairs in degrees, ignoring any height.
+/// pairs in degrees, ignoring any height. The operation order mirrors
+/// Neo4j's `GeographicCalculator.distance` one for one — per-coordinate
+/// `to_radians`, the coordinate differences in radians, `sin²(dlat/2) +
+/// cos(lat1)·cos(lat2)·sin²(dlon/2)`, then `2·atan2(√α, √(1−α))` — which
+/// is why the two answer bit-for-bit identically wherever the underlying
+/// trig libraries agree. That order is load-bearing, not stylistic: a
+/// near-antipodal pair turns a 1-ULP input difference into ~11 ULP of
+/// the answer (the angle's sensitivity to `alpha` is `1/√(α·(1−α))`,
+/// which blows up as `alpha` → 1), so an "equivalent" rearrangement of
+/// this arithmetic moves the last digits of the answer. The spatial tests
+/// pin both boundaries — the pair that is bit-exact against the
+/// reference and the near-antipodal band where only the trig library's
+/// ULP can differ.
 fn great_circle(a: &[f64; 2], b: &[f64; 2]) -> f64 {
     let lon1 = a[0].to_radians();
     let lat1 = a[1].to_radians();

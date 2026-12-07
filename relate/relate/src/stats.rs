@@ -72,6 +72,19 @@ pub(crate) struct GraphPatternStats<'a> {
     /// that did is priced from a store state the plan cache must watch
     /// (ADR-0503's stats generation, plus the key-statistics epoch).
     key_stats_consulted: AtomicBool,
+    /// Whether a range bound prices from its value or from the key's
+    /// distribution (ADR-0712 decision 5).
+    pricing: ValuePricing,
+}
+
+/// How the plan-time adapter answers a range bound's number (ADR-0712).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValuePricing {
+    /// A bound the statement supplied prices from its value (decision 3).
+    FromValues,
+    /// Every bound prices from the key's distribution (decision 4): the
+    /// form a value-volatile template re-plans in (decision 5).
+    Distribution,
 }
 
 impl<'a> GraphPatternStats<'a> {
@@ -86,7 +99,15 @@ impl<'a> GraphPatternStats<'a> {
             graph,
             params,
             key_stats_consulted: AtomicBool::new(false),
+            pricing: ValuePricing::FromValues,
         }
+    }
+
+    /// The same construction with the pricing chosen: a value-volatile
+    /// template plans through [`ValuePricing::Distribution`].
+    pub(crate) fn with_pricing(mut self, pricing: ValuePricing) -> Self {
+        self.pricing = pricing;
+        self
     }
 
     /// Whether any consult of the per-key value statistics went through
@@ -219,9 +240,47 @@ impl PatternStats for GraphPatternStats<'_> {
             .equality_estimate(label, property, value)
     }
 
+    /// A parameter bound's value rides the same delegation, unless the
+    /// source prices from the distribution (ADR-0712 decision 5).
+    fn bound_value(&self, bound: &Expr) -> Option<Value> {
+        if self.pricing == ValuePricing::Distribution {
+            return None;
+        }
+        relate_executor::GraphStats::new(self.graph, self.params).bound_value(bound)
+    }
+
     /// The in-degree sum rides the same delegation.
     fn in_degree_sum(&self, labels: &[NamedToken], rel_types: &[NamedToken]) -> Option<u128> {
         relate_executor::GraphStats::new(self.graph, self.params).in_degree_sum(labels, rel_types)
+    }
+
+    fn directional_degree_stats(
+        &self,
+        label: &NamedToken,
+        rel_type: &NamedToken,
+        dir: relate_planner::DegreeDir,
+    ) -> Option<relate_planner::DirectionalDegreeStats> {
+        relate_executor::GraphStats::new(self.graph, self.params)
+            .directional_degree_stats(label, rel_type, dir)
+    }
+
+    fn in_degree_tail(&self, label: &NamedToken, rel_type: &NamedToken) -> Option<u64> {
+        relate_executor::GraphStats::new(self.graph, self.params).in_degree_tail(label, rel_type)
+    }
+
+    fn two_hop_count(
+        &self,
+        shape: relate_planner::TwoHopShape,
+        mid_label: Option<&NamedToken>,
+        first_type: &NamedToken,
+        second_type: &NamedToken,
+    ) -> Option<u128> {
+        relate_executor::GraphStats::new(self.graph, self.params).two_hop_count(
+            shape,
+            mid_label,
+            first_type,
+            second_type,
+        )
     }
 }
 

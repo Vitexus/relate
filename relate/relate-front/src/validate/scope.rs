@@ -38,9 +38,13 @@ pub(super) mod pattern_usage;
 
 // `expr_scope` is the constraints walk's carrier; the re-export keeps the
 // one public path its consumers already use (`super::scope::ExprScope`).
+// `ordered` is the payload-generic scope-ordered clause walk; its
+// re-export rides the same path.
 mod expr_scope;
+mod ordered;
 
 pub(super) use self::expr_scope::ExprScope;
+pub(super) use self::ordered::{walk_scope_ordered, ScopeOrderedVisit};
 use self::pattern_usage::validate_match_patterns;
 use super::self_reference::validate_create_self_reference;
 use super::writes::{
@@ -54,6 +58,21 @@ use crate::ast::naming::{effective_expr, effective_name, item_variable};
 use crate::call_scope::duplicate_outer_variable;
 use crate::output_vars::{compute_subquery_output_vars, compute_subquery_output_vars_seeded};
 use crate::show_columns::{catalog_output_names, is_catalog_clause};
+
+/// The one clause-scope lookup under an expression-local binder-shadow
+/// set: a binder-shadowed name is undecided (the bound element's kind is
+/// the scoped passes' recorded gap), never the clause-scope twin it
+/// shadows. Both scope-carrying payload passes read it — the typed
+/// builtin arguments' ([`super::static_args`]) and the boolean
+/// positions' ([`super::boolean_scope`]) — so the shadowing rule cannot
+/// drift between them.
+pub(crate) fn shadowed_scope_kind<'a, V>(
+    bindings: &'a IdentHashMap<SmallName, V>,
+    shadowed: &IdentHashSet<SmallName>,
+    name: &SmallName,
+) -> Option<&'a V> {
+    bindings.get(name).filter(|_| !shadowed.contains(name))
+}
 
 /// The TCK-keyed error kind for a type-conflicting reuse: the kind keys on
 /// the NEW (later) usage — reused as a path is `VariableAlreadyBound`
@@ -346,12 +365,11 @@ fn apply_call_subquery(
 
     // `REPORT STATUS AS <var>` must bind a
     // NEW variable name -- one not already in scope when the
-    // CALL clause is reached.
-    if let Some(cit) = &csq.in_transactions {
-        if let Some(var) = &cit.report_status {
-            declare_new_name(var, |name| bound_vars.contains(name), |_| false, false)?;
-            bound_vars.insert(var.clone());
-        }
+    // CALL clause is reached. The extraction is the one shared
+    // `status_binding` (call_scope), the new-name policy this walk's.
+    if let Some(var) = crate::call_scope::status_binding(csq) {
+        declare_new_name(var, |name| bound_vars.contains(name), |_| false, false)?;
+        bound_vars.insert(var.clone());
     }
     Ok(())
 }
@@ -525,7 +543,6 @@ fn validate_legacy_import_collision(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use relate_parser::{PatternElement, PatternPath};
 
     fn parse_and_validate(query: &str) -> Result<(), String> {
         let stmt = relate_parser::parse(query).map_err(|e| e.to_string())?;
@@ -678,36 +695,10 @@ mod tests {
         // LABS-70: the parser forbids nested QPPs, but a
         // hand-built AST can still reach this validator through the pub
         // entry point — it must return a typed error, never `unreachable!`.
-        use relate_parser::{MatchClause, MatchMode, PathQuantifier, QuantifiedPathPattern};
-        let nested_qpp = |elements: Vec<PatternElement>| {
-            PatternElement::Quantified(QuantifiedPathPattern {
-                subpath_variable: None,
-                elements,
-                where_expr: None,
-                quantifier: PathQuantifier { min: 1, max: None },
-            })
-        };
-        let stmt = Statement {
-            clauses: vec![Clause::Match(MatchClause {
-                optional: false,
-                match_mode: MatchMode::DifferentRelationships,
-                using_scan: Vec::new(),
-                using_index: Vec::new(),
-                using_join: Vec::new(),
-                pattern: vec![PatternPath {
-                    variable: None,
-                    subpath_variable: None,
-                    elements: vec![nested_qpp(vec![nested_qpp(vec![])])],
-                    where_expr: None,
-                    mode: None,
-                    selector: None,
-                    is_shortest_path_function: false,
-                }],
-                where_expr: None,
-                search: None,
-            })],
-            ..Statement::default()
-        };
+        // (The statement is the shared LABS-70 fixture —
+        // `pattern_usage::nested_quantified_path_statement` — so every
+        // pin that drives the shape directly builds it once.)
+        let stmt = pattern_usage::nested_quantified_path_statement();
         let err = validate_variable_types(&stmt).unwrap_err();
         assert!(
             err.to_string().contains("NestedQuantification"),

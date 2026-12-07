@@ -109,6 +109,12 @@ KEEP_ALWAYS = {
         "vortex_codec_capability": "asserts an unopted open leaves the shard codec "
         "uninstalled, which holds only in a process where no earlier open opted "
         "in — the codec registry is process-wide, a reason no text scan can see",
+        "vector_companion_default": "asserts the production default and the "
+        "escape hatch of RELATE_VECTOR_COMPANION, which the shared binary's "
+        "first open pins behind its test-hooks label allow-list: a merged file "
+        "would test the allow-list, not the default. The switch is read per "
+        "search, outside the env seam's open-time serialization — a reason no "
+        "text scan can see",
     },
 }
 
@@ -152,7 +158,11 @@ def shared_module_pattern(name: str) -> re.Pattern[str]:
     helper module has no meaning in the merged binary, where the module is
     declared once (with its own allow) in `main.rs`.
     """
-    return re.compile(rf'(?:#\[[^\n]*\]\n|///[^\n]*\n)*mod {name};\n', re.M)
+    # An attribute is `#[` to the `]` ending a line; a rustfmt-wrapped one
+    # continues on indented lines and closes on an unindented `)]`, so it
+    # is one block too.
+    attribute = r"#\[[^\n]*(?:\n[ \t]+[^\n]*)*(?:\n[)\]]+)?(?<=\])\n"
+    return re.compile(rf"(?:{attribute}|///[^\n]*\n)*mod {name};\n", re.M)
 
 
 # A file-relative include path: one directory deeper after the move.

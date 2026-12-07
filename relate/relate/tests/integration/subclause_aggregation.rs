@@ -161,6 +161,93 @@ fn distinct_star_subclause_aggregation_fails_closed() {
     }
 }
 
+// A `WITH DISTINCT *` star carries CALL-procedure yields (and MERGE
+// pattern variables) through the projection exactly like MATCH/UNWIND
+// bindings, so the WITH's WHERE and ORDER BY may name them. The front
+// end's DISTINCT-subclause scope fold used to drop those two clause
+// kinds, rejecting the queries with `variable not defined`.
+#[test]
+fn distinct_star_carries_procedure_yields_into_where_and_order_by() {
+    let mut c = connection();
+    for query in [
+        "CALL db.labels() YIELD label \
+         WITH DISTINCT * WHERE label = 'City' RETURN count(*) AS c",
+        "CALL db.labels() YIELD label AS p1 \
+         WITH DISTINCT *, 1 AS w WHERE p1 <> 'x' RETURN count(*) AS c",
+        "CALL db.labels() YIELD label AS p1 \
+         WITH DISTINCT * ORDER BY p1 WHERE p1 = 'City' RETURN count(*) AS c",
+        // Controls that already agreed with Neo4j: no DISTINCT, explicit
+        // items, no WHERE.
+        "CALL db.labels() YIELD label \
+         WITH * WHERE label = 'City' RETURN count(*) AS c",
+        "CALL db.labels() YIELD label AS p1 \
+         WITH DISTINCT p1 WHERE p1 = 'City' RETURN count(*) AS c",
+        "CALL db.labels() YIELD label WITH DISTINCT * RETURN count(*) AS c",
+    ] {
+        let r = c.query(query).unwrap();
+        assert_eq!(r.rows.len(), 1, "{query}: {:?}", r.rows);
+        assert_eq!(r.rows[0][0], Value::Int(0), "{query}: {:?}", r.rows);
+    }
+    // The UNWIND-sourced control: one of the two rows survives.
+    let r = c
+        .query("UNWIND [1, 2] AS p WITH DISTINCT *, 1 AS w WHERE p > 1 RETURN count(*) AS c")
+        .unwrap();
+    assert_eq!(r.rows[0][0], Value::Int(1), "UNWIND control: {:?}", r.rows);
+
+    // The `CALL { }` twin: a subquery's exports ride the star the same
+    // way — naked and scope-clause form alike.
+    let r = c
+        .query(
+            "CALL { WITH 1 AS a RETURN a AS x } WITH DISTINCT * WHERE x > 0 RETURN count(*) AS c",
+        )
+        .unwrap();
+    assert_eq!(
+        r.rows[0][0],
+        Value::Int(1),
+        "naked CALL export: {:?}",
+        r.rows
+    );
+    let r = c
+        .query("WITH 1 AS a CALL (a) { RETURN a AS x } WITH DISTINCT * WHERE x > 0 RETURN count(*) AS c")
+        .unwrap();
+    assert_eq!(
+        r.rows[0][0],
+        Value::Int(1),
+        "scope-clause CALL export: {:?}",
+        r.rows
+    );
+
+    // A pre-star item is a projected column exactly like a post-star one
+    // (the engine projects both), so the subclauses may name it.
+    let r = c
+        .query("UNWIND [1, 2] AS p WITH DISTINCT 9 AS q, * ORDER BY q WHERE q = 9 RETURN count(*) AS c")
+        .unwrap();
+    assert_eq!(r.rows[0][0], Value::Int(2), "pre-star item: {:?}", r.rows);
+
+    // The MERGE twin of the same shape — every query above is read-only,
+    // so one store serves the whole test.
+    let r = c
+        .query("MERGE (n:Person) WITH DISTINCT * WHERE n.name = 'Alice' RETURN count(*) AS c")
+        .unwrap();
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(
+        r.rows[0][0],
+        Value::Int(0),
+        "the merged node fails the WHERE"
+    );
+
+    // The DISTINCT restriction itself is unchanged: a yield the projection
+    // does not carry stays inaccessible to the WITH's WHERE.
+    let err = err_text(
+        c.query("CALL db.labels() YIELD label WITH DISTINCT 1 AS x WHERE label = 'City' RETURN x"),
+    );
+    assert!(err.contains("UndefinedVariable"), "{err}");
+    let err = err_text(
+        c.query("CALL { WITH 1 AS a RETURN a AS x } WITH DISTINCT 1 AS y WHERE x > 0 RETURN y"),
+    );
+    assert!(err.contains("UndefinedVariable"), "CALL export twin: {err}");
+}
+
 // AggregationAcceptance 298: an aggregation inside a quantified predicate
 // of a HAVING WHERE folds the group.
 #[test]
@@ -256,6 +343,42 @@ fn match_where_aggregation_stays_rejected() {
     let mut c = connection();
     let err = err_text(c.query("MATCH (a) WHERE count(a) > 10 RETURN a"));
     assert!(err.contains("InvalidAggregation"), "{err}");
+}
+
+// REL8-2592: the same rejection reaches the spellings that used to slip
+// past it — an aggregate hidden behind a boolean constant fold
+// (`OR true` / `AND false`) or behind the planner's QPP exemption (a
+// quantified path pattern in the same MATCH), which failed only at
+// execution on a populated graph and silently accepted on an empty one.
+#[test]
+fn match_where_aggregation_rejects_through_constant_folds_and_qpps() {
+    let mut c = connection();
+    for query in [
+        "MATCH (n1:Person) WHERE (count(*) > 1) OR true RETURN n1.name",
+        "MATCH (n1:Person) WHERE false AND (count(*) > 1) RETURN n1.name",
+        "MATCH (:Genre)-[:IN_GENRE*2]-(n1:Person) WHERE (count(*) > 1) OR true RETURN n1.name",
+        "MATCH (n:Person)-[:KNOWS*1..2]->(m) WHERE count(*) > 1 RETURN n",
+        "MATCH (n:Person)-[:KNOWS*1..2]->(m) WHERE n.age > count(*) RETURN n",
+        // The agreeing non-constant shape, unchanged.
+        "MATCH (n1:Person) WHERE (count(*) > 1) OR (n1.name = 'x') RETURN n1.name",
+    ] {
+        let err = err_text(c.query(query));
+        assert!(
+            err.contains("InvalidAggregation: aggregations are not allowed in WHERE"),
+            "{query}: {err}"
+        );
+    }
+    // The legal neighbours stay legal: a plain aggregation, one beside
+    // the same constant-folded boolean, the aggregating WHERE of an
+    // aggregating WITH (HAVING), and a QPP MATCH with a plain predicate.
+    for query in [
+        "MATCH (n) RETURN count(*) AS c",
+        "MATCH (n) RETURN count(*) AS c, true OR false AS t",
+        "MATCH (u:U) WITH u.v AS g, count(*) AS c WHERE count(*) > 2 RETURN collect(g) AS gs",
+        "MATCH (n:Person)-[:KNOWS*1..2]->(m) WHERE n.age > 1 RETURN n",
+    ] {
+        c.query(query).unwrap_or_else(|e| panic!("{query}: {e}"));
+    }
 }
 
 // The floor the relaxation must not cross (ReturnOrderBy2 [14] /

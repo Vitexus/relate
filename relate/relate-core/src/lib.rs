@@ -13,6 +13,11 @@ pub mod ce_messages;
 mod convert;
 mod convert_walk;
 pub mod deadline;
+/// The builtin-name determinism rows — the statement-fixedness answer
+/// and the aggregate-argument pair — the one home the planner, the
+/// executor's registry and the front's aggregate-argument probe all
+/// read.
+mod determinism;
 mod dynamic;
 mod error;
 /// The shared error-kind vocabulary (ADR-0502 §2 moved it here from
@@ -30,6 +35,9 @@ mod namespace;
 mod output_safety;
 mod presence_bits;
 mod preview;
+mod query_threads;
+mod static_input_table;
+mod static_input_types;
 pub mod temporal;
 pub mod tokens;
 mod traversal;
@@ -38,27 +46,32 @@ mod value;
 
 pub use arity::{
     builtin_arity, ArityContract, CHAR_LENGTH_ARITY, FORMAT_ARITY, FUNCTION_REQUIRES_ONE_ARGUMENT,
-    LENGTH_REQUIRES_A_PATH, NULLIF_ARITY, VECTOR_ARITY,
+    KEYS_ARITY, LENGTH_REQUIRES_A_PATH, NULLIF_ARITY, VECTOR_ARITY,
 };
 pub use auto_literal::{auto_literal, AutoLiteralGuard};
-pub use cancel::CancelToken;
+pub use cancel::{check_cancelled, CancelToken};
 pub use convert::{
     column_type_name, cypher_to_value, plan_value_to_cypher, value_to_cypher, MAX_PLAN_WIRE_DEPTH,
 };
+pub use determinism::{is_aggregate_nondeterministic, is_statement_volatile};
 pub use dynamic::{
     dynamic_label_names, dynamic_property_key, DynamicAccessError, DynamicNameToken,
 };
 pub use error::{
-    expected_type_detail, invalid_argument_text, negative_page_bound_text,
-    number_out_of_range_text, uniqueness_violation_detail, ArgumentFault, ArithmeticFailure,
-    CapacityKind, Error, Result, NEGATIVE_PAGE_BOUND_DETAIL,
+    expected_type_detail, invalid_argument_text, map_entity_mismatch_detail,
+    negate_mismatch_detail, negative_page_bound_text, number_out_of_range_text,
+    uniqueness_violation_detail, ArgumentFault, ArithmeticFailure, CapacityKind, Error, Result,
+    TruncationCondition, NEGATIVE_PAGE_BOUND_DETAIL, SUBSCRIPT_LIST_OR_MAP_DETAIL,
 };
 pub use error_kinds::{
     duplicate_variable_detail, undefined_variable_detail, unknown_function_detail, ErrorKind,
     TckErrorClass,
 };
 pub use list_returns::{builtin_returns_list, list_returning_names};
-pub use literal::{LiteralValueKind, TOSTRING_TYPE_ERROR_DETAIL};
+pub use literal::{
+    binary_operator_kind, negate_float, negate_number, shape_kind, unary_operator_kind,
+    DecidedShape, LiteralValueKind, TOSTRING_TYPE_ERROR_DETAIL,
+};
 pub use load_pool::{
     current_load_threads, record_transient_lease, resolve_load_threads, run_load_tasks,
     with_load_scope, LoadThreads, OpenTransientTracker, TransientLease,
@@ -75,9 +88,14 @@ pub use namespace::{
 pub use output_safety::{escape_unsafe_output, is_unsafe_output_char, quote_message};
 pub use presence_bits::PresenceBits;
 pub use preview::{
-    preview_feature_disabled_text, DetectorKind, GateSite, ParseOption, PreviewFeature,
+    preview_feature_disabled_text, DetectorKind, GateOwner, GateSite, ParseOption, PreviewFeature,
     PreviewFeatures, PreviewSource, PreviewSources, PREVIEW_ENV_VAR, PREVIEW_FEATURES,
     STORE_CONFIG_FILE,
+};
+pub use query_threads::{resolve_query_threads, with_query_threads, QUERY_THREADS_ENV};
+pub use static_input_types::{
+    returns_list_element, static_call_return, static_input_rejection, static_input_signature,
+    static_input_signatures, StaticArgKind, StaticInputSignature,
 };
 pub use temporal::{QueryClockGuard, Temporal, TransactionClock};
 pub use tokens::{ExecutionReceipt, TokenEstimate, TokenOutcome};
@@ -85,12 +103,13 @@ pub use traversal::{
     require_traversal_depth, traversal_depth_exceeded_message, MAX_TRAVERSAL_DEPTH,
     MAX_TRAVERSAL_DEPTH_CEILING,
 };
-pub use typename::{bare_type_name, expected_value_type_detail, value_type_name};
+pub use typename::{bare_type_name, camel_value_name, expected_value_type_detail, value_type_name};
 pub use value::{
-    bytes_logical_bytes, logical_bytes_within, logical_bytes_within_memo, next_depth,
-    pack_decoded_values, point_component, str_logical_bytes, tagged_str, uuid_hyphenated,
-    uuid_parse, value_depth_exceeded, ExpansionMemo, Node, Path, PointValue, PropertyMap,
-    Relationship, TaggedStr, Value, VectorCoordKind, MAX_VALUE_DEPTH,
+    bytes_logical_bytes, crosses_uuid, logical_bytes_within, logical_bytes_within_memo, next_depth,
+    pack_decoded_values, point_component, point_to_string_text, str_logical_bytes, tagged_str,
+    uuid_hyphenated, uuid_parse, value_depth_exceeded, ExpansionMemo, Node, Path, PointValue,
+    PropertyMap, Relationship, SharedDepthScope, TaggedStr, Value, ValueMap, VectorCoordKind,
+    MAX_VALUE_DEPTH,
 };
 
 pub type NodeId = i64;

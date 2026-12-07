@@ -50,6 +50,19 @@ pub(super) struct IdRef<'a, T> {
     loc: Loc,
 }
 
+/// A batch read guard over the entire store, acquired once per morsel so
+/// multi-thread scans avoid per-node `RwLock::read()` contention.
+pub(super) struct IdReadGuard<'a, T>(RwLockReadGuard<'a, Store<T>>);
+
+impl<T> IdReadGuard<'_, T> {
+    #[inline]
+    pub(super) fn get(&self, id: &i64) -> Option<&T> {
+        let idx = index(*id)?;
+        let loc = occupied(&self.0.dense, &self.0.overflow, *id, idx)?;
+        self.0.read_at(&loc)
+    }
+}
+
 impl<T> Deref for IdRef<'_, T> {
     type Target = T;
 
@@ -302,6 +315,13 @@ impl<T> IdVec<T> {
         self.slots.read().expect("id store lock").dense.len()
     }
 
+    /// O(1) one-sided upper bound on live entries: dense span (holes included)
+    /// plus side-map entries, with no slot iteration.
+    pub(super) fn upper_len(&self) -> usize {
+        let store = self.slots.read().expect("id store lock");
+        store.dense.len() + store.overflow.len()
+    }
+
     /// The census harness's one read of the slot placement (worktree
     /// scratch): dense span, occupied dense slots, and side-map entries.
     #[cfg(feature = "research")]
@@ -338,6 +358,10 @@ impl<T> IdVec<T> {
     pub(super) fn is_empty(&self) -> bool {
         let store = self.slots.read().expect("id store lock");
         store.overflow.is_empty() && store.dense.iter().all(Option::is_none)
+    }
+
+    pub(super) fn read_guard(&self) -> IdReadGuard<'_, T> {
+        IdReadGuard(self.slots.read().expect("id store lock"))
     }
 
     pub(super) fn get(&self, id: &i64) -> Option<IdRef<'_, T>> {
@@ -475,6 +499,53 @@ impl<T> IdVec<T> {
         let mut keys = Vec::new();
         self.for_each(|id, _| keys.push(id));
         keys
+    }
+
+    /// Fill `out` with up to `chunk_size` dense ids in `*cursor..end` whose
+    /// slot satisfies `keep`, advancing `*cursor` past the scanned prefix.
+    /// Acquires `slots.read()` once and drops it before returning, so the
+    /// caller can process `out` without holding the store lock.
+    pub(super) fn fill_chunk_in_range(
+        &self,
+        cursor: &mut usize,
+        end: usize,
+        chunk_size: usize,
+        mut keep: impl FnMut(&T) -> bool,
+        out: &mut Vec<i64>,
+    ) {
+        out.clear();
+        let target = chunk_size.max(1);
+        let store = self.slots.read().expect("id store lock");
+        let limit = end.min(store.dense.len());
+        while *cursor < limit && out.len() < target {
+            let idx = *cursor;
+            *cursor += 1;
+            if store.dense[idx].as_ref().is_some_and(&mut keep) {
+                let id = i64::try_from(idx).expect("a dense id fits i64");
+                out.push(id);
+            }
+        }
+        if *cursor >= limit {
+            *cursor = (*cursor).max(end);
+        }
+    }
+
+    /// Collect all overflow side-map ids satisfying `keep` into `out`,
+    /// sorted ascending. Returns immediately without sorting when the
+    /// overflow map is empty.
+    pub(super) fn collect_overflow(&self, mut keep: impl FnMut(&T) -> bool, out: &mut Vec<i64>) {
+        out.clear();
+        let store = self.slots.read().expect("id store lock");
+        if store.overflow.is_empty() {
+            return;
+        }
+        for (&id, value) in &store.overflow {
+            if keep(value) {
+                out.push(id);
+            }
+        }
+        drop(store);
+        out.sort_unstable();
     }
 }
 
@@ -658,5 +729,63 @@ mod tests {
         assert_eq!(ids.len(), 0);
         assert_eq!(ids.array_bytes(), 0);
         assert_eq!(ids.slots.read().unwrap().dense.capacity(), 0);
+    }
+
+    #[test]
+    fn fill_chunk_in_range_handles_empty_holes_and_boundaries() {
+        let empty: IdVec<u64> = IdVec::new();
+        let mut cursor = 0;
+        let mut out = Vec::new();
+        empty.fill_chunk_in_range(&mut cursor, empty.span(), 1024, |_| true, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(cursor, 0);
+        empty.collect_overflow(|_| true, &mut out);
+        assert!(out.is_empty());
+
+        for count in [1023usize, 1024, 1025] {
+            let ids = IdVec::new();
+            for i in 0..count {
+                ids.insert(i as i64, i as u64);
+            }
+            // Remove every 10th element to create holes.
+            let mut expected = Vec::new();
+            for i in 0..count {
+                if i % 10 == 0 {
+                    ids.remove(&(i as i64));
+                } else if i % 2 == 1 {
+                    expected.push(i as i64);
+                }
+            }
+            let span = ids.span();
+            let mut cursor = 0;
+            let mut seen = Vec::new();
+            let mut buf = Vec::with_capacity(1024);
+            while cursor < span {
+                ids.fill_chunk_in_range(&mut cursor, span, 1024, |v| *v % 2 == 1, &mut buf);
+                assert!(buf.len() <= 1024);
+                seen.extend_from_slice(&buf);
+            }
+            assert_eq!(seen, expected, "boundary count={count}");
+        }
+    }
+
+    #[test]
+    fn collect_overflow_sorts_and_filters_side_map_entries() {
+        let ids = IdVec::new();
+        ids.insert(0, 10u64);
+        let hi_a = i64::MAX - 2;
+        let hi_b = 100_000_000i64;
+        let hi_c = 100_000_001i64;
+        ids.insert(hi_a, 3);
+        ids.insert(hi_b, 2);
+        ids.insert(hi_c, 5);
+        assert_eq!(ids.span(), 1);
+
+        let mut out = Vec::new();
+        ids.collect_overflow(|_| true, &mut out);
+        assert_eq!(out, vec![hi_b, hi_c, hi_a]);
+
+        ids.collect_overflow(|v| *v % 2 == 1, &mut out);
+        assert_eq!(out, vec![hi_c, hi_a]);
     }
 }

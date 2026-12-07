@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::ControlFlow;
@@ -10,16 +11,23 @@ pub use relate_model::{Coord, VectorCoords};
 use relate_model::identifier::quote_identifier_shaped;
 
 use crate::temporal::Temporal;
-use crate::{Error, NodeId, RelId};
+use crate::{NodeId, RelId};
 
 mod depth;
 mod json;
+pub(crate) mod map;
 mod ordering;
+mod point;
 mod pretty;
 mod props;
+pub use depth::{
+    crosses_uuid, next_depth, value_depth_exceeded, SharedDepthScope, MAX_VALUE_DEPTH,
+};
 pub(crate) use depth::{descends, DEPTH_LIMIT_MARKER};
-pub use depth::{next_depth, value_depth_exceeded, MAX_VALUE_DEPTH};
 pub use json::{pack_decoded_values, tagged_str, TaggedStr};
+pub use map::ValueMap;
+use point::point_display;
+pub use point::{point_component, point_to_string_text};
 pub use props::PropertyMap;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,7 +62,7 @@ pub enum Value {
     Float(f64),
     String(Arc<str>),
     List(Arc<Vec<Value>>),
-    Map(Arc<BTreeMap<String, Value>>),
+    Map(Arc<ValueMap>),
     Node(Arc<Node>),
     Relationship(Arc<Relationship>),
     Path(Arc<Path>),
@@ -278,6 +286,12 @@ pub(crate) fn payload_logical_bytes(len: u64) -> u64 {
 }
 
 impl Value {
+    /// The one constructor for a map value: wraps `entries` (a
+    /// [`ValueMap`] or a `BTreeMap`) in its shared, fitted payload.
+    pub fn map(entries: impl Into<ValueMap>) -> Value {
+        Value::Map(Arc::new(entries.into()))
+    }
+
     /// The one way a `Vector` is built (ADR-0706) — the core twin of
     /// `CypherValue::vector`, sharing the one invariant spelling
     /// ([`VectorCoords::assert_conforms`]). No site constructs the
@@ -541,95 +555,6 @@ impl Value {
     }
 }
 
-/// One component accessor of a point (`p.x`, `p.longitude`, `p.crs`, …) —
-/// the one point-accessor vocabulary, the data-model sibling of the
-/// temporal accessor ([`crate::temporal::Temporal::component`]): a key no
-/// component names is the same typed rejection the temporal reader answers,
-/// never a silently null read. The coordinate aliases (`x` is `longitude`)
-/// are the shared axis vocabulary beside [`PointValue`].
-///
-/// Which axis spellings a point exposes is live Neo4j 2026.10.1's rule
-/// (probed 2026-11-11): a cartesian point has only the cartesian
-/// spellings (`x`/`y`/`z`), a geographic point accepts both (`x` and
-/// `longitude`, …), and the third axis exists only on a 3D point. An
-/// unavailable spelling is `ArgumentError` "Field: <key> is not
-/// available", not a null read.
-pub fn point_component(p: &PointValue, key: &str) -> Result<Value, Error> {
-    let name = key.to_ascii_lowercase();
-    Ok(match name.as_str() {
-        "srid" => Value::Int(i64::from(p.srid)),
-        // The canonical CRS spelling; a decoder-supplied srid/dimensionality
-        // pair outside the four canonical codes keeps the srid table's
-        // spelling rather than claiming no CRS.
-        "crs" => Value::String(
-            p.crs_name()
-                .unwrap_or_else(|| relate_model::wire::crs_name(p.srid))
-                .into(),
-        ),
-        _ => {
-            let Some(axis) = relate_model::point::point_axis(&name) else {
-                // 22G03 invalid argument, not a runtime TypeError.
-                return Err(Error::argument_error(format!(
-                    "no such component '{key}' on a point value"
-                )));
-            };
-            // A cartesian point has no geographic spelling; any point has
-            // the third axis only when it is 3D (`p.z` is its presence).
-            let cartesian = !relate_model::point::is_geographic(p.srid);
-            let unavailable =
-                (cartesian && axis.key(true) == name) || (axis.index == 2 && p.z.is_none());
-            if unavailable {
-                return Err(Error::argument_error(format!(
-                    "Field: {key} is not available on a point value"
-                )));
-            }
-            match axis.index {
-                0 => Value::Float(p.x),
-                1 => Value::Float(p.y),
-                _ => Value::Float(p.z.expect("the 3D check admitted only a present z")),
-            }
-        }
-    })
-}
-
-/// The Neo4j text form of a point (the CIP-271 display policy `toString()`
-/// and string concatenation use): `point({x: 1.0, y: 2.0, crs:
-/// 'cartesian'})`. Coordinates render through the float-literal policy (so
-/// an integral coordinate keeps its `.0`), a 3D point adds `z`, and the CRS
-/// name comes from [`PointValue::crs_name`]. A srid/dimensionality pair
-/// outside the four `point()` codes — only reachable from a decoder, never
-/// from `point()` — renders the srid spelling rather than claiming a CRS
-/// the value does not have.
-fn point_display(p: &PointValue) -> String {
-    let coord = |value: f64| Value::Float(value).to_cypher_literal();
-    match (p.crs_name(), p.z) {
-        (Some(crs), Some(z)) => format!(
-            "point({{x: {}, y: {}, z: {}, crs: '{crs}'}})",
-            coord(p.x),
-            coord(p.y),
-            coord(z)
-        ),
-        (Some(crs), None) => format!(
-            "point({{x: {}, y: {}, crs: '{crs}'}})",
-            coord(p.x),
-            coord(p.y)
-        ),
-        (None, Some(z)) => format!(
-            "point({{srid: {}, x: {}, y: {}, z: {}}})",
-            p.srid,
-            coord(p.x),
-            coord(p.y),
-            coord(z)
-        ),
-        (None, None) => format!(
-            "point({{srid: {}, x: {}, y: {}}})",
-            p.srid,
-            coord(p.x),
-            coord(p.y)
-        ),
-    }
-}
-
 /// The `vector([…], N, COORD)` text shape shared by the literal and
 /// display renderers; `joined` is the already-rendered, `, `-joined
 /// coordinate list ([`guarded_container`] made the join — this wrap keeps
@@ -871,52 +796,29 @@ fn guarded_container(
 }
 
 /// Render a 128-bit UUID value as the canonical lowercase hyphenated
-/// string (8-4-4-4-12, CIP-246 / RFC 4122).
-pub fn uuid_hyphenated(u: u128) -> String {
-    let hex = format!("{u:032x}");
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
-}
+/// string. Moved to the model crate (ADR-0747) so the `CypherValue` arm,
+/// the persistence codec and every surface share the one spelling; the
+/// engine crate re-exports it to keep its public path
+/// (`relate::uuid_hyphenated`) stable.
+pub use relate_model::uuid::uuid_hyphenated;
 
 /// Parse an RFC-4122-shaped UUID string (case-insensitive, hyphens
 /// required, 8-4-4-4-12 groups) into its 128-bit value. `None` on any
-/// non-conforming input, mirroring Java's `UUID.fromString` strictness
-/// (CIP-246).
-pub fn uuid_parse(s: &str) -> Option<u128> {
-    // Allocation-free single pass over the original string: `to_digit(16)`
-    // accepts both hex cases, so no lowercasing or concatenation is needed.
-    // Strictness is unchanged -- exactly five groups of 8-4-4-4-12 hex digits
-    // separated by four hyphens, with nothing before or after.
-    const GROUP_LEN: [usize; 5] = [8, 4, 4, 4, 12];
-    let mut chars = s.chars();
-    let mut u: u128 = 0;
-    for (i, &len) in GROUP_LEN.iter().enumerate() {
-        if i > 0 && chars.next()? != '-' {
-            return None;
-        }
-        for _ in 0..len {
-            u = (u << 4) | chars.next()?.to_digit(16)? as u128;
-        }
-    }
-    if chars.next().is_some() {
-        return None;
-    }
-    Some(u)
-}
+/// non-conforming input, mirroring Java's `UUID.fromString` strictness.
+/// Lives in the model crate (ADR-0747); re-exported for path stability.
+pub use relate_model::uuid::uuid_parse;
 
 #[cfg(test)]
 mod depth_tests;
 #[cfg(test)]
 mod expansion_tests;
 #[cfg(test)]
+mod json_tests;
+#[cfg(test)]
 mod point_tests;
 #[cfg(test)]
 mod pretty_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vector_tests;

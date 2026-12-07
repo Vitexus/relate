@@ -132,6 +132,12 @@ throws a `RelateException` (see [section 12](#12-error-handling)).
 
 `parameters` is optional. You can use named arguments: `conn.QueryAsync(cypher, cancellationToken: ct)`.
 
+`Classify(cypher, parameters)` / `ClassifyAsync(...)` plan a statement without executing it
+(ADR-0773): the returned `QueryResult` carries the plan-derived `QueryType`, `PlanJson` and
+`Notifications` with no records, so an application can gate reads and writes without running
+them. The statement is classified as sent — a syntax error throws the same `RelateException`
+text `Query` reports — with parameters bound exactly as `Query` binds them.
+
 ## 6. Parameters
 
 Parameters are referenced as `$name` in Cypher. You can supply them as any of the following:
@@ -461,9 +467,12 @@ catch (RelateException ex)
 }
 ```
 
-After a failed auto-commit statement the connection stays usable. For storage and internal errors
-relate deliberately returns the fixed message "internal error". Set the environment variable
-`RELATE_FFI_LOG=1` before the process starts to have relate log the redacted detail to stderr.
+After a failed auto-commit statement the connection stays usable. The message is the engine's
+own text for every engine error but the engine-internal variant — storage, locked and IO failures
+included, which name the store your process supplied (ADR-0745); engine-internal failures and a
+caught panic report the fixed message "internal error".
+Set the environment variable
+`RELATE_FFI_LOG=1` before the process starts to have relate log a caught panic's payload to stderr.
 
 ## 13. Async, threading and disposal
 
@@ -586,7 +595,7 @@ End Using
 | `BadImageFormatException` | The process is 32-bit or Arm64. Run as x64 (`<PlatformTarget>x64</PlatformTarget>` or `<RuntimeIdentifier>win-x64</RuntimeIdentifier>`). |
 | `PlatformNotSupportedException` | Check that the native library matches this process architecture. |
 | "transaction failed; rollback required" | A statement failed earlier in the same transaction. Roll back and retry. |
-| `RelateException` with message "internal error" | Set `RELATE_FFI_LOG=1` to see relate's redacted diagnostics on stderr. |
+| `RelateException` with message "internal error" | An engine-internal failure or a caught panic (the one text class kept genericized everywhere, ADR-0745). Set `RELATE_FFI_LOG=1` to see the panic payload on stderr; storage and open failures report their own message and `Kind` instead. |
 
 ---
 

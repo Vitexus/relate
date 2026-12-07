@@ -7,6 +7,8 @@ loads the right one with no environment variable or library path; a
 per-platform classifier jar (`osx-aarch_64`, `linux-x86_64`, …) carries one
 platform's library for size-sensitive deployables. A platform the jar does
 not cover fails at first use with an error naming the classifier to add.
+Android apps depend on `ai.relatedb:relate-android` instead, an AAR of the same
+classes with 64-bit natives (ADR-0750).
 Every jar also carries the library skill for AI agents at
 `.agents/skills/relate/SKILL.md`. See `examples/BundledNative.java`.
 
@@ -24,6 +26,13 @@ statement's query notifications as typed `Notification` entries
 severity, category, title, description, remedy and, on operator-scoped
 kinds, the raising operator's id; a plain run returns an empty list. See
 `examples/ResultMetadata.java`.
+
+`Connection.classify(cypher, params)` (ADR-0773) plans a statement as
+sent and never executes it — the access gate's classifier: the returned
+`Result` carries the plan-derived query type, the structured plan and the
+plan-time notifications, no rows; a caller-typed `PROFILE` classifies as
+the statement it wraps and leaves the graph untouched, and a syntax error
+throws the same text `query` reports. See `examples/Classify.java`.
 
 Result cells hydrate typed through the value walker of the typed ABI v2
 (ADR-0502): integers as exact `Long`s (the full int64 range), strings with

@@ -283,7 +283,7 @@ needed to call the helper. The
 [CI-run numeric-offset doctest](examples/decoder_formats.md) demonstrates
 both outcomes.
 
-JSON checkpoints write `value_encoding: 2`, which escapes ordinary
+JSON checkpoints write `value_encoding: 4`, which escapes ordinary
 maps containing `__type`. Old checkpoints without the field remain readable
 under version-1 tag rules, including the unavoidable ambiguity of an old map
 that looks exactly like a valid typed value. Malformed known tags and unknown
@@ -305,6 +305,10 @@ preserves its prior graph and manifest bytes on both Native and Memory VFS.
 JSON **query parameters** are a
 separate format: all objects stay maps, even when they contain `__type`; use
 Cypher constructors for typed values or pass typed Rust values directly. The
+Query API's typed envelope dialect has its own folds: `typed_param_value`
+(request side) and `typed_response_value` (response wire) decode
+`{"$type","_value"}` values to the engine types their tags name — the one
+decoder `relate serve` and `relate pull` share (ADR-0743). The
 [CI-run persistence examples](examples/decoder_formats.md) exercise valid
 map/Point writes and a non-finite write error as well as both decode policies.
 
@@ -399,8 +403,14 @@ Pass `OpenOptions.load_csv_dir` for a pre-existing CSV directory or set
 `RELATE_LOAD_CSV_DIR`; the explicit option wins. `:memory:` and `.rl`
 databases can import files under that root without granting access to the
 database directory. Reads are confined to canonical regular files, bounded
-per source (8 MiB default, configurable up to 64 MiB), and reused within a
-statement; unavailable or oversized files report generic errors. See the
+per source (8 MiB default, configurable through
+`RELATE_LOAD_CSV_MAX_BYTES` or the option up to 64 MiB), and reused within a
+statement; unavailable or oversized files report generic errors that name
+the configured cap. The default and the ceiling are re-exported as
+`DEFAULT_LOAD_CSV_MAX_BYTES` / `LOAD_CSV_MAX_BYTES_CEILING`, with
+`require_load_csv_max_bytes` / `parse_load_csv_max_bytes` validating a
+caller-supplied value (the `SIZE` grammar plus the range) under whatever
+source name it came from. See the
 [runnable example](examples/load_csv.md).
 The executor's `CsvPolicy::new` validates the same root and limit before a
 `Graph` can install the policy; `Database::open_with` constructs it before
@@ -435,7 +445,16 @@ the wrapped statement's type, a caller can route read-only from writing
 statements from `EXPLAIN` without executing anything; over Bolt the same
 code rides the `type` key of the SUCCESS that ends the result, which Neo4j
 drivers read as the summary's query type (ADR-0309).
-See the [runnable query-type example](examples/query_type.md).
+A surface that gates statement access — the MCP tools' read/write split,
+the HTTP `READ` transaction guard — classifies through
+`Connection::classify`: the `EXPLAIN` run's result shape (query type, plan
+tree, plan-time notifications) for the statement as sent, with the call's
+parameters bound and no `EXPLAIN` keyword wrapped around the caller's text,
+so a gate syntax error echoes the caller's own statement with the caller's
+own caret column, and a `PROFILE`-prefixed statement classifies as the
+statement it wraps without ever executing. See the
+[runnable query-type example](examples/query_type.md) and the
+[runnable classification example](examples/classify.md).
 
 Parameters and result cells are `relate::Value`s. Strings, lists, maps
 and vectors keep their payload behind a shared, immutable `Arc` (ADR-0154,

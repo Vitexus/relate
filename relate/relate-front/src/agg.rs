@@ -8,10 +8,12 @@
 //! `lower.rs` (which emits the display spelling), the planner, and the
 //! executor's aggregation machinery / `SHOW FUNCTIONS` catalog.
 
-pub use relate_ir::{AGGREGATES, SINGLE_INPUT_AGGREGATES};
+pub use relate_ir::{
+    classify_aggregate, AggregateArity, AggregateKind, AGGREGATES, SINGLE_INPUT_AGGREGATES,
+};
 
 use crate::ast::tree::{expr_contains, SubqueryDescent};
-use relate_parser::{Expr, GroupBySpec, ReturnItem};
+use relate_parser::{Expr, FunctionCallExpr, GroupBySpec, ReturnItem};
 
 mod alias;
 
@@ -21,7 +23,23 @@ pub use alias::{aggregate_aliases, canonical_agg_name, FunctionAlias};
 /// True when `name` (any casing, any accepted spelling) is an aggregate
 /// function.
 pub fn is_aggregate_name(name: &str) -> bool {
-    AGGREGATES.contains(&canonical_agg_name(&name.to_lowercase()))
+    aggregate_kind(name).is_some()
+}
+
+/// The kind of an aggregate name in any accepted spelling (alias and
+/// case): the one canonicalization every aggregate question starts with,
+/// then the IR contracts' typed classification — so a consumer that
+/// needs the aggregate's class, not just membership, never re-spells
+/// the alias table.
+pub fn aggregate_kind(name: &str) -> Option<AggregateKind> {
+    classify_aggregate(canonical_agg_name(&name.to_lowercase()))
+}
+
+/// The canonical collect test, alias-aware (`collect_list` included): one
+/// predicate beside [`is_aggregate_name`] so the spelling never drifts —
+/// the typed classification's Collect member, stated once.
+pub(crate) fn is_collect_aggregate(name: &str) -> bool {
+    aggregate_kind(name) == Some(AggregateKind::Collect)
 }
 
 /// Whether an expression contains an aggregation function call, through the
@@ -44,6 +62,26 @@ pub(crate) fn contains_aggregation(expr: &Expr) -> bool {
 /// invalid, wherever it is spelled.
 pub(crate) fn contains_aggregation_anywhere(expr: &Expr) -> bool {
     contains_where(expr, Reach::Full, is_aggregation_node)
+}
+
+/// Whether an expression contains, anywhere in its own scope (the
+/// [`Reach::Full`] traversal), an aggregating call whose argument count
+/// its kind's arity contract refuses — the call's own arity rejection is
+/// the reference's first answer, ahead of any operand typing around it.
+pub(crate) fn contains_misshapen_aggregate(expr: &Expr) -> bool {
+    contains_where(expr, Reach::Full, |node| match node {
+        Expr::FunctionCall(call) => misshapen_aggregate(call).is_some(),
+        _ => false,
+    })
+}
+
+/// The kind of an aggregating call whose argument count its kind's arity
+/// contract refuses, `None` for a well-formed aggregate or any other
+/// call — the one statement of the arity-refusal predicate.
+pub(crate) fn misshapen_aggregate(call: &FunctionCallExpr) -> Option<AggregateKind> {
+    call.name
+        .with_str(aggregate_kind)
+        .filter(|kind| call.args.len() != kind.arity().required())
 }
 
 /// Whether an expression contains an aggregation function call other than
@@ -101,12 +139,6 @@ pub(crate) fn contains_pattern_comprehension(expr: &Expr) -> bool {
 /// ORDER BY mode first, so this copy never sees it (ADR-0453).
 pub(crate) fn projection_aggregates(items: &[ReturnItem], group_by: Option<&GroupBySpec>) -> bool {
     items.iter().any(|item| contains_aggregation(&item.expr)) || group_by.is_some()
-}
-
-/// The canonical collect test, alias-aware (`collect_list` included): one
-/// predicate beside [`is_aggregate_name`] so the spelling never drifts.
-fn is_collect_aggregate(name: &str) -> bool {
-    canonical_agg_name(&name.to_lowercase()) == "collect"
 }
 
 /// Which child-descent a find-in-expression walk takes.

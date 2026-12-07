@@ -3,14 +3,14 @@ type: adr
 area: storage
 claim: 7c757de9e763fcdff16835bf74851b4a20c72205
 name: 0735-vector-compact-durable-encoding
-status: proposed
+status: accepted
 tags:
   - perf
   - storage
   - values
 title: A vector's durable form is its packed buffer — one family-tagged little-endian codec, base64 only as JSON transport
 REFERENCES:
-  - "[[adr/0127-storage-format-versioning]]"
+  - "[[adr/0127-store-version-compatibility]]"
   - "[[adr/0424-vector-binary-companion]]"
   - "[[adr/0464-float16-vector-coordinate-gate]]"
   - "[[adr/0706-vector-packed-coordinates]]"

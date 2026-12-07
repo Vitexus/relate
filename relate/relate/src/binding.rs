@@ -222,6 +222,58 @@ pub fn execute_wire(
     }
 }
 
+/// Classify one statement without executing it (ADR-0773) and return its
+/// wire envelope: the `EXPLAIN` run's result shape — the plan-derived
+/// query type, the structured plan tree and the plan-time notifications —
+/// over the statement **as sent**, so a syntax error echoes the caller's
+/// own statement with the caret at the caller's own column. `params_json`
+/// is decoded by [`params_from_json`] (`None` or blank means none), so the
+/// plan is exactly the run's. The WASM `classify` is this function.
+///
+/// ```
+/// use relate::{classify_wire, execute_wire, Database};
+///
+/// let db = Database::open(":memory:")?;
+/// let mut conn = db.connect()?;
+/// // A PROFILE-wrapped write classifies `w` and never executes.
+/// let envelope = classify_wire(&mut conn, "PROFILE CREATE (n:Person)", None);
+/// assert_eq!(envelope["queryType"], "w");
+/// assert!(envelope["plan"].is_object());
+/// assert_eq!(execute_wire(&mut conn, "MATCH (n:Person) RETURN count(n) AS c", None)["rows"][0]["c"], 0);
+/// // A syntax error echoes the caller's own statement — no EXPLAIN wrap.
+/// let envelope = classify_wire(&mut conn, "MATCH (n RETURN n", None);
+/// let error = envelope["error"].as_str().unwrap();
+/// assert!(error.contains("MATCH (n RETURN n") && !error.contains("EXPLAIN"));
+/// # Ok::<(), relate::Error>(())
+/// ```
+pub fn classify_wire(
+    conn: &mut Connection,
+    query: &str,
+    params_json: Option<&str>,
+) -> serde_json::Value {
+    let params = match optional_params(params_json) {
+        Ok(params) => params,
+        Err(envelope) => return envelope,
+    };
+    // The statement_envelope shape, extended with the one fact
+    // classification exists to report: the plan-derived query type (the
+    // envelope carries no query type on a run — a run's type is its
+    // outcome, not its gate).
+    match conn.classify(query, params).and_then(|result| {
+        let query_type = result.header.query_type.as_str();
+        query_result_to_wire(&result).map(|mut envelope| {
+            envelope
+                .as_object_mut()
+                .expect("the canonical envelope is an object")
+                .insert("queryType".into(), query_type.into());
+            envelope
+        })
+    }) {
+        Ok(envelope) => envelope,
+        Err(e) => wire::error_envelope(&e.to_string()),
+    }
+}
+
 /// Parameters from optional JSON text (`None` or blank means none), or the
 /// error envelope for text that does not decode.
 fn optional_params(
@@ -371,6 +423,14 @@ pub fn plan_wire_json(result: &QueryResult) -> crate::Result<Option<serde_json::
     )))
 }
 
+/// The machine kind of an engine-internal failure (ADR-0745) — the one
+/// spelling, published for the boundaries that fail without an engine
+/// error to classify: the C ABI's boundary failures (a null or poisoned
+/// handle, a refused argument, a caught panic) carry it in the error
+/// shape's `kind` field, the same string the table below gives an
+/// `Error::Internal`.
+pub const INTERNAL_ERROR_KIND: &str = "InternalError";
+
 /// Stable error metadata for Python's DB-API exception adapter.
 ///
 /// The typed variants classify in the match below — the class travels as
@@ -390,16 +450,21 @@ pub fn plan_wire_json(result: &QueryResult) -> crate::Result<Option<serde_json::
 /// non-retryable `ResourceLimit` carry the same Neo4j code, GQLSTATUS,
 /// stage and retryable verdict, yet the bindings name them differently
 /// (`MemoryLimitExceeded` vs `ResourceLimitExceeded`). The classification
-/// facts themselves are `relate_error::error_info`'s alone.
+/// facts themselves are `relate_error::error_info`'s alone. The C ABI's
+/// error shape carries this table's kind as its `kind` field (ADR-0745).
 pub fn binding_error_metadata(error: &Error) -> (&'static str, &'static str) {
     match error {
         Error::UniquenessViolation { .. } => (
             "ConstraintVerificationFailed",
             "ConstraintVerificationFailed",
         ),
-        Error::Type(_) | Error::InvalidArgumentType(_) | Error::TypeError(_) => {
-            ("TypeError", "TypeError")
-        }
+        // The Type family — the plain detail variants, the typed
+        // token-carrying ones and the temporal truncation unit-vs-kind
+        // condition (live reports all as `TypeError`) — is one class.
+        Error::Type(_)
+        | Error::InvalidArgumentType(_)
+        | Error::TypeError(_)
+        | Error::TruncationUnit { .. } => ("TypeError", "TypeError"),
         // ADR-0489: the DDL option/index-config argument rejections carry
         // Neo4j's `ArgumentError` class (its `Neo.ClientError.General.
         // InvalidArguments`). The run-time argument rejections carry the
@@ -429,7 +494,7 @@ pub fn binding_error_metadata(error: &Error) -> (&'static str, &'static str) {
         Error::Capacity { .. } => ("MemoryLimitExceeded", "ArgumentError"),
         Error::ResourceLimit { .. } => ("ResourceLimitExceeded", "ClientError"),
         Error::Storage(_) | Error::Io(_) | Error::Locked(_) => ("StorageError", "SemanticError"),
-        Error::Internal(_) => ("InternalError", "InternalError"),
+        Error::Internal(_) => (INTERNAL_ERROR_KIND, INTERNAL_ERROR_KIND),
         // The typed procedure-not-found (ADR-0138) carries the fine kind and
         // the `ProcedureError` TCK class live Neo4j reports for an
         // unregistered procedure (ADR-0565); its Bolt code is unchanged.

@@ -293,7 +293,10 @@ impl InTransactionsRows<'_> {
         // constraint validation.
         // The write boundary of this batch — the same stage the
         // statement boundary closes with, named once in `exec/`.
-        crate::exec::close_write_boundary(self.graph)?;
+        crate::exec::write_boundary::close_boundary(
+            self.graph,
+            crate::exec::write_boundary::Boundary::Statement,
+        )?;
         // The output-size check runs inside the attempt, before the
         // commit: a capacity refusal must take the same per-batch
         // failure path as a body or constraint error — the batch is
@@ -583,23 +586,18 @@ impl BatchOutcome {
             Self::Failed { id, error } => (true, false, Some(id.as_str()), Some(error.as_str())),
             Self::NeverStarted => (false, false, None, None),
         };
-        Value::Map(
-            BTreeMap::from([
-                ("started".into(), Value::Bool(started)),
-                ("committed".into(), Value::Bool(committed)),
-                (
-                    "transactionId".into(),
-                    id.map(|s| Value::String(s.into())).unwrap_or(Value::Null),
-                ),
-                (
-                    "errorMessage".into(),
-                    error
-                        .map(|s| Value::String(s.into()))
-                        .unwrap_or(Value::Null),
-                ),
-            ])
-            .into(),
-        )
+        Value::map(BTreeMap::from([
+            ("started".into(), Value::Bool(started)),
+            ("committed".into(), Value::Bool(committed)),
+            (
+                "transactionId".into(),
+                crate::exec::catalog::optional_string_cell(id),
+            ),
+            (
+                "errorMessage".into(),
+                crate::exec::catalog::optional_string_cell(error),
+            ),
+        ]))
     }
 }
 

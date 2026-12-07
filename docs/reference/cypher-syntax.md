@@ -140,11 +140,13 @@ RETURN p.name;
 | `<=` | Less than or equal |
 | `>=` | Greater than or equal |
 
-#### Chronological comparisons (preview)
+#### Chronological comparisons (not supported)
 
-Cypher 25's four temporal comparison operators sit behind the
-`RELATE_PREVIEW=chronological-comparisons` preview gate (ADR-0371 /
-ADR-0467; mirrors Neo4j's own toggle):
+Cypher 25's four temporal comparison operators (mirroring Neo4j's own
+toggle) are registered but not supported in this build: a statement
+using one fails closed with a plain not-supported error before anything
+of it plans, and there is no opt-in (ADR-0756). They are recorded here
+for the day they return:
 
 | Operator | Meaning |
 |----------|---------|
@@ -157,10 +159,7 @@ ADR-0467; mirrors Neo4j's own toggle):
 RETURN datetime('2020-01-01T12:00+01:00') IS SAME INSTANT datetime('2020-01-01T11:00Z');
 ```
 
-The four words stay ordinary identifiers everywhere else. Without the
-opt-in a statement using one fails closed with
-`preview feature 'chronological-comparisons' is not enabled: set
-RELATE_PREVIEW=chronological-comparisons`.
+The four words stay ordinary identifiers everywhere else.
 
 #### Boolean operators
 
@@ -251,11 +250,14 @@ constraint the index definition already implies (its own labels or types)
 restricts nothing, so such patterns keep the unrestricted window. Every
 row of a kept entity rides along: the window counts entities, not rows.
 
-#### Hybrid search (COMBINE, preview)
+#### Hybrid search (COMBINE, not supported)
 
 Two or more index searches can be fused into a single ranking with weighted
-reciprocal rank fusion (Neo4j's CIP-278 `COMBINE`, behind the
-`RELATE_PREVIEW=hybrid-search` preview gate, ADR-0371 / ADR-0379):
+reciprocal rank fusion (`COMBINE`). `COMBINE` is not supported in this
+build: a statement whose `SEARCH` clause uses a combined source fails
+closed with a plain not-supported error before anything of it plans —
+the construct is registered but has no opt-in (ADR-0756). The grammar is
+recorded here for the day it returns:
 
 ```cypher
 MATCH (n:Movie)
@@ -486,17 +488,18 @@ CLI's `--load-csv-remote`, an `http://` or `https://` URL also works.
 CREATE INDEX idx_name FOR (n:Label) ON (n.property);
 CREATE INDEX idx_name IF NOT EXISTS FOR (n:Label) ON (n.property);
 CREATE VECTOR INDEX idx FOR (n:Label) ON (n.embedding)
-  OPTIONS {indexConfig: {'vector.dimensions': 384, 'vector.similarity_function': 'cosine'}};
+  OPTIONS {indexConfig: {`vector.dimensions`: 384, `vector.similarity_function`: 'cosine'}};
 CREATE VECTOR INDEX idx FOR (n:Label) ON (n.embedding) WITH [n.category];
 CREATE FULLTEXT INDEX idx FOR (n:Label) ON EACH [n.title, n.body];
 CREATE POINT INDEX idx FOR (n:Label) ON (n.location);
 ```
 
 The `indexConfig` keys are dotted (`vector.dimensions`,
-`vector.similarity_function`) and must be single-quoted — a map literal
-rejects an unquoted dotted key (`{vector.dimensions: 384}` is a parse
-error). A relationship vector index targets the relationship pattern
-form: `CREATE VECTOR INDEX idx FOR ()-[r:TYPE]-() ON (r.embedding)`.
+`vector.similarity_function`) and must be backticked — a map literal
+takes name keys, so an unquoted dotted key (`{vector.dimensions: 384}`)
+is a parse error. A relationship vector index targets the relationship
+pattern form: `CREATE VECTOR INDEX idx FOR ()-[r:TYPE]-() ON
+(r.embedding)`.
 
 `WITH [...]` declares the additional properties a vector search may filter
 on (see SEARCH). `CREATE FULLTEXT INDEX` indexes one or more string
@@ -679,11 +682,23 @@ procedures):
 | --- | --- |
 | `a b` / `a OR b` | either term (implicit OR) |
 | `a AND b`, `NOT a` | both terms / exclusion (uppercase operators only) |
-| `property:term` | restrict the term to one indexed property |
+| `"alpha beta"` | exact phrase: matches the analyzed tokens in order at their exact relative positions within one indexed field (never across different properties or distinct elements of a string-list property). Under the `english` analyzer, dropped stop words leave position gaps (`"cat in the hat"` does not match `"cat hat"`). Composes with `property:` prefixes, `^B` boosts, and boolean operators (`title:"alpha beta"^2 AND NOT "gamma delta"`) |
+| `property:term` | restrict the term or phrase to one indexed property (`title:alpha`, `title:"alpha beta"`) |
 | `term~`, `term~N` | fuzzy: every indexed term within N edits (N = 0, 1 or 2; bare `~` is 2; larger integers clamp to 2; `~x` with 0 <= x < 1 is a minimum similarity, `floor((1-x) * length)` edits; `~1.5` is an error). Insert, delete, substitute and an adjacent transposition each cost one edit. Up to 50 terms per field, closest then most frequent; a closer match scores higher |
 | `term*`, `te?m`, `*term` | wildcard: `*` is any run of characters (including none), `?` exactly one; a leading wildcard is allowed. The term is lowercased (and ASCII-folded under a folding analyzer), never stemmed, and matches whole indexed terms; `?` counts one character of the folded token (`stra?e` does not match `strasse`). A matching field scores a constant 1.0 (times any boost) however many terms match; there is no expansion cap. `*` (also `field:*`, `*:*`) matches every entity with a token in the field; a `~N` suffix on a wildcard is ignored. `\*` and `\?` are literal characters, and inside quotes `*` and `?` are plain text |
 | `term^B` | multiply the clause's score by B (a non-negative number); matching is unchanged |
 | `field:term~N^B` | the forms combine |
+
+Escaping query-syntax characters: backslash (`\`) escapes any syntax character
+(`+`, `-`, `!`, `(`, `)`, `{`, `}`, `[`, `]`, `^`, `"`, `~`, `*`, `?`, `:`,
+`\`, `/`) or whitespace, and `"..."` quotes treat every character inside as
+literal text (use `\"` for a literal quote and `\\` for a literal backslash
+inside quotes). Wrapping natural-language input in quotes matches it as an
+exact phrase (`"GPT-4: overview"`, `"what is (attention)?"`); escaping
+individual syntax characters keeps ordinary term/OR matching (`GPT-4\:
+overview`, `what is \(attention\)\?`, `a\ b`). Note that unescaped `?` and `*`
+are wildcards, so escape them (`\?`, `\*`) or quote the term when passing raw
+user text.
 
 A FULLTEXT index's configured `fulltext.analyzer` analyzes its stored tokens
 and — without `WITH ANALYZER` — its query terms: `standard-folding` folds Latin
@@ -711,18 +726,19 @@ syntax error rather than a stray term. So is every Lucene construct this
 query syntax does not implement — grouping parentheses and field groups
 (`(a OR b) AND c`, `body:(a OR b)`), ranges (`[a TO b]`, `{a TO b}`),
 regular expressions (`/re/`, also after a field prefix), the
-`+`/`-`/`!` clause modifiers (also after a field prefix), a literal term the
-analyzer reads as more than one term (a quoted phrase, an escaped space, a
-quoted `a.b`), an operator with no term
-on both sides
-(`a AND`, `AND a`, `a OR OR b`), and an empty query. Quotes make one term
-literal (`"tok1*"` is the term `tok1`, also after a field prefix as in
-`title:"alpha"`), so a quoted operator or modifier (`"AND"`, `"+alpha"`,
-`"/re/"`) is that text and nothing more; quotes add no adjacency
-constraint.
-Fuzzy and boost
-behaviour follows Lucene's classic query parser and is calibrated against
-Neo4j 2026.09-enterprise (ADR-0578, ADR-0583, ADR-0672).
+`+`/`-`/`!` clause modifiers (also after a field prefix), phrase slop
+(`"alpha beta"~2`), a stray or repeated `:` (`:alpha`, `title:`, `a:b:c`),
+an operator with no term on both sides (`a AND`, `AND a`, `a OR OR b`), and an
+empty query. Every syntax error names the offending character in backticks
+(for example ``unexpected `(` ``, ``a `:` field prefix needs a term after it``)
+and points to the `\` escape or quoting path where applicable. Quotes make a
+single analyzed token literal (`"tok1*"` is the term `tok1`, also after a field
+prefix as in `title:"alpha"`, and `"AND"`, `"+alpha"`, `"/re/"` are ordinary
+terms), and when the analyzer produces two or more tokens inside quotes, they
+are matched as an exact phrase.
+Phrase, fuzzy, and boost behaviour follows Lucene's classic query parser and is
+calibrated against Neo4j 2026.09-enterprise (ADR-0578, ADR-0583, ADR-0672,
+ADR-0805).
 
 ```cypher
 CREATE FULLTEXT INDEX relNotes FOR ()-[r:RELATED_TO]-() ON EACH [r.note];
@@ -994,6 +1010,20 @@ WHERE n <> p
 RETURN count(*) AS pairs, sum(length(path)) AS hops;
 ```
 
+A relationship predicate inside the pattern — `-[r:KNOWS WHERE r.since < $year]->`,
+or a property map like `[:KNOWS {level: 2}]` — is applied to each relationship
+during the search itself, so the shortest route is picked over the
+relationships that satisfy it. The same holds for a `WHERE` conjunct of the
+`shortestPath()`/`allShortestPaths()` spellings that asks a universal question
+over the path's relationships (`none(...)`/`all(...)` over `relationships(p)`).
+The keyword selectors (`ALL SHORTEST`, `ANY SHORTEST`, `SHORTEST k`) select
+the shortest paths first and apply a clause-level `WHERE` to the selected
+paths afterwards, as GQL does: a `WHERE` that drops every selected path
+leaves no row rather than promoting a longer route — an empty result, not an
+error. A conjunct the search cannot decide per relationship (an existential
+`any(...)`, a fold over `nodes(p)`, a `length(p)` bound) is likewise answered
+per completed path.
+
 ### Parameters
 
 Use `$name` to reference query parameters:
@@ -1174,12 +1204,16 @@ CALL { MATCH (n:Row) RETURN n } IN TRANSACTIONS;
 
 `ON ERROR RETRY`, `IN n CONCURRENT TRANSACTIONS` (adapted to sequential batching in the embedded engine), and per-batch rollback are supported. Each batch commits independently (ADR-0210): a committed batch stays committed and durable even when a later batch fails under `ON ERROR FAIL`, and live memory during the statement is bounded by the batch size rather than the total write volume. This independent-commit behavior applies to auto-commit statements; inside an explicit transaction the batches accumulate in the statement's overlay and commit with the enclosing transaction (ADR-0210 Consequences).
 
-### Clause annotations (`@name(params)`, preview)
+Within a batch, each execution of the body observes the writes of the earlier executions of the same batch — and nothing of the later ones — matching Neo4j's nested loop at every batch size (ADR-0748). A body whose graph reads and writes sit in different clauses — in either order — runs one execution per row; reads and writes inside one same clause are coincident when the read is the clause's own pattern matching (a lone `MERGE` upsert keeps the batch pass), while a graph-reading expression inside a write clause (a pattern comprehension, an `EXISTS`/`COUNT`/`COLLECT` subquery) is never coincident — the batch evaluates the clause's expressions for every row before its writes land — so it runs per row. A body carrying a procedure call runs per row. `EXPLAIN` names which path a body takes on the `CallSubquery` operator (`batch pass` / `per-row`).
 
-A clause may be preceded by one or more annotations (Neo4j's CIP-281, behind
-the `RELATE_PREVIEW=cypher-annotations` preview gate, ADR-0371 / ADR-0454).
-An annotation is parsed and checked, then discarded: it has no runtime effect
-and the query answers exactly as it does without it.
+### Clause annotations (`@name(params)`, not supported)
+
+A clause may be preceded by one or more annotations (ADR-0454): parsed
+and checked, then discarded — no runtime effect, the query answers
+exactly as it does without it. Annotations are not supported in this
+build: `@` is the ordinary `unexpected character: @` syntax error, and
+there is no opt-in (ADR-0756). The form is recorded here for the day it
+returns.
 
 ```cypher
 @profile() MATCH (n) RETURN n
@@ -1193,8 +1227,6 @@ One parameter may be positional or named; two or more must all be named, and
 names are unique within one annotation. Annotations go before a clause, never
 inside a clause or a pattern; one followed by `ORDER BY`, `SKIP`, `OFFSET`,
 `LIMIT` or `UNION` is rejected rather than splitting a clause from its tail.
-Without the opt-in `@` is the ordinary
-`unexpected character: @` syntax error.
 
 ### Local callables (DEFINE, preview)
 
@@ -1203,7 +1235,8 @@ call it from the same query (Neo4j's CIP-231, behind the
 `RELATE_PREVIEW=local-callables` preview gate, ADR-0371 / ADR-0382).
 A definition block heads any statement block — the top level, or a braced
 body (`CALL { … }`, a conditional arm, a `COLLECT { … }` subquery, a NEXT
-stage):
+stage). A procedure that returns no columns may declare `:: VOID` (the same as
+omitting the output list):
 
 ```cypher
 DEFINE FUNCTION isEven(num, radix = 2) =
@@ -1290,6 +1323,13 @@ CREATE GRAPH TYPE SOGraph AS {
 };
 ```
 
+A single-label node element type with no implied labels and no properties
+(`(:Tag =>)` or `(:Tag => {})`) is rejected as ineffectual — a declared
+node type must carry at least one property declaration or implied label
+(for example `(:Tag => :Thing)`). Relationship endpoints can still constrain
+a label without declaring a node type for it by using a plain label
+reference without `=>` (for example `(:Question =>)-[:TAGGED =>]->(:Tag)`).
+
 `CREATE GRAPH TYPE` only registers a named type; the database's *current*
 graph type is separate and stays empty until set (Neo4j behaves the same
 way, but offers no promotion statement). Promote a declared type with
@@ -1304,17 +1344,18 @@ ALTER CURRENT GRAPH TYPE SET GRAPH TYPE SOGraph;
 SHOW CURRENT GRAPH TYPE AS GRAPH;
 ```
 
-Three element-type constructs sit behind `RELATE_PREVIEW` preview gates
-(ADR-0371, each independently enableable; ungated, each fails closed with the
-authored `preview feature '<name>' is not enabled` error):
+Three element-type constructs are registered but not supported in this
+build: a statement using one fails closed with a plain not-supported
+error, and none has an opt-in (ADR-0756). Their semantics, for the day
+they return:
 
-- `graph-type-opt-props` (CIP-283) — the optional property: a bare `ANY`
+- the optional property — a bare `ANY`
   value type in an element type's property declarations
   (`(:Label => {prop :: ANY})`). It restricts nothing (any storable value
   fits, an absent property violates nothing) and works with the
   key/uniqueness shorthands. Independent property type constraints keep
   rejecting `ANY`.
-- `graph-type-default-values` (CIP-262) — `DEFAULT ON COMMIT <value
+- property default values — `DEFAULT ON COMMIT <value
   expression>` on an element-type property, restricted to literals and the
   allowed type constructors (`uuid()` without arguments, the date/time
   constructors, `duration()`, `point()`, `vector()`). The default applies at
@@ -1323,7 +1364,7 @@ authored `preview feature '<name>' is not enabled` error):
   property (an explicit non-null value always wins; a same-statement removal
   is ignored; two unrelated element types both defaulting one property on a
   node fail instead of picking one).
-- `graph-type-implied-labels` (CIP-266) — an implied label may name another
+- implied-label inheritance — an implied label may name another
   node element type's identifying label, making the child inherit the
   parent's implied labels and property definitions (a re-specification must
   repeat exactly or further restrict; a diamond intersects the parents'
@@ -1332,10 +1373,12 @@ authored `preview feature '<name>' is not enabled` error):
   be dropped while a child implies it). Derived constraints enforce it: a
   child's nodes must carry the parent's labels and satisfy its rules.
 
-`SHOW CURRENT GRAPH TYPE` also has two display variants (CIP-275,
-ADR-0638) behind the `graph-type-show-variants` preview gate. Both only
+`SHOW CURRENT GRAPH TYPE` also has two display variants (ADR-0638),
+registered but not supported in this build: either one fails closed with
+a plain not-supported error, and there is no opt-in (ADR-0756). Both only
 change what is shown — nothing is altered or persisted — and they are
-mutually exclusive, written before `AS GRAPH`:
+mutually exclusive, written before `AS GRAPH`. They are recorded here for
+the day they return:
 
 - `AS CONSOLIDATED` — independent property-existence and property-type
   constraints (on labels and relationship types that identify no element
@@ -1384,17 +1427,25 @@ narrowed by ADR-0584).
 
 Beyond the openCypher function set, Relate adds GQL string functions (`trim(BOTH/LEADING/TRAILING x FROM s)`, `normalize(s, NFC)`, `char_length`), IEEE-conformant and hyperbolic math, the `||` string/list concatenation operator, `NULLIF`, `allReduce()`, `elementId()`, `valueType()`, aggregate set-quantifiers (`count(DISTINCT x)`), and many GQL function aliases. See the [Functions reference](./functions.md).
 
-Three function names accepted into a CIP that no reference release ships sit behind `RELATE_PREVIEW` *name* gates (ADR-0497): `coll.zip` (`coll-zip`), the `coll.hasAnyOf`/`coll.hasAllOf`/`coll.hasNoneOf` family (`coll-has`) and the GQL `stddev_samp`/`stddev_pop` aliases (`gql-stddev-aliases`). They hide a name rather than a syntax, so a gated call while off is the ordinary unknown-function error, and the default dialect lists none of them in `SHOW FUNCTIONS`.
+Two further function names the engine has implemented are not part of
+the dialect in this build (ADR-0497 §4, hidden with their scopes,
+ADR-0756): the `coll.hasAnyOf`/`coll.hasAllOf`/`coll.hasNoneOf`
+family and the GQL `stddev_samp`/`stddev_pop` spellings. Each answers as
+the ordinary unknown-function error (42N48), and the default dialect lists
+none of them in `SHOW FUNCTIONS`. The implemented `coll.zip` is
+preview-gated instead (ADR-0497 §4's name gate):
+`RELATE_PREVIEW=coll-zip` makes it callable and `SHOW FUNCTIONS`-listed,
+and without the opt-in the name answers as the ordinary unknown-function
+error (42N48) with no catalogue row.
 
-### Path construction and concatenation (preview)
+### Path construction and concatenation (not supported)
 
-Build a path from parts with `PATH [ ... ]`, and join two paths with `||`.
-Both are preview features (ADR-0637): `RELATE_PREVIEW=path-construction`
-enables the constructor and `RELATE_PREVIEW=path-concatenation` enables `||`
-on paths; while `path-construction` is off the constructor fails with the authored
-`preview feature … is not enabled` error, and while `path-concatenation` is
-off `||` on paths keeps the existing `||` operand type error. `||` on
-strings and lists is unaffected.
+Build a path from parts with `PATH [ ... ]`, and join two paths with `||`
+(ADR-0637). Both constructs are registered but not supported in this
+build, with no opt-in (ADR-0756): a statement using the constructor
+fails closed with a plain not-supported error, and `||` on paths keeps
+the existing `||` operand type error. `||` on strings and lists is
+unaffected. The forms are recorded here for the day they return:
 
 ```cypher
 MATCH (a:Person)-[r:KNOWS]->(b:Person)

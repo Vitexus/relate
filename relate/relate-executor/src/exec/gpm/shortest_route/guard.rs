@@ -15,7 +15,7 @@ use crate::row::{row_bound, Row};
 use crate::shortest::followable;
 
 use super::super::selector::resolve_gpm_count;
-use super::super::{ElementFilter, GpmFilters};
+use super::super::{GpmFilters, Slot};
 use crate::pattern_walk::RelFilter;
 use crate::shortest::CommonEndNodes;
 
@@ -213,6 +213,12 @@ pub(super) fn route_shape<'p>(
     // vocabulary decoded once, here. An explicit `WALK` (whose longer
     // answers may reuse a relationship) stays on GPM: the length-class
     // walk enumerates trails, so a count selector declines it (ADR-0607).
+    // A group predicate over a later-declared name is decided per
+    // iteration against its final binding: only the GPM walk holds that
+    // (ADR-0754).
+    if relate_ir::path_defers_qpp_predicates(path) {
+        return None;
+    }
     let explicit_walk = match path.mode {
         Some(PathMode::Walk) => true,
         None | Some(PathMode::Trail) => false,
@@ -224,33 +230,42 @@ pub(super) fn route_shape<'p>(
     let selection = match path.selector.as_ref()? {
         PathSelector::AnyShortest => Selection::Single,
         PathSelector::AllShortest => Selection::AllShortest,
-        // The count may arrive as a parameter: the plan cache's
-        // auto-parameterization turns a literal `SHORTEST 1` into one, so
-        // it resolves through the canonical count helper. A count that
-        // does not resolve (or is zero) stays on GPM, which owns the
-        // selector's count errors.
-        PathSelector::Shortest {
-            count: Some(count),
-            group,
-        } => {
-            let n = resolve_gpm_count(Some(count), 1, params).ok()?;
+        // The count may arrive as a parameter or be omitted (defaulting to 1,
+        // matching `exec/gpm/selector.rs`): a count that does not resolve or
+        // is zero stays on GPM, which owns the selector's count errors.
+        PathSelector::Shortest { count, group } => {
+            let n = resolve_gpm_count(count.as_ref(), 1, params).ok()?;
             counted(n, *group)?
         }
-        // `ANY k` keeps the `k` shortest, as `SHORTEST k` does (the
-        // selector's own reading); `ANY` alone stays on GPM.
+        // `ANY` / `ANY k` keeps the `k` shortest with the engine's tie-break
+        // (ADR-0203), matching `exec/gpm/selector.rs`. Bare `ANY` routes
+        // through `Keep::Paths(1)` so equal-length ties keep deterministic
+        // tie-break parity with GPM.
+        PathSelector::Any(None) => Selection::Count(Keep::Paths(1)),
         PathSelector::Any(Some(count)) => {
             let n = resolve_gpm_count(Some(count), 1, params).ok()?;
             counted(n, false)?
         }
-        PathSelector::Shortest { .. } | PathSelector::Any(_) | PathSelector::All => return None,
+        PathSelector::All => return None,
     };
-    if explicit_walk && selection.counted().is_some() {
+    let mut hop = routed_hop(path, filters, selection, spelling, match_mode, row)?;
+    // 1-hop QPP single-path selectors (`ANY SHORTEST`, `SHORTEST 1`, `ANY 1`)
+    // route through `Keep::Paths(1)` so equal-length ties keep deterministic
+    // ADR-0203 tie-break parity with GPM (matching bare `ANY`).
+    if hop.qpp_inner.is_some() && hop.selection == Selection::Single {
+        hop.selection = Selection::Count(Keep::Paths(1));
+    }
+    if explicit_walk && hop.selection.counted().is_some() {
         return None;
     }
-    let hop = routed_hop(path, filters, selection, spelling, match_mode, row)?;
     if hop.min > 1
-        || hop.rel.where_clause.is_some()
         || !followable(hop.start, hop.rel, hop.end)
+        // ADR-0776: a rel property map or inline `WHERE` rides the
+        // search's per-relationship admission when it is decidable per
+        // relationship; anything else (a later pattern's variable, the
+        // path variable, an unbound name) keeps the walk, which defers
+        // to its completion check.
+        || !rel_predicates_admissible(hop.rel, row)
         || hop
             .rel
             .variable
@@ -324,29 +339,31 @@ fn routed_hop<'p>(
     match_mode: MatchMode,
     row: &Row,
 ) -> Option<Shape<'p>> {
-    let [PatternElement::Node(start), rel_element, PatternElement::Node(end)] =
-        path.elements.as_slice()
+    let [PatternElement::Node(start), _, PatternElement::Node(end)] = path.elements.as_slice()
     else {
         return None;
     };
-    // The rel element's resolved filter sits at its own index in the
-    // pattern-level table (LABS-801) — the shape decode and the filter
-    // lookup read one position, so they cannot disagree. The arms differ
-    // only in where the rel, its filter, inner QPP nodes and bounds come from.
-    let (rel, filter, qpp_inner, min, max) = match (rel_element, &filters.filters[1]) {
-        (PatternElement::Quantified(qpp), ElementFilter::Group(inner)) => {
-            let ElementFilter::Rel(filter) = &inner[1] else {
+    // The rel element arrives fused with its resolved filter — the
+    // pattern's second slot, one vocabulary with the shape decode (the
+    // element and its filter are one fact, LABS-801's one resolve walk).
+    // The arms differ only in where the rel, its filter, inner QPP nodes
+    // and bounds come from.
+    let (rel, filter, qpp_inner, min, max) = match &filters.slots[1] {
+        Slot::Group(qpp, _, body) => {
+            // The implicit var-length body's rel filter — the body's
+            // second slot (head, rel, tail).
+            let Slot::Rel(_, filter) = &filters.bodies[*body][1] else {
                 return None;
             };
             if let Some(rel) = qpp.implicit_var_length_rel() {
                 (rel, filter, None, qpp.min, qpp.max)
             } else {
-                let (rel, inner) = qpp_hop(path, start, end, qpp, filter, selection, row)?;
+                let (rel, inner) = qpp_hop(path, start, end, qpp, row)?;
                 (rel, filter, Some(inner), qpp.min, qpp.max)
             }
         }
-        (PatternElement::Relationship(rel), ElementFilter::Rel(filter)) if rel.var_length => {
-            (rel, filter, None, rel.min_hops, rel.max_hops)
+        Slot::Rel(rel, filter) if rel.var_length => {
+            (*rel, filter, None, rel.min_hops, rel.max_hops)
         }
         _ => return None,
     };
@@ -371,14 +388,9 @@ fn qpp_hop<'p>(
     start: &'p NodePattern,
     end: &'p NodePattern,
     qpp: &'p QuantifiedPathPattern,
-    _filter: &'p RelFilter,
-    selection: Selection,
     row: &Row,
 ) -> Option<(&'p RelPattern, QppInner<'p>)> {
-    if !matches!(selection, Selection::Single | Selection::AllShortest)
-        || qpp.subpath_variable.is_some()
-        || qpp.where_clause.is_some()
-    {
+    if qpp.subpath_variable.is_some() || qpp.where_clause.is_some() {
         return None;
     }
     let [PatternElement::Node(head), PatternElement::Relationship(rel), PatternElement::Node(tail)] =
@@ -387,8 +399,10 @@ fn qpp_hop<'p>(
         return None;
     };
     if rel.var_length
-        || rel.where_clause.is_some()
-        || rel.properties.is_some()
+        // ADR-0776: the same per-relationship decidability the outer hop
+        // gate applies — an inner rel `WHERE`/property map rides the
+        // admission when decidable, the walk otherwise.
+        || !rel_predicates_admissible(rel, row)
         || !qpp_inner_compatible(path, start, rel, end, head, tail, row)
     {
         return None;
@@ -400,18 +414,12 @@ fn qpp_hop<'p>(
 
 /// Compile a 1-hop QPP inner node pattern into its [`InnerPlan`].
 fn compile_inner_node_plan(np: &NodePattern) -> InnerPlan {
-    if !np.has_static_labels() {
+    if !np.labels_serve_by_name() {
         return InnerPlan::Fallback;
     }
-    let has_predicates = np.where_clause.is_some()
-        || match &np.properties {
-            Some(Expr::Map(m)) => !m.is_empty(),
-            Some(_) => true,
-            None => false,
-        };
-    if !has_predicates {
-        return InnerPlan::LabelsOnly;
-    }
+    // One match over the property map: the entries the bytecode reads,
+    // with the labels-only case derived from what it found (no inline
+    // WHERE, no map entries).
     let map_entries: Vec<(NamedToken, &Expr)> = match &np.properties {
         None => Vec::new(),
         Some(Expr::Map(entries)) => {
@@ -426,6 +434,9 @@ fn compile_inner_node_plan(np: &NodePattern) -> InnerPlan {
         }
         Some(_) => return InnerPlan::Fallback,
     };
+    if np.where_clause.is_none() && map_entries.is_empty() {
+        return InnerPlan::LabelsOnly;
+    }
     match NodeBytecode::compile_entries_and_exprs(
         np.variable.as_ref(),
         map_entries,
@@ -449,10 +460,59 @@ fn reads_only_own_or_bound(np: &NodePattern, row: &Row) -> bool {
     if let Some(le) = &np.label_expr {
         label_expr_vars(le, &mut vars);
     }
+    vars_read_only_own_or_bound(&vars, np.variable.as_ref(), row)
+}
+
+/// The relationship pattern's inline predicate variables: the free names
+/// its property map and inline `WHERE` read — the one collection the
+/// guard's admissibility check and the admission's row-invariance fact
+/// share (ADR-0776), so one policy reads one spelling.
+pub(super) fn rel_inline_vars(rel: &RelPattern) -> HashSet<String> {
+    let mut vars = HashSet::new();
+    if let Some(props) = &rel.properties {
+        expr_vars(props, &mut vars);
+    }
+    if let Some(w) = &rel.where_clause {
+        expr_vars(w, &mut vars);
+    }
+    vars
+}
+
+/// Whether every collected name is `own` (when the element carries
+/// one): the own-name half of [`vars_read_only_own_or_bound`] — the
+/// ADR-0776 invariance question's narrower rule, so the admission's
+/// compile site reads the guard's own spelling instead of re-rolling
+/// it.
+pub(super) fn vars_read_only_own(
+    vars: &HashSet<String>,
+    own: Option<&relate_names::SmallName>,
+) -> bool {
+    vars.iter()
+        .all(|name| own.is_some_and(|v| v == name.as_str()))
+}
+
+/// Whether every collected name is `own` (when the element carries one)
+/// or already bound in `row`: the one own-or-bound rule the guard's
+/// element checks and the fold lowering read (ADR-0776). An empty
+/// collection is vacuously decidable, whatever `own`.
+pub(super) fn vars_read_only_own_or_bound(
+    vars: &HashSet<String>,
+    own: Option<&relate_names::SmallName>,
+    row: &Row,
+) -> bool {
     let bound = row_bound(row);
-    vars.iter().all(|name| {
-        np.variable.as_ref().is_some_and(|v| v == name.as_str()) || bound(name.as_str())
-    })
+    vars.iter()
+        .all(|name| own.is_some_and(|v| v == name.as_str()) || bound(name.as_str()))
+}
+
+/// Whether a relationship pattern's own inline predicates — its property
+/// map and inline `WHERE` — read only the rel's own variable or names
+/// already bound in `row` (ADR-0776): the route can then decide them per
+/// relationship during the search. The node spelling above covers a
+/// node pattern's three surfaces; this one the rel's two — a rel
+/// carries no label expression, so the surfaces genuinely differ.
+fn rel_predicates_admissible(rel: &RelPattern, row: &Row) -> bool {
+    vars_read_only_own_or_bound(&rel_inline_vars(rel), rel.variable.as_ref(), row)
 }
 
 /// Whether `head` and `tail` of a 1-hop QPP are self-contained single-node

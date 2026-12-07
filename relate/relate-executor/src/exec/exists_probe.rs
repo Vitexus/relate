@@ -71,6 +71,12 @@ pub(crate) fn patterns_exist(
     if patterns.is_empty() || patterns.iter().any(|path| path.is_shortest_path_function) {
         return Ok(None);
     }
+    // A clause-bound null on any pattern variable reconciles against nothing.
+    // Check ahead of the GPM walk just as `match_clause` does (`gpm/bind.rs::prebound`
+    // treats null as an engine-internal placeholder, not a failed OPTIONAL MATCH binding).
+    if super::pattern_policies::binds_a_null_in_any(patterns, &row) {
+        return Ok(Some(false));
+    }
     // ADR-0473: a contracted kernel takes the existence walk when the
     // plan matches a family and the cost gate pays — the hub-driven
     // per-hub combination with its early exit (q30's shape), or the
@@ -327,6 +333,14 @@ fn counted_existence<'a>(expr: &'a Expr, params: &BTreeMap<String, Value>) -> Op
     Some(&args[0])
 }
 
+/// Whether `clauses` starts with a plain `MATCH` immediately followed by a
+/// short-circuiting boolean-count existence `RETURN` (`count(DISTINCT x) > 0`
+/// or `>= 1`). Used by fused multi-`MATCH` arms to stand down so the
+/// existence probe can stop at the first qualifying binding in `O(1)`.
+pub(crate) fn is_boolean_count_span(clauses: &[Clause], params: &BTreeMap<String, Value>) -> bool {
+    boolean_count_span(clauses, params).is_some()
+}
+
 /// `Ok(None)` keeps the full-match path. The returned fold already includes
 /// the consumed `RETURN`.
 pub(crate) fn try_fold_boolean_count(ctx: &FoldCtx<'_>) -> Result<Option<FoldedReturn>> {
@@ -395,7 +409,18 @@ pub(crate) fn probe_multi_pattern_exists(
     let Some(plain) = single_plain_match(clauses) else {
         return Ok(None);
     };
-    if plain.where_clause.is_some() {
+    if let Some(where_expr) = plain.where_clause {
+        if let Some(hit) = super::kernels::try_exists_kernel(
+            ExecCtx::new(graph, params),
+            plain.patterns,
+            std::slice::from_ref(where_expr),
+            row,
+            MatchMode::DifferentRelationships,
+            None,
+        )? {
+            graph.nested_evals().tick()?;
+            return Ok(Some(hit));
+        }
         return Ok(None);
     }
     // The LABS-193 endpoint rung. GPM eligibility is decided where it is

@@ -27,7 +27,7 @@ pub const MOVIES: &str = include_str!("../../../relate-ontology/schema/movies.js
 /// small fixture. `DOC_YAML` in `ontology_procedures.rs` denotes the same
 /// document, and the codec's canonical form of either is byte-identical.
 pub const DOC_JSON: &str = r#"{
-  "schema": "https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json",
+  "schema": "https://neo4j.com/docs/ontology-graph-spec/1.2.0/schema.json",
   "id": "twin",
   "version": "1",
   "name": "Twin",
@@ -54,6 +54,24 @@ pub const DOC_JSON: &str = r#"{
 /// byte-exact.
 pub fn canonical(doc: &str) -> String {
     relate_ontology::canonicalize_ontology_document(doc.as_bytes()).unwrap()
+}
+
+/// The retired 1.0.0 main URI, the older released version's canonical
+/// URI — this test tree's own named fixture for the read-range gate's
+/// acceptance leg (the crate keeps the released list internal).
+pub const RETIRED_MAIN_URI: &str = "https://neo4j.com/docs/ontology-graph-spec/1.0.0/schema.json";
+
+/// The older-released-URI twin of a fixture document: the latest
+/// canonical URI swapped for the retired one — the substitution
+/// asserted, so a fixture without its latest-URI spelling fails loudly
+/// instead of silently testing the same URI twice.
+pub fn older_released(doc: &str, older_uri: &str) -> String {
+    let older = doc.replace(
+        &format!("\"{}\"", relate_ontology::PINNED_SCHEMA_URI),
+        &format!("\"{older_uri}\""),
+    );
+    assert_ne!(older, doc, "the fixture carries the latest canonical URI");
+    older
 }
 
 /// `CALL db.ontology.set($ontology)` with `doc` — Result-returning, so a

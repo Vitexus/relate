@@ -17,6 +17,7 @@ mod admission;
 mod cache;
 mod columns;
 mod outcome;
+mod plan;
 mod render;
 mod reservation;
 mod staged;
@@ -25,7 +26,6 @@ mod stream;
 mod txn;
 mod worker;
 
-use cache::CacheUse;
 pub use outcome::{Executed, ExecutionFailure};
 pub use stream::StreamEvent;
 use txn::OpenTxn;
@@ -51,6 +51,26 @@ fn log_logical_bytes(shared: &Shared) {
         return;
     }
     eprintln!("logical-bytes {}", shared.total_used_bytes());
+}
+
+/// A connection's access mode (ADR-0742): what the plan gate refuses.
+/// `Read` refuses a write, read-write or schema statement — before any
+/// work is done — with `Neo.ClientError.Statement.AccessMode`;
+/// `Write` (the default) refuses nothing. A surface resolves the
+/// effective mode per request, the way a statement budget is resolved
+/// (ADR-0692), and hands it to [`Connection::set_access_mode`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AccessMode {
+    /// The plan gate refuses every statement that would change the graph
+    /// or the catalog — a data-write or schema clause anywhere in the
+    /// plan (a writing `CALL { … }` body included), or a call to a
+    /// writes-flagged built-in — before any work is done (ADR-0742).
+    /// Reads run unchanged, including a read-only `CALL { … }` (whatever
+    /// its metadata `type` says) and a store-registered procedure call.
+    Read,
+    /// No statement is refused by the access mode (the default).
+    #[default]
+    Write,
 }
 
 /// A connection sharing the database graph.
@@ -100,6 +120,13 @@ pub struct Connection {
     /// (ADR-0692); `None` (the default) is no bound. The surfaces set it
     /// per statement from their policy and the request.
     statement_timeout: Option<relate_core::deadline::Limit>,
+    /// The connection's access mode (ADR-0742): while it is `Read`, the
+    /// plan gate refuses every statement that would change the graph or
+    /// the catalog — the write-attempt key, stated once in
+    /// `gate::access_mode_gate_error`. A surface resolves the effective
+    /// mode per request, like the statement budget; the default `Write`
+    /// refuses nothing, so a surface that never sets it is unaffected.
+    pub(crate) access_mode: AccessMode,
     /// How many times this connection has spawned its worker. One across
     /// every later statement, including after a caught worker panic.
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -129,6 +156,7 @@ pub(crate) fn fresh(inner: Arc<Shared>, namespace: Namespace) -> Connection {
         #[cfg(not(target_arch = "wasm32"))]
         caller_stack_asserted: false,
         statement_timeout: None,
+        access_mode: AccessMode::Write,
         #[cfg(all(test, not(target_arch = "wasm32")))]
         worker_spawns: 0,
         #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -284,6 +312,36 @@ impl Connection {
         self.statement_timeout = limit.filter(|limit| !limit.budget.is_zero());
     }
 
+    /// Refuse writes on this connection (ADR-0742): under
+    /// [`AccessMode::Read`] the plan gate refuses a statement that would
+    /// change the graph or the catalog — a data-write or schema clause
+    /// anywhere in the plan (a writing `CALL { … }` body included,
+    /// `EXPLAIN`/`PROFILE`-wrapped included) or a call to a
+    /// writes-flagged built-in — before any work is done, with
+    /// `Neo.ClientError.Statement.AccessMode`. A read-only subquery and a
+    /// store-registered procedure call run: the gate keys on the mutation
+    /// fact, never the result metadata's `type`.
+    /// [`AccessMode::Write`] (the default) refuses nothing.
+    ///
+    /// A surface resolves the effective mode per request — the mode a
+    /// transaction's `BEGIN` carried while the transaction is open, the
+    /// request's own otherwise — and hands the answer here, the same
+    /// per-request resolution as the statement budget (ADR-0692). A
+    /// caller that never sets it keeps the default.
+    ///
+    /// ```
+    /// # use relate::{AccessMode, Database};
+    /// let db = Database::open(":memory:").unwrap();
+    /// let mut conn = db.connect().unwrap();
+    /// conn.set_access_mode(AccessMode::Read);
+    /// let refused = conn.query("CREATE (:N)").unwrap_err();
+    /// assert!(refused.to_string().contains("read access mode"));
+    /// assert_eq!(conn.query("RETURN 1 AS n").unwrap().rows.len(), 1);
+    /// ```
+    pub fn set_access_mode(&mut self, mode: AccessMode) {
+        self.access_mode = mode;
+    }
+
     /// The statement budget set by [`Self::set_statement_timeout`].
     pub fn statement_timeout(&self) -> Option<Duration> {
         self.statement_timeout.map(|l| l.budget)
@@ -395,51 +453,11 @@ impl Connection {
         Ok(())
     }
 
-    /// Plan a statement and return its plan tree (ADR-0344) without
-    /// executing it — the `EXPLAIN` plan as a structured `PlanNode`, for
-    /// callers that render it themselves: the CLI's terminal-width
-    /// rendering, tooling, and the later `PROFILE` phases. Admission runs
-    /// exactly as every statement's does — the health and
-    /// failed-transaction gates, parse, lower, plan, and the compile-time
-    /// gates of [`Self::admit_statement`], on the connection's 64 MiB
-    /// worker (ADR-0259), never the caller's stack — so a statement that
-    /// cannot be planned fails with the same typed error `EXPLAIN`
-    /// reports, and a planned write leaves the graph untouched. No
-    /// parameters are bound: a statement referencing one fails with the
-    /// same typed error as a plain [`Self::query`] without parameters.
-    pub fn explain_plan(&mut self, cypher: &str) -> Result<crate::PlanNode> {
-        let result = self.dispatch_plan(cypher);
-        if result.is_err() {
-            // Same epilogue as `run_cancellable`: a panicking worker may
-            // have left an explicit transaction's scratch in an unknown
-            // state; fail it like any other query error.
-            self.fail_txn();
-        }
-        // Planning admits no read, so the health check always applies.
-        self.inner.check_healthy()?;
-        result
-    }
-
-    /// Spawn the connection worker on first use, then plan there (the
-    /// `dispatch_query` shape: parse/lower/plan recurse proportionally to
-    /// input nesting, so they run on the 64 MiB worker).
-    #[cfg(not(target_arch = "wasm32"))]
-    fn dispatch_plan(&mut self, cypher: &str) -> Result<crate::PlanNode> {
-        // Planning admits no read and reports no progress: the wait is
-        // untimed (ADR-0312), so no heartbeat is armed.
-        Self::run_on_worker(self.worker_slot(), || self.plan_body(cypher), None)?
-    }
-
-    /// wasm32 has no threads. The host stack is whatever the environment gave us.
-    #[cfg(target_arch = "wasm32")]
-    fn dispatch_plan(&mut self, cypher: &str) -> Result<crate::PlanNode> {
-        self.plan_body(cypher)
-    }
-
     /// wasm32 has no worker to dispatch to: the statement runs on this
     /// thread through the one `run_query` body, so there is nothing to
     /// wait for and a heartbeat can never be due (ADR-0312) — the twin of
-    /// `dispatch_plan`'s wasm arm, and the target the mode-free
+    /// `dispatch_plan_only`'s wasm arm (plan.rs), and the target the
+    /// mode-free
     /// `run_cancellable` calls on every architecture.
     #[cfg(target_arch = "wasm32")]
     fn dispatch_query(
@@ -452,22 +470,6 @@ impl Connection {
     ) -> QueryOutcome {
         drop(heartbeat);
         self.run_query(cypher, params, token, stream)
-    }
-
-    /// The plan body, run on the connection's worker thread (ADR-0259):
-    /// the one admission sequence, then the tree build — the estimates
-    /// (ADR-0218) read from the store under a read guard, like the
-    /// admission's own planning above. ADR-0503: this path bypasses the
-    /// plan cache (no lookup, no insert) so the tree keeps spelling the
-    /// statement as written — a cached, auto-parameterized plan would
-    /// render `$__AUTO_*__` in its seek lines.
-    fn plan_body(&mut self, cypher: &str) -> Result<crate::PlanNode> {
-        let params = BTreeMap::new();
-        let admission =
-            self.admit_statement(cypher, &params, CacheUse::Bypass, web_time::Instant::now())?;
-        let _read = self.inner.read_guard()?;
-        let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, &params);
-        Ok(crate::plan_node::plan_tree(&admission.logical, &stats).root)
     }
 
     pub fn query_with_params(

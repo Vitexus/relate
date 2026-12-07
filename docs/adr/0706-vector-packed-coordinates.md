@@ -10,7 +10,7 @@ tags:
   - values
 title: Vector values carry their coordinates packed — one canonical constructor, the scan reads rows in place
 REFERENCES:
-  - "[[adr/0033-label-only-node-views]]"
+  - "[[adr/0033-compact-live-records-typed-csr]]"
   - "[[adr/0256-vector-search-flat-scan-rewrite]]"
   - "[[adr/0424-vector-binary-companion]]"
   - "[[adr/0705-vector-search-packed-matrix]]"
@@ -76,7 +76,7 @@ reader keeps its own.
    at all: the version chain is the invalidation. Property access on the
    scan path is a single-key compact read (`CompactProps::get(key)`),
    never the full `to_map` rebuild the graph module itself documents as
-   the profile-hot path ([ADR-0033](./0033-label-only-node-views.md)'s
+   the profile-hot path ([ADR-0033](./0033-compact-live-records-typed-csr.md)'s
    avoidance pattern, applied to the vector scan).
    The first packing change left the node arm of the `Value` scan on the
    full-map path (`graph.node(id)` per candidate); the follow-up that
@@ -175,3 +175,10 @@ reader keeps its own.
   latency against ADR-0705's matrix numbers, and process RSS for the
   stored-form shrink; the structure-free scan vs matrix comparison
   recorded on the ticket before the PR.
+
+## Later references
+
+[ADR-0786](./0786-vector-matrix-deleted.md): decision 6's measurement resolved
+to deletion. With the slice kernels in place the exact `Value` scan sits
+within about 1.4x of the deleted matrix, which cost +404 MiB at 100,000 x
+1024 and +3,968 MiB at 1,000,000 x 1024.

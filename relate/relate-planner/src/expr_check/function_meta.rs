@@ -10,10 +10,11 @@
 //! the single place per-name call rules fire.
 
 use relate_core::{
-    builtin_arity, integer_args, ArityContract, Error, Result, Value,
+    builtin_arity, integer_args, ArgumentFault, ArityContract, Error, Result, Value,
     FUNCTION_REQUIRES_ONE_ARGUMENT, LENGTH_REQUIRES_A_PATH,
 };
 use relate_ir::Expr;
+use relate_names::SmallName;
 
 use crate::binding::{Binding, Env, EnvBridge};
 use crate::literal::{reject_non_integer_literal, static_arg_value};
@@ -147,7 +148,13 @@ const FUNCTION_META: &[FunctionMeta] = &[
         rule: Some(rule_length_non_path_literal),
         int_sites: &[],
         rejected_kinds: Some((
-            &[Binding::Node, Binding::Rel, Binding::Scalar, Binding::List],
+            &[
+                Binding::Node,
+                Binding::Rel,
+                Binding::Scalar,
+                Binding::List,
+                Binding::Group,
+            ],
             LENGTH_REQUIRES_A_PATH,
         )),
         env_rule: None,
@@ -157,7 +164,12 @@ const FUNCTION_META: &[FunctionMeta] = &[
     shape_rule("point", reject_invalid_point_literals),
     kind_row(
         "properties",
-        &[Binding::Scalar, Binding::List, Binding::Path],
+        &[
+            Binding::Scalar,
+            Binding::List,
+            Binding::Group,
+            Binding::Path,
+        ],
         "properties() needs a node, relationship, or map",
     ),
     int_sites_row(
@@ -173,7 +185,7 @@ const FUNCTION_META: &[FunctionMeta] = &[
     arity_row("sinh", ONE_ARGUMENT),
     FunctionMeta {
         name: "size",
-        arity: Some(ONE_ARGUMENT),
+        arity: None,
         rule: None,
         int_sites: &[],
         rejected_kinds: None,
@@ -186,7 +198,9 @@ const FUNCTION_META: &[FunctionMeta] = &[
             (2, integer_args::SUBSTRING_LENGTH.type_error),
         ],
     ),
-    arity_row("tail", ONE_ARGUMENT),
+    // `tail` and `size` carry no arity row here: their contracts live in
+    // relate-core's `builtin_arity` table (the reference's direction-split
+    // sentences), which `apply_function_meta` reads ahead of this table.
     arity_row("tanh", ONE_ARGUMENT),
     arity_row(
         "timestamp",
@@ -230,7 +244,7 @@ pub(super) fn apply_function_meta(env: &Env, name: &str, args: &[Expr]) -> Resul
     if let Some(contract) = builtin_arity(name) {
         check_arity_contract(contract, args.len())?;
     }
-    let Some(meta) = FUNCTION_META.iter().find(|meta| meta.name == name) else {
+    let Some(meta) = meta_row(name) else {
         return Ok(());
     };
     if let Some(rule) = meta.rule {
@@ -244,14 +258,12 @@ pub(super) fn apply_function_meta(env: &Env, name: &str, args: &[Expr]) -> Resul
     if let Some(contract) = meta.arity {
         check_arity_contract(contract, args.len())?;
     }
-    if let Some((rejected, detail)) = meta.rejected_kinds {
-        if let Some(Expr::Variable(variable)) = args.first() {
-            if env
-                .get_name(variable)
-                .is_some_and(|binding| rejected.contains(binding))
-            {
-                return Err(Error::syntax(format!("InvalidArgumentType: {detail}")));
-            }
+    if let Some(Expr::Variable(variable)) = args.first() {
+        if let Some(detail) = env
+            .get_name(variable)
+            .and_then(|binding| rejected_first_arg_detail(meta, args, *binding))
+        {
+            return Err(Error::syntax(format!("InvalidArgumentType: {detail}")));
         }
     }
     if let Some(rule) = meta.env_rule {
@@ -268,6 +280,42 @@ fn check_arity_contract(contract: ArityContract, count: usize) -> Result<()> {
         Some(detail) => Err(Error::invalid_number_of_arguments(detail)),
         None => Ok(()),
     }
+}
+
+/// The one application rule of the `rejected_kinds` column: the row's
+/// membership test fires only when the first argument is a bare variable
+/// — the compile-time rule's own precondition, shared by
+/// [`apply_function_meta`] (which reads the env's binding) and the
+/// plan-cache hit veto (which reads the pinned element binding). Returns
+/// the row's authored detail when it fires.
+fn rejected_first_arg_detail(
+    meta: &FunctionMeta,
+    args: &[Expr],
+    binding: Binding,
+) -> Option<&'static str> {
+    if !matches!(args.first(), Some(Expr::Variable(_))) {
+        return None;
+    }
+    let (rejected, detail) = meta.rejected_kinds?;
+    binding.matches_rejected(rejected).then_some(detail)
+}
+
+/// The row for `name`, keyed by the lowercased spelling [`check_call`]
+/// normalizes to — the table lookup has this one home; callers holding a
+/// raw [`SmallName`] normalize through [`call_rejects_first_arg`].
+fn meta_row(name: &str) -> Option<&'static FunctionMeta> {
+    FUNCTION_META.iter().find(|meta| meta.name == name)
+}
+
+/// Whether call `name` rejects `binding` as a bare-variable first
+/// argument — the plan-cache hit veto's read of the one table: a hit
+/// whose pinned UNWIND/FOR element kind a call rejects must fall to an
+/// uncached compile, which re-derives the binding under the current
+/// values.
+pub(crate) fn call_rejects_first_arg(name: &SmallName, args: &[Expr], binding: Binding) -> bool {
+    name.with_str(|n| meta_row(&n.to_ascii_lowercase()))
+        .and_then(|meta| rejected_first_arg_detail(meta, args, binding))
+        .is_some()
 }
 
 /// `length()` accepts only a path (or null). Live Neo4j resolves the
@@ -310,8 +358,10 @@ fn rule_size_argument(env: &Env, args: &[Expr]) -> Result<()> {
 /// front-end rejection, not a row-time one (live Neo4j: `date('2022-1')` is a
 /// SyntaxError). The construction's own argument-value class — an out-of-range
 /// zone offset, a named zone on a date-less time — is live's ArgumentError and
-/// is kept; every other failure (the parse/type faults) is the compile-time
-/// SyntaxError class. The field-map form and the CIP-228 `(value, pattern)`
+/// is kept; a duration whose lanes overflow (a value fault, live's
+/// run-time ArgumentError under 22N28) is left to the run-time call, so
+/// a statement that never reaches it never fails; every other failure
+/// (the parse/type faults) is the compile-time SyntaxError class. The field-map form and the CIP-228 `(value, pattern)`
 /// form keep their runtime classes (their corpus contract pins run-time
 /// invalidity).
 fn check_static_temporal_construction(name: &str, args: &[Expr]) -> Result<()> {
@@ -326,6 +376,10 @@ fn check_static_temporal_construction(name: &str, args: &[Expr]) -> Result<()> {
     }
     match relate_core::temporal::construct_named(name, std::slice::from_ref(&value)) {
         Ok(_) => Ok(()),
+        Err(Error::ArgumentValue {
+            fault: ArgumentFault::Overflow,
+            ..
+        }) => Ok(()),
         Err(e @ (Error::ArgumentError(_) | Error::Syntax(_))) => Err(e),
         // The class moves to Syntax; the typed detail must not carry the old
         // class prefix into the new message.

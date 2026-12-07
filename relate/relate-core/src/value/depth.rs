@@ -2,9 +2,13 @@
 //! walk and its two front ends, the typed guard, and the checked
 //! constructors. Extracted from `value/mod.rs` for the file-size rule (the
 //! `ordering.rs`/`json.rs` precedent); the methods stay inherent, so no
-//! caller changes.
+//! caller changes. The container vocabulary also serves the one
+//! kind-presence fold ([`crosses_uuid`]): a value-walk over the same
+//! children the depth walk enumerates, answering a kind question instead
+//! of a depth one.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{Node, PropertyMap, Relationship, Value};
@@ -85,7 +89,7 @@ pub(super) fn payload_key<T: ?Sized>(payload: &Arc<T>) -> PayloadKey {
 /// stays O(distinct payloads), never O(expanded edges).
 enum Children<'a> {
     Values(std::slice::Iter<'a, Value>),
-    MapValues(std::collections::btree_map::Values<'a, String, Value>),
+    MapValues(super::map::Values<'a>),
     PropValues(PropValues<'a>),
     Path {
         nodes: std::slice::Iter<'a, Node>,
@@ -180,16 +184,187 @@ fn container(value: &Value) -> Option<(PayloadKey, Children<'_>)> {
     }
 }
 
+/// True when any value reachable from `value` — itself, or any leaf at
+/// any container depth — is the UUID kind (ADR-0747): the one
+/// uuid-crossing predicate the checkpoint marker derivation consults.
+/// Derived from [`container`]'s own enumeration, so there is no second
+/// vocabulary to keep in step: a container recurses through its children
+/// (an entity through its properties, exactly as the depth walk does),
+/// every other value answers the kind question itself.
+pub fn crosses_uuid(value: &Value) -> bool {
+    // One bounded traversal over `container`'s own enumeration — the same
+    // memo the depth walk keeps (a shared subtree is visited once, so a
+    // fan-out DAG costs distinct payloads, never expanded nodes) and the
+    // same step budget, so the fold can refuse but never hang. The
+    // refusal fails CLOSED: budget exhaustion answers "crossed", so the
+    // checkpoint stamps the uuid marker (ADR-0747; an older binary is
+    // refused at the gate) rather than silently under-declaring a UUID
+    // the walk did not finish scanning.
+    // A scalar root answers the kind question directly — before the
+    // worklist, the memo, or any heap allocation exists. The walk (and
+    // its budget) is for values that actually carry children.
+    if container(value).is_none() {
+        return is_uuid(value);
+    }
+    let mut visited: HashSet<PayloadKey> = HashSet::new();
+    let mut stack: Vec<&Value> = vec![value];
+    let mut steps = MAX_DEPTH_WALK_STEPS;
+    while let Some(current) = stack.pop() {
+        match container(current) {
+            Some((key, children)) => {
+                if visited.insert(key) {
+                    stack.extend(children);
+                }
+            }
+            None => {
+                if is_uuid(current) {
+                    return true;
+                }
+            }
+        }
+        steps = match steps.checked_sub(1) {
+            Some(next) => next,
+            None => return true,
+        };
+    }
+    false
+}
+
+/// The kind question every leaf of the uuid walk answers — the one
+/// spelling of it, consulted by the scalar fast path and the walk's
+/// leaf arm alike.
+fn is_uuid(value: &Value) -> bool {
+    matches!(value, Value::Uuid(_))
+}
+
 /// One frame of the iterative depth walk.
 enum Frame<'a> {
     /// Visit a value: a scalar completes with depth 0, a container with its
     /// memoized relative depth, or — on its first visit — schedules its
-    /// children and the matching [`Frame::Exit`].
-    Enter(&'a Value),
+    /// children and the matching [`Frame::Exit`]. The flag is whether the
+    /// value may be remembered by a [`SharedDepthScope`] (false for the
+    /// walk's root).
+    Enter(&'a Value, bool),
     /// A container's children have each pushed exactly one result on top of
     /// `results`; fold those results (from `base`) into the container's
     /// relative depth and memoize it.
-    Exit { key: PayloadKey, base: usize },
+    Exit {
+        key: PayloadKey,
+        base: usize,
+        /// A large non-root list whose depth the shared-depth scope may
+        /// remember once folded.
+        remember: Option<&'a Arc<Vec<Value>>>,
+    },
+}
+
+/// A list this long is worth remembering across depth walks inside a
+/// [`SharedDepthScope`]; shorter ones re-walk faster than they look up.
+const SHARED_DEPTH_MIN_LEN: usize = 256;
+/// Entries one scope keeps: the few large values a fold carries unchanged.
+const SHARED_DEPTH_CAPACITY: usize = 4;
+
+/// One remembered list: the strong clone that keeps its address meaningful,
+/// and its depth.
+struct Remembered {
+    list: Arc<Vec<Value>>,
+    depth: u32,
+}
+
+/// The thread's depth-scope state: how many [`SharedDepthScope`]s are open
+/// and what the outermost one remembers.
+#[derive(Default)]
+struct ScopeState {
+    nesting: u32,
+    remembered: Vec<Remembered>,
+}
+
+impl ScopeState {
+    fn is_active(&self) -> bool {
+        self.nesting > 0
+    }
+}
+
+thread_local! {
+    static SCOPE: RefCell<ScopeState> = RefCell::new(ScopeState::default());
+}
+
+/// A scope inside which the depth walk remembers the depth of large lists it
+/// meets *below* the walk's root (REL8-2745): a `reduce` that carries a
+/// big list unchanged in its state (`[st[0], st[1] + 1]`) builds a fresh
+/// outer list each step, and the ADR-0462 depth check would otherwise
+/// re-walk every element of the carried list each time. A remembered list
+/// is immutable while shared, so its depth cannot go stale; the scope holds
+/// at most [`SHARED_DEPTH_CAPACITY`] strong clones and drops them all when
+/// the outermost scope ends. A walk's root is never remembered, so a fold's
+/// own growing accumulator is never kept alive by it.
+///
+/// Thread-affine (the state is thread-local), so the guard is neither
+/// `Send` nor `Sync`. Evaluator-internal: the accumulator fold owns one.
+#[doc(hidden)]
+pub struct SharedDepthScope(std::marker::PhantomData<*const ()>);
+
+impl SharedDepthScope {
+    #[doc(hidden)]
+    pub fn enter() -> Self {
+        SCOPE.with(|s| s.borrow_mut().nesting += 1);
+        Self(std::marker::PhantomData)
+    }
+}
+
+/// A copy of a fold (a branching driver clones its folds) holds its own
+/// scope, so either copy outliving the other keeps the memo alive.
+impl Clone for SharedDepthScope {
+    fn clone(&self) -> Self {
+        Self::enter()
+    }
+}
+
+impl Drop for SharedDepthScope {
+    fn drop(&mut self) {
+        let released = with_scope(|s| {
+            s.nesting = s
+                .nesting
+                .checked_sub(1)
+                .expect("a depth scope is dropped on the thread that entered it");
+            (!s.is_active()).then(|| std::mem::take(&mut s.remembered))
+        });
+        drop(released);
+    }
+}
+
+/// Run `f` on the thread's scope state and return its result with the borrow
+/// already released: a dropped payload runs arbitrary `Value` drops, which
+/// must not re-enter the borrow, so callers drop what `f` hands back. The
+/// one spelling of that policy.
+fn with_scope<R>(f: impl FnOnce(&mut ScopeState) -> R) -> R {
+    SCOPE.with(|s| f(&mut s.borrow_mut()))
+}
+
+/// The active scope's remembered depths, keyed like the walk's own memo, to
+/// seed it — so a remembered list is an ordinary memo hit.
+fn remembered_memo() -> HashMap<PayloadKey, u32> {
+    SCOPE.with(|s| {
+        s.borrow()
+            .remembered
+            .iter()
+            .map(|r| (payload_key(&r.list), r.depth))
+            .collect()
+    })
+}
+
+fn remember_depth(list: &Arc<Vec<Value>>, depth: u32) {
+    let evicted = with_scope(|s| {
+        if !s.is_active() {
+            return None;
+        }
+        let evicted = (s.remembered.len() >= SHARED_DEPTH_CAPACITY).then(|| s.remembered.remove(0));
+        s.remembered.push(Remembered {
+            list: Arc::clone(list),
+            depth,
+        });
+        evicted
+    });
+    drop(evicted);
 }
 
 /// The one owner of the level arithmetic (ADR-0462): the level one container
@@ -252,9 +427,9 @@ impl Value {
     /// exceeds [`MAX_DEPTH_WALK_STEPS`], which every caller treats as
     /// over-cap.
     fn depth_capped(&self) -> Option<u32> {
-        let mut memo: HashMap<PayloadKey, u32> = HashMap::new();
+        let mut memo = remembered_memo();
         let mut results: Vec<u32> = Vec::new();
-        let mut stack: Vec<Frame<'_>> = vec![Frame::Enter(self)];
+        let mut stack: Vec<Frame<'_>> = vec![Frame::Enter(self, false)];
         let mut steps: u64 = 0;
         while let Some(frame) = stack.pop() {
             steps += 1;
@@ -262,7 +437,13 @@ impl Value {
                 return None;
             }
             match frame {
-                Frame::Enter(value) => {
+                Frame::Enter(value, retainable) => {
+                    let big_list = match value {
+                        Value::List(xs) if retainable && xs.len() >= SHARED_DEPTH_MIN_LEN => {
+                            Some(xs)
+                        }
+                        _ => None,
+                    };
                     let Some((key, children)) = container(value) else {
                         results.push(0);
                         continue;
@@ -276,16 +457,27 @@ impl Value {
                     // Record where this container's children's results begin,
                     // then push the children on top of the Exit frame.
                     let base = results.len();
-                    stack.push(Frame::Exit { key, base });
-                    stack.extend(children.map(Frame::Enter));
+                    stack.push(Frame::Exit {
+                        key,
+                        base,
+                        remember: big_list,
+                    });
+                    stack.extend(children.map(|child| Frame::Enter(child, true)));
                 }
-                Frame::Exit { key, base } => {
+                Frame::Exit {
+                    key,
+                    base,
+                    remember,
+                } => {
                     // Every child of this container pushed exactly one result
                     // after `base` was recorded; fold them into `1 + max`.
                     let max = results[base..].iter().copied().max().unwrap_or(0);
                     results.truncate(base);
                     let rel = child_level(max);
                     memo.insert(key, rel);
+                    if let Some(xs) = remember {
+                        remember_depth(xs, rel);
+                    }
                     results.push(rel);
                 }
             }
@@ -329,15 +521,32 @@ impl Value {
             values.iter().all(|v| v.depth_within(child_depth)),
             "checked_list_with_depth: an element is deeper than the claimed child_depth"
         );
-        Self::check_known_depth(child_level(child_depth))?;
+        Self::checked_list_at_level(values, child_level(child_depth))
+    }
+
+    /// **Evaluator-internal O(1) seam** (REL8-2699): build a list whose own
+    /// container level `depth` the caller derived from already-measured
+    /// parts (the running accumulator's tracked level and the appended
+    /// operand's), so growing a list one element at a time never re-walks
+    /// it. `depth` is the result's *own* container level — unlike
+    /// [`Value::checked_list_with_depth`], which takes the *child* depth and
+    /// delegates here. No debug walk of `values`: that walk is the O(n) the
+    /// seam exists to avoid.
+    ///
+    /// Invariant: callers derive `depth` from measured parts; the reduce
+    /// fold's append path (`append_acc_once` in the executor's
+    /// `eval/quantifier.rs`) is the one non-delegating caller.
+    #[doc(hidden)]
+    pub fn checked_list_at_level(values: Vec<Value>, depth: u32) -> crate::Result<Value> {
+        Self::check_known_depth(depth)?;
         Ok(Value::List(values.into()))
     }
 
     /// Build a map value, rejecting one that would nest deeper than
     /// [`MAX_VALUE_DEPTH`] (ADR-0462). The one constructor for a map the
     /// evaluator builds from dynamic expression results.
-    pub fn checked_map(values: BTreeMap<String, Value>) -> crate::Result<Value> {
-        let value = Value::Map(values.into());
+    pub fn checked_map(values: impl Into<super::ValueMap>) -> crate::Result<Value> {
+        let value = Value::map(values);
         value.check_depth()?;
         Ok(value)
     }

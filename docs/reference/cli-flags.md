@@ -50,7 +50,7 @@ hide them (ADR-0200).
 | `--durability-mode full\|everysecond\|snapshot` | WAL durability policy (default `full`; `RELATE_DURABILITY_MODE`) |
 | `--logical-graph-size-limit SIZE` | Live graph + index cap in logical bytes (`mb`/`mib`/`gb`/`gib`; `0` or unset is unlimited) |
 | `--concurrent-logical-workspace-limit SIZE` | Shared logical-workspace pool (`mb`/`mib`/`gb`/`gib`; ADR-0452). A positive value turns admission on. Omit, or an unset `RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT`, leaves it off. `0` is rejected |
-| `--max-traversal-depth N` | Largest explicit traversal hop bound a statement may ask for (LABS-610, ADR-0466): an `*1..N` / `{1,N}` bound above it fails at admission with `TraversalDepthExceeded` (syntax error). Values are 1 through 2000; unset uses `RELATE_MAX_TRAVERSAL_DEPTH`, then 500. A safety limit, not a database limit — raising it risks a stack overflow on small-stack platforms |
+| `--max-traversal-depth N` | Largest explicit traversal hop bound a statement may ask for (LABS-610, ADR-0466): an `*1..N` / `{1,N}` bound above it fails at admission with `TraversalDepthExceeded` (syntax error). Values are 1 through 2000; unset uses `RELATE_MAX_TRAVERSAL_DEPTH`, then 500. A safety limit, not a database limit — var-length `MATCH` walks are stack-safe at any depth the limit admits (ADR-0758); the classic pattern-predicate walker still recurses per hop, so raising it towards 2000 on small-stack platforms (WASM) is deliberate |
 | `--safe` / `--no-safe` | Opt-in safe mode (LABS-680, ADR-0477), off by default and never auto-detected. Refuses two agent-typical shapes as `SafeModeViolation` (syntax error, exit 6): a `CREATE`/`MERGE` of a new named node without a label, and a `MATCH` read whose final `RETURN`/`WITH` has no `LIMIT` and no reducing aggregate (`collect()` does not count; constant-only returns and write tails are exempt). `--no-safe` negates; `RELATE_SAFE_MODE=1/0` sets the default. Policy, not a database limit |
 | `--max-rows N` | Print at most `N` rows per statement; `0` is unlimited. Default: `100` under a detected agent harness with stdout not a terminal, unlimited otherwise (`RELATE_MAX_ROWS`). A cut result warns on stderr and exits `0` (ADR-0196) |
 | `--timeout DURATION` | Cancel a statement that runs longer than the bound (ADR-0241): bare number = seconds, `ms`/`s`/`m` suffixes, fractions allowed; `0` disables (default). A timed-out statement prints `Error: query timed out after <duration>` and exits `7` (`code: "timeout"` in the JSON error envelope) |
@@ -67,11 +67,16 @@ All flags also accept a double-dash form (`--json`, `--csv`, etc.).
 session (ADR-0200), built into every bundle. `-d` / `--database` sets the
 store (default `:memory:`) on `query`, on the path-first form, on `pull`,
 and on `info`. Session flags (`--json`, `--param`, `--read-only`, …) apply
-the same way on `query` and on the path-first form.
+the same way on `query` and on the path-first form. The one verb-scoped
+flag is `--classify` (ADR-0773): classify each statement instead of running
+it — the plan-derived query type (`queryType` in the machine modes), plan
+tree and plan-time notifications, rendered like an `EXPLAIN` result, nothing
+executed. The bare path-first form rejects `--classify` as an unknown flag.
 
 ```bash
 relate query "RETURN 2" --database /tmp/triha/my-db
 relate query --database ./friends "MATCH (p:Person) RETURN p.name"
+relate query --classify "PROFILE CREATE (n)"
 ```
 
 ### Clone
@@ -364,11 +369,11 @@ the binary — never the license text:
 
 ```bash
 $ relate -version
-Relate v1.4.1
+Relate v1.6.0
 License: Apache 2.0 (binary)
 
 $ relate --version --json
-{"arch":"aarch64","license":"Apache 2.0 (binary)","name":"relate","os":"macos","version":"1.4.1"}
+{"arch":"aarch64","license":"Apache 2.0 (binary)","name":"relate","os":"macos","version":"1.6.0"}
 ```
 
 ### Output safety

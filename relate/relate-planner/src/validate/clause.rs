@@ -1,8 +1,9 @@
 //! Per-clause semantic checks. `validate_part_with_env` dispatches one of these.
 
 use relate_core::{Error, Result};
+use relate_front::validate::WriteClause;
 use relate_ir::{
-    is_agg_expr, CallArgs, Clause, Expr, PathPattern, RemoveItem, SetItem, YieldItems,
+    is_agg_expr, CallArgs, Clause, Expr, PathPattern, Query, RemoveItem, SetItem, YieldItems,
 };
 use relate_names::SmallName;
 
@@ -12,10 +13,10 @@ use crate::agg::{
 };
 use crate::binding::{bind_create_path, bind_path, projected_bindings, Binding, Env, EnvBridge};
 use crate::expr_check::{check_expr, check_nonneg_int_arg, check_pred, is_delete_target};
-use crate::names::{catalog_output_names, query_output_names};
+use crate::names::catalog_output_names;
 use crate::pattern::{
     check_juxtaposition, check_path_exprs, check_write_label_exprs, check_write_rels,
-    collect_qpp_group_names, element_has_qpp,
+    collect_qpp_group_names,
 };
 
 use super::chain::validate_nested_body;
@@ -61,9 +62,6 @@ pub(super) fn check_match_clause(
     // pattern half stays in `where_clause`, the score-referencing half
     // rides the SEARCH clause's `post_where`. Both halves go through
     // the same WHERE policy, stated once in [`check_match_where`].
-    let has_qpp = patterns
-        .iter()
-        .any(|pattern| pattern.elements.iter().any(element_has_qpp));
     if let Some(search) = search {
         // Every value expression of the (possibly nested, CIP-278) source
         // tree — the control slots and the CIP-240 decomposed predicates'
@@ -83,53 +81,59 @@ pub(super) fn check_match_clause(
         // variable enters scope — its one defining read — under the
         // same policy as the pattern half.
         if let Some(post) = &search.post_where {
-            check_match_where(env, is_write_procedure, has_qpp, post)?;
+            check_match_where(env, is_write_procedure, post)?;
         }
     }
     if let Some(w) = where_clause {
-        check_match_where(env, is_write_procedure, has_qpp, w)?;
+        check_match_where(env, is_write_procedure, w)?;
     }
 
     Ok(())
 }
 
-/// The MATCH WHERE policy, one table over (has QPP, is an aggregation):
-/// aggregation is rejected outright unless a quantified path pattern is
-/// present, and the predicate is checked unless the QPP aggregation
-/// exemption applies. Every WHERE a MATCH carries goes through it — a
-/// plain MATCH's single WHERE and both halves of a SEARCH MATCH's split
-/// outer WHERE (ADR-0678) alike.
+/// The MATCH WHERE policy: an aggregation is rejected outright — a
+/// MATCH's WHERE is a per-row filter, never a HAVING (the aggregating
+/// WHERE is the projection subclause's, ADR-0453) — and the predicate is
+/// checked. A quantified path pattern exempts nothing: the reference
+/// engine rejects the aggregate there too (REL8-2592 — a QPP-bearing
+/// MATCH's aggregating WHERE used to slip past this check, failing only
+/// at execution on a populated graph and silently accepting on an empty
+/// one). Every WHERE a MATCH carries goes through it — a plain MATCH's
+/// single WHERE and both halves of a SEARCH MATCH's split outer WHERE
+/// (ADR-0678) alike.
 fn check_match_where(
     env: &mut Env,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
-    has_qpp: bool,
     w: &Expr,
 ) -> Result<()> {
-    match (has_qpp, is_agg_expr(w)) {
-        // no QPP: aggregations never legal, the predicate checked
-        (false, _) => {
-            reject_agg_in_pred(w)?;
-            check_pred(env, is_write_procedure, w)
-        }
-        // QPP present, plain predicate: checked
-        (true, false) => check_pred(env, is_write_procedure, w),
-        // the QPP aggregation exemption: neither rule applies
-        (true, true) => Ok(()),
-    }
+    reject_agg_in_pred(w)?;
+    check_pred(env, is_write_procedure, w)
 }
 
-pub(super) fn check_create_clause(
+/// The one write-clause pattern sequence, shared by CREATE and MERGE:
+/// the juxtaposition gate over every pattern first — the pair is the
+/// pattern grammar's rule, so it answers before any write restriction,
+/// within one pattern and across a comma-separated list alike — then
+/// the write restrictions, then the binding and expression walks.
+/// Expressions in one updating clause observe only the scope entering
+/// the clause, never entities created alongside them, so every
+/// pattern's label expressions read the one input-scope snapshot;
+/// all shape checks run before all binds (the loop order CREATE's
+/// comma-separated patterns always had; MERGE's single pattern
+/// degenerates to the same sequence).
+fn check_write_patterns(
     env: &mut Env,
     shadowable: &std::collections::HashSet<String>,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
     patterns: &[PathPattern],
+    clause: WriteClause,
 ) -> Result<()> {
-    // Expressions in one updating clause observe only the scope
-    // entering that clause, never entities created alongside
-    // them (CIP-156).
+    for p in patterns {
+        check_juxtaposition(p)?;
+    }
     let input_env = env.clone();
     for p in patterns {
-        check_write_rels(p, true)?;
+        check_write_rels(p, clause)?;
         check_write_label_exprs(&input_env, is_write_procedure, p)?;
     }
     for p in patterns {
@@ -138,6 +142,21 @@ pub(super) fn check_create_clause(
     }
 
     Ok(())
+}
+
+pub(super) fn check_create_clause(
+    env: &mut Env,
+    shadowable: &std::collections::HashSet<String>,
+    is_write_procedure: &mut impl FnMut(&str) -> bool,
+    patterns: &[PathPattern],
+) -> Result<()> {
+    check_write_patterns(
+        env,
+        shadowable,
+        is_write_procedure,
+        patterns,
+        WriteClause::Create,
+    )
 }
 
 pub(super) fn check_merge_clause(
@@ -154,11 +173,13 @@ pub(super) fn check_merge_clause(
     else {
         unreachable!("clause arm");
     };
-    check_write_rels(pattern, false)?;
-    let input_env = env.clone();
-    check_write_label_exprs(&input_env, is_write_procedure, pattern)?;
-    bind_create_path(env, pattern, shadowable)?;
-    check_path_exprs(env, is_write_procedure, pattern)?;
+    check_write_patterns(
+        env,
+        shadowable,
+        is_write_procedure,
+        std::slice::from_ref(pattern),
+        WriteClause::Merge,
+    )?;
     for item in on_create.iter().chain(on_match.iter()) {
         check_set_item(env, is_write_procedure, item)?;
     }
@@ -246,7 +267,7 @@ pub(super) fn check_delete_clause(
             ));
         }
         if let Expr::Variable(v) = e {
-            if matches!(env.get_name(v), Some(&Binding::Scalar | &Binding::List)) {
+            if env.get_name(v).is_some_and(|b| b.is_statically_non_map()) {
                 return Err(Error::syntax("InvalidDelete: cannot delete a non-entity"));
             }
         }
@@ -483,7 +504,7 @@ pub(super) fn check_unwind_clause(
     alias: &SmallName,
 ) -> Result<()> {
     check_expr(env, is_write_procedure, expression)?;
-    env.insert_name(alias.clone(), Binding::Value);
+    env.insert_name(alias.clone(), Binding::of_unwind_source(expression));
 
     Ok(())
 }
@@ -500,6 +521,36 @@ pub(super) fn check_load_csv_clause(
     Ok(())
 }
 
+/// One conditional arm's per-arm policy — the predicate scope check,
+/// the terminal-RETURN alias rule (this site's text), and the arm body's
+/// whole-chain stage validation ([`StageSeed::branch`]'s role: every
+/// stage validates, a conditional in a later `NEXT` stage included) —
+/// returning the arm's output columns (the driver's own names
+/// derivation, the same empty-seed computation every arm's always
+/// used). The one spelling the first arm and every later arm read.
+fn check_conditional_arm(
+    predicate: Option<&Expr>,
+    query: &Query,
+    env: &Env,
+    is_write_procedure: &mut impl FnMut(&str) -> bool,
+) -> Result<Vec<String>> {
+    if let Some(predicate) = predicate {
+        check_pred(env, is_write_procedure, predicate)?;
+    }
+    super::refuse_unaliased_terminal_returns(
+        query,
+        "NoExpressionAlias: expressions returned by conditional clauses must use AS",
+    )?;
+    super::chain::validate_query_with_env(
+        query,
+        super::chain::StageSeed::branch(env.clone()),
+        is_write_procedure,
+        // The arm body's final clause is the arm's own conclusion — its
+        // return/update discipline — so the conclude rule judges it.
+        super::chain::ConcludingScope::Judged,
+    )
+}
+
 pub(super) fn check_conditional_clause(
     env: &mut Env,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
@@ -512,41 +563,33 @@ pub(super) fn check_conditional_clause(
     else {
         unreachable!("clause arm");
     };
-    // The WHEN branches and the ELSE arm are one policy: each body shares
-    // the enclosing scope, and the first body's column list is the shape
+    // The 42N3A compatibility rule first, as its own pass — the
+    // conditional module's refuse_mixed_arm_classes states the
+    // precedence — then the per-arm rules: each body shares the
+    // enclosing scope, and the first body's column list is the shape
     // every later one must match.
-    let bodies = branches
-        .iter()
-        .map(|(predicate, query)| (Some(predicate), query))
-        .chain(else_query.as_deref().map(|query| (None, query)));
-    let mut expected = None;
+    super::conditional::refuse_mixed_arm_classes(
+        branches,
+        else_query.as_deref(),
+        is_write_procedure,
+    )?;
+    let mut bodies = relate_ir::try_conditional_arm_bodies(branches, else_query.as_deref())?;
+    // The first arm sets the shape; the fallible enumeration refused the
+    // branchless conditional before this point, so the first body is
+    // known present — no Option to paper over.
+    let (predicate, first) = bodies
+        .next()
+        .expect("the fallible arm enumeration refused the branchless conditional");
+    let expected = check_conditional_arm(predicate, first, env, is_write_procedure)?;
     for (predicate, query) in bodies {
-        if let Some(predicate) = predicate {
-            check_pred(env, is_write_procedure, predicate)?;
-        }
-        // The branch body's terminal-RETURN alias rule — the one shared
-        // spelling, this site's text.
-        super::refuse_unaliased_terminal_returns(
-            query,
-            "NoExpressionAlias: expressions returned by conditional clauses must use AS",
-        )?;
-        for part in &query.parts {
-            validate_nested_body(
-                &part.clauses,
-                super::Scope::branch_body(env.clone()),
-                is_write_procedure,
-            )?;
-        }
-        let names = query_output_names(query)?;
-        if expected.as_ref().is_some_and(|e| e != &names) {
+        let names = check_conditional_arm(predicate, query, env, is_write_procedure)?;
+        if expected != names {
             return Err(Error::syntax(
                 "ColumnNameConflict: conditional branches must return the same columns",
             ));
         }
-        expected = Some(names);
     }
     *env = expected
-        .unwrap_or_default()
         .into_iter()
         .map(|name| (name, Binding::Value))
         .collect();

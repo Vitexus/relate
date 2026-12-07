@@ -18,15 +18,22 @@
 //! The name-collection folds live in [`vars`](self::vars); this module
 //! keeps the `Expr` traversal core and the scope model.
 
+use std::ops::ControlFlow;
+
 use relate_names::SmallName;
 
 use crate::{Expr, LabelExpr, MapProjectionItem};
 
+mod qpp;
 mod vars;
 
 // The name-collection family's one path out of the private `vars`
 // module: the crate re-export in `lib.rs` reads these names from here,
 // so the public spelling (`relate_ir::expr_vars` &c.) never changed.
+pub use qpp::{
+    each_element_binding_name, each_group_binding_name, path_defers_qpp_predicates,
+    qpp_predicate_split, qpp_predicates, QppPredicateSplit,
+};
 pub use vars::{
     all_vars_satisfy, correlated_reads, exists_outer_vars, expr_row_vars, expr_vars,
     label_expr_vars, map_projection_shorthand_names, path_pattern_vars, references_any,
@@ -435,10 +442,30 @@ impl Expr {
     /// payload classification ([`bearing`](Expr::bearing)), so walkers
     /// that must refuse or specially handle these variants consult this
     /// predicate — or the payload itself — instead of re-listing the
-    /// variants. The `scope_bearing_variants_match_children_skip_set`
-    /// test keeps it aligned with `children()`'s skip set.
+    /// variants. The
+    /// `scope_bearing_variants_read_the_graph_and_match_children_skip_set`
+    /// test keeps it aligned with `children()`'s skip set and with
+    /// [`reads_graph`](Self::reads_graph)'s reads answer.
     pub fn is_scope_bearing(&self) -> bool {
         self.bearing().is_some()
+    }
+
+    /// Whether evaluating the expression reads the graph: a pattern
+    /// predicate, an expression `shortestPath`, an
+    /// `EXISTS`/`COUNT`/`COLLECT` subquery — a pattern comprehension
+    /// included, lowering to `COLLECT` on the way here. The published
+    /// name of the reads answer, so consumers asking "does this read
+    /// the graph?" call this predicate instead of the scope fact; the
+    /// answer is today exactly the scope-bearing classification
+    /// ([`is_scope_bearing`](Self::is_scope_bearing) — the payload set
+    /// [`bearing`](Expr::bearing) unifies, the one home of the variant
+    /// list), so this predicate delegates rather than re-listing the
+    /// variants: it is the one place a future scope-bearing variant
+    /// that does *not* read the graph diverges. The
+    /// `scope_bearing_variants_read_the_graph_and_match_children_skip_set`
+    /// test pins today's agreement.
+    pub fn reads_graph(&self) -> bool {
+        self.is_scope_bearing()
     }
 
     /// Whether the variant binds its own identifiers (a comprehension's or
@@ -483,22 +510,41 @@ impl Expr {
         hit
     }
 
-    /// Whether `self` contains `needle` as itself or as a subexpression —
-    /// an equality test over the crate's one deep pre-order descent
-    /// (`walk_query`'s `walk_expr`), which reaches the pattern- and
-    /// subquery-bearing variants [`each_child`](Expr::each_child) skips
-    /// because they carry their own structure (`COUNT { RETURN a.p + 1 }`
-    /// holds the read of `a`). No private second descent: the reach and
-    /// its scope model live in the walker every deep reader rides.
-    pub fn contains_deep(&self, needle: &Expr) -> bool {
-        let mut hit = false;
+    /// Whether `pred` holds for this expression or any descendant in
+    /// the crate's one deep pre-order descent (`walk_query`'s
+    /// `walk_expr`), which reaches the pattern- and subquery-bearing
+    /// variants [`each_child`](Expr::each_child) skips because they
+    /// carry their own structure (`COUNT { RETURN a.p + 1 }` holds the
+    /// read of `a`). [`any`](Expr::any)'s deep twin, short-circuit and
+    /// all — the descent's [`ControlFlow`] seam stops the whole walk at
+    /// the first expression that answers — and the predicate form every
+    /// deep reader rides ([`contains_deep`](Expr::contains_deep) is its
+    /// equality specialization), so a probe over the descent never
+    /// re-spells its scaffolding. Crate-internal: the public shape is
+    /// its consumer (`contains_deep`).
+    pub(crate) fn any_deep(&self, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         crate::walk_query::walk_expr(
             self,
             crate::walk_query::ExprRole::Read,
             &mut |_, _| {},
-            &mut |expr, _| hit |= expr == needle,
-        );
-        hit
+            &mut |expr, _| {
+                if pred(expr) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        )
+        .is_break()
+    }
+
+    /// Whether `self` contains `needle` as itself or as a subexpression
+    /// — [`any_deep`](Expr::any_deep)'s equality specialization, over
+    /// the same deep descent and its scope model. No private second
+    /// descent: the reach and its scope model live in the walker every
+    /// deep reader rides.
+    pub fn contains_deep(&self, needle: &Expr) -> bool {
+        self.any_deep(&mut |expr| expr == needle)
     }
 }
 
@@ -599,6 +645,22 @@ pub fn root_variable(expr: &Expr) -> Option<&SmallName> {
 /// added to [`Expr::binds_identifiers`] without an arm here would otherwise
 /// have its per-element bodies walked as per-row reads.
 pub fn walk_scope_children<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr, ChildScope)) {
+    let _: ControlFlow<()> = try_walk_scope_children(expr, &mut |child, scope| {
+        f(child, scope);
+        ControlFlow::Continue(())
+    });
+}
+
+/// [`walk_scope_children`]'s stoppable form: the first child whose visitor
+/// breaks ends the walk and its break value is returned — the one
+/// enumeration of the scope model, so a fold that must stop early (a
+/// read-set predicate) never hand-rolls a flow accumulator around the
+/// unconditional walk. [`walk_scope_children`] is this with a visitor that
+/// always continues.
+pub(crate) fn try_walk_scope_children<'a, B>(
+    expr: &'a Expr,
+    f: &mut impl FnMut(&'a Expr, ChildScope) -> ControlFlow<B>,
+) -> ControlFlow<B> {
     match expr {
         Expr::ListComp {
             ident,
@@ -606,12 +668,12 @@ pub fn walk_scope_children<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr, Chil
             predicate,
             projection,
         } => {
-            f(list, ChildScope::Enclosing);
+            f(list, ChildScope::Enclosing)?;
             let bound = vec![ident.clone()];
             if let Some(predicate) = predicate {
-                f(predicate, ChildScope::Element(bound.clone()));
+                f(predicate, ChildScope::Element(bound.clone()))?;
             }
-            f(projection, ChildScope::Element(bound));
+            f(projection, ChildScope::Element(bound))?;
         }
         Expr::MapComp {
             key_ident,
@@ -621,17 +683,17 @@ pub fn walk_scope_children<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr, Chil
             key_expr,
             value_expr,
         } => {
-            f(source, ChildScope::Enclosing);
+            f(source, ChildScope::Enclosing)?;
             let mut bound = Vec::new();
             if let Some(key_ident) = key_ident {
                 bound.push(key_ident.clone());
             }
             bound.push(value_ident.clone());
             if let Some(predicate) = predicate {
-                f(predicate, ChildScope::Element(bound.clone()));
+                f(predicate, ChildScope::Element(bound.clone()))?;
             }
-            f(key_expr, ChildScope::Element(bound.clone()));
-            f(value_expr, ChildScope::Element(bound));
+            f(key_expr, ChildScope::Element(bound.clone()))?;
+            f(value_expr, ChildScope::Element(bound))?;
         }
         Expr::Quantifier {
             ident,
@@ -639,8 +701,8 @@ pub fn walk_scope_children<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr, Chil
             predicate,
             ..
         } => {
-            f(list, ChildScope::Enclosing);
-            f(predicate, ChildScope::Element(vec![ident.clone()]));
+            f(list, ChildScope::Enclosing)?;
+            f(predicate, ChildScope::Element(vec![ident.clone()]))?;
         }
         Expr::Reduce {
             accumulator,
@@ -649,12 +711,12 @@ pub fn walk_scope_children<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr, Chil
             list,
             expression,
         } => {
-            f(initial, ChildScope::Enclosing);
-            f(list, ChildScope::Enclosing);
+            f(initial, ChildScope::Enclosing)?;
+            f(list, ChildScope::Enclosing)?;
             f(
                 expression,
                 ChildScope::Element(vec![accumulator.clone(), ident.clone()]),
-            );
+            )?;
         }
         Expr::AllReduce {
             accumulator,
@@ -664,20 +726,159 @@ pub fn walk_scope_children<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr, Chil
             expression,
             predicate,
         } => {
-            f(initial, ChildScope::Enclosing);
-            f(list, ChildScope::Enclosing);
+            f(initial, ChildScope::Enclosing)?;
+            f(list, ChildScope::Enclosing)?;
             let bound = vec![accumulator.clone(), ident.clone()];
-            f(expression, ChildScope::Element(bound.clone()));
-            f(predicate, ChildScope::Element(bound));
+            f(expression, ChildScope::Element(bound.clone()))?;
+            f(predicate, ChildScope::Element(bound))?;
         }
         other => {
             debug_assert!(
                 !other.binds_identifiers(),
                 "identifier-binding variant missing a walk_scope_children arm: {other:?}"
             );
-            other.each_child(&mut |child| f(child, ChildScope::Enclosing));
+            if let Err(stop) =
+                other.try_each_child(&mut |child| match f(child, ChildScope::Enclosing) {
+                    ControlFlow::Continue(()) => Ok(()),
+                    ControlFlow::Break(stop) => Err(stop),
+                })
+            {
+                return ControlFlow::Break(stop);
+            }
         }
     }
+    ControlFlow::Continue(())
+}
+
+/// Rebuild `expr` with every direct child mapped through `f`, handing `f` each
+/// child's [`ChildScope`] — the rebuild counterpart of [`walk_scope_children`]
+/// and the scope-aware counterpart of [`Expr::map_children`].
+///
+/// For every identifier-binding variant ([`Expr::binds_identifiers`]), the
+/// source/initial children receive [`ChildScope::Enclosing`] and the
+/// per-element body children receive [`ChildScope::Element`] with that
+/// variant's bound identifiers. All other variants delegate to
+/// [`Expr::map_children`] with [`ChildScope::Enclosing`].
+pub fn try_map_scope_children<E>(
+    expr: &Expr,
+    f: &mut impl FnMut(&Expr, ChildScope) -> std::result::Result<Expr, E>,
+) -> std::result::Result<Expr, E> {
+    Ok(match expr {
+        Expr::ListComp {
+            ident,
+            list,
+            predicate,
+            projection,
+        } => {
+            let list = Box::new(f(list, ChildScope::Enclosing)?);
+            let bound = vec![ident.clone()];
+            let predicate = predicate
+                .as_deref()
+                .map(|p| f(p, ChildScope::Element(bound.clone())).map(Box::new))
+                .transpose()?;
+            let projection = Box::new(f(projection, ChildScope::Element(bound))?);
+            Expr::ListComp {
+                ident: ident.clone(),
+                list,
+                predicate,
+                projection,
+            }
+        }
+        Expr::MapComp {
+            key_ident,
+            value_ident,
+            source,
+            predicate,
+            key_expr,
+            value_expr,
+        } => {
+            let source = Box::new(f(source, ChildScope::Enclosing)?);
+            let mut bound = Vec::new();
+            if let Some(key_ident) = key_ident {
+                bound.push(key_ident.clone());
+            }
+            bound.push(value_ident.clone());
+            let predicate = predicate
+                .as_deref()
+                .map(|p| f(p, ChildScope::Element(bound.clone())).map(Box::new))
+                .transpose()?;
+            let key_expr = Box::new(f(key_expr, ChildScope::Element(bound.clone()))?);
+            let value_expr = Box::new(f(value_expr, ChildScope::Element(bound))?);
+            Expr::MapComp {
+                key_ident: key_ident.clone(),
+                value_ident: value_ident.clone(),
+                source,
+                predicate,
+                key_expr,
+                value_expr,
+            }
+        }
+        Expr::Quantifier {
+            kind,
+            ident,
+            list,
+            predicate,
+        } => {
+            let list = Box::new(f(list, ChildScope::Enclosing)?);
+            let predicate = Box::new(f(predicate, ChildScope::Element(vec![ident.clone()]))?);
+            Expr::Quantifier {
+                kind: *kind,
+                ident: ident.clone(),
+                list,
+                predicate,
+            }
+        }
+        Expr::Reduce {
+            accumulator,
+            initial,
+            ident,
+            list,
+            expression,
+        } => {
+            let initial = Box::new(f(initial, ChildScope::Enclosing)?);
+            let list = Box::new(f(list, ChildScope::Enclosing)?);
+            let expression = Box::new(f(
+                expression,
+                ChildScope::Element(vec![accumulator.clone(), ident.clone()]),
+            )?);
+            Expr::Reduce {
+                accumulator: accumulator.clone(),
+                initial,
+                ident: ident.clone(),
+                list,
+                expression,
+            }
+        }
+        Expr::AllReduce {
+            accumulator,
+            initial,
+            ident,
+            list,
+            expression,
+            predicate,
+        } => {
+            let initial = Box::new(f(initial, ChildScope::Enclosing)?);
+            let list = Box::new(f(list, ChildScope::Enclosing)?);
+            let bound = vec![accumulator.clone(), ident.clone()];
+            let expression = Box::new(f(expression, ChildScope::Element(bound.clone()))?);
+            let predicate = Box::new(f(predicate, ChildScope::Element(bound))?);
+            Expr::AllReduce {
+                accumulator: accumulator.clone(),
+                initial,
+                ident: ident.clone(),
+                list,
+                expression,
+                predicate,
+            }
+        }
+        other => {
+            debug_assert!(
+                !other.binds_identifiers(),
+                "identifier-binding variant missing a try_map_scope_children arm: {other:?}"
+            );
+            other.map_children(&mut |child| f(child, ChildScope::Enclosing))?
+        }
+    })
 }
 
 /// The one enumeration of a label expression's dynamic (`$(…)`) child

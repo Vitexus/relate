@@ -6,20 +6,15 @@
 //! empty result — and a top-level unit `WHEN` returns no rows. A `NEXT`
 //! stage ending in a void call seeds the next stage with one row
 //! (ADR-0287), like a write stage. A standalone top-level call keeps
-//! returning its own rows. Every expectation is the reference
-//! implementation's answer on the `CREATE (:A), (:B)` graph, except the
-//! one pinned engine answer its test marks.
+//! returning its own rows. An `EXISTS { … }` / `COUNT { … }` body
+//! concluding in a void call keeps its rows the same way — the terminal
+//! call's empty unit result is the statement-boundary fact, never the
+//! body's rows. Every expectation is the reference implementation's
+//! answer on the `CREATE (:A), (:B)` graph.
 
 use crate::common;
 
-use common::{column_ints, column_strings, connection, rows, run};
-
-/// The two-label graph every case runs on: `db.labels()` yields two rows.
-fn ab_store() -> relate::Connection {
-    let mut c = connection();
-    run(&mut c, "CREATE (:A), (:B)");
-    c
-}
+use common::{ab_store, column_ints, column_strings, first_column_bools, rows, run};
 
 fn sorted_strings(c: &mut relate::Connection, statement: &str) -> Vec<String> {
     let mut strings = column_strings(c, statement);
@@ -111,6 +106,94 @@ fn a_when_arm_concluding_in_a_call_is_unit() {
     );
 }
 
+/// An `EXISTS`/`COUNT` expression-subquery body concluding in a void
+/// call keeps its rows: the call passed the driving rows through — a
+/// lone void-call body its one unit row — and the empty unit result the
+/// terminal call reports (a statement-boundary fact) never shadows
+/// them. A void call over an emptied driving table passes nothing
+/// through, a void call with clauses after it keeps the pipeline rows,
+/// and the yielding controls bracket the rule (the missing-`YIELD`
+/// rejection is `procedure_validation`'s battery, not this test's
+/// subject).
+#[test]
+fn an_expression_subquery_body_concluding_in_a_void_call_keeps_its_rows() {
+    let mut c = ab_store();
+    // The EXISTS family: the lone void call, the void call after other
+    // clauses, the void UNION arms, the mid-body void call with clauses
+    // after it, the NEXT-tail chains, the per-outer-row answers, the
+    // emptied driving table (a void call never fabricates the unit row
+    // over no rows), and the yielding control.
+    for (statement, expected) in [
+        ("RETURN EXISTS { CALL db.awaitIndexes() } AS e", vec![true]),
+        (
+            "RETURN EXISTS { MATCH (n) CALL db.awaitIndexes() } AS e",
+            vec![true],
+        ),
+        (
+            "RETURN EXISTS { CALL db.awaitIndexes() UNION CALL db.awaitIndexes() } AS e",
+            vec![true],
+        ),
+        (
+            "RETURN EXISTS { CALL db.awaitIndexes() WITH 1 AS x } AS e",
+            vec![true],
+        ),
+        (
+            "RETURN EXISTS { CALL db.awaitIndexes() NEXT RETURN 1 AS a } AS e",
+            vec![true],
+        ),
+        (
+            "RETURN EXISTS { MATCH (n) CALL db.awaitIndexes() NEXT RETURN 1 AS a } AS e",
+            vec![true],
+        ),
+        (
+            "UNWIND [1, 2] AS i RETURN EXISTS { CALL db.awaitIndexes() } AS e",
+            vec![true, true],
+        ),
+        (
+            "RETURN EXISTS { MATCH (n:Nope) CALL db.awaitIndexes() } AS e",
+            vec![false],
+        ),
+        (
+            "RETURN EXISTS { CALL db.labels() YIELD label } AS e",
+            vec![true],
+        ),
+    ] {
+        assert_eq!(
+            first_column_bools(&run(&mut c, statement)),
+            expected,
+            "{statement}"
+        );
+    }
+    // The COUNT family: the lone void call's one unit row, the void call
+    // after other clauses counting the driving rows, the NEXT-tail
+    // chain, the emptied driving table, and the yielding controls (a
+    // `YIELD` call's own rows are the body's rows, composed with the
+    // driving rows before it).
+    for (statement, expected) in [
+        ("RETURN COUNT { CALL db.awaitIndexes() } AS c", 1),
+        ("RETURN COUNT { MATCH (n) CALL db.awaitIndexes() } AS c", 2),
+        (
+            "RETURN COUNT { CALL db.awaitIndexes() NEXT RETURN 1 AS a } AS c",
+            1,
+        ),
+        (
+            "RETURN COUNT { MATCH (n:Nope) CALL db.awaitIndexes() } AS c",
+            0,
+        ),
+        ("RETURN COUNT { CALL db.labels() YIELD label } AS c", 2),
+        (
+            "RETURN COUNT { MATCH (n) CALL db.labels() YIELD label } AS c",
+            4,
+        ),
+    ] {
+        assert_eq!(
+            column_ints(&mut c, statement),
+            vec![expected],
+            "{statement}"
+        );
+    }
+}
+
 #[test]
 fn a_void_call_stage_seeds_the_next_stage_with_one_row() {
     let mut c = ab_store();
@@ -131,17 +214,6 @@ fn a_void_call_stage_seeds_the_next_stage_with_one_row() {
     );
     // A projecting stage with no rows seeds nothing.
     assert!(rows(&mut c, "MATCH (n:Nope) RETURN n NEXT RETURN 1 AS y").is_empty());
-}
-
-#[test]
-fn a_yield_call_stage_seeds_the_next_stage_with_its_own_rows() {
-    // The engine's answer for a shape the reference rejects at compile
-    // time (its body-level call-site rule is separate work), pinned so
-    // the seeding rule cannot drift: only a void call seeds one row; a
-    // `YIELD` call's rows are the stage's, so an empty one seeds none.
-    let statement = "CALL () { CALL db.labels() YIELD label NEXT RETURN count(*) AS c } RETURN c";
-    assert_eq!(column_ints(&mut connection(), statement), vec![0]);
-    assert_eq!(column_ints(&mut ab_store(), statement), vec![2]);
 }
 
 #[test]
@@ -176,4 +248,64 @@ fn projecting_bodies_and_standalone_calls_keep_their_rows() {
         column_ints(&mut c, "CALL () { CREATE (:C) } RETURN 1 AS z"),
         vec![1]
     );
+}
+
+/// The `EXISTS`/`COUNT` body composition rules bracketing the unit form:
+/// a final `NEXT` stage or a conditional arm concluding without `RETURN`
+/// is a FINISH-ending query (only a lone stage's void call is the unit
+/// form), and RETURN-omitting UNION arms must agree on concluding in a
+/// void call.
+#[test]
+fn expression_body_composition_rules_refuse_what_the_reference_refuses() {
+    let mut c = ab_store();
+    for (statement, message) in [
+        (
+            "RETURN EXISTS { WHEN true THEN { CALL db.awaitIndexes() } } AS e",
+            "An Exists Expression cannot contain a query ending with FINISH",
+        ),
+        (
+            "RETURN COUNT { WHEN true THEN { CALL db.awaitIndexes() } } AS c",
+            "A Count Expression cannot contain a query ending with FINISH",
+        ),
+        (
+            "RETURN EXISTS { CALL db.awaitIndexes() NEXT CALL db.awaitIndexes() } AS e",
+            "An Exists Expression cannot contain a query ending with FINISH",
+        ),
+        (
+            "RETURN COUNT { RETURN 1 AS a NEXT CALL db.awaitIndexes() } AS c",
+            "A Count Expression cannot contain a query ending with FINISH",
+        ),
+        (
+            "RETURN EXISTS { CALL db.awaitIndexes() UNION CALL db.labels() YIELD label } AS e",
+            "All UNION subqueries must have the same return column names",
+        ),
+    ] {
+        let error = common::refused_literal(&mut c, statement);
+        assert!(error.to_string().contains(message), "{statement}: {error}");
+    }
+    // The literal FINISH keeps its own rejection.
+    let error = common::refused_literal(&mut c, "RETURN EXISTS { MATCH (n) FINISH } AS e");
+    assert!(
+        error
+            .to_string()
+            .contains("FINISH is not allowed in a subquery expression"),
+        "{error}"
+    );
+    for (statement, expected) in [
+        ("RETURN EXISTS { CALL db.awaitIndexes() } AS e", vec![true]),
+        (
+            "RETURN EXISTS { MATCH (n) UNION CALL db.labels() YIELD label } AS e",
+            vec![true],
+        ),
+        (
+            "RETURN EXISTS { WHEN true THEN { RETURN 1 AS x } } AS e",
+            vec![true],
+        ),
+    ] {
+        assert_eq!(
+            first_column_bools(&run(&mut c, statement)),
+            expected,
+            "{statement}"
+        );
+    }
 }

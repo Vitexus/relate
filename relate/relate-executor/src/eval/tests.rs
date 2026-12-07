@@ -7,6 +7,7 @@
 use super::*;
 use crate::graph::Graph;
 use relate_core::VectorCoordKind;
+use relate_ir::MapProjectionItem;
 use relate_model::VectorCoords;
 use std::sync::Arc;
 
@@ -124,13 +125,10 @@ fn variable_read_and_row_carry_share_payloads() {
     );
     row.insert(
         "map".into(),
-        Value::Map(
-            BTreeMap::from([
-                ("a".to_string(), Value::Int(1)),
-                ("b".to_string(), Value::String("two".into())),
-            ])
-            .into(),
-        ),
+        Value::map(BTreeMap::from([
+            ("a".to_string(), Value::Int(1)),
+            ("b".to_string(), Value::String("two".into())),
+        ])),
     );
     row.insert("string".into(), Value::String("x".repeat(1_000).into()));
     row.insert(
@@ -232,23 +230,26 @@ fn all_properties_map_projection_reads_the_store_entry() {
     // bound value; the builder's anonymous nodes carry no properties.
     assert_eq!(
         exec_cypher(&g, "MATCH (n:Person) RETURN n{.*, k: 1} AS p").rows,
-        vec![vec![Value::Map(
-            BTreeMap::from([("k".to_string(), Value::Int(1))]).into()
-        )]]
+        vec![vec![Value::map(BTreeMap::from([(
+            "k".to_string(),
+            Value::Int(1)
+        )]))]]
     );
     // The relationship arm follows the same policy: the stored property
     // is projected, and an explicit key overrides it.
     assert_eq!(
         exec_cypher(&g, "MATCH ()-[r:KNOWS]->() RETURN r{.*} AS p").rows,
-        vec![vec![Value::Map(
-            BTreeMap::from([("since".to_string(), Value::Int(2020))]).into()
-        )]]
+        vec![vec![Value::map(BTreeMap::from([(
+            "since".to_string(),
+            Value::Int(2020)
+        )]))]]
     );
     assert_eq!(
         exec_cypher(&g, "MATCH ()-[r:KNOWS]->() RETURN r{.*, since: 7} AS p").rows,
-        vec![vec![Value::Map(
-            BTreeMap::from([("since".to_string(), Value::Int(7))]).into()
-        )]]
+        vec![vec![Value::map(BTreeMap::from([(
+            "since".to_string(),
+            Value::Int(7)
+        )]))]]
     );
 }
 

@@ -187,12 +187,32 @@ pub struct PlanHashJoinWire {
     pub semi_mask_rejected: u64,
 }
 
+impl PlanHashJoinWire {
+    /// Whether a HashJoin or SemiMasker ran on the operator — the group's
+    /// one presence rule, the gate the executor counts and the wire emits
+    /// by (`build_rows > 0`): absence is the whole "no join" fact.
+    pub(crate) fn ran(&self) -> bool {
+        self.build_rows > 0
+    }
+}
+
 /// The vector scans a PROFILE node ran, by the path that served each: the
-/// packed matrix (ADR-0705) or the `Value` sweep it declined to.
+/// binary companion's prune and exact rerank (ADR-0424), or the exact
+/// `Value` sweep it declines to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlanVectorScanWire {
-    pub matrix: u64,
     pub value_scan: u64,
+    pub companion: u64,
+}
+
+impl PlanVectorScanWire {
+    /// Whether a vector scan ran on the operator — the group's one
+    /// presence rule (the executor twin is `VectorScanCounters::ran`): the
+    /// wire emits `VectorScanValue` / `VectorScanCompanion` together only
+    /// when one did, so a scan-free node carries neither.
+    pub(crate) fn ran(&self) -> bool {
+        self.value_scan + self.companion > 0
+    }
 }
 
 /// The bound-both-ends ExpandInto probe counters a PROFILE node reports:
@@ -201,6 +221,15 @@ pub struct PlanVectorScanWire {
 pub struct PlanExpandIntoWire {
     pub probes: u64,
     pub reversed: u64,
+}
+
+impl PlanExpandIntoWire {
+    /// Whether an ExpandInto probe ran on the operator — the group's one
+    /// presence rule, the gate the executor counts and the wire emits by
+    /// (`probes > 0`): absence is the whole "no probe" fact.
+    pub(crate) fn ran(&self) -> bool {
+        self.probes > 0
+    }
 }
 
 /// The frontier family's run counters a PROFILE node reports (ADR-0478):

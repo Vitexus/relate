@@ -1,7 +1,7 @@
 //! List, map, comprehension and `reduce` expressions.
 
 use super::super::comprehension_where::ComprehensionWhereContext;
-use super::super::BracketSet;
+use super::super::{BracketSet, MapKeyGrammar};
 use super::*;
 
 /// `parse_reduce_head`'s result: the `( acc = init, var IN list | expr`
@@ -131,6 +131,12 @@ impl<'a> Parser<'a> {
     /// expressions and GPM forms (`(n:A|B)-->()`, `(IS A&B)-->()`), bare
     /// node or juxtaposed bodies (`(n)`, `(a)(b)`), parenthesized subpaths
     /// (`((q = (a)-->(b)))`) and the `shortestPath(...)` wrapper alike.
+    /// The gate answers only "a pattern follows the `=`", so it stays on
+    /// the general grammar: a juxtaposed body still commits to the
+    /// comprehension reading, where the committing parse
+    /// (`parse_pattern_comprehension_path`) applies the comprehension
+    /// body's own grammar and rejects the juxtaposed pair at the second
+    /// element's `(`.
     ///
     /// The probe is invisible when it does not commit: the token position
     /// and every clause-level side-effect flag the parse can set (the
@@ -158,10 +164,12 @@ impl<'a> Parser<'a> {
     }
 
     /// Lookahead from a `(` without consuming tokens: true when the tokens at
-    /// the current position form a node pattern followed by `-` or `<-`. That
+    /// the current position form a node pattern followed by `-` or `<-` and
+    /// then a token that continues a relationship (`[`, `-`, `->`). That
     /// relationship start is what tells a pattern (a pattern comprehension
     /// after `[`, a pattern predicate such as `WHERE (n)-->()`) apart from a
-    /// bracketed or parenthesized expression.
+    /// bracketed or parenthesized expression — including one followed by a
+    /// subtraction (`(x) - 3`, `(x) - (3)`).
     ///
     /// The probe runs the real reader — `parse_node_pattern` under the
     /// one [`Parser::probe`] save/restore policy, its verdict memoized
@@ -178,9 +186,10 @@ impl<'a> Parser<'a> {
     pub(in crate::parser) fn node_pattern_precedes_relationship(&mut self) -> bool {
         debug_assert_eq!(self.peek_type(), TokenType::LeftParen);
         self.probe_verdict(ProbeGate::LeftParenNodePattern, |parser| {
-            parser
-                .parse_node_pattern()
-                .is_ok_and(|_| parser.peek_type().is_relationship_start())
+            parser.parse_node_pattern().is_ok_and(|_| {
+                parser.peek_type().is_relationship_start()
+                    && parser.peek_at(1).ty.continues_relationship_head()
+            })
         })
     }
 
@@ -200,19 +209,19 @@ impl<'a> Parser<'a> {
         opener: usize,
     ) -> ParseResult<Expr> {
         // A pattern comprehension's inner pattern is its own pattern
-        // context for the quantifier-mixing check: its quantifier forms
-        // accumulate into the clause's comprehension-scoped flags instead
-        // of combining with the clause's own forms (a legacy `[:R*1..2]`
-        // inside a comprehension nested in a quantified path pattern's
-        // WHERE is legal -- Neo4j QuantifiedPathPatternAcceptance -- while
-        // two comprehensions' forms still combine with each other through
+        // context for the clause-local group: its label facts never
+        // reach the enclosing clause's INSERT rejections, and its
+        // quantifier forms accumulate into the clause's
+        // comprehension-scoped flags instead of combining with the
+        // clause's own forms (a legacy `[:R*1..2]` inside a
+        // comprehension nested in a quantified path pattern's WHERE is
+        // legal -- Neo4j QuantifiedPathPatternAcceptance -- while two
+        // comprehensions' forms still combine with each other through
         // the shared accumulators). See
-        // `comprehension_quantifiers`.
-        let saved = std::mem::take(&mut self.side_effects.quantifiers);
-        let pattern = self.parse_pattern_path();
-        let inner = std::mem::replace(&mut self.side_effects.quantifiers, saved);
-        self.side_effects.comprehension_quantifiers.absorb(inner);
-        let pattern = pattern?;
+        // `ClauseLocalState::fold_pattern_context` (via
+        // `with_pattern_comprehension_body`).
+        let pattern =
+            self.with_pattern_comprehension_body(Self::parse_pattern_comprehension_path)?;
 
         // A pattern comprehension always needs `| <map>`, so a `]` right
         // after the scanned label chain proves `|` was the separator.
@@ -429,7 +438,16 @@ impl<'a> Parser<'a> {
         })
     }
 
-    pub(in crate::parser) fn parse_map_literal(&mut self) -> ParseResult<Vec<MapPair>> {
+    /// Parses a `{...}` map literal's pairs (the current token must be
+    /// `{`), the one body shared by the map-literal expression, pattern
+    /// property maps, and schema-DDL `OPTIONS` maps. `key_grammar`
+    /// selects which key forms this site accepts — the expression
+    /// grammar takes name keys only, the other two keep the wider
+    /// string-key reading (see [`MapKeyGrammar`]).
+    pub(in crate::parser) fn parse_map_literal(
+        &mut self,
+        key_grammar: MapKeyGrammar,
+    ) -> ParseResult<Vec<MapPair>> {
         self.expect(TokenType::LeftBrace)?;
         let mut pairs = Vec::new();
         if self.peek_type() == TokenType::RightBrace {
@@ -441,7 +459,9 @@ impl<'a> Parser<'a> {
             // ADR-0191 point 5: an unquoted keyword is a map key too
             // (`{match: 1}`), so this reads through `is_schema_name()` --
             // the same predicate ADR-0169 uses for label/type names.
-            if !key_tok.ty.is_schema_name() && key_tok.ty != TokenType::String {
+            // Under `MapKeyGrammar::Name` a quoted string-literal key
+            // (`{'a': 1}`) joins the same rejection.
+            if !key_grammar.accepts(key_tok.ty) {
                 // A digit-leading key (`{1B2c3e67: 1}`) lexes as an
                 // `InvalidNumberLiteral` error token, but in *map-key* position
                 // the openCypher TCK classifies every invalid key as the generic
@@ -454,10 +474,7 @@ impl<'a> Parser<'a> {
                 return Err(self
                     .error_at_token(
                         &key_tok,
-                        format!(
-                            "expected map key (identifier or string), got {:?}",
-                            key_tok.literal
-                        ),
+                        format!("{}, got {:?}", key_grammar.expected(), key_tok.literal),
                     )
                     .with_detail("UnexpectedSyntax"));
             }

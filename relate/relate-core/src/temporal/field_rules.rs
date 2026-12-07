@@ -12,8 +12,6 @@
 //! and source temporals it resolved, so presence is decided once rather than
 //! re-inferred by the reader.
 
-use std::collections::BTreeMap;
-
 use crate::{Error, Result, Value};
 
 use super::clock::ClockKind;
@@ -21,7 +19,7 @@ use super::Temporal;
 
 /// The component-field map type: the constructor maps, the epoch validator
 /// and the readers all spell this one map.
-pub(super) type Fields = BTreeMap<String, Value>;
+pub(super) type Fields = crate::value::ValueMap;
 
 /// The multi-spelling aliases of a component field, shared by every probe
 /// and read so the camelCase/lowercase pairs are never spelled twice. The
@@ -38,7 +36,9 @@ pub(super) const EPOCH_SECONDS_KEYS: &[&str] = &["epochSeconds", "epochseconds"]
 /// The one presence notion: a field counts when it holds a non-null value. A
 /// null field is ignored by every reader, so it neither satisfies nor
 /// violates a rule, and the form classifier below decides presence the same
-/// way the reader does.
+/// way the reader does. The one exception is a null `time` key on the
+/// `datetime` constructor, rejected before any map route reads the map
+/// ([`check_null_time_source`]).
 fn present_value<'a>(m: &'a Fields, key: &str) -> Option<&'a Value> {
     m.get(key).filter(|value| !value.is_null())
 }
@@ -48,6 +48,19 @@ fn present_value<'a>(m: &'a Fields, key: &str) -> Option<&'a Value> {
 /// cannot decide a field's presence differently.
 pub(super) fn present(m: &Fields, key: &str) -> bool {
     present_value(m, key).is_some()
+}
+
+/// Whether `key` is present holding null — the complement of [`present`]
+/// over a present key, read only by the one rule that does not ignore a
+/// null field ([`check_null_time_source`]).
+fn holds_null(m: &Fields, key: &str) -> bool {
+    matches!(m.get(key), Some(Value::Null))
+}
+
+/// Whether the map holds any non-null value. A map without one names no
+/// temporal unit ([`at_least_one_unit`]), whatever its keys.
+fn names_any_value(m: &Fields) -> bool {
+    m.values().any(|value| !value.is_null())
 }
 
 /// Whether any spelling of an aliased field carries a non-null value — the
@@ -274,7 +287,7 @@ pub(super) fn validate(kind: ClockKind, m: &Fields) -> Result<Validated<'_>> {
     check_vocabulary(kind, m)?;
     // `check_vocabulary` already proved every key is one this kind consumes,
     // so emptiness is a value question.
-    if !m.values().any(|value| !value.is_null()) {
+    if !names_any_value(m) {
         return Err(at_least_one_unit());
     }
     check_timezone(kind, m)?;
@@ -295,6 +308,23 @@ fn check_timezone(kind: ClockKind, m: &Fields) -> Result<()> {
     {
         return Err(Error::ty(
             "Cannot assign time zone if also assigning other fields.",
+        ));
+    }
+    Ok(())
+}
+
+/// A `time` key holding null on a kind that [rejects a null time
+/// source](ClockKind::rejects_null_time_source) is the time source the
+/// reference engine cannot construct (`datetime({date: d, time: null})`
+/// raises `Cannot construct time from: NO_VALUE`). `construct_map` runs it
+/// before the map-form dispatch, so every route — the component fields, the
+/// epoch form (far instants included) and the clock reading — carries it.
+/// A map with no non-null value keeps its no-unit rejection: this rule
+/// never precedes it.
+pub(super) fn check_null_time_source(kind: ClockKind, m: &Fields) -> Result<()> {
+    if kind.rejects_null_time_source() && holds_null(m, "time") && names_any_value(m) {
+        return Err(Error::argument_error(
+            "Cannot construct time from: NO_VALUE",
         ));
     }
     Ok(())
@@ -417,18 +447,27 @@ fn check_time_fields(m: &Fields, sources: &Sources<'_>) -> Result<()> {
 }
 
 /// Neo4j's day-of-week range is 1..=7; the weekday selector otherwise maps
-/// modulo seven and would silently accept 0 and negatives.
+/// modulo seven and would silently accept 0 and negatives. The one range
+/// check, shared by the map constructors and the week-date string reader
+/// ([`check_day_of_week_value`]).
 fn check_day_of_week(m: &Fields) -> Result<()> {
     for key in DAY_OF_WEEK_KEYS {
-        if let Some(Value::Int(day)) = m.get(*key) {
-            if !(1..=7).contains(day) {
-                return Err(Error::argument_error(format!(
-                    "Invalid value for DayOfWeek (valid values 1 - 7): {day}"
-                )));
-            }
+        if let Some(Value::Int(day)) = m.get(key) {
+            check_day_of_week_value(*day)?;
         }
     }
     Ok(())
+}
+
+/// The one day-of-week value check: 1..=7 or the reference engine's
+/// `Invalid value for DayOfWeek` argument rejection.
+pub(super) fn check_day_of_week_value(day: i64) -> Result<()> {
+    if (1..=7).contains(&day) {
+        return Ok(());
+    }
+    Err(Error::argument_error(format!(
+        "Invalid value for DayOfWeek (valid values 1 - 7): {day}"
+    )))
 }
 
 /// Every key must be one the kind consumes. Non-`datetime` kinds do not

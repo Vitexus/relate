@@ -18,6 +18,17 @@ entry point per operation (ADR-0220).
 Empty URIs honor `RELATE_SNAPSHOT_FORMAT`. Persistent URIs honor
 `RELATE_CHECKPOINT_INTERVAL_SECS` and `RELATE_LOGICAL_GRAPH_SIZE_LIMIT`.
 
+## Platform requirements
+
+The Linux `librelate_ffi` builds are glibc builds: the release builds them
+in the same pinned baseline container as the CLI binaries and gate-checks
+each shipped `.so` with the CLI's floor script, so any Linux the CLI
+spec's [Platform requirements](../cli/spec.md) covers loads the library
+too — the floor value and its distro list live there, in the installer and
+in the release gate as one literal. The Android natives are a separate
+bionic build (ADR-0750); musl Linux is not a glibc floor and is not
+supported.
+
 ## Usage
 
 ```c
@@ -48,11 +59,11 @@ error shape and it travels with the call that failed.
 
 ## Error channel
 
-One error shape, two delivery points (ADR-0502 §2). The shape is a JSON
-object — no C structs cross the ABI:
+One error shape, two delivery points (ADR-0502 §2, ADR-0745). The shape is
+a JSON object — no C structs cross the ABI:
 
 ```json
-{"code":"Neo.ClientError.Statement.ArithmeticError","gql_status":"22G03","stage":"runtime","retryable":false,"message":"type error: / by zero"}
+{"code":"Neo.ClientError.Statement.ArithmeticError","gql_status":"22G03","stage":"runtime","retryable":false,"kind":"TypeError","message":"type error: / by zero"}
 ```
 
 | key | type | meaning |
@@ -61,33 +72,30 @@ object — no C structs cross the ABI:
 | `gql_status` | string | the GQLSTATUS (five characters) |
 | `stage` | `"compile"` \| `"runtime"` \| `"internal"` | parse/plan failure, execution failure, or a failure the engine never saw: a NULL or poisoned handle, a caught panic, an argument that failed to decode, a params-builder refusal |
 | `retryable` | bool | the drivers' transient test: `true` exactly when re-running the same work may succeed |
-| `message` | string | the engine's own message for a `compile`/`runtime` failure; the boundary's own for a NULL/poisoned handle or a refused argument; the fixed `internal error` for engine-internal, IO/storage/locked failures and caught panics |
+| `kind` | string | the machine-readable binding kind (ADR-0745): `"StorageError"`, `"SyntaxError"`, `"WriteConflict"`, … — the failure class to branch on without parsing the message; `"InternalError"` for the boundary's own failures |
+| `message` | string | the engine's own `Display` text through the in-process embedder's policy (ADR-0745) — the internal stage's storage, locked and IO messages cross, naming the store the embedding host itself supplied, while the engine-internal variant keeps the fixed `internal error` (its text is engine internals, including the panic payloads the engine's own containment wraps into it); the boundary's own message for a NULL/poisoned handle or a refused argument; the fixed `internal error` for a caught panic |
 
 The classification — `code`, `gql_status`, `stage`, `retryable` — comes from
-the engine's single table (`relate::error_info`); Bolt, HTTP, the CLI,
-Python and this ABI all derive from it, so a client never classifies an
-error itself. A `point()` argument rejection carries its site's `gql_status` (`22N20` dimension, `22N21` unknown srid/crs, `22N23` latitude, `22N24` non-finite, `22G03` wrong type) under `Neo.ClientError.Statement.ArgumentError`, not `42000`. Internal-class messages are genericized (ADR-0260): a
-storage failure's file path or a panic payload never crosses the ABI —
-`message` is the fixed `internal error` text, the same policy as Bolt's
-and HTTP's boundaries. The redacted original is logged to the host's
-stderr only when `RELATE_FFI_LOG=1` is set in the environment (read
-once per process) — the embedding application's stderr is its channel, so
-redaction is the default. Never branch on
+the engine's single table (`relate::error_info`), and `kind` from the one
+binding table (`relate::binding_error_metadata`, ADR-0745); Bolt, HTTP, the
+CLI, Python and this ABI all derive from them, so a client never
+classifies an
+error itself. A `point()` argument rejection carries its site's `gql_status` (`22N20` dimension, `22N21` unknown srid/crs, `22N23` latitude, `22N24` non-finite, `22G03` wrong type) under `Neo.ClientError.Statement.ArgumentError`, not `42000`. The message is the in-process embedder's policy (ADR-0745): the engine's own text crosses for every engine error but the engine-internal variant — the same text Python and wasm surface — because the embedding host owns the process and supplied the store path the storage messages name, while `Error::Internal`'s text (engine internals, including wrapped panic payloads) and caught panics keep the fixed `internal error`; the remote boundaries (Bolt, HTTP) keep ADR-0260's genericized text for the whole internal stage. The one text class that stays behind every boundary is a caught panic's payload: the message is the fixed `internal error`, and the payload is logged to the host's stderr only when `RELATE_FFI_LOG=1` is set in the environment (read once per process) — the embedding application's stderr is its channel, so redaction is the default. Never branch on
 `message` text; parse the JSON once into a
-typed error and map `retryable` to the client's transient class.
+typed error, branch on `kind`, and map `retryable` to the client's transient class.
 
 Where a failure comes back:
 
 | failure | status | where the shape is |
 | --- | --- | --- |
-| a statement fails (syntax, type, arithmetic, constraint, conflict, missing parameter, …) | `relate_query_params` returns **`RELATE_OK`**, `*out` is an **error result** | `relate_result_is_error(r) == 1` and `relate_result_error_json(r)` — result-owned, **do not free**; destroy the result as usual |
-| `relate_query_params` itself fails (NULL/poisoned connection, caught panic, an argument that failed to decode such as invalid UTF-8, a list builder passed as params) | `RELATE_ERROR`, `*out` is NULL | the trailing `char **error_json` out-param — caller-owned, free with `relate_free_string` |
+| a statement fails (syntax, type, arithmetic, constraint, conflict, missing parameter, …) | `relate_query_params` / `relate_classify_params` returns **`RELATE_OK`**, `*out` is an **error result** | `relate_result_is_error(r) == 1` and `relate_result_error_json(r)` — result-owned, **do not free**; destroy the result as usual |
+| `relate_query_params` / `relate_classify_params` itself fails (NULL/poisoned connection, caught panic, an argument that failed to decode such as invalid UTF-8, a list builder passed as params) | `RELATE_ERROR`, `*out` is NULL | the trailing `char **error_json` out-param — caller-owned, free with `relate_free_string` |
 | any other fallible status call: `database_open`, `database_open_read_only`, `connect_namespace`, `conn_set_namespace`, `conn_set_statement_timeout`, `conn_begin`, `conn_commit`, `conn_rollback`, `checkpoint`, every params putter | `RELATE_ERROR` | the trailing `error_json` out-param — caller-owned |
 | a walker accessor refuses | NULL / -1 / `RELATE_ERROR` | none — the return value is the whole report (see the walker) |
 | `relate_database_close(NULL)` / `relate_disconnect(NULL)` | `RELATE_ERROR` | none — these two calls have no `error_json` out-param |
 
 **The one trap:** a failing statement returns `RELATE_OK`. After every
-`RELATE_OK` from `relate_query_params`, test
+`RELATE_OK` from `relate_query_params` or `relate_classify_params`, test
 `relate_result_is_error` before reading cells.
 
 **Opting out.** Pass NULL for an `error_json` out-param and the call reports
@@ -155,6 +163,7 @@ Every function the header declares. `relate_status` is
 | Function | Returns | Notes |
 | --- | --- | --- |
 | `relate_query_params(relate_connection conn, const char *cypher, const relate_params params, relate_query_result *out, char **error_json)` | status | the one query entry point (ADR-0220). `params` is a builder root or a `put_map` child (read, not modified, reusable) or NULL for no parameters; a list builder is refused. A statement failure returns `RELATE_OK` with an error result; `RELATE_ERROR` is connection-level only, with `*out` NULL |
+| `relate_classify_params(relate_connection conn, const char *cypher, const relate_params params, relate_query_result *out, char **error_json)` | status | classify a statement without executing it (ADR-0773): the statement **as sent** planned with `params` bound (same rules as `relate_query_params`), answered with the EXPLAIN run's result shape — `relate_result_query_type`, `relate_result_plan_json` and `relate_result_notifications` populated, no columns or rows. Nothing executes under any preamble: `PROFILE CREATE (n)` answers `"w"` and leaves the graph untouched. A syntax error rides the result (`RELATE_OK`, error result) echoing the caller's own statement with the caller's caret — byte-identical to `relate_query_params`'s report, no injected `EXPLAIN` prefix. Same error-channel rules as `relate_query_params` |
 | `relate_conn_begin(relate_connection conn, char **error_json)` | status | explicit transaction (ADR-0028); single-level, one active per connection |
 | `relate_conn_commit(relate_connection conn, char **bookmark_out, char **error_json)` | status | commits the explicit transaction. `RELATE_OK`: `*bookmark_out` is the bookmark — caller-owned, free with `relate_free_string` — or NULL when the transaction committed nothing. `RELATE_ERROR`: the commit failed, `*bookmark_out` is NULL and `*error_json` carries the shape. A NULL `bookmark_out` is a refused call (the transaction is **not** committed) — see Bookmarks |
 | `relate_conn_rollback(relate_connection conn, char **error_json)` | status | rolls back |
@@ -205,8 +214,9 @@ is owned by the result**; there is no per-value free, and
 `RELATE_V_NULL=0`, `_BOOL=1`, `_INT=2`, `_FLOAT=3`, `_STRING=4`,
 `_NODE=5`, `_RELATIONSHIP=6`, `_PATH=7`, `_LIST=8`, `_MAP=9`, `_POINT=10`,
 `_DATE=11`, `_TIME=12`, `_LOCAL_TIME=13`, `_DATETIME=14`,
-`_LOCAL_DATETIME=15`, `_DURATION=16`, `_VECTOR=17`. Byte arrays cross as
-LIST of INT and UUIDs as STRING. A Cypher `null` is a handle of kind `NULL`,
+`_LOCAL_DATETIME=15`, `_DURATION=16`, `_VECTOR=17`, `_UUID=18` (ADR-0747:
+`relate_value_string` serves the UUID's canonical hyphenated text). Byte
+arrays cross as LIST of INT. A Cypher `null` is a handle of kind `NULL`,
 never a NULL handle — a NULL handle means "no such value" (index out of
 range, absent map key, an error result). A client meeting an enumerator it
 does not know (a later, additive ABI) treats it as a defined, reportable
@@ -247,7 +257,7 @@ stays usable:
 | `relate_value_year/_month/_day(v, int64_t *out)` | DATE, DATETIME, LOCAL_DATETIME | month 1-12, day 1-31 |
 | `relate_value_hour/_minute/_second/_nanosecond(v, int64_t *out)` | TIME, LOCAL_TIME, DATETIME, LOCAL_DATETIME | nanosecond is sub-second, 0-999999999 |
 | `relate_value_offset_seconds(v, int64_t *out)` | TIME, DATETIME | the UTC offset |
-| `relate_value_zone(v)` | TIME, DATETIME | the IANA zone id (`"Europe/Stockholm"`), or `""` when the value carries only an offset (always `""` for TIME); result-owned |
+| `relate_value_zone(v)` | TIME, DATETIME | the named-zone id (`"Europe/Stockholm"`, `"UTC"`), or `""` when the value carries only an offset (always `""` for TIME); result-owned |
 | `relate_value_duration(v, int64_t *months, *days, *seconds, *nanos)` | DURATION | the four lossless components; `PT36H` ≠ `P1DT12H` |
 | `relate_value_point(v, int32_t *srid, int32_t *dim, double *x, *y, *z)` | POINT | dim 2 or 3; x/y = longitude/latitude for a geographic srid; `z` written only when `*dim` is 3; every out-param must be non-NULL |
 | `relate_value_vector_dtype(v)` | VECTOR | the engine's canonical coordinate-type name — `INTEGER8`, `INTEGER16`, `INTEGER32`, `INTEGER`, `FLOAT16`, `BFLOAT16`, `FLOAT32` or `FLOAT`; result-owned |
@@ -330,7 +340,7 @@ are read as C strings; an interior NUL in a name is a defined refusal).
 | `relate_params_put_local_time(p, name, hour, minute, second, nanosecond, &err)` | wall clock only |
 | `relate_params_put_time(p, name, hour, minute, second, nanosecond, offset_seconds, zone, &err)` | wall clock + offset; a non-NULL zone supplies the offset, resolved at the current instant as Cypher's `time({timezone: …})` does — a TIME keeps no zone id |
 | `relate_params_put_local_datetime(p, name, y, mo, d, h, mi, s, ns, &err)` | wall clock only |
-| `relate_params_put_datetime(p, name, y, mo, d, h, mi, s, ns, offset_seconds, zone, &err)` | NULL zone: offset-only. Non-NULL IANA zone: the value keeps the zone (the walker reads it back); the offset is resolved from it at that wall clock, `offset_seconds` ignored; a DST overlap takes the earlier offset (ADR-0178), a gap refuses |
+| `relate_params_put_datetime(p, name, y, mo, d, h, mi, s, ns, offset_seconds, zone, &err)` | NULL zone: offset-only. Non-NULL named zone (an IANA region or a `UTC`/`GMT`-prefixed zone like `"UTC"`): the value keeps the zone in its canonical spelling (`utc` keeps `UTC`, `gmt+3` keeps `GMT+03:00`; the walker reads it back); the offset is resolved from it at that wall clock, `offset_seconds` ignored; a DST overlap takes the earlier offset (ADR-0178), a gap refuses |
 | `relate_params_put_duration(p, name, months, days, seconds, nanos, &err)` | any int64 values; the walker reads back the engine's normalized split |
 | `relate_params_put_point(p, name, int32_t srid, x, y, const double *z, &err)` | 7203/4326 with `z` NULL; 9157/4979 with `z` pointing at the third coordinate; any other pairing refuses |
 | `relate_params_put_vector_float(p, name, const char *dtype, const double *values, size_t dim, &err)` | the four `FLOAT*` dtypes; each coordinate exactly representable |
@@ -550,7 +560,13 @@ plan.
   operator walked a pattern; `in_tx` (`{batches, committed, rolled_back,
   peak_input_rows_bytes, peak_output_rows_bytes, peak_scratch_bytes,
   peak_wal_bytes}`) when the operator is a `CALL { … } IN TRANSACTIONS`
-  whose arm ran batches (REL8-2047), absent otherwise.
+  whose arm ran batches (REL8-2047), absent otherwise; and the
+  operator-specific counter groups, each present only when its operator
+  ran on the node: `vector_scan` (`{value_scan, companion}` — the vector
+  scans by the path that served each: the binary companion of ADR-0424, or
+  the exact value sweep it declines to; the packed matrix was deleted,
+  ADR-0786), `expand_into` (`{probes, reversed}`) and `hash_join`
+  (`{build_rows, probe_rows, semi_mask_rejected}`).
 - Field names are `snake_case` and numbers are numbers; there is no nested
   `args` map and no rendered text to parse. A breaking change bumps the
   `schema` version and ships its own ADR.

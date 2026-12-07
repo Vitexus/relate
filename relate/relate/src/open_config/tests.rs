@@ -99,12 +99,19 @@ fn bad_bulk_batch_setting_fails_open() {
 
 #[test]
 fn bad_memory_limit_setting_is_the_parse_error() {
-    let err = memory_limit_from_setting(Some("1tb")).unwrap_err();
+    // The pub seam's flow (triage, parse, the invalid_named wrap): the bad
+    // size names the variable, unset is None (unlimited).
+    let err = logical_graph_size_limit_from_setting(Ok("1tb".to_string())).unwrap_err();
     assert_eq!(
         err,
-        Error::semantic("invalid memory limit unit 'tb'; use bytes, mb, mib, gb, or gib")
+        Error::semantic(
+            "invalid RELATE_LOGICAL_GRAPH_SIZE_LIMIT: invalid memory limit unit 'tb'; use bytes, mb, mib, gb, or gib"
+        )
     );
-    assert_eq!(memory_limit_from_setting(None).unwrap(), 0);
+    assert_eq!(
+        logical_graph_size_limit_from_setting(Err(std::env::VarError::NotPresent)).unwrap(),
+        None
+    );
     let ignored = renamed_env_error(
         "RELATE_MEMORY_LIMIT",
         "RELATE_LOGICAL_GRAPH_SIZE_LIMIT",
@@ -123,7 +130,10 @@ fn bad_memory_limit_setting_is_the_parse_error() {
         Err(std::env::VarError::NotPresent),
     )
     .is_ok());
-    assert_eq!(memory_limit_from_setting(Some("2mb")).unwrap(), 2_000_000);
+    assert_eq!(
+        logical_graph_size_limit_from_setting(Ok("2mb".to_string())).unwrap(),
+        Some(2_000_000)
+    );
     // An explicit OpenOptions value wins; the env string is not consulted.
     let opts = OpenOptions {
         logical_graph_size_limit: Some(1),
@@ -187,6 +197,73 @@ fn expression_limit_resolution_has_a_generous_default_and_an_opt_out() {
         ..Default::default()
     };
     assert_eq!(resolve_expression_memory_limit(&opts).unwrap(), None);
+}
+
+#[test]
+fn load_csv_max_bytes_setting_parses_unset_and_fails_open() {
+    // Unset, blank, and whitespace leave the 8 MiB default to the policy.
+    assert_eq!(
+        load_csv_max_bytes_from_setting(Err(std::env::VarError::NotPresent)).unwrap(),
+        None
+    );
+    for blank in ["", "   "] {
+        assert_eq!(
+            load_csv_max_bytes_from_setting(Ok(blank.to_string())).unwrap(),
+            None,
+            "{blank:?}"
+        );
+    }
+    // The SIZE grammar of the CLI flag, whole range accepted.
+    assert_eq!(
+        load_csv_max_bytes_from_setting(Ok("16mib".into())).unwrap(),
+        Some(16 << 20)
+    );
+    assert_eq!(
+        load_csv_max_bytes_from_setting(Ok("64mib".into())).unwrap(),
+        Some(relate_executor::LOAD_CSV_MAX_BYTES_CEILING)
+    );
+    assert_eq!(
+        load_csv_max_bytes_from_setting(Ok("1".into())).unwrap(),
+        Some(1)
+    );
+    // A bad SIZE, zero, an over-ceiling value, and a non-UTF-8 value all
+    // fail open naming the variable — never a silent fall-back to the
+    // default.
+    for bad in ["1tb", "0", "128mib", "abc"] {
+        let err = load_csv_max_bytes_from_setting(Ok(bad.into())).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid RELATE_LOAD_CSV_MAX_BYTES:"),
+            "{bad}: {err}"
+        );
+    }
+    assert!(
+        load_csv_max_bytes_from_setting(Err(std::env::VarError::NotUnicode(
+            std::ffi::OsString::from("x")
+        )))
+        .is_err()
+    );
+
+    // The typed option wins and is range-checked naming the field — the
+    // sibling knobs' shape at this seam; the environment is never read
+    // when it is set.
+    let opts = OpenOptions {
+        load_csv_max_bytes: Some(16 << 20),
+        ..Default::default()
+    };
+    assert_eq!(resolve_load_csv_max_bytes(&opts).unwrap(), Some(16 << 20));
+    for bad in [0, 67_108_865] {
+        let opts = OpenOptions {
+            load_csv_max_bytes: Some(bad),
+            ..Default::default()
+        };
+        let err = resolve_load_csv_max_bytes(&opts).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid load_csv_max_bytes: must be between 1 and 67108864 bytes"),
+            "{bad}: {err}"
+        );
+    }
 }
 
 #[test]
@@ -269,15 +346,28 @@ fn workspace_limit_setting_enables_only_when_positive() {
 #[test]
 fn traversal_depth_resolves_default_flag_and_env_contract() {
     assert_eq!(
-        max_traversal_depth_from_setting(None).unwrap(),
-        relate_core::MAX_TRAVERSAL_DEPTH
+        max_traversal_depth_from_setting(Err(std::env::VarError::NotPresent)).unwrap(),
+        None
     );
     assert_eq!(
-        max_traversal_depth_from_setting(Some("2000")).unwrap(),
-        2000
+        max_traversal_depth_from_setting(Ok("2000".to_string())).unwrap(),
+        Some(2000)
+    );
+    // A blank value is unset; a present-but-unreadable one fails open.
+    assert_eq!(
+        max_traversal_depth_from_setting(Ok("  ".to_string())).unwrap(),
+        None
+    );
+    assert!(
+        max_traversal_depth_from_setting(Err(std::env::VarError::NotUnicode(
+            std::ffi::OsString::new(),
+        )))
+        .unwrap_err()
+        .to_string()
+        .contains("RELATE_MAX_TRAVERSAL_DEPTH")
     );
     for bad in ["0", "2001", "nope"] {
-        let err = max_traversal_depth_from_setting(Some(bad)).unwrap_err();
+        let err = max_traversal_depth_from_setting(Ok(bad.to_string())).unwrap_err();
         assert!(
             err.to_string().contains("RELATE_MAX_TRAVERSAL_DEPTH"),
             "{bad}: {err}"

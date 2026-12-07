@@ -1,6 +1,8 @@
 // The sealed adjacency tier (ADR-0551): compressed chunks, versioned
 // tombstones, and the delta merge beside the live store.
 mod adjacency;
+// The compile-time builtin-call gate over a planned statement.
+mod call_gate;
 mod catalog_meta;
 // The terminal batch consumer (ADR-0682): private module, root re-exports
 // only (one public path).
@@ -25,6 +27,10 @@ mod exec;
 // The frontier rung's decline vocabulary (ADR-0478, ADR-0516): private
 // module, root re-exports only (one public path).
 mod frontier_decline;
+// The shared fulltext inverted-corpus data model (ADR-0778, ADR-0781): private
+// module at the crate root so `graph` and `exec::fulltext` both import
+// downward without `graph` ever depending on `exec`.
+mod fulltext_corpus;
 mod function_registry;
 mod graph;
 mod graph_type;
@@ -91,11 +97,17 @@ mod tiered_set_tests;
 // validation and the stored read share — split from the similarity
 // kernels in `vector_similarity` so the two concerns stop sharing a file.
 mod vector_config;
+mod vector_popcount;
+mod vector_rabitq;
 mod vector_similarity;
 
+pub use call_gate::validate_function_calls;
 pub use catalog_meta::{DeprecatedBy, DeprecationForm};
 pub use consumer::{BatchFlow, RowConsumer, StreamSink, BATCH_ROWS};
-pub use csv::{CsvPolicy, CsvRemote, RemoteFailure};
+pub use csv::{
+    parse_load_csv_max_bytes, require_load_csv_max_bytes, CsvPolicy, CsvRemote, RemoteFailure,
+    DEFAULT_LOAD_CSV_MAX_BYTES, LOAD_CSV_MAX_BYTES_CEILING,
+};
 pub use ctx::BatchCommit;
 pub use effect::StatementEffect;
 pub use exec::bulk::{
@@ -109,7 +121,8 @@ pub use exec::graph_stats::GraphStats;
 pub use exec::procedures::{check_explicit_arity, check_implicit_passing_mode};
 pub use exec::{
     catalog_create_statements, ddl_notifications::ddl_notifications, execute, execute_read_at,
-    execute_read_streaming_at, ExecRequest, GradeProbe, QueryResult, ReadAdmission,
+    execute_read_streaming_at, validate_deferred_existence, ExecRequest, GradeProbe, QueryResult,
+    ReadAdmission,
 };
 pub use frontier_decline::{FrontierDecline, FrontierDeclineReason, FrontierRunDecline};
 pub use function_registry::builtin_function_deprecation;
@@ -145,11 +158,20 @@ pub use metrics::{
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use graph::take_index_rebuilds;
-// The vector matrix's served-search count (ADR-0705), read by the facade's
-// differential test to prove the matrix side of the comparison ran.
+// The vector companion's served-search count (ADR-0424), read by the facade's
+// differential test to prove the companion side of the comparison ran.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use graph::take_vector_matrix_serves;
+pub use graph::take_vector_companion_serves;
+// The graph-level fulltext corpus cache's build and serve counts (ADR-0781),
+// read by integration tests to pin cross-statement caching and selective
+// write-dirt invalidation without wall-clock.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use graph::{take_fulltext_corpus_builds, take_fulltext_corpus_serves};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use vector_config::set_vector_companion_labels_for_tests;
 // The adjacency side the `test-hooks` sealed-chunk count takes — the storage
 // open tests' wiring surface across the crate boundary.
 #[cfg(feature = "test-hooks")]
@@ -207,9 +229,14 @@ pub use metrics::REARRIVAL_WORK_BUDGET;
 pub use memory::EXPRESSION_BUDGET_BYTES;
 // The ADR-0657 default shared memo budget (whole MiB): read by the engine's
 // open-time resolver, deliberately not advertised API.
+/// The statement's one write-attempt fact (ADR-0402 Decision 2): the plan
+/// walk over [`call_writes_store`]'s effect question and the planner's
+/// clause table — the READ access-mode gate's (ADR-0742) key, exported
+/// from the exec module that owns it.
+pub use exec::plan_mutates_store;
 #[doc(hidden)]
 pub use memory::DEFAULT_MEMO_BUDGET_MIB;
-pub use procedure_gate::procedure_preview_feature;
+pub use procedure_gate::{procedure_preview_feature, GatedCapability, GATED_CAPABILITIES};
 pub use procedure_registry::{
     builtin_procedure_deprecation, builtin_procedure_signature, call_is_write,
     is_ontology_procedure, is_ontology_store_op, is_ontology_write_procedure, is_void_procedure,
@@ -222,8 +249,10 @@ pub use redo::{
 #[doc(hidden)]
 pub use workspace::{result_rows_bytes, ResultRowsMeter};
 
-/// Whether an `IN TRANSACTIONS` body takes the batch pass (ADR-0669):
-/// one clause-engine pass per batch instead of one nested invocation
-/// per row. Plan-time over the body's IR, so the plan node renders the
+/// Whether an `IN TRANSACTIONS` body takes the batch pass (ADR-0669,
+/// narrowed by ADR-0748: a body mixing graph reads with graph writes,
+/// or carrying a procedure call, runs per row for Neo4j parity): one
+/// clause-engine pass per batch instead of one nested invocation per
+/// row. Plan-time over the body's IR, so the plan node renders the
 /// execution strategy in its details.
 pub use exec::call::in_tx_strategy::batch_pass_admission;

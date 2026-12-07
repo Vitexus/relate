@@ -42,31 +42,42 @@ pub(crate) mod candidates;
 pub(crate) mod catalog;
 pub(crate) mod catalog_schema;
 pub(crate) mod catalog_show;
+pub(crate) mod chain_dp;
+#[cfg(test)]
+mod chain_dp_tests;
 pub(crate) mod create_admission;
 // ADR-0468's SoA chunk type layer: the types, the conversion, and the
 // operator-serving constructions the batch chain (exec/batch.rs) reads.
 pub(crate) mod chunk;
 pub(crate) mod classification;
 mod clause_arms;
+#[cfg(test)]
+mod closed_expression_tests;
 pub(crate) mod compose;
 mod conditional_branches;
 pub(crate) mod constraint_validation;
+pub use constraint_validation::validate_deferred_existence;
 pub(crate) mod create;
 pub(crate) mod ddl;
 pub(crate) mod ddl_notifications;
 pub(crate) mod ddl_options;
 pub(crate) mod dispatch;
+#[cfg(test)]
+mod eager_boundary_tests;
+pub(crate) mod evidence;
 pub(crate) mod exists_probe;
 pub(crate) mod expand;
 pub(crate) mod expand_into;
 #[cfg(test)]
 mod expand_into_tests;
 mod expr_safety;
+
 pub(crate) mod far_probe;
 pub(crate) mod feed;
 pub(crate) mod fulltext;
 pub(crate) mod gpm;
 pub(crate) mod graph_type_schema;
+pub(crate) mod index_key_validation;
 mod load_csv;
 mod match_arm;
 // The plan-grade probe (ADR-0687 decision 6): private module, its two
@@ -85,16 +96,28 @@ pub(crate) use join::varlen as hash_join_varlen;
 pub(crate) mod frontier;
 // ADR-0473 (LABS-644): the contracted traversal kernels — structural
 // matcher, cost gate, chain and hub-star operators over the substrate.
+pub(crate) mod degree_count;
+#[cfg(test)]
+mod degree_count_tests;
 pub(crate) mod kernels;
 pub(crate) mod match_cap;
 pub(crate) mod match_chain;
 pub(crate) mod match_clause;
 pub(crate) mod match_consumer;
 pub(crate) mod match_folds;
+mod match_stage_cache;
 pub(crate) mod morsel_agg;
+mod morsel_agg_parallel;
+#[cfg(test)]
+mod morsel_agg_parallel_tests;
 mod morsel_agg_types;
+mod morsel_agg_zero_hop;
+pub(crate) mod morsel_cross_filter;
 pub(crate) mod morsel_pipeline;
+mod morsel_pipeline_count;
 pub(crate) mod named_path;
+pub(crate) mod parallel;
+mod parallel_budget;
 // The one engine fork (`match_one_path`) every per-path consumer routes
 // through — the driver's pattern loop (match_clause), the hub join's
 // plain-side enumeration, and the exists probe's dispatch — hoisted
@@ -110,6 +133,7 @@ pub(crate) mod procedures;
 pub(crate) mod project;
 pub(crate) mod property_defaults;
 pub(crate) mod pushdown;
+pub(crate) mod redo_slice;
 pub(crate) mod rel_seek;
 pub(crate) mod rider;
 mod row_production;
@@ -131,6 +155,7 @@ pub(crate) mod unwind;
 pub(crate) mod vector;
 pub(crate) mod walk_plans;
 pub(crate) mod write;
+pub(crate) mod write_boundary;
 
 pub use catalog_show::catalog_create_statements;
 pub use plan_grade::GradeProbe;
@@ -191,12 +216,15 @@ pub(crate) fn mutates_store(clause: &Clause) -> bool {
 /// untaken branch — is therefore still an attempt, which is the same
 /// short-circuit the empty top-level pipeline is made of. Both statement
 /// boundaries that name an effect record it here — the write path and the
-/// read admission — so the fact has one source on every route.
+/// read admission — so the fact has one source on every route. The READ
+/// access-mode gate (ADR-0742, `relate::gate`) asks the same question, so
+/// it is exported from this module, the one that owns `mutates_store` —
+/// the clause-level callback the walk applies.
 ///
 /// The planner's [`clause_mutates_store`] answers each clause; the two shapes
 /// whose answer lives at this layer are decided by [`mutates_store`], which
 /// this walk applies clause by clause.
-pub(crate) fn plan_mutates_store(plan: &LogicalPlan) -> bool {
+pub fn plan_mutates_store(plan: &LogicalPlan) -> bool {
     plan_any_clause(plan, &mut mutates_store)
 }
 
@@ -221,8 +249,8 @@ pub(crate) fn declare_plan_names(graph: &ExecGraph<'_>, plan: &LogicalPlan) {
     });
 }
 
-use constraint_validation::validate_constraints;
-use dispatch::{run_clauses, PartStrategies};
+use crate::ctx::PartStrategies;
+use dispatch::run_clauses;
 use scope::visible_keys;
 pub(crate) use shortest_eval::{eval_shortest, ShortestWant};
 pub(crate) use subquery_eval::{eval_collect_query, eval_count_query, eval_exists_query};
@@ -321,12 +349,6 @@ impl QueryResult {
     ) -> Self {
         Self::finished(columns, rows, stats, StatementEffect::None)
     }
-
-    /// CIP-159's empty unit result — no columns, no rows, default stats —
-    /// the one spelling of the terminal-void answer.
-    pub(crate) fn unit() -> Self {
-        Self::intermediate(Vec::new(), Vec::new(), QueryStats::default())
-    }
 }
 
 /// The plan, parameters, source text, and authenticated principal shared by
@@ -392,29 +414,11 @@ pub struct ReadAdmission<'a> {
     pub ontology_document: Option<&'a str>,
 }
 
-/// The write boundary a batch of writes closes with, in order: the graph
-/// type's property default values, then the constraint validation. One
-/// home beside the write pipeline — the statement boundary
-/// ([`execute`]) and the `CALL { … } IN TRANSACTIONS` batch attempt both
-/// call it, so the two cannot drift.
-pub(crate) fn close_write_boundary(graph: &ExecGraph<'_>) -> Result<()> {
-    property_defaults::apply_property_defaults(graph)?;
-    validate_constraints(graph)
-}
-
-/// Execute a write-capable plan, then validate the constraints against what
-/// it wrote (ADR-0172). Each call starts a fresh CSV memo even when `graph`
-/// is reused across statements.
+/// Execute a write-capable plan, then close the write boundary at the
+/// statement scope (ADR-0172). Each call starts a fresh CSV memo even
+/// when `graph` is reused across statements.
 pub fn execute(graph: &ExecGraph<'_>, request: &ExecRequest<'_>) -> Result<QueryResult> {
-    let (result, attempted) = run_statement(graph, request)?;
-    // CIP-262: the statement is this engine's transaction, so the graph
-    // type's property default values land at its boundary -- after the
-    // writes (the statement's own RETURN already saw null, CE1), before
-    // the post-statement constraint validation sees the defaulted
-    // properties like any other write. They are writes, so they land
-    // before the effect's applied fact is read (below).
-    close_write_boundary(graph)?;
-    finish_statement(result, graph, attempted)
+    execute_at(graph, request, write_boundary::Boundary::Statement)
 }
 
 /// [`execute`] without the constraint validation: the statement's writes
@@ -430,7 +434,25 @@ pub(crate) fn execute_unvalidated(
     graph: &ExecGraph<'_>,
     request: &ExecRequest<'_>,
 ) -> Result<QueryResult> {
+    execute_at(graph, request, write_boundary::Boundary::Unvalidated)
+}
+
+/// The statement entry sequence every write entry shares: run the plan,
+/// close the write boundary at `scope`, then name the effect — `execute`
+/// and [`execute_unvalidated`] are the two scope-selecting spellings.
+/// The statement is this engine's transaction, so the graph type's
+/// property default values land at its boundary — after the writes (the
+/// statement's own RETURN already saw null, CE1), before the
+/// post-statement constraint validation sees the defaulted properties
+/// like any other write. They are writes, so they land before the
+/// effect's applied fact is read (`finish_statement`).
+fn execute_at(
+    graph: &ExecGraph<'_>,
+    request: &ExecRequest<'_>,
+    scope: write_boundary::Boundary,
+) -> Result<QueryResult> {
     let (result, attempted) = run_statement(graph, request)?;
+    write_boundary::close_boundary(graph, scope)?;
     finish_statement(result, graph, attempted)
 }
 
@@ -797,6 +819,8 @@ pub(crate) fn next_seeds<'p>(
 }
 
 #[cfg(test)]
+mod aggregate_avg_tests;
+#[cfg(test)]
 mod aggregate_charge_tests;
 #[cfg(test)]
 mod aggregate_footprint_tests;
@@ -862,11 +886,17 @@ mod match_memory_tests;
 #[cfg(test)]
 mod morsel_agg_tests;
 #[cfg(test)]
+mod morsel_agg_zero_hop_tests;
+#[cfg(test)]
 mod morsel_pipeline_tests;
 #[cfg(test)]
 mod nested_eval_tests;
 #[cfg(test)]
+mod next_handoff_tests;
+#[cfg(test)]
 mod one_hop_fold_tests;
+#[cfg(test)]
+mod parallel_tests;
 #[cfg(test)]
 mod path_fold_lookup_tests;
 #[cfg(test)]
@@ -893,6 +923,8 @@ mod rel_list_binding_tests;
 mod rel_seek_tests;
 #[cfg(test)]
 mod seek_readiness_tests;
+#[cfg(test)]
+mod seek_union_limit_tests;
 #[cfg(test)]
 mod set_labels_function_tests;
 mod shortcut_common;

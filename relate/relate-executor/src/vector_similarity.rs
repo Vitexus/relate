@@ -51,32 +51,56 @@ pub(crate) fn similarity_values(
     })
 }
 
-/// The scan score of one packed `f32` row (the vector matrix, ADR-0705):
-/// [`similarity_values`]' twin over a row packed from an f32-exact
-/// `VECTOR` — the same kernel, the row's coordinates widened to the
-/// `f64` the `Value` walk reads, so the score is bit-identical. The row
-/// was finiteness-checked when it was packed; the skip contracts left
-/// here are the query's guards and the all-zero cosine candidate.
+/// The scan score of one packed `f32` row (an `f32`-family `VECTOR` value,
+/// the slice kernel of ADR-0706): [`similarity_values`](self::similarity_values)'
+/// twin over a row of f32-exact coordinates — one slice kernel
+/// ([`cosine_lanes_f32`], [`euclidean_squared_lanes_f32`]) that keeps the
+/// eight-lane accumulation order of the reader kernels, so the score is
+/// bit-identical. The skip contracts left here are the query's guards and
+/// the all-zero cosine candidate.
 pub(crate) fn similarity_row(
     metric: StorableMetric,
     query: &PreparedQuery<'_>,
     row: &[f32],
 ) -> Option<f64> {
-    similarity(metric, query, row.len(), |i| Some(f64::from(row[i])))
+    if !query_fits(query, row.len()) {
+        return None;
+    }
+    match metric {
+        StorableMetric::Cosine if query.zero => None,
+        StorableMetric::Cosine => {
+            let (dot, norm_sq) = cosine_lanes_f32(query.coords, row);
+            cosine_from_parts(dot, norm_sq, query.norm)
+        }
+        StorableMetric::Euclidean => Some(euclidean_score(euclidean_squared_lanes_f32(
+            query.coords,
+            row,
+        ))),
+    }
 }
 
 /// The scan score of a packed `VECTOR` value's own coordinates
-/// (ADR-0706): [`similarity_values`]' twin over the value's stored
-/// family — the same kernel, each coordinate widened to the `f64` the
-/// `Value` walk read (an `f32` family coordinate's `f64` was the widen;
-/// an integer coordinate's was `as f64`), so the score is bit-identical
-/// and needs no matrix to serve it.
+/// (ADR-0706): [`similarity_values`](self::similarity_values)' twin over the
+/// value's stored family. The family is matched once per row: an `f32`
+/// buffer runs the one slice kernel ([`similarity_row`]); the other families
+/// widen each coordinate (an `f32`-family coordinate's `f64` was the widen;
+/// an integer coordinate's was `as f64`), so every score is bit-identical to
+/// the `Value` walk's.
 pub(crate) fn similarity_coords(
     metric: StorableMetric,
     query: &PreparedQuery<'_>,
     coords: &VectorCoords,
 ) -> Option<f64> {
-    similarity(metric, query, coords.len(), |i| Some(coords.coord_f64(i)))
+    match coords.as_f32() {
+        Some(row) => similarity_row(metric, query, row),
+        None => similarity(metric, query, coords.len(), |i| Some(coords.coord_f64(i))),
+    }
+}
+
+/// The query-side skip guard both score entry points share: a scan scores a
+/// candidate only against a non-empty query of the candidate's length.
+fn query_fits(query: &PreparedQuery<'_>, len: usize) -> bool {
+    !query.coords.is_empty() && query.coords.len() == len
 }
 
 /// The one scan score (ADR-0705): the query's length and zero guards,
@@ -85,9 +109,10 @@ pub(crate) fn similarity_coords(
 /// `Value` walk's fallible [`value_coord`] or the packed row's
 /// infallible widen. Monomorphized per entry point, so the two
 /// coordinate sources keep their own codegen and stay bit-identical by
-/// construction, not by maintenance. Every skip contract lives here: an
-/// empty or length-mismatched query, a non-finite coordinate, and the
-/// all-zero cosine candidate all skip (None). The zero-query guard is
+/// construction, not by maintenance. The skip contracts are [`query_fits`]
+/// (an empty or length-mismatched query), a non-finite coordinate, and the
+/// all-zero cosine candidate (the packed-row twin spells that last one in
+/// [`cosine_from_parts`]); all skip (None). The zero-query guard is
 /// cosine's only (a zero query has no direction; euclidean distance
 /// stays defined).
 fn similarity(
@@ -96,7 +121,7 @@ fn similarity(
     len: usize,
     reader: impl Fn(usize) -> Option<f64>,
 ) -> Option<f64> {
-    if query.coords.is_empty() || query.coords.len() != len {
+    if !query_fits(query, len) {
         return None;
     }
     match metric {
@@ -156,6 +181,63 @@ fn cosine_lanes(
     Some(dot_sum / (query_norm * norm_sum.sqrt()))
 }
 
+/// [`cosine_lanes`] over an `f32` row: the dot and the row's squared norm in
+/// one fused pass, each in the reader kernel's lane order, so the pair equals
+/// the reader kernel's bit for bit. The caller guarantees
+/// `query.len() == row.len()`.
+fn cosine_lanes_f32(query: &[f64], row: &[f32]) -> (f64, f64) {
+    let mut dot = [0.0f64; 8];
+    let mut norm = [0.0f64; 8];
+    let (q_blocks, q_tail) = query.as_chunks::<8>();
+    let (r_blocks, r_tail) = row.as_chunks::<8>();
+    for (qc, rc) in q_blocks.iter().zip(r_blocks) {
+        for lane in 0..8 {
+            let c = f64::from(rc[lane]);
+            dot[lane] += qc[lane] * c;
+            norm[lane] += c * c;
+        }
+    }
+    let mut dot_sum: f64 = dot.iter().sum();
+    let mut norm_sum: f64 = norm.iter().sum();
+    for (&qv, &c) in q_tail.iter().zip(r_tail) {
+        let c = f64::from(c);
+        dot_sum += qv * c;
+        norm_sum += c * c;
+    }
+    (dot_sum, norm_sum)
+}
+
+/// The cosine from a packed row's dot and squared norm, with the all-zero
+/// candidate skip (`None`). The reader kernel reaches the same skip through
+/// its per-coordinate `any_nonzero` flag; a squared `f32`-exact coordinate
+/// cannot underflow in `f64`, so `norm_sq == 0.0` holds exactly when every
+/// coordinate is zero and the two spellings agree on every row.
+fn cosine_from_parts(dot: f64, norm_sq: f64, query_norm: f64) -> Option<f64> {
+    if norm_sq == 0.0 {
+        return None;
+    }
+    Some(cosine_score(dot / (query_norm * norm_sq.sqrt())))
+}
+
+/// [`euclidean_squared_lanes`] over an `f32` row (the same lanes and order).
+fn euclidean_squared_lanes_f32(query: &[f64], row: &[f32]) -> f64 {
+    let mut dist = [0.0f64; 8];
+    let (q_blocks, q_tail) = query.as_chunks::<8>();
+    let (r_blocks, r_tail) = row.as_chunks::<8>();
+    for (qc, rc) in q_blocks.iter().zip(r_blocks) {
+        for lane in 0..8 {
+            let d = qc[lane] - f64::from(rc[lane]);
+            dist[lane] += d * d;
+        }
+    }
+    let mut sum: f64 = dist.iter().sum();
+    for (&qv, &c) in q_tail.iter().zip(r_tail) {
+        let d = qv - f64::from(c);
+        sum += d * d;
+    }
+    sum
+}
+
 /// The one eight-lane squared-euclidean pass (ADR-0705), with the same
 /// reader parameterization as [`cosine_lanes`].
 fn euclidean_squared_lanes(
@@ -187,7 +269,7 @@ fn euclidean_squared_lanes(
 /// rounded to the float32 contract, mapped to `[0, 1]`, rounded again —
 /// one spelling shared by the `Value` and packed-row dispatches, so the
 /// user-visible score contract cannot drift between them (ADR-0705).
-fn cosine_score(raw: f64) -> f64 {
+pub(crate) fn cosine_score(raw: f64) -> f64 {
     round_f32((round_f32(raw) + 1.0) / 2.0)
 }
 
@@ -293,6 +375,16 @@ impl PreparedQuery<'_> {
         }
     }
 
+    /// The query's coordinates.
+    pub(crate) fn coords(&self) -> &[f64] {
+        self.coords
+    }
+
+    /// Whether the query is all zeros (a zero query has no cosine).
+    pub(crate) fn is_zero(&self) -> bool {
+        self.zero
+    }
+
     /// The query's dimension: the one spelling of the length every scan's
     /// length guard and the packed rows' dimension derive from (ADR-0705).
     pub(crate) fn dimension(&self) -> usize {
@@ -303,6 +395,8 @@ impl PreparedQuery<'_> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    use relate_model::{Coord, VectorCoordKind};
 
     use super::*;
 
@@ -334,6 +428,12 @@ mod tests {
 
     fn value_list(coords: &[f64]) -> Arc<Vec<Value>> {
         Arc::new(coords.iter().map(|&x| Value::Float(x)).collect())
+    }
+
+    /// The reader-path oracle's input: `coords` widened by the model's one
+    /// widening, as a `Value` coordinate list.
+    fn widened_list(coords: &VectorCoords) -> Value {
+        Value::List(value_list(&coords.to_f64_vec()))
     }
 
     /// ADR-0256: the unrolled kernels reorder only the f64 partial sums, so
@@ -393,8 +493,8 @@ mod tests {
                     } else {
                         (0..d).map(|_| (lcg(&mut state) * scale) as f32).collect()
                     };
-                    let widened: Vec<f64> = row.iter().map(|&c| f64::from(c)).collect();
-                    let values = Value::List(value_list(&widened));
+                    let packed = VectorCoords::from_f32(row.clone());
+                    let values = widened_list(&packed);
                     let coords = value_coords(&values).expect("list coordinates");
                     let prepared = PreparedQuery::prepare(&query);
                     let from_values = coords.score(metric, &prepared);
@@ -403,6 +503,12 @@ mod tests {
                         from_values.map(f64::to_bits),
                         from_row.map(f64::to_bits),
                         "{metric:?} d={d} trial={trial}"
+                    );
+                    // The `f32`-family value read runs the same slice kernel.
+                    assert_eq!(
+                        from_values.map(f64::to_bits),
+                        similarity_coords(metric, &prepared, &packed).map(f64::to_bits),
+                        "packed {metric:?} d={d} trial={trial}"
                     );
                 }
             }
@@ -417,6 +523,116 @@ mod tests {
             similarity_row(StorableMetric::Cosine, &zero_query, &[1.0, 1.0]).is_none(),
             "zero query skips cosine"
         );
+    }
+
+    /// ns-per-coordinate of the reader kernel (the pre-slice scan body) against
+    /// the slice kernel over the same packed rows, same machine, same binary,
+    /// alternating rounds. Ignored by default: run with
+    /// `cargo test --release -p relate-executor --lib kernel_ns_per_coordinate
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing harness, run explicitly in release"]
+    fn kernel_ns_per_coordinate() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        for (rows, dim) in [(100_000usize, 384usize), (20_000, 1024)] {
+            let mut state = 0x7a11_ed00_5eed_beefu64;
+            let data: Vec<f32> = (0..rows * dim).map(|_| lcg(&mut state) as f32).collect();
+            let query: Vec<f64> = (0..dim).map(|_| lcg(&mut state)).collect();
+            let prepared = PreparedQuery::prepare(&query);
+            for metric in [StorableMetric::Cosine, StorableMetric::Euclidean] {
+                let mut best_reader = f64::MAX;
+                let mut best_slice = f64::MAX;
+                for _round in 0..7 {
+                    let start = Instant::now();
+                    let mut acc = 0.0;
+                    for row in data.chunks_exact(dim) {
+                        acc += similarity(metric, &prepared, dim, |i| Some(f64::from(row[i])))
+                            .unwrap_or(0.0);
+                    }
+                    black_box(acc);
+                    best_reader = best_reader.min(start.elapsed().as_secs_f64());
+                    let start = Instant::now();
+                    let mut acc = 0.0;
+                    for row in data.chunks_exact(dim) {
+                        acc += similarity_row(metric, &prepared, row).unwrap_or(0.0);
+                    }
+                    black_box(acc);
+                    best_slice = best_slice.min(start.elapsed().as_secs_f64());
+                }
+                let coords = (rows * dim) as f64;
+                println!(
+                    "{rows}x{dim} {metric:?}: reader {:.3} ns/coord, slice {:.3} ns/coord, slice/reader {:.3}",
+                    best_reader * 1e9 / coords,
+                    best_slice * 1e9 / coords,
+                    best_slice / best_reader
+                );
+            }
+        }
+    }
+
+    /// The two-byte families (ADR-0736) and the `f64` and integer families
+    /// are not `f32` slices: they widen each coordinate through the reader,
+    /// and score exactly as the same widened values do as a `Value` list.
+    #[test]
+    fn non_f32_families_score_like_their_widened_values() {
+        let mut state = 0x16b1_7f10_a7be_5eedu64;
+        let query: Vec<f64> = (0..37).map(|_| lcg(&mut state)).collect();
+        let prepared = PreparedQuery::prepare(&query);
+        // Exactly-representable samples, packed by the model's own policy.
+        let half = |kind| {
+            VectorCoords::from_coords(
+                kind,
+                (0..37).map(|i| Coord::F(f64::from(i % 7) * 0.25 - 0.5)),
+            )
+            .expect("finite samples pack")
+        };
+        let families = [
+            half(VectorCoordKind::Float16),
+            half(VectorCoordKind::BFloat16),
+            VectorCoords::from_f64((0..37).map(|_| lcg(&mut state)).collect::<Vec<_>>()),
+            VectorCoords::from_int((0..37).map(|i| i64::from(i % 5) + 1).collect::<Vec<_>>()),
+        ];
+        for coords in &families {
+            assert!(coords.as_f32().is_none());
+            let values = widened_list(coords);
+            let reader_coords = value_coords(&values).expect("list coordinates");
+            for metric in [StorableMetric::Cosine, StorableMetric::Euclidean] {
+                let reader = reader_coords.score(metric, &prepared);
+                assert_eq!(
+                    reader.map(f64::to_bits),
+                    similarity_coords(metric, &prepared, coords).map(f64::to_bits),
+                    "{metric:?}"
+                );
+            }
+        }
+    }
+
+    /// The slice kernel keeps the zero skip on the edge rows (all-zero, a lone
+    /// `f32` denormal, the largest finite `f32`) exactly as the reader kernel
+    /// reports them, bit for bit.
+    #[test]
+    fn slice_kernel_edge_rows_match_the_reader_kernel() {
+        let query = PreparedQuery::prepare(&[1.0, 1.0, 1.0]);
+        for row in [
+            [0.0f32, 0.0, 0.0],
+            [f32::from_bits(1), 0.0, 0.0],
+            [f32::MAX, 0.0, 0.0],
+            [-1.5, 2.5, -0.0],
+        ] {
+            let widened: Vec<f64> = row.iter().map(|&c| f64::from(c)).collect();
+            let values = Value::List(value_list(&widened));
+            for metric in [StorableMetric::Cosine, StorableMetric::Euclidean] {
+                let reader = value_coords(&values)
+                    .expect("list coordinates")
+                    .score(metric, &query);
+                assert_eq!(
+                    reader.map(f64::to_bits),
+                    similarity_row(metric, &query, &row).map(f64::to_bits),
+                    "{metric:?} {row:?}"
+                );
+            }
+        }
     }
 
     /// The kernels keep `vector_operand`'s skip contracts: a non-number or
@@ -458,5 +674,47 @@ mod tests {
             value_coords(&values(&[Value::Float(1.0)])).map(|c| c.len()),
             Some(1)
         );
+    }
+
+    /// ADR-0772: a vector stored under the no-declaration kind is FLOAT16.
+    /// When every coordinate is exactly representable in binary16, the stored
+    /// value widens back to the same `f64` the FLOAT32 spelling holds, so the
+    /// score — and the ranking it orders — is bit-identical. The default costs
+    /// no recall on f16-exact embeddings.
+    #[test]
+    fn the_default_stored_kind_scores_identically_to_float32_when_exact() {
+        use relate_model::{Coord, VectorCoordKind, VectorCoords, DEFAULT_STORED_VECTOR_KIND};
+        assert_eq!(DEFAULT_STORED_VECTOR_KIND, VectorCoordKind::Float16);
+        // Multiples of 1/16 in [-1, 1): exact in both binary16 and binary32.
+        let exact = |seed: i64, d: usize| -> Vec<f64> {
+            (0..d)
+                .map(|i| ((seed + i as i64).rem_euclid(32) as f64 - 16.0) / 16.0)
+                .collect()
+        };
+        let build = |kind, xs: &[f64]| {
+            Value::vector(
+                kind,
+                VectorCoords::from_coords(kind, xs.iter().map(|&x| Coord::F(x)))
+                    .expect("exact in both kinds"),
+            )
+        };
+        let query = exact(3, 8);
+        let prepared = PreparedQuery::prepare(&query);
+        // A per-seed bit-identical score orders every candidate identically, so
+        // the score equality is the whole recall-neutral proof.
+        for metric in [StorableMetric::Cosine, StorableMetric::Euclidean] {
+            for seed in 0..24 {
+                let xs = exact(seed, 8);
+                let s32 = value_coords(&build(VectorCoordKind::Float32, &xs))
+                    .unwrap()
+                    .score(metric, &prepared)
+                    .unwrap();
+                let s16 = value_coords(&build(DEFAULT_STORED_VECTOR_KIND, &xs))
+                    .unwrap()
+                    .score(metric, &prepared)
+                    .unwrap();
+                assert_eq!(s32.to_bits(), s16.to_bits(), "{metric:?} seed={seed}");
+            }
+        }
     }
 }

@@ -104,6 +104,28 @@ fn test_info_rejects_memory() {
     );
 }
 
+/// REL8-2959: a pre-verb store flag is the redirect naming the post-verb
+/// spelling — `-d PATH info` used to drop the path silently and then
+/// fail with `info requires --database`, about a database the user did
+/// pass.
+#[cfg(feature = "info")]
+#[test]
+fn test_info_redirects_a_preverb_database_to_the_postverb_spelling() {
+    let home = tempdir();
+    let db = home.path().join("graph");
+    let (status, stdout, stderr) =
+        run_cli_in_home(&["-d", db.to_str().unwrap(), "info"], home.path());
+    assert_eq!(status.code(), Some(2), "{stderr}");
+    assert!(stdout.is_empty(), "stdout: {stdout}");
+    assert!(
+        stderr.contains(
+            "Error: info takes --database after the verb, not before it \
+             (relate info --database PATH)"
+        ),
+        "{stderr}"
+    );
+}
+
 #[cfg(feature = "info")]
 #[test]
 fn test_info_rejects_a_query_and_an_access_flag() {
@@ -340,7 +362,7 @@ fn seed_catalog(home: &std::path::Path, db: &std::path::Path) {
 fn assert_seeded_table(stdout: &str, layout: &str, nodes: u64, rels: u64) {
     assert!(stdout.contains(&format!("layout: {layout}")), "{stdout}");
     assert!(stdout.contains("codec: parquet"), "{stdout}");
-    assert!(stdout.contains("format version: 5"), "{stdout}");
+    assert!(stdout.contains("format version: 7"), "{stdout}");
     assert!(stdout.contains("checkpoint LSN: "), "{stdout}");
     assert!(stdout.contains("commit timestamp: "), "{stdout}");
     let (nodes_lsn, nodes_got) = labeled_count(stdout, "nodes").expect("nodes line");
@@ -385,7 +407,7 @@ fn assert_seeded_json(stdout: &str, layout: &str, nodes: u64, rels: u64) -> serd
         serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("bad JSON {stdout:?}: {e}"));
     assert_eq!(value["layout"], layout, "{value}");
     assert_eq!(value["codec"], "parquet", "{value}");
-    assert_eq!(value["format_version"], 5, "{value}");
+    assert_eq!(value["format_version"], 7, "{value}");
     assert!(value["checkpoint_lsn"].is_u64(), "{value}");
     assert_eq!(value["node_count"], nodes, "{value}");
     assert_eq!(value["rel_count"], rels, "{value}");

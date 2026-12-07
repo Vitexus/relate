@@ -43,13 +43,17 @@ pub fn plan_calls_write_procedure(
     plan: &LogicalPlan,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
 ) -> bool {
-    let mut calls_write = false;
-    crate::walk_plan_clauses(plan, &mut |clause| {
-        if let Clause::Call { name, .. } = clause {
-            calls_write |= name.with_str(|text| is_write_procedure(text));
-        }
-    });
-    calls_write
+    // The procedure-write probe stays in its one home (the
+    // clause_kind bridge); the walk-and-accumulate stays in its one
+    // home too (plan_any_clause, so the classifier is a one-line
+    // predicate).
+    crate::plan_any_clause(plan, &mut |clause| {
+        matches!(
+            clause,
+            Clause::Call { name, .. }
+                if crate::clause_kind::procedure_call_writes(name, is_write_procedure)
+        )
+    })
 }
 
 /// ADR-0116 §2: the database-administration `Catalog` vocabulary, matched
@@ -166,7 +170,9 @@ pub fn is_database_admin_command(plan: &LogicalPlan) -> bool {
 /// `UNION` arm is never the standalone shape), when a `NEXT` stage follows,
 /// or when a clause other than a trailing `RETURN` follows it. Live
 /// 2026.10.1 raises the same rejection for the head and the mid-body
-/// position alike.
+/// position alike. A command inside a nested body — a `CALL { … }` body, a
+/// `WHEN`/`ELSE` arm, an `EXISTS`/`COUNT`/`COLLECT` body — is composed
+/// wherever it sits.
 pub fn composed_show_databases(plan: &LogicalPlan) -> Option<&'static str> {
     composed_command(plan, show_databases_label)
 }
@@ -201,6 +207,37 @@ fn show_current_user_label(clause: &Clause) -> Option<&'static str> {
 /// The shared composition walk of [`composed_show_databases`] and
 /// [`composed_show_current_user`]: `label` names the command a clause is.
 fn composed_command(
+    plan: &LogicalPlan,
+    label: fn(&Clause) -> Option<&'static str>,
+) -> Option<&'static str> {
+    nested_command(plan, label).or_else(|| top_level_command(plan, label))
+}
+
+/// The command a nested body of the plan carries — a `CALL { … }` body, a
+/// `WHEN`/`ELSE` arm, an `EXISTS`/`COUNT`/`COLLECT` body, at any depth. A
+/// nested command is composed wherever it sits: the body is part of a
+/// larger statement (live 2026.10.1 refuses every such position 51N28).
+fn nested_command(
+    plan: &LogicalPlan,
+    label: fn(&Clause) -> Option<&'static str>,
+) -> Option<&'static str> {
+    let mut found = None;
+    for part in plan.parts() {
+        relate_ir::walk_clauses_with_roles(
+            part,
+            &mut |clause, nested| {
+                if nested && found.is_none() {
+                    found = label(clause);
+                }
+            },
+            &mut |_, _| {},
+        );
+    }
+    found
+}
+
+/// The command a part carries at its top level, when composed there.
+fn top_level_command(
     plan: &LogicalPlan,
     label: fn(&Clause) -> Option<&'static str>,
 ) -> Option<&'static str> {
@@ -447,7 +484,7 @@ fn part_offence(clauses: &[Clause]) -> Option<SystemComposition> {
         |clause: &Clause| SystemComposition::ClausesNotAllowed(ir_clause_keyword(clause));
     clauses
         .iter()
-        .find(|clause| matches!(clause, Clause::With { .. }))
+        .find(|clause| crate::clause_kind::clause_is_with(clause))
         .map(clauses_not_allowed)
         .or_else(|| {
             (commands > 1 && clauses.iter().any(is_show_current_graph_type))
@@ -677,7 +714,7 @@ mod tests {
         // The `NEXT` condition is defensive — the front-end NEXT-chain rule
         // rejects that combination before planning — so it is pinned on a
         // spliced plan, the way the sibling `NEXT` classifier's test does.
-        let mut chained = plan_of("RETURN 1 AS x NEXT RETURN x");
+        let mut chained = plan_of("CREATE (n) NEXT RETURN 1 AS x");
         chained.parts[0] = vec![show_databases_clause()];
         assert_eq!(composed_show_databases(&chained), Some("SHOW DATABASES"));
     }
@@ -685,12 +722,12 @@ mod tests {
     #[test]
     fn show_databases_with_next_classifies_the_chain() {
         // The command in the head stage.
-        let mut head = plan_of("RETURN 1 AS x NEXT RETURN x");
+        let mut head = plan_of("CREATE (n) NEXT RETURN 1 AS x");
         head.parts[0] = vec![show_databases_clause()];
         assert!(is_show_databases_with_next(&head));
 
         // The command in a NEXT stage: `parts()` spans every stage.
-        let mut tail = plan_of("RETURN 1 AS x NEXT RETURN x");
+        let mut tail = plan_of("CREATE (n) NEXT RETURN 1 AS x");
         tail.next.as_mut().unwrap().parts[0] = vec![show_databases_clause()];
         assert!(is_show_databases_with_next(&tail));
 

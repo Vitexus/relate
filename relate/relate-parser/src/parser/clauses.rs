@@ -65,12 +65,13 @@ impl<'a> Parser<'a> {
             self.side_effects = PatternSideEffectFlags::default();
         } else {
             // Label-mixing state bubbles up out of subquery bodies (see the
-            // `parse_clause` doc comment); only the clause-local flags and
-            // the quantifier-mixing flags reset per literal clause
-            // regardless of nesting.
-            self.side_effects.clause_labels = LabelMixFlags::default();
-            self.side_effects.quantifiers = QuantifierForms::default();
-            self.side_effects.comprehension_quantifiers = QuantifierForms::default();
+            // `parse_clause` doc comment); the clause-local fields --
+            // including the paren-group flag, whose reader (`parse_insert`)
+            // decides on one clause's own pattern -- and the
+            // quantifier-mixing flags reset per literal clause regardless
+            // of nesting. `reset_clause_local` is the one home of that
+            // set, beside the field definitions.
+            self.side_effects.reset_clause_local();
         }
         // The clause decides which label-mixing accumulator its forms feed;
         // a nested body's clauses set their own and restore this one.
@@ -96,16 +97,13 @@ impl<'a> Parser<'a> {
     }
 
     /// The clause-level quantifier-mixing rejection, shared in shape with
-    /// [`Self::check_label_mixing`].
+    /// [`Self::check_label_mixing`]: the rejection policy itself lives
+    /// on the clause-local group
+    /// ([`ClauseLocalState::quantifier_mixing`]), the label twin's
+    /// `LabelMixFlags::mixing` shape.
     fn check_quantifier_mixing(&self) -> ParseResult<()> {
-        let flags = &self.side_effects;
-        if [flags.quantifiers, flags.comprehension_quantifiers]
-            .iter()
-            .any(|forms| forms.mixed())
-        {
-            return Err(self.error(
-                "MixedQuantifiers: cannot mix the legacy bracket-syntax variable-length quantifier with a GPM postfix/QPP quantifier within the same clause",
-            ));
+        if let Some(message) = self.side_effects.clause_local.quantifier_mixing() {
+            return Err(self.error(message));
         }
         Ok(())
     }
@@ -328,16 +326,17 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_insert(&mut self) -> ParseResult<Clause> {
         self.next_token(); // consume INSERT
         let pattern = self.parse_pattern()?;
-        if self.side_effects.clause_labels.legacy_conjunction {
-            return Err(self.error(
-                "42I54: Colon ':' conjunction is not allowed in INSERT. Use CREATE or conjunction with ampersand '&' instead.",
-            ));
-        }
-        // CIP-114: parenthesized label expressions (`(A:B):C`) are a CREATE-
-        // only grouping form -- INSERT's grammar doesn't accept `(` in
-        // label-expression position at all.
-        if self.side_effects.label_saw_paren_group {
-            return Err(self.error("42I06: Invalid input '(', expected an identifier."));
+        // One rule -- only a pattern's own label/type specs carry the
+        // CREATE-only forms (the legacy colon-conjunction and the
+        // parenthesised grouping) -- through one fact: the clause-local
+        // group, which only this clause's own pattern can set (an
+        // earlier clause of the same subquery scope is reset away, and
+        // a subquery expression or comprehension inside the property map
+        // runs isolated -- see `ClauseLocalState`). The property-map and
+        // WHERE expressions run the shared expression grammar, whose
+        // label predicates (`{active: n1:(Movie)}`) keep the forms.
+        if let Some(message) = self.side_effects.clause_local.insert_spec_rejection() {
+            return Err(self.error(message));
         }
         // CIP-114: named path patterns (`INSERT p = (a)-[r]->(b)`) are not
         // allowed in INSERT -- only in CREATE.
@@ -428,28 +427,30 @@ impl<'a> Parser<'a> {
         }
         let pattern = paths.into_iter().next().unwrap();
 
+        // openCypher's grammar allows any number of action clauses after the
+        // pattern (`(ON CREATE SET items | ON MATCH SET items)*`), including
+        // the same kind twice — each applies, in written order, so repeated
+        // clauses accumulate rather than replace.
         let mut on_create = Vec::new();
         let mut on_match = Vec::new();
 
         while self.peek_type() == TokenType::ON {
             self.next_token();
             let tok = self.next_token();
-            match tok.ty {
-                TokenType::CREATE => {
-                    self.expect(TokenType::SET)?;
-                    on_create = self.parse_set_items()?;
-                }
-                TokenType::MATCH => {
-                    self.expect(TokenType::SET)?;
-                    on_match = self.parse_set_items()?;
-                }
+            // The match selects the accumulator; the `ON <kind> SET <items>`
+            // grammar step below is stated once for both kinds.
+            let items = match tok.ty {
+                TokenType::CREATE => &mut on_create,
+                TokenType::MATCH => &mut on_match,
                 _ => {
                     return Err(self.error_at_token(
                         &tok,
                         format!("expected CREATE or MATCH after ON, got {:?}", tok.literal),
                     ));
                 }
-            }
+            };
+            self.expect(TokenType::SET)?;
+            items.extend(self.parse_set_items()?);
         }
 
         Ok(Clause::Merge(MergeClause {
@@ -479,16 +480,22 @@ impl<'a> Parser<'a> {
     /// CIP-199: consumes an optional `ALL` projection modifier directly
     /// after `RETURN`/`WITH` (explicit non-DISTINCT; semantically identical
     /// to omitting it -- `distinct: false` is already the default this is
-    /// called from). Only fires when `ALL` is *not* immediately followed by
-    /// `(`, since `ALL(` starts the pre-existing `all(x IN ... WHERE ...)`
-    /// quantifier expression (parsed as the first return item, e.g.
-    /// `RETURN all(x IN list WHERE x > 1)`) -- that usage must be left
-    /// completely untouched. `RETURN ALL DISTINCT ...` deliberately isn't
-    /// special-cased here: after consuming `ALL`, `DISTINCT` is not a valid
-    /// return item, so `parse_return_items` naturally raises the syntax
-    /// error the CIP calls for (ALL and DISTINCT are mutually exclusive).
+    /// called from). `ALL` is the modifier only when a return item can
+    /// follow it (ADR-0792): `ALL(` starts the `all(x IN ... WHERE ...)`
+    /// quantifier expression, and when the next token ends the item -- a
+    /// `,`, a member access `.`, an infix-only operator, or the clause-end
+    /// set `group_by_ends_clause` reads (`AS`, a tail or clause keyword, the
+    /// statement end) -- `ALL` is an ordinary variable being projected
+    /// (`WITH 1 AS all RETURN all`), the keyword-priority rule
+    /// [`Self::distinct_is_modifier`] applies to `DISTINCT` before `AS`.
+    /// `RETURN ALL DISTINCT ...` stays a syntax error either way: `DISTINCT`
+    /// is neither a return item nor a token that can follow a variable.
     pub(super) fn consume_return_all_modifier(&mut self) {
-        if self.all_is_set_quantifier() {
+        let next = self.peek_at(1).ty;
+        let item_follows = !(self.group_by_ends_clause(1)
+            || matches!(next, TokenType::Comma | TokenType::Dot)
+            || next.is_infix_only_operator());
+        if self.all_is_set_quantifier() && item_follows {
             self.next_token();
         }
     }

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use relate_core::{Error, Result, Value};
-use relate_ir::{Expr, MapProjectionItem};
+use relate_ir::{BinaryOp, Expr};
 use relate_names::SmallName;
 
 use crate::ctx::EvalCtx;
@@ -25,6 +25,7 @@ use crate::row::{row_bound, Row};
 mod aggregate;
 mod arithmetic;
 pub(crate) mod bytecode;
+mod closed;
 mod collection;
 mod comprehension;
 mod expr;
@@ -33,12 +34,15 @@ mod fold;
 mod function;
 mod items;
 mod labels;
+mod map_projection;
+mod map_source;
 mod membership_index;
 mod numeric;
 mod path_value;
 mod predicates;
 mod quantifier;
 mod regex_cache;
+mod regex_dialect;
 mod string;
 mod temporal;
 #[cfg(test)]
@@ -47,13 +51,15 @@ mod typematch;
 mod vector;
 
 pub(crate) use aggregate::{
-    fold_aggregate, needs_numbers, rewrite_horizontal_aggregates, FoldInput, Percentile,
+    fold_aggregate, needs_numbers, rewrite_horizontal_aggregates, Aggregate, FoldInput, Percentile,
     PercentileSample, StreamFold, SumAcc,
 };
+pub(crate) use closed::ClosedSlot;
 pub(crate) use fold::{extreme_offer, fold_extreme, fold_quantifier, Extreme};
 pub(crate) use items::{into_items, iterated, open_source, Elements};
 pub(crate) use labels::{
-    dynamic_label_names, dynamic_property_key, label_expr_matches, resolve_write_labels,
+    dynamic_label_names, dynamic_property_key, label_expr_matches, resolve_label_list,
+    resolve_write_labels, WriteLabelForm,
 };
 pub(crate) use membership_index::member_of;
 // The expression walkers live in `relate-ir` next to `Expr::children`
@@ -67,7 +73,7 @@ pub(crate) use expr::{
     binary, binary_pure, cmp_bool, eval_case_with, in_op, in_rhs, is_membership_scalar,
     ordering_operator, unary, OrderingSide,
 };
-use expr::{eval_case, prop, reject_deleted_access, slice, subscript};
+use expr::{eval_case, prop, slice, subscript};
 /// Whether every variable `expr` reads is in `allowed`.
 pub(crate) fn expr_within(expr: &Expr, allowed: &HashSet<String>) -> bool {
     all_vars_satisfy(expr, |name| allowed.contains(name))
@@ -105,14 +111,17 @@ pub(crate) fn bound_ready(expr: &Expr, row: &Row) -> bool {
     all_vars_satisfy(expr, row_bound(row)) && row_stable(expr)
 }
 
-/// The seek recognizers' one bound-side evaluation: [`bound_ready`] first,
-/// then the eval — the single site that pairs the proof with the eval, so
-/// a recognizer cannot evaluate a bound the proof has not cleared (the
+/// The one bound-side evaluation: [`bound_ready`] first, then the eval —
+/// the single spelling that pairs the proof with the eval, so a caller
+/// cannot evaluate a bound the proof has not cleared (the
 /// wrong-constant-seek regression this pairing exists to prevent has no
-/// compile-time signal — only this one spelling to review). A not-ready
-/// bound, or an eval that errors or yields nothing, answers `None`: the
-/// recognizer declines, and the residual re-applies the predicate per
-/// candidate row.
+/// compile-time signal — only this one spelling to review). The seek
+/// recognizers read it against their entry row; the aggregate site's
+/// eager percentile-argument check reads the fallible row-invariant
+/// sibling [`eval_row_invariant`] (REL8-2617). A not-ready bound, or an
+/// eval that errors or yields nothing, answers `None`: the recognizer
+/// declines, and the residual re-applies the predicate per candidate
+/// row, which is the same answer, correctly reached.
 pub(crate) fn eval_bound(
     expr: &Expr,
     graph: &ExecGraph<'_>,
@@ -125,14 +134,35 @@ pub(crate) fn eval_bound(
     eval(graph, row, expr, params).ok()
 }
 
+/// The fallible row-invariant form of [`eval_bound`]: the same proof —
+/// [`bound_is_row_invariant`], no variable and nothing row-unstable —
+/// but the eval's error propagates instead of declining. The aggregate
+/// site's eager percentile-argument check reads this form (REL8-2617):
+/// a row-invariant argument is the same value for every group, so its
+/// evaluation error is the statement's error even over an empty input,
+/// where no group exists to re-raise it per row. `Ok(None)` is the
+/// proof's decline — the expression needs a row, and the per-group
+/// finish owns it.
+pub(crate) fn eval_row_invariant(
+    expr: &Expr,
+    graph: &ExecGraph<'_>,
+    params: &BTreeMap<String, Value>,
+) -> Result<Option<Value>> {
+    if !bound_is_row_invariant(expr) {
+        return Ok(None);
+    }
+    eval(graph, &Row::new(), expr, params).map(Some)
+}
+
+pub(crate) use function::check_call_arity;
+use function::function;
 pub(crate) use function::is_row_unstable_node;
-use function::{entity_backing_map, function};
 pub(crate) use predicates::plain_where_holds;
 #[cfg(test)]
 pub(crate) use predicates::take_candidate_passes;
 pub(crate) use predicates::{
     candidate_passes, filter_rows_where, filter_rows_where_clause, inline_predicates_ok,
-    predicate_holds, where_clause_holds,
+    optional_gate, predicate_holds, where_clause_holds,
 };
 use quantifier::{eval_all_reduce, eval_quantifier, eval_reduce};
 pub(crate) use quantifier::{AllReduceFold, AllReduceStep};
@@ -174,6 +204,35 @@ pub(crate) fn bool_operand(v: &Value, ctx: &str) -> Result<Option<bool>> {
         Value::Path(_) => Ok(Some(true)),
         _ => bool_or_null(v, ctx),
     }
+}
+
+/// The connective whose decisive left value is `decisive` — the inverse of
+/// [`BinaryOp::decisive_value`], so the compiled predicate program stores the decision
+/// and still names the operator in a boolean-operand error.
+pub(crate) fn connective_for(decisive: bool) -> BinaryOp {
+    if decisive {
+        BinaryOp::Or
+    } else {
+        BinaryOp::And
+    }
+}
+
+/// Whether `left` decides the connective whose decisive value is `decisive`.
+/// A null never decides (`null AND false` is false, `null OR true` is true),
+/// and a non-boolean left raises as before — the left is read through
+/// [`bool_operand`]. The one rule the scalar evaluator and the compiled
+/// predicate program share.
+pub(crate) fn left_decides(decisive: bool, left: &Value) -> Result<bool> {
+    Ok(bool_operand(left, connective_for(decisive).as_str())? == Some(decisive))
+}
+
+/// The result `AND`/`OR` return without evaluating their right operand, or
+/// `None` for any other operator or an undecided left.
+pub(crate) fn short_circuit(op: BinaryOp, left: &Value) -> Result<Option<bool>> {
+    let Some(decisive) = op.decisive_value() else {
+        return Ok(None);
+    };
+    Ok(left_decides(decisive, left)?.then_some(decisive))
 }
 
 /// Whether an evaluated boolean-context predicate holds: the same runtime
@@ -420,7 +479,26 @@ pub fn eval(
             unary(*op, v)
         }
         Expr::Binary { op, left, right } => {
+            // The absorbing-constant fold (`x OR true`, `x AND false`)
+            // runs here, at evaluation, not at lowering: REL8-2583 moved
+            // variable resolution to run over both operands unconditionally
+            // (`true OR zz` must still raise `UndefinedVariable`), so the
+            // fold can no longer discard the dead operand before that
+            // check sees it. Folding here instead keeps the dead operand's
+            // *runtime value* unevaluated, matching live Neo4j: `count(*)
+            // OR true` still returns `true` without ever evaluating
+            // `count(*)`. `absorbing_constant` only fires on a literal
+            // `true`/`false` operand; a dynamic left operand that decides
+            // (`n.flag OR (1 / 0 = 1)` with a true flag) is stopped by the
+            // runtime short-circuit below instead (ADR-0761).
+            if let Some(folded) = op.absorbing_constant(left, right) {
+                return Ok(Value::Bool(folded));
+            }
             let l = eval(graph, row, left, params)?;
+            // `AND`/`OR` stop once the left operand decides (ADR-0761).
+            if let Some(decided) = short_circuit(*op, &l)? {
+                return Ok(Value::Bool(decided));
+            }
             let r = eval(graph, row, right, params)?;
             binary(graph, *op, l, r)
         }
@@ -548,7 +626,7 @@ pub fn eval(
             let r = eval(graph, row, right, params)?;
             Ok(temporal::chrono_compare(*op, &l, &r, *negated))
         }
-        Expr::MapProjection { expr, items } => eval_map_projection(ctx, expr, items),
+        Expr::MapProjection { expr, items } => map_projection::evaluate(ctx, expr, items),
         Expr::PathConstruct { elements } => path_value::construct(
             graph,
             elements
@@ -573,76 +651,4 @@ pub fn eval(
             crate::exec::eval_collect_query(graph, row, params, query, path_shadow.as_ref())
         }
     }
-}
-
-/// A map projection `n { .k, v: expr, name, .* }`: evaluate the target,
-/// then build the output map item by item. A null target is null (CIP-284),
-/// a deleted entity is rejected once for the whole projection, and an
-/// `.*` reads a bound entity's properties from its store entry (CIP-257)
-/// — the same policies the per-item reads apply, stated here once so the
-/// projection answers as one unit.
-fn eval_map_projection(
-    ctx: EvalCtx<'_>,
-    expr: &Expr,
-    items: &[MapProjectionItem],
-) -> Result<Value> {
-    let EvalCtx { graph, row, params } = ctx;
-    let target = eval(graph, row, expr, params)?;
-    // A map projection over a null entity is null (CIP-284): the
-    // projection has no properties to project, and returning the
-    // `meta`-only map instead made `collect(n {.*, meta: …})` over
-    // an `OPTIONAL MATCH` miss collect a row instead of nothing.
-    if target.is_null() {
-        return Ok(Value::Null);
-    }
-    // The whole-projection admission: `n{.*}` and a `{k: v}`-only
-    // projection read no property off the target, so without this call they
-    // would silently project `{}` while `n.p` raises DeletedEntityAccess
-    // (one projection, two answers). The `Property` arm's read goes through
-    // `prop`, which applies the same policy idempotently.
-    reject_deleted_access(graph, &target)?;
-    // The projection's output is a runtime value map: its keys are
-    // the value domain (String), rendered once per entry here.
-    let mut map: BTreeMap<String, Value> = BTreeMap::new();
-    for item in items {
-        match item {
-            MapProjectionItem::KeyValue { key, value } => {
-                map.insert(key.to_string(), eval(graph, row, value, params)?);
-            }
-            MapProjectionItem::Property { key } => {
-                let value = prop(graph, &target, &relate_names::unresolved(key.clone()))?;
-                map.insert(key.to_string(), value);
-            }
-            MapProjectionItem::Variable { name } => {
-                // ADR-0335: same policy as `Expr::Variable` — an
-                // unbound name is a typed error, never `null`.
-                let value = row
-                    .get_name(name)
-                    .cloned()
-                    .ok_or_else(|| name.with_str(Error::undefined_variable))?;
-                map.insert(name.to_string(), value);
-            }
-            MapProjectionItem::AllProperties => match &target {
-                Value::Map(properties) => {
-                    map.extend(properties.iter().map(|(k, v)| (k.clone(), v.clone())))
-                }
-                // A bound entity carries its labels but not its
-                // properties: the store entry is the read's source
-                // (CIP-257) — the one store-backed resolver
-                // `properties()` and `keys()` ride (the caller's
-                // earlier deleted-entity rejection is idempotent
-                // with the resolver's own).
-                value @ (Value::Node(_) | Value::Relationship(_)) => {
-                    let properties = entity_backing_map(graph, value, "`{.*}` map projection")?;
-                    map.extend(
-                        properties
-                            .iter()
-                            .map(|(key, value)| (key.clone(), value.clone())),
-                    );
-                }
-                _ => {}
-            },
-        }
-    }
-    Value::checked_map(map)
 }

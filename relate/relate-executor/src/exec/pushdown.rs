@@ -154,19 +154,40 @@ pub(crate) fn residual_ok_skipping(
     conjuncts_hold(graph, row, &ready, params)
 }
 
-pub(crate) fn flatten_and_owned(expr: &Expr) -> Vec<Expr> {
+/// Flatten an `AND` tree into independent conjunct references, each
+/// evaluated and short-circuited on its own
+/// (`ready_conjuncts`/`conjuncts_hold`, `other_conjuncts_hold`). An `AND`
+/// node carrying an absorbing `false` operand (`x AND false`) stays
+/// whole instead of splitting: splitting it would evaluate the dead
+/// operand `x` as its own conjunct, outside the fold
+/// (`BinaryOp::absorbing_constant`) that `eval` applies only to a whole
+/// `Expr::Binary` node — exactly the shortcut REL8-2583 moved to
+/// evaluation time, so a dead operand that raises (`(1 / 0 = 1) AND
+/// false`) must still never run. The one spelling of this split policy:
+/// [`flatten_and_owned`] is the owned, allocate-once wrapper over it, and
+/// the batched correlated-`EXISTS` conjunct extraction
+/// (`exec::frontier::ms_bfs::exists`) calls this directly rather than
+/// keeping its own copy of the absorbing-`false` guard.
+pub(crate) fn and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     match expr {
         Expr::Binary {
             op: BinaryOp::And,
             left,
             right,
-        } => {
-            let mut v = flatten_and_owned(left);
-            v.extend(flatten_and_owned(right));
-            v
+        } if BinaryOp::And.absorbing_constant(left, right).is_none() => {
+            and_conjuncts(left, out);
+            and_conjuncts(right, out);
         }
-        other => vec![other.clone()],
+        other => out.push(other),
     }
+}
+
+/// [`and_conjuncts`], cloned into an owned list — the shape every
+/// pushdown and join-residual call site reads.
+pub(crate) fn flatten_and_owned(expr: &Expr) -> Vec<Expr> {
+    let mut refs = Vec::new();
+    and_conjuncts(expr, &mut refs);
+    refs.into_iter().cloned().collect()
 }
 
 /// The variables a projection (`RETURN` / `WITH`) still needs from the
@@ -281,8 +302,16 @@ pub(crate) fn match_scope(
     row: &Row,
     patterns: &[PathPattern],
 ) -> HashSet<String> {
+    match_scope_refs(graph, row, patterns.iter())
+}
+
+pub(crate) fn match_scope_refs<'a>(
+    graph: &ExecGraph<'_>,
+    row: &Row,
+    patterns: impl IntoIterator<Item = &'a PathPattern>,
+) -> HashSet<String> {
     // The row-key half is the one visible-keys walk; the pattern half adds
-    // the names this clause is about to bind.
+    // the names this clause (or fused clause run) is about to bind.
     let mut s: HashSet<String> = super::scope::visible_keys(graph, row).into_iter().collect();
     for pattern in patterns {
         for_each_pattern_bound_name(pattern, &mut |name| {

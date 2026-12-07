@@ -5,22 +5,27 @@
  * and Swift clients via their FFI mechanisms. relate_abi_version()
  * returns 2.
  *
- * Error channel (ADR-0502 §2): one error shape travels with the call that
- * failed — there is no thread-local error slot.
+ * Error channel (ADR-0502 §2, ADR-0745): one error shape travels with
+ * the call that failed — there is no thread-local error slot.
  *
  *   {"code":"<Neo4j status code>","gql_status":"<GQLSTATUS>",
  *    "stage":"compile|runtime|internal","retryable":<bool>,
- *    "message":"<message>"}
+ *    "kind":"<binding kind>","message":"<message>"}
  *
  * The classification — code, gql_status, stage, retryable — is the
- * engine's single table (`relate::error_info`); the message is the
- * engine's own for a compile/runtime failure, the boundary's own for a
- * failure the engine never saw (a null or poisoned handle, an argument
- * that failed to decode), and the fixed "internal error" text for
- * engine-internal, IO/storage/locked failures and caught panics
- * (ADR-0260): paths and panic payloads never cross the ABI. The
- * redacted original is logged to the host's stderr only when the host
- * opts in by setting RELATE_FFI_LOG=1 (read once per process).
+ * engine's single table (`relate::error_info`), and kind is the binding
+ * kind from the engine's one binding table (`relate::binding_error_metadata`,
+ * ADR-0745: "StorageError", "InternalError", "SyntaxError", ...). The
+ * message is the in-process embedder's policy (ADR-0745): the
+ * engine's own text for every engine error but the engine-internal
+ * variant and caught panics, which keep the fixed "internal error"
+ * (panic payloads never cross the ABI; RELATE_FFI_LOG=1 logs the
+ * genericized original to the host's stderr, read once per process).
+ * The boundary's own failures (a null or poisoned handle, an argument
+ * that failed to decode) carry their own message with kind
+ * "InternalError". The boundary taxonomy's one canonical statement,
+ * including the recorded wasm divergence, is
+ * relate_error::embedded_message's doc.
  *   - A statement failure rides the result: relate_query_params
  *     returns RELATE_OK with an error result —
  *     relate_result_is_error(r) is 1 and
@@ -205,6 +210,26 @@ relate_status relate_disconnect(relate_connection conn);
  */
 relate_status relate_query_params(relate_connection conn, const char *cypher, const relate_params params, relate_query_result *out, char **error_json);
 
+/*
+ * Classify a statement without executing it (ADR-0773): the plan-derived
+ * query type (relate_result_query_type), the structured plan tree
+ * (relate_result_plan_json) and the plan-time notifications
+ * (relate_result_notifications) of the statement AS SENT — the EXPLAIN
+ * run's result shape with no EXPLAIN keyword wrapped around the caller's
+ * text, so a syntax error echoes the caller's own statement with the
+ * caret at the caller's own column, byte-identical to what
+ * relate_query_params reports for it. params binds like
+ * relate_query_params's (NULL for none), so the plan is exactly the
+ * run's. Nothing executes under any preamble: classifying
+ * "PROFILE CREATE (n)" answers query type "w" and leaves the graph
+ * untouched.
+ *
+ * The result and error channels are relate_query_params's exactly: a
+ * statement failure rides the result (RELATE_OK with an error result);
+ * RELATE_ERROR is connection-level only, with *out NULL.
+ */
+relate_status relate_classify_params(relate_connection conn, const char *cypher, const relate_params params, relate_query_result *out, char **error_json);
+
 relate_status relate_conn_begin(relate_connection conn, char **error_json);
 relate_status relate_conn_rollback(relate_connection conn, char **error_json);
 relate_status relate_checkpoint(relate_database db, char **error_json);
@@ -376,8 +401,10 @@ double relate_result_execute_ms(relate_query_result result);
  * like a node, an entity is NODE / RELATIONSHIP, a nested path is PATH, a
  * Cypher null is a handle of kind NULL (never a NULL handle). TIME and
  * DATETIME carry an offset (and DATETIME possibly a zone id); LOCAL_TIME
- * and LOCAL_DATETIME carry neither. Byte arrays cross as LIST of INT and
- * UUIDs as STRING. A client meeting an enumerator it does not know (a
+ * and LOCAL_DATETIME carry neither. Byte arrays cross as LIST of INT
+ * (the engine's byte value is statement-scoped); a UUID carries its own
+ * kind (ADR-0747) and relate_value_string serves its canonical
+ * hyphenated text. A client meeting an enumerator it does not know (a
  * later, additive ABI) treats it as a defined, reportable case.
  *
  * Out-of-kind access is a DEFINED REFUSAL, never undefined behaviour.
@@ -415,7 +442,8 @@ enum relate_value_kind {
     RELATE_V_DATETIME = 14,
     RELATE_V_LOCAL_DATETIME = 15,
     RELATE_V_DURATION = 16,
-    RELATE_V_VECTOR = 17
+    RELATE_V_VECTOR = 17,
+    RELATE_V_UUID = 18
 };
 
 /*
@@ -436,7 +464,8 @@ relate_status relate_value_is_nan(relate_value v, uint8_t *out);
 relate_status relate_value_is_inf(relate_value v, uint8_t *out);
 
 /*
- * STRING: the payload; RELATIONSHIP: the relationship type. NUL-terminated
+ * STRING: the payload; RELATIONSHIP: the relationship type; UUID: the
+ * canonical lowercase hyphenated text. NUL-terminated
  * UTF-8, result-owned. When len is non-NULL it receives the byte length
  * (excluding the terminator) — a string carrying an interior NUL crosses
  * whole.
@@ -501,8 +530,9 @@ relate_value relate_value_map_get(relate_value v, const char *key);
  *   hour, minute, second, nanosecond (sub-second, 0-999999999):
  *     TIME, LOCAL_TIME, DATETIME, LOCAL_DATETIME
  *   offset_seconds (UTC offset): TIME, DATETIME
- *   zone: TIME, DATETIME — the IANA zone id ("Europe/Stockholm"), or ""
- *     when the value carries only an offset (always "" for TIME).
+ *   zone: TIME, DATETIME — the named-zone id ("Europe/Stockholm",
+ *     "UTC"), or "" when the value carries only an offset (always ""
+ *     for TIME).
  *     Result-owned.
  */
 relate_status relate_value_year(relate_value v, int64_t *out);
@@ -604,12 +634,13 @@ relate_status relate_params_put_string(relate_params p, const char *name, const 
 /*
  * Temporals from components.
  *   DATE, LOCAL_TIME, LOCAL_DATETIME: the wall clock only.
- *   TIME: the wall clock and offset_seconds. A non-NULL zone (an IANA
- *     region id, "America/New_York") supplies the offset instead, resolved
- *     at the current instant as Cypher's time({timezone: ...}) does; a
- *     TIME keeps no zone id (the walker's zone reads "").
+ *   TIME: the wall clock and offset_seconds. A non-NULL zone (a named
+ *     zone id, "America/New_York" or "UTC") supplies the offset instead,
+ *     resolved at the current instant as Cypher's time({timezone: ...})
+ *     does; a TIME keeps no zone id (the walker's zone reads "").
  *   DATETIME: the local wall clock and offset_seconds — or, with a
- *     non-NULL zone (an IANA region id, "Europe/Stockholm"), the zone,
+ *     non-NULL zone (a named zone id: an IANA region "Europe/Stockholm",
+ *     or a UTC/GMT-prefixed zone "UTC", "GMT+03:00"), the zone,
  *     which the value keeps (relate_value_zone reads it back). The
  *     offset is then resolved from the zone at that wall clock and
  *     offset_seconds is ignored: a DST overlap takes the earlier offset

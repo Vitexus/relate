@@ -10,14 +10,12 @@
 //! own, and [`ClockMode::Realtime`] the wall clock at each call. An
 //! autocommit statement is its own transaction, so both read the one pin.
 
-use std::collections::BTreeMap;
-
 use chrono::{Local, NaiveDateTime, Offset, TimeZone, Utc};
 
 use crate::{Error, Result, Value};
 
 use super::zone::{add_offset, offset_for_zone, offset_from_map, IanaAt, ResolvedZone};
-use super::Temporal;
+use super::{Temporal, TemporalKind};
 
 /// One of the five temporal kinds whose constructor has clock-access
 /// spellings. The typed vocabulary behind [`clock_access`], so no reader
@@ -57,12 +55,30 @@ impl ClockKind {
         super::lookup(Self::TABLE, name)
     }
 
-    /// [`ClockKind::from_name`] over any ASCII casing, without allocating.
+    /// [`ClockKind::from_name`] over any ASCII casing, without allocating —
+    /// the one case-insensitive table walk
+    /// ([`super::lookup_ignore_case`]), shared with the temporal-returning
+    /// builtin classification.
     pub(super) fn from_name_ignore_case(name: &str) -> Option<Self> {
-        Self::TABLE
-            .iter()
-            .find(|(spelling, _)| spelling.eq_ignore_ascii_case(name))
-            .map(|(_, kind)| *kind)
+        super::lookup_ignore_case(Self::TABLE, name)
+    }
+
+    /// The temporal kind this clock kind's values carry — the one
+    /// kind mapping every name classifier over clock kinds reads (the
+    /// constructor vocabulary's `constructor_kind` and the
+    /// temporal-returning builtin classification
+    /// [`super::builtin_returns`] both classify through it), so no two
+    /// classifiers can name different kinds for one spelling. The
+    /// exhaustive, wildcard-free `match` keeps a new `ClockKind` variant
+    /// from passing unnamed.
+    pub(super) fn temporal_kind(self) -> TemporalKind {
+        match self {
+            ClockKind::Date => TemporalKind::Date,
+            ClockKind::Time => TemporalKind::Time,
+            ClockKind::LocalTime => TemporalKind::LocalTime,
+            ClockKind::DateTime => TemporalKind::DateTime,
+            ClockKind::LocalDateTime => TemporalKind::LocalDateTime,
+        }
     }
 
     /// Whether the kind carries a calendar date. The capability model the
@@ -93,16 +109,23 @@ impl ClockKind {
         matches!(self, ClockKind::DateTime)
     }
 
+    /// Whether the kind's map constructor rejects a `time` key holding null.
+    /// Only `datetime` does: the reference engine's datetime builder selects
+    /// its time source by the key, not by the value (`Cannot construct time
+    /// from: NO_VALUE`); every other kind keeps the null-is-absent rule.
+    pub(super) fn rejects_null_time_source(self) -> bool {
+        matches!(self, ClockKind::DateTime)
+    }
+
     /// Whether the kind carries both halves (the `datetime` source field).
     pub(super) fn has_date_and_time(self) -> bool {
         self.has_date() && self.has_time()
     }
 
-    /// Every clock kind, in table order — the enumeration the tests iterate
-    /// over the kind vocabulary; a kind's spelling always comes from
-    /// [`ClockKind::name`], never a second copy.
-    #[cfg(test)]
-    pub(super) fn all() -> impl Iterator<Item = ClockKind> {
+    /// Every clock kind, in table order — the one enumeration of the kind
+    /// vocabulary; a kind's spelling always comes from [`ClockKind::name`],
+    /// never a second copy.
+    pub fn all() -> impl Iterator<Item = ClockKind> {
         Self::TABLE.iter().map(|(_, kind)| *kind)
     }
 }
@@ -193,12 +216,14 @@ pub const CLOCK_SPELLINGS: &[(&str, ClockKind, ClockMode)] = &[
 ];
 
 /// The kind and mode a `<kind>.<mode>` spelling names, or `None` for every
-/// other name. Case insensitive, like every Cypher function name.
+/// other name. Case insensitive, like every Cypher function name — and
+/// allocation-free, the one table search every case-insensitive reader of
+/// the spellings shares (the temporal-returning builtin classification
+/// included), so the match predicate is stated once.
 pub fn clock_access(name: &str) -> Option<(ClockKind, ClockMode)> {
-    let lower = name.to_ascii_lowercase();
     CLOCK_SPELLINGS
         .iter()
-        .find(|(spelling, _, _)| *spelling == lower)
+        .find(|(spelling, _, _)| spelling.eq_ignore_ascii_case(name))
         .map(|(_, kind, mode)| (*kind, *mode))
 }
 
@@ -303,7 +328,7 @@ pub(super) fn clock_temporal(
 /// The clock-reading map form: the current instant (statement clock) read
 /// in the map's `timezone`. A present but non-string timezone is
 /// [`offset_from_map`]'s typed rejection, never a silent UTC reading.
-pub(super) fn clock_from_map(kind: ClockKind, m: &BTreeMap<String, Value>) -> Result<Temporal> {
+pub(super) fn clock_from_map(kind: ClockKind, m: &crate::value::ValueMap) -> Result<Temporal> {
     let reading = clock_reading(ClockMode::Statement);
     let resolved = offset_from_map(m, IanaAt::Utc(reading.utc))?;
     clock_temporal(kind, reading.utc, resolved)

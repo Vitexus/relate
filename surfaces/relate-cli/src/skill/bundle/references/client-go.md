@@ -76,7 +76,11 @@ bookmark, _ := conn.Commit()                    // "" when nothing committed
   untrusted input into the statement text.
 - **Errors are typed, never message-sniffed** — engine and boundary failures
   are `*relate.Error` with `Code`, `GQLStatus`, `Stage`
-  (`compile` / `runtime` / `internal`) and `Retryable`; retry a unit of work
+  (`compile` / `runtime` / `internal`), `Retryable` and `Kind` (the
+  machine binding kind, ADR-0745: `"StorageError"`, `"SyntaxError"`,
+  `"WriteConflict"` — branch on it; the message is the engine's own text
+  for every engine error but the engine-internal variant, ADR-0745);
+  retry a unit of work
   exactly when `Retryable` (the write-write conflict). A failed `Commit`
   surfaces the conflict, so a retry loop checks both `Query`/`QueryParams`
   and `Commit`.
@@ -87,6 +91,7 @@ bookmark, _ := conn.Commit()                    // "" when nothing committed
   method after it returns `ErrClosed` (`errors.Is`); a dropped handle is
   closed by its finalizer, but do not rely on it.
 - **Statement timeout (ADR-0692):** `conn.SetStatementTimeout(d)` bounds each statement on the connection (`0` clears; the default is none). A statement past it returns an `*Error` with code `…TransactionTimedOutClientConfiguration`; the connection stays usable.
+- **Classification without execution (ADR-0773):** `conn.Classify(cypher)` / `conn.ClassifyParams(cypher, params)` plan the statement **as sent** and never execute it: the `Result` carries `QueryType`, `Plan` and `Notifications`, no rows. `Classify("PROFILE CREATE (n)")` answers `QueryTypeWrite` and creates nothing; a syntax error returns the same `*Error` text `Query` reports (no `EXPLAIN` prefix).
 
 ## Spec
 

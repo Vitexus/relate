@@ -8,12 +8,11 @@ use std::sync::Arc;
 #[test]
 fn to_display_string_matches_neo4j_2026_09() {
     let m = |pairs: &[(&str, Value)]| {
-        Value::Map(
+        Value::map(
             pairs
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), v.clone()))
-                .collect::<BTreeMap<_, _>>()
-                .into(),
+                .collect::<BTreeMap<_, _>>(),
         )
     };
     let cases: Vec<(Value, &str)> = vec![
@@ -31,7 +30,7 @@ fn to_display_string_matches_neo4j_2026_09() {
             m(&[("z", Value::Int(1)), ("a", Value::Int(2))]),
             "{a: 2, z: 1}",
         ),
-        (Value::Map(BTreeMap::new().into()), "{}"),
+        (Value::map(BTreeMap::new()), "{}"),
         (Value::List(vec![].into()), "[]"),
         (
             Value::List(vec![Value::Int(1), Value::Null, Value::String("a".into())].into()),
@@ -108,7 +107,7 @@ fn vector_literal_is_a_value_constructor() {
     assert_eq!(
         vector(
             VectorCoordKind::BFloat16,
-            VectorCoords::from_f32(vec![256.0])
+            VectorCoords::from_bf16_bits(vec![0x4380u16])
         )
         .to_cypher_literal(),
         "vector([256.0], 1, BFLOAT16)"
@@ -188,7 +187,7 @@ fn to_display_string_quotes_special_names_and_sorts_labels() {
     assert_eq!(rel.to_display_string(), "[:`REL TYPE`]");
     // A map prints sorted, and only the keys outside the plain identifier
     // shape are backticked.
-    let map = Value::Map(
+    let map = Value::map(
         [
             ("first name".to_string(), Value::String("Alice".into())),
             ("123".to_string(), Value::String("digit key".into())),
@@ -196,8 +195,7 @@ fn to_display_string_quotes_special_names_and_sorts_labels() {
             ("z".to_string(), Value::Int(1)),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     );
     assert_eq!(
         map.to_display_string(),
@@ -269,7 +267,7 @@ fn clone_shares_arc_payloads() {
     };
     assert!(Arc::ptr_eq(a, b));
 
-    let map = Value::Map(BTreeMap::from([("k".to_string(), Value::Int(1))]).into());
+    let map = Value::map(BTreeMap::from([("k".to_string(), Value::Int(1))]));
     let (Value::Map(a), Value::Map(b)) = (&map, &map.clone()) else {
         panic!("clone changed the variant");
     };
@@ -391,7 +389,7 @@ fn logical_bytes_cases() -> Vec<(Value, u64)> {
             16 + 8 + 18,
         ),
         (
-            Value::Map(BTreeMap::from([("k".into(), Value::Int(1))]).into()),
+            Value::map(BTreeMap::from([("k".into(), Value::Int(1))])),
             16 + 17 + 8,
         ),
         (Value::from_node(node.clone()), 17 + 20 + 17),
@@ -418,6 +416,22 @@ fn logical_bytes_cases() -> Vec<(Value, u64)> {
                 VectorCoords::from_f32(vec![1.0, 2.0]),
             ),
             16 + 8,
+        ),
+        // ADR-0736: a half-width vector charges 2 B per coord, the real
+        // footprint — half of the FLOAT32 pin above, for either kind.
+        (
+            Value::vector(
+                VectorCoordKind::Float16,
+                VectorCoords::from_f16_bits(vec![0x3c00u16, 0x4000]),
+            ),
+            16 + 4,
+        ),
+        (
+            Value::vector(
+                VectorCoordKind::BFloat16,
+                VectorCoords::from_bf16_bits(vec![0x3f80u16, 0x4000]),
+            ),
+            16 + 4,
         ),
     ]
 }
@@ -496,28 +510,7 @@ fn list_map_three_valued_eq() {
     );
     let mut a = BTreeMap::new();
     a.insert("k".into(), Value::Null);
-    assert_eq!(
-        Value::Map(a.clone().into()).cypher_eq(&Value::Map(a.into())),
-        Value::Null
-    );
-}
-
-#[test]
-fn tagged_roundtrip() {
-    let v = Value::List(vec![Value::Int(1), Value::String("a".into())].into());
-    let j = v.to_json_tagged();
-    assert_eq!(Value::from_json_tagged(&j).unwrap(), v);
-
-    let point = Value::Point(PointValue::cartesian_3d(1.0, 2.0, 3.0));
-    assert_eq!(
-        Value::from_json_tagged(&point.to_json_tagged()).unwrap(),
-        point
-    );
-    let vector = Value::vector(VectorCoordKind::Int32, VectorCoords::from_int(vec![1, 2]));
-    assert_eq!(
-        Value::from_json_tagged(&vector.to_json_tagged()).unwrap(),
-        vector
-    );
+    assert_eq!(Value::map(a.clone()).cypher_eq(&Value::map(a)), Value::Null);
 }
 
 #[test]
@@ -652,163 +645,6 @@ fn cypher_literal_string() {
     );
 }
 
-#[test]
-fn from_json_tagged_rejects_malformed_payloads() {
-    use serde_json::json;
-    // Tag without a matching `v` payload must not silently default.
-    assert!(Value::from_json_tagged(&json!({"t": "bool"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "int"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "int", "v": "nope"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "float"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "float", "v": "1.5"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "string"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "list"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "list", "v": {}})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "map"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "map", "v": []})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "point"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "point", "v": {"srid": 4326}})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "vector", "coord": "float32"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "vector", "v": []})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "date"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "date", "v": 7})).is_err());
-    // Unknown tags are errors, not Null.
-    assert!(Value::from_json_tagged(&json!({"t": "bogus", "v": 1})).is_err());
-    assert!(Value::from_json_tagged(&json!({"v": 1})).is_err());
-    assert!(Value::from_json_tagged(&json!(7)).is_err());
-    // Well-formed payloads still decode.
-    assert_eq!(
-        Value::from_json_tagged(&json!({"t": "int", "v": 7})).unwrap(),
-        Value::Int(7)
-    );
-    assert!(matches!(
-        Value::from_json_tagged(&json!({"t": "float", "v": "NaN"})).unwrap(),
-        Value::Float(f) if f.is_nan()
-    ));
-    assert_eq!(
-        Value::from_json_tagged(&json!({"t": "list", "v": []})).unwrap(),
-        Value::List(vec![].into())
-    );
-    assert_eq!(
-        Value::from_json_tagged(&json!({"t": "map", "v": {}})).unwrap(),
-        Value::Map(Default::default())
-    );
-    assert!(matches!(
-        Value::from_json_tagged(&json!({"t": "point", "v": {"srid": 4326, "x": 1.0, "y": 2.0}}))
-            .unwrap(),
-        Value::Point(_)
-    ));
-}
-
-#[test]
-fn from_json_scalars_keeps_type_tags_as_map_keys() {
-    use serde_json::json;
-    let wire = json!({"_type": "node", "id": 5, "nested": {"_type": "point", "x": 1}});
-    let Value::Map(m) = Value::from_json_scalars(&wire) else {
-        panic!("scalars decoder returned a non-map");
-    };
-    assert_eq!(m.get("_type"), Some(&Value::String("node".into())));
-    assert_eq!(m.get("id"), Some(&Value::Int(5)));
-    let Value::Map(nested) = m.get("nested").unwrap() else {
-        panic!("nested object was not a map");
-    };
-    assert_eq!(nested.get("_type"), Some(&Value::String("point".into())));
-    assert!(matches!(
-        Value::from_json_plain(&json!({"_type": "node", "id": 5})),
-        Value::Node(_)
-    ));
-}
-
-// The tagged WAL/checkpoint encoder rejects graph entities instead of
-// silently writing a null tag; `to_json_tagged` maps that internal
-// error to Null.
-#[test]
-fn tagged_encoder_rejects_graph_entities() {
-    let node = Value::from_node(Node {
-        id: 1,
-        labels: Arc::new(vec!["L".into()]),
-        properties: crate::PropertyMap::share(BTreeMap::new()),
-    });
-    let rel = Value::from_relationship(Relationship {
-        id: 2,
-        start: 1,
-        end: 1,
-        rel_type: "R".into(),
-        properties: crate::PropertyMap::share(BTreeMap::new()),
-    });
-    let path = Value::from_path(Path {
-        nodes: vec![],
-        rels: vec![],
-    });
-    for v in [&node, &rel, &path] {
-        let err = serde_json::to_value(v).expect_err("entity must not encode");
-        assert_eq!(
-            err.to_string(),
-            "graph entity is not a persistence property"
-        );
-        assert_eq!(v.to_json_tagged(), serde_json::Value::Null);
-    }
-    // Nested inside a property container, the error propagates.
-    let nested = Value::List(vec![node].into());
-    assert!(serde_json::to_value(&nested).is_err());
-}
-
-// The Path arm renders each element through the node/relationship
-// helpers directly; the output shape is unchanged.
-#[test]
-fn to_json_plain_path_renders_elements_directly() {
-    let node = Node {
-        id: 1,
-        labels: Arc::new(vec!["L".into()]),
-        properties: crate::PropertyMap::share(BTreeMap::from([(
-            "name".into(),
-            Value::String("x".into()),
-        )])),
-    };
-    let rel = Relationship {
-        id: 2,
-        start: 1,
-        end: 1,
-        rel_type: "R".into(),
-        properties: crate::PropertyMap::share(BTreeMap::new()),
-    };
-    let path = Value::from_path(Path {
-        nodes: vec![node],
-        rels: vec![rel],
-    });
-    assert_eq!(
-        path.to_json_plain(),
-        serde_json::json!({
-            "_type": "path",
-            "nodes": [
-                {"_type": "node", "id": 1, "labels": ["L"], "properties": {"name": "x"}}
-            ],
-            "relationships": [
-                {"_type": "relationship", "id": 2, "start": 1, "end": 1, "type": "R",
-                 "properties": {}}
-            ],
-        })
-    );
-}
-
-// The single `_type` probe: unknown tags and a "vector" with an
-// invalid coordinate type fall through to a plain map.
-#[test]
-fn from_json_plain_falls_through_to_map() {
-    use serde_json::json;
-    let Value::Map(m) = Value::from_json_plain(&json!({"_type": "bogus", "id": 1})) else {
-        panic!("unknown _type did not fall through to a map");
-    };
-    assert_eq!(m.get("id"), Some(&Value::Int(1)));
-    assert_eq!(m.get("_type"), Some(&Value::String("bogus".into())));
-    let Value::Map(m) =
-        Value::from_json_plain(&json!({"_type": "vector", "coordinateType": "bogus"}))
-    else {
-        panic!("invalid vector did not fall through to a map");
-    };
-    assert_eq!(m.get("_type"), Some(&Value::String("vector".into())));
-}
-
 // ADR-0327: the statement-scoped byte array. Byte-wise equality and
 // ordering, its own ORDER BY rank right after LIST, the String logical-size
 // formula, BINARY as the column type, and the LIST<INTEGER> crossing
@@ -862,28 +698,17 @@ fn bytes_value_semantics() {
     );
 }
 
-// ADR-0327: the tagged WAL/checkpoint encoder has no byte-array tag; it
-// rejects a byte array, also nested, instead of writing a null tag.
-#[test]
-fn tagged_encoder_rejects_byte_arrays() {
-    let value = Value::Bytes(vec![1].into());
-    let err = serde_json::to_value(&value).expect_err("bytes must not encode");
-    assert_eq!(err.to_string(), "byte array is not a persistence property");
-    assert!(serde_json::to_value(Value::List(vec![value].into())).is_err());
-}
-
 // Maps have a total order (size, then sorted keys, then values), so the
 // comparison operators answer instead of every map pair being incomparable
 // (TCK TernaryComparisonAcceptance).
 #[test]
 fn maps_compare_by_size_then_sorted_keys_then_values() {
     let m = |pairs: &[(&str, Value)]| {
-        Value::Map(
+        Value::map(
             pairs
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), v.clone()))
-                .collect::<BTreeMap<_, _>>()
-                .into(),
+                .collect::<BTreeMap<_, _>>(),
         )
     };
     assert_eq!(

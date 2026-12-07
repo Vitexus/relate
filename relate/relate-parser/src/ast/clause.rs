@@ -42,7 +42,7 @@ pub enum BranchShape<'a> {
 /// The conditional a clause list consists of alone (`{ WHEN ... }`), if
 /// it is one: such an arm has no `RETURN` of its own, so its shape is its
 /// branches' ([`ConditionalClause::representative_body`]).
-pub(crate) fn sole_conditional(clauses: &[Clause]) -> Option<&ConditionalClause> {
+pub fn sole_conditional(clauses: &[Clause]) -> Option<&ConditionalClause> {
     match clauses {
         [Clause::Conditional(cc)] => Some(cc),
         _ => None,
@@ -69,6 +69,52 @@ pub fn branch_shape(clauses: &[Clause]) -> BranchShape<'_> {
         }
         _ => BranchShape::Omitted,
     }
+}
+
+/// The 42N71 allowed-conclusion verdict for one clause at a statement
+/// arm's conclusion — the family's parser-AST half, the twin the
+/// planner owns over the lowered IR (also `refused_arm_conclusion`, in
+/// `relate-planner`'s clause_kind; each AST carries its own table of
+/// the family, the crate boundary forbidding one shared spelling):
+/// `Some(keyword)` names the clause when it cannot conclude an arm —
+/// the feeding family, the interior `MATCH`/`WITH`/`UNWIND` and the
+/// routing `USE`, which only feed the row stream forward — for the
+/// caller's refusal (`crate::error::conclusion_refusal_message`'s
+/// wording); `None` when it may (the list the refusal
+/// message states: a `RETURN`, a `FINISH`, an update clause, a unit
+/// subquery call, a procedure call). A member the message's list cannot
+/// name (a SHOW command, `LOAD CSV`) still concludes — the conclusion
+/// rule refuses the feeding family, not everything unlisted. A distinct
+/// UNION inside a `COUNT { … }` body judges each RETURN-omitted arm by
+/// this verdict (live 2026.10.2: a void `CALL` without `YIELD` is an
+/// allowed arm conclusion, its one unit row; a `MATCH` is not).
+/// Module-private: its only reader is [`first_refused_arm_conclusion`],
+/// the fold the crate publishes as the family's one cross-crate
+/// spelling (the planner's IR twin stays public — the executor's seam
+/// calls it directly over IR).
+fn refused_arm_conclusion(clause: &Clause) -> Option<&'static str> {
+    matches!(
+        clause,
+        Clause::Match(_) | Clause::With(_) | Clause::Unwind(_) | Clause::Use(_)
+    )
+    .then(|| clause.keyword())
+}
+
+/// The first branch of a UNION chain whose conclusion the 42N71
+/// allowed-conclusion list refuses ([`refused_arm_conclusion`]'s
+/// verdict, one fold over the chain's branches — head first, source
+/// order), naming the offending clause's keyword for the caller's
+/// refusal. The one spelling of the judgment's walk, shared by its two
+/// AST consumers: the parser's COUNT-site screen
+/// (`check_count_union_arm_conclusions`) and the front's validate
+/// battery (`validate_count_subquery_union_shapes`), so the two never
+/// drift apart. A branch with no clauses has no conclusion to refuse
+/// (the grammar gives every arm at least one clause; the enclosing
+/// consistency rules own the degenerate shapes).
+pub fn first_refused_arm_conclusion<'a>(
+    mut branches: impl Iterator<Item = &'a Statement>,
+) -> Option<&'static str> {
+    branches.find_map(|branch| branch.clauses.last().and_then(refused_arm_conclusion))
 }
 
 /// One `WHEN <predicate> THEN <single-query>` branch of a `ConditionalClause`.
@@ -135,9 +181,10 @@ pub struct ScanHint {
 /// or the text-typed `USING TEXT INDEX` form. The kinds share one
 /// fulfillability policy — the front end validates the variable, label
 /// and WHERE predicate for every kind, exactly as it does for the plain
-/// hint — and differ in the spelling rendered back to the user and in two
-/// capabilities, [`IndexHintKind::serves_is_not_null`] and
-/// [`IndexHintKind::serves_point_seek`].
+/// hint — and differ in the spelling rendered back to the user and in three
+/// capabilities, [`IndexHintKind::serves_is_not_null`],
+/// [`IndexHintKind::serves_point_seek`] and
+/// [`IndexHintKind::serves_only_strings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexHintKind {
     Index,
@@ -159,29 +206,62 @@ impl IndexHintKind {
         }
     }
 
+    /// The kind's capability record — the one table deciding, per kind,
+    /// which predicate shapes an index of that kind can serve; the three
+    /// capability predicates below each read one field.
+    fn capabilities(&self) -> HintCapabilities {
+        match self {
+            IndexHintKind::Index => HintCapabilities {
+                is_not_null: true,
+                point_seek: true,
+                only_strings: false,
+            },
+            IndexHintKind::RangeIndex => HintCapabilities {
+                is_not_null: true,
+                point_seek: false,
+                only_strings: false,
+            },
+            IndexHintKind::TextIndex => HintCapabilities {
+                is_not_null: false,
+                point_seek: false,
+                only_strings: true,
+            },
+        }
+    }
+
     /// Whether an index of this kind serves an `IS NOT NULL` predicate on
     /// the hinted property: a plain or RANGE index does, a TEXT index does
     /// not (live Neo4j 2026.10.1: a `TEXT INDEX` hint with only `IS NOT
     /// NULL` is 42N77/42N76). The front end's hint fulfillability rule
-    /// reads it here, the one home of the per-kind capability.
+    /// reads it here.
     pub fn serves_is_not_null(&self) -> bool {
-        match self {
-            IndexHintKind::Index | IndexHintKind::RangeIndex => true,
-            IndexHintKind::TextIndex => false,
-        }
+        self.capabilities().is_not_null
     }
 
     /// Whether an index of this kind serves a `point.withinBBox` seek on
     /// the hinted property: only the plain hint can name a point index; a
     /// RANGE or TEXT hint names an index kind that holds no spatial
-    /// ordering. The front end's hint fulfillability rule reads it here,
-    /// beside its sibling capability.
+    /// ordering.
     pub fn serves_point_seek(&self) -> bool {
-        match self {
-            IndexHintKind::Index => true,
-            IndexHintKind::RangeIndex | IndexHintKind::TextIndex => false,
-        }
+        self.capabilities().point_seek
     }
+
+    /// Whether an index of this kind serves only a predicate comparing the
+    /// hinted property against a STRING: a TEXT index holds string values
+    /// only, so a comparison or `IN` whose value is known not to be a
+    /// string (`n.age = 30`, `n.name IN ['a', null]`) cannot be served,
+    /// while a plain or RANGE index serves every value type.
+    pub fn serves_only_strings(&self) -> bool {
+        self.capabilities().only_strings
+    }
+}
+
+/// What an index of one [`IndexHintKind`] can serve — the fields of
+/// [`IndexHintKind::capabilities`], one record per kind.
+struct HintCapabilities {
+    is_not_null: bool,
+    point_seek: bool,
+    only_strings: bool,
 }
 
 /// One index hint — `USING INDEX`, `USING RANGE INDEX`, or `USING TEXT
@@ -605,6 +685,40 @@ pub struct CallSubqueryClause {
     /// TRANSACTIONS [OF <n> ROW(S)] [ON ERROR ...] [REPORT STATUS AS
     /// <var>]` production. `None` for a plain `CALL { ... }` subquery.
     pub in_transactions: Option<InTransactionsClause>,
+    /// Where the clause came from: written as `CALL { ... }`, an internal
+    /// shell the local-callables rewrite built, or the shell a
+    /// local-procedure call was rewritten into (the front end's rewrite
+    /// stamps the latter two; the parser always writes
+    /// [`CallOrigin::Written`]).
+    pub origin: CallOrigin,
+}
+
+/// The origin of a `CALL` subquery clause: the typed fact the
+/// redundant-`OPTIONAL` notification reads instead of sniffing the
+/// rewritten shell.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallOrigin {
+    /// A `CALL { ... }` the user wrote.
+    Written,
+    /// An internal shell the local-callables rewrite built that is not a
+    /// procedure call itself (a local function's collect shell, a
+    /// procedure body's isolating wrapper): never user-authored, never
+    /// `OPTIONAL`.
+    Synthesized,
+    /// The inline shell a call of the named local procedure was rewritten
+    /// into, with what the procedure's body outputs.
+    LocalProcedure {
+        name: SmallName,
+        output: ProcedureOutput,
+    },
+}
+
+/// What a local procedure's body outputs: no columns (a void procedure),
+/// or a column set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcedureOutput {
+    Void,
+    Yields,
 }
 
 /// The full `IN [<concExpr>] CONCURRENT? TRANSACTIONS [OF <n> ROW|ROWS] [ON

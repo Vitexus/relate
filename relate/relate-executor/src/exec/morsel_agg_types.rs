@@ -7,7 +7,7 @@ use relate_ir::{classify_aggregate, var_prop_named, AggregateKind, Expr};
 use relate_names::{NamedToken, SmallName};
 
 use crate::distinct_set::DistinctSet;
-use crate::eval::{expr_vars, extreme_offer, Extreme, SumAcc};
+use crate::eval::{expr_vars, extreme_offer, Aggregate, Extreme, SumAcc};
 use crate::overlay::{ExecGraph, RetainedTotal};
 
 use super::kernels::matcher::Chain;
@@ -135,6 +135,39 @@ impl AggSpec {
             | Self::CollectNodeProp { distinct, .. } => *distinct,
         }
     }
+
+    /// Whether this aggregate only counts matched rows without inspecting
+    /// properties or distinct values (so `O(1)` degree counts can feed it
+    /// directly, ADR-0739).
+    pub(super) fn is_pure_count(&self) -> bool {
+        matches!(
+            self,
+            Self::CountStar
+                | Self::CountNode {
+                    distinct: false,
+                    ..
+                }
+                | Self::CountRel {
+                    distinct: false,
+                    ..
+                }
+        )
+    }
+
+    /// Whether per-worker partial accumulators can be merged deterministically
+    /// across threads without distinct sets or order-sensitive list collection.
+    pub(super) fn is_parallel_mergeable(&self) -> bool {
+        match self {
+            Self::CountStar | Self::MinNodeProp { .. } | Self::MaxNodeProp { .. } => true,
+            Self::CountNode { distinct, .. }
+            | Self::CountNodeProp { distinct, .. }
+            | Self::CountRel { distinct, .. }
+            | Self::CountExpr { distinct, .. }
+            | Self::SumNodeProp { distinct, .. }
+            | Self::AvgNodeProp { distinct, .. } => !distinct,
+            Self::CollectNode { .. } | Self::CollectNodeProp { .. } => false,
+        }
+    }
 }
 
 pub(super) fn classify_agg(chain: &Chain<'_>, expr: &Expr) -> Option<AggSpec> {
@@ -244,6 +277,20 @@ pub(super) struct DistinctAcc {
     pub(super) set: DistinctSet,
 }
 
+impl DistinctAcc {
+    /// The one `bool` → optional-distinct-seed mapping the aggregate
+    /// specs share — a `DISTINCT` spelling seeds the seen-set, a plain
+    /// call keeps none — so the Sum, Avg and Collect constructions
+    /// cannot drift apart on it.
+    fn maybe(distinct: bool) -> Option<Self> {
+        if distinct {
+            Some(Self::default())
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) enum AggAccum {
     CountStar(i64),
     Count(i64),
@@ -269,6 +316,20 @@ pub(super) enum AggAccum {
 }
 
 impl AggAccum {
+    /// Add `delta` matched bindings directly to a non-distinct count
+    /// accumulator (ADR-0739).
+    pub(super) fn add_count(&mut self, delta: i64) -> Result<()> {
+        match self {
+            Self::CountStar(n) | Self::Count(n) => {
+                *n = n
+                    .checked_add(delta)
+                    .ok_or_else(|| relate_core::Error::semantic("count overflow"))?;
+                Ok(())
+            }
+            _ => unreachable!("add_count called on non-count AggAccum"),
+        }
+    }
+
     pub(super) fn new(spec: &AggSpec) -> Self {
         match spec {
             AggSpec::CountStar => Self::CountStar(0),
@@ -291,20 +352,12 @@ impl AggAccum {
                 distinct: false, ..
             } => Self::Count(0),
             AggSpec::SumNodeProp { distinct, .. } => Self::Sum {
-                acc: SumAcc::new(),
-                distinct: if *distinct {
-                    Some(DistinctAcc::default())
-                } else {
-                    None
-                },
+                acc: SumAcc::new(Aggregate::Sum),
+                distinct: DistinctAcc::maybe(*distinct),
             },
             AggSpec::AvgNodeProp { distinct, .. } => Self::Avg {
-                acc: SumAcc::new(),
-                distinct: if *distinct {
-                    Some(DistinctAcc::default())
-                } else {
-                    None
-                },
+                acc: SumAcc::new(Aggregate::Avg),
+                distinct: DistinctAcc::maybe(*distinct),
             },
             AggSpec::MinNodeProp { .. } => Self::Extreme {
                 kind: Extreme::Min,
@@ -317,11 +370,7 @@ impl AggAccum {
             AggSpec::CollectNode { distinct, .. } | AggSpec::CollectNodeProp { distinct, .. } => {
                 Self::Collect {
                     vals: Vec::new(),
-                    distinct: if *distinct {
-                        Some(DistinctAcc::default())
-                    } else {
-                        None
-                    },
+                    distinct: DistinctAcc::maybe(*distinct),
                 }
             }
         }
@@ -429,13 +478,33 @@ impl AggAccum {
             Self::CountDistinctNode(set) => Ok(Value::Int(set.len() as i64)),
             Self::CountDistinctRel(set) => Ok(Value::Int(set.len() as i64)),
             Self::CountDistinctVal(acc) => Ok(Value::Int(acc.set.len() as i64)),
-            Self::Sum { acc, .. } => Ok(acc.finish_sum()),
+            Self::Sum { acc, .. } => acc.finish_sum(),
             Self::Avg { acc, .. } => acc.finish_avg(),
             Self::Extreme { best, .. } => Ok(best.unwrap_or(Value::Null)),
             Self::Collect { vals, .. } => Value::checked_list(vals),
         }
     }
 
+    /// Charge any owned value payload retained inside a parallel-mergeable
+    /// accumulator when moving a newly-landed group from a worker's partial
+    /// sink into the coordinator sink.
+    pub(super) fn charge_moved_payload(
+        &self,
+        retained: &mut RetainedTotal,
+        graph: &ExecGraph<'_>,
+    ) -> Result<()> {
+        if let Self::Extreme { best: Some(v), .. } = self {
+            retained.add_owned(graph, v)?;
+        }
+        Ok(())
+    }
+
+    /// Merge a partial accumulator into `self`.
+    ///
+    /// Note: `Collect` (non-distinct) is handled here solely for serial
+    /// `SingleNode` post-merge (`finish_single_node`); parallel execution
+    /// excludes `CollectNode` / `CollectNodeProp` via
+    /// [`AggSpec::is_parallel_mergeable`] to preserve deterministic ordering.
     pub(super) fn merge_from(
         &mut self,
         other: Self,
@@ -443,16 +512,33 @@ impl AggAccum {
         graph: &ExecGraph<'_>,
     ) -> Result<()> {
         match (self, other) {
-            (Self::CountStar(a), Self::CountStar(b)) => {
-                *a += b;
+            (Self::CountStar(a), Self::CountStar(b)) | (Self::Count(a), Self::Count(b)) => {
+                *a = a
+                    .checked_add(b)
+                    .ok_or_else(|| relate_core::Error::semantic("count overflow"))?;
             }
-            (Self::Count(a), Self::Count(b)) => {
-                *a += b;
-            }
-            (Self::Sum { acc: a, .. }, Self::Sum { acc: b, .. }) => {
+            (
+                Self::Sum {
+                    acc: a,
+                    distinct: None,
+                },
+                Self::Sum {
+                    acc: b,
+                    distinct: None,
+                },
+            ) => {
                 a.merge(b, "sum")?;
             }
-            (Self::Avg { acc: a, .. }, Self::Avg { acc: b, .. }) => {
+            (
+                Self::Avg {
+                    acc: a,
+                    distinct: None,
+                },
+                Self::Avg {
+                    acc: b,
+                    distinct: None,
+                },
+            ) => {
                 a.merge(b, "avg")?;
             }
             (

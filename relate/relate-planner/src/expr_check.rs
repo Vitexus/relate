@@ -10,7 +10,7 @@ use relate_core::{Error, Result};
 // known-function registry is owned by `relate-front`. The planner binds
 // against these single definitions instead of keeping local copies.
 use relate_front::agg::is_aggregate_name as is_agg_fn;
-use relate_ir::{BinaryOp, Clause, Expr, MapProjectionItem, UnaryOp};
+use relate_ir::{BinaryOp, Expr, MapProjectionItem, UnaryOp};
 use relate_names::SmallName;
 
 use crate::binding::{require_bound, Binding, Env, EnvBridge};
@@ -22,6 +22,8 @@ use crate::validate::chain::validate_nested_body;
 
 mod function_meta;
 pub(crate) mod shadowing;
+
+pub(crate) use function_meta::call_rejects_first_arg;
 
 use crate::literal::is_static_non_bool;
 use function_meta::apply_function_meta;
@@ -121,19 +123,69 @@ pub(crate) fn is_delete_target(expr: &Expr) -> bool {
     )
 }
 
+/// The operand an expression reads as a map: a property access's base or
+/// a map projection's target (which the projection reads as a map,
+/// whatever its items). The one extractor for a caller that does not
+/// already know the expression's shape — the plan-cache hit veto's alias
+/// test; the `reject_property_on_non_map` arms destructure their own
+/// known shapes directly.
+pub(crate) fn map_read_operand(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Property { expr: base, .. } | Expr::MapProjection { expr: base, .. } => Some(base),
+        _ => None,
+    }
+}
+
 /// The one property-access-on-non-map rejection: a variable bound to a
-/// path, scalar, or list has no properties to read. Shared by the
-/// `Expr::Property` arm and the map projection's `.key` shorthand (which
-/// reads a property of the projection target), so "what is not map-like"
-/// is decided once.
-fn reject_property_on_non_map(env: &Env, v: &SmallName) -> Result<()> {
-    if matches!(
-        env.get_name(v),
-        Some(&Binding::Path | &Binding::Scalar | &Binding::List)
-    ) {
-        return Err(Error::syntax(
-            "InvalidArgumentType: property access on a non-map value",
-        ));
+/// path or a statically non-map kind ([`Binding::is_statically_non_map`]
+/// — a WITH-projected literal or a pinned UNWIND/FOR element) has no
+/// properties to read. Both map-read positions ([`map_read_operand`])
+/// share it, so "what is not map-like" is decided once; any other
+/// operand's kind is the runtime's to judge.
+fn reject_property_on_non_map(env: &Env, operand: &Expr) -> Result<()> {
+    let Expr::Variable(v) = operand else {
+        return Ok(());
+    };
+    if env
+        .get_name(v)
+        .is_some_and(|binding| *binding == Binding::Path || binding.is_statically_non_map())
+    {
+        return Err(
+            Error::invalid_argument_type("property access on a non-map value").into_syntax(),
+        );
+    }
+    Ok(())
+}
+
+/// The one label-write target's statically-known non-node rejection
+/// (REL8-2781): a `SET x:Label` / `SET labels(x) = …` / `REMOVE x:Label`
+/// target bound to a statically-known non-node kind
+/// ([`Binding::is_statically_non_node`] — a projected literal, a typed
+/// UNWIND/FOR element, a relationship, path, list or map binding) names
+/// nothing that can carry labels, and the reference rejects exactly that
+/// class during semantic analysis (live 2026.10.1, probed: a compile-time
+/// `Neo.ClientError.Statement.SyntaxError`, `Type mismatch: expected Node
+/// but was <kind>`, whatever the row count — a zero-row `MATCH` fails the
+/// statement; the same probe round keeps a mixed or map-element UNWIND, a
+/// dynamic source and a parameter in the runtime's per-row family). The
+/// phase and class match live; the text keeps the engine's authored
+/// spelling, the property-form gate's split (REL8-2618's `property
+/// access on a non-map value`). Every undecided binding (`Value`) and
+/// every non-variable target expression defers: the executor's resolver
+/// answers those per row with the reference's runtime `TypeError`.
+pub(crate) fn reject_label_target_on_non_node(
+    env: &Env,
+    target: &Expr,
+    err: &'static str,
+) -> Result<()> {
+    let Expr::Variable(v) = target else {
+        return Ok(());
+    };
+    if env
+        .get_name(v)
+        .is_some_and(|binding| binding.is_statically_non_node())
+    {
+        return Err(Error::syntax(err));
     }
     Ok(())
 }
@@ -208,18 +260,11 @@ fn check_subquery_expression(
     // One chain-composition gate: the body is the whole statement chain, so
     // a `NEXT` stage's FINISH or write is the same violation as the first
     // stage's. The first violation reports its authored error.
-    if crate::query_any_clause(&scoped_query, &mut |clause| {
-        matches!(clause, Clause::Finish)
-    }) {
-        return Err(Error::syntax(
-            "InvalidClauseComposition: FINISH is not allowed in a subquery expression",
-        ));
-    }
-    if crate::validate::write::query_contains_write(&scoped_query, is_write_procedure) {
-        return Err(Error::syntax(
-            "InvalidClauseComposition: writes are not allowed in subquery expressions",
-        ));
-    }
+    // The one admission battery — the same refusal the executor's
+    // defense-in-depth seam raises for hand-built IR
+    // (`reject_subquery_expression_body`, the single home of both gates
+    // and their authored messages).
+    crate::validate::write::reject_subquery_expression_body(&scoped_query, is_write_procedure)?;
     // Non-entity imports are shadowable by this body's own pattern
     // variables: `EXISTS { (n) … }` binds a fresh node `n` even when the
     // enclosing scope bound `n` to a scalar (the source's "subquery may open
@@ -233,7 +278,13 @@ fn check_subquery_expression(
     for part in &scoped_query.parts {
         validate_nested_body(&part.clauses, scope.clone(), is_write_procedure)?;
     }
-    query_output_names_with_seed(&scoped_query, imported, &std::collections::HashSet::new())
+    // The body's export set: a `RETURN *` expands what the body itself
+    // introduces, never the enclosing bindings it imports implicitly (the
+    // CALL (*) star-exclusion rule, applied to the expression body), so
+    // `EXISTS { RETURN 2 AS x UNION CALL (*) { RETURN 0 AS x } RETURN * }`
+    // agrees on `x` across its arms. An explicitly projected outer name
+    // (`RETURN a`) is unaffected: only the star's expansion reads the seed.
+    query_output_names_with_seed(&scoped_query, Vec::new(), &std::collections::HashSet::new())
 }
 
 fn check_expr_ctx(
@@ -251,9 +302,7 @@ fn check_expr_ctx(
             check_call(env, is_write_procedure, name, args)?;
         }
         Expr::Property { expr: inner, .. } => {
-            if let Expr::Variable(v) = inner.as_ref() {
-                reject_property_on_non_map(env, v)?;
-            }
+            reject_property_on_non_map(env, inner)?;
             expr.try_each_child(&mut |child| check_expr(env, &mut *is_write_procedure, child))?;
         }
         Expr::Unary { op, expr: operand } => {
@@ -263,7 +312,13 @@ fn check_expr_ctx(
                     ExprPos::Value
                 }
             };
-            check_operands(env, is_write_procedure, operand_pos, &[operand.as_ref()])?;
+            check_operands(
+                env,
+                is_write_procedure,
+                operand_pos,
+                &[operand.as_ref()],
+                false,
+            )?;
         }
         Expr::Binary { op, left, right } => {
             check_binary(env, is_write_procedure, *op, left, right)?;
@@ -393,19 +448,18 @@ fn check_expr_ctx(
                     MapProjectionItem::KeyValue { value, .. } => {
                         check_expr(env, is_write_procedure, value)?
                     }
-                    MapProjectionItem::Property { .. } => {
-                        // The `.key` shorthand reads a property of the
-                        // projection target: same check as `Expr::Property`.
-                        if let Expr::Variable(v) = target.as_ref() {
-                            reject_property_on_non_map(env, v)?;
-                        }
-                    }
                     MapProjectionItem::Variable { name } => {
                         require_bound(env, name)?;
                     }
-                    MapProjectionItem::AllProperties => {}
+                    MapProjectionItem::Property { .. } | MapProjectionItem::AllProperties => {}
                 }
             }
+            // A projection reads its target as a map whatever its items
+            // (`u{}` and `u{k: v}` included): same check as
+            // `Expr::Property`, so a statically non-map target is refused
+            // before any row — after the items' name resolution, so an
+            // undefined name inside the projection keeps its own error.
+            reject_property_on_non_map(env, target)?;
         }
         Expr::ExistsSubquery { query } | Expr::CountSubquery { query } => {
             check_subquery_expression(
@@ -507,24 +561,39 @@ fn check_call(
 
 /// Walk every operand at `pos`, then reject a statically non-boolean one when
 /// `pos` reads booleans: all operands are walked first, so a name error
-/// outranks the static type rejection.
+/// outranks the static type rejection. `skip_static_check` carries
+/// [`check_binary`]'s absorbing-constant exemption (ADR-0511): the walk
+/// always runs, the static-type rejection is the one phase it skips.
 fn check_operands(
     env: &Env,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
     pos: ExprPos,
     operands: &[&Expr],
+    skip_static_check: bool,
 ) -> Result<()> {
     for operand in operands {
         check_expr_ctx(env, is_write_procedure, operand, pos)?;
     }
-    for operand in operands {
-        pos.reject_static_non_bool(operand)?;
+    if !skip_static_check {
+        for operand in operands {
+            pos.reject_static_non_bool(operand)?;
+        }
     }
     Ok(())
 }
 
-/// A binary node's checks: the absorbing-constant fold, operand walks, the
-/// boolean-operand requirement, and the `IN` list rule.
+/// A binary node's checks: operand walks, the boolean-operand requirement,
+/// and the `IN` list rule.
+///
+/// `BinaryOp::absorbing_constant` folds a boolean connective's value at
+/// evaluation time (`x OR true` → `true`), but live Neo4j still resolves
+/// both operands' variables first — `true OR zz`, `zz OR true` and `false
+/// AND zz` all raise `Variable 'zz' not defined` — so the fold is a
+/// runtime-value shortcut, never a scope-checking exemption: both operands
+/// are always walked for name resolution. ADR-0511 (LABS-400) keeps a
+/// narrower exemption on top: a statically non-boolean operand the fold
+/// discards (`1 OR true`) is not rejected for its static type, since the
+/// whole node evaluates to the constant regardless of that operand's type.
 fn check_binary(
     env: &Env,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
@@ -532,21 +601,12 @@ fn check_binary(
     left: &Expr,
     right: &Expr,
 ) -> Result<()> {
-    // A binary node carrying its operator's absorbing boolean
-    // constant (`x OR true`, `x AND false`) folds to that constant
-    // before variable resolution — the same rewrite
-    // `BinaryOp::absorbing_constant` documents — so every operand
-    // is discarded and there is nothing here to check
-    // (`MiscAcceptance` "IN predicate with undefined variable is
-    // accepted when it can be rewritten away").
-    if op.absorbing_constant(left, right).is_some() {
-        return Ok(());
-    }
     check_operands(
         env,
         is_write_procedure,
         ExprPos::of_binary_operands(op),
         &[left, right],
+        op.absorbing_constant(left, right).is_some(),
     )?;
     if op == BinaryOp::In {
         if let Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::String(_) = right {

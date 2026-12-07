@@ -133,6 +133,7 @@ pub(super) fn lower_clause(c: &cl::Clause) -> Result<mdb::Clause> {
                 .as_ref()
                 .map(lower_in_transactions)
                 .transpose()?,
+            origin: lower_call_origin(&cs.origin),
         },
         cl::Clause::StandaloneOrderBy(_) => {
             // Never reached: lower_clauses intercepts the paging clause
@@ -231,6 +232,22 @@ pub(super) fn schema_name(n: &cl::SchemaName) -> Result<String> {
     match n {
         cl::SchemaName::Literal(s) => Ok(s.clone()),
         cl::SchemaName::Parameter(_) => Err(nyi("schema name parameter")),
+    }
+}
+
+/// The lowering of a `CALL` subquery's origin (parser → IR), one variant
+/// to one variant.
+fn lower_call_origin(origin: &cl::CallOrigin) -> mdb::CallOrigin {
+    match origin {
+        cl::CallOrigin::Written => mdb::CallOrigin::Written,
+        cl::CallOrigin::Synthesized => mdb::CallOrigin::Synthesized,
+        cl::CallOrigin::LocalProcedure { name, output } => mdb::CallOrigin::LocalProcedure {
+            name: name.clone(),
+            output: match output {
+                cl::ProcedureOutput::Void => mdb::ProcedureOutput::Void,
+                cl::ProcedureOutput::Yields => mdb::ProcedureOutput::Yields,
+            },
+        },
     }
 }
 
@@ -504,10 +521,8 @@ fn split_match_where(m: &cl::MatchClause) -> Result<MatchWhereHalves> {
         .partition(|conjunct| crate::ast::collect::expr_mentions_variable(conjunct, score_var));
     // Each side folds back through the IR's one conjunction constructor
     // (left-associative `AND`: each conjunct becomes the right child of
-    // the chain built so far); the folding never hits the
-    // absorbing-constant special case the canonical `binary_expr`
-    // carries — each part is a user conjunct, and the constants that
-    // case folds were single conjuncts before the split.
+    // the chain built so far) — `lower_expr` lowers each conjunct
+    // unconditionally, with no constant-folding of its own.
     let lowered = |side: Vec<&cl::Expr>| -> Result<Option<mdb::Expr>> {
         Ok(mdb::Expr::conjunction(
             side.into_iter()

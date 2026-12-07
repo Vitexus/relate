@@ -283,7 +283,7 @@ fn datetime_from_a_datetime_source_keeps_its_offset() {
         ])))
         .unwrap()
         .iso_string(),
-        "2025-10-26T01:30Z"
+        "2025-10-26T01:30Z[UTC]"
     );
     // An override that moves the wall clock off the overlap resolves the
     // zone's own offset for that date.
@@ -361,6 +361,96 @@ fn datetime_from_epoch_millis_with_timezone() {
     );
 }
 
+/// REL8-2573: a present sub-second field names the whole sub-second part —
+/// the groups replace the base's part, they do not add to it. The
+/// reference engine assigns all sub-second groups in one step with an
+/// absent group reading as zero, so an `epochMillis` instant contributes
+/// only its whole seconds once a group is named (live Neo4j 2026.11:
+/// `datetime({epochMillis: 3, nanosecond: 2})` is `.000000002`, never the
+/// milliseconds-plus-nanoseconds `.003000002`). With no sub-second field
+/// the instant's own part carries, and an `epochSeconds` instant — no
+/// sub-second part of its own — is unchanged either way.
+#[test]
+fn subsecond_fields_replace_the_epoch_subsecond_part() {
+    let epoch_millis = |entries: &[(&str, Value)]| {
+        let mut all = vec![("epochMillis", Value::Int(3))];
+        all.extend_from_slice(entries);
+        construct_datetime(Some(&component_map(&all)))
+            .unwrap()
+            .iso_string()
+    };
+    assert_eq!(
+        epoch_millis(&[("nanosecond", Value::Int(2))]),
+        "1970-01-01T00:00:00.000000002Z"
+    );
+    assert_eq!(
+        epoch_millis(&[("microsecond", Value::Int(2))]),
+        "1970-01-01T00:00:00.000002Z"
+    );
+    assert_eq!(
+        epoch_millis(&[("millisecond", Value::Int(5))]),
+        "1970-01-01T00:00:00.005Z"
+    );
+    // All three groups sum as the whole part.
+    assert_eq!(
+        epoch_millis(&[
+            ("millisecond", Value::Int(1)),
+            ("microsecond", Value::Int(2)),
+            ("nanosecond", Value::Int(3)),
+        ]),
+        "1970-01-01T00:00:00.001002003Z"
+    );
+    // No sub-second field: the instant's own part carries.
+    assert_eq!(epoch_millis(&[]), "1970-01-01T00:00:00.003Z");
+    // The epochSeconds control: no sub-second part of its own, so the
+    // field's contribution is the same under either rule.
+    assert_eq!(
+        construct_datetime(Some(&component_map(&[
+            ("epochSeconds", Value::Int(1)),
+            ("nanosecond", Value::Int(5)),
+        ])))
+        .unwrap()
+        .iso_string(),
+        "1970-01-01T00:00:01.000000005Z"
+    );
+    // The replace rule holds on the converted wall clock of a named zone.
+    assert_eq!(
+        construct_datetime(Some(&component_map(&[
+            ("epochMillis", Value::Int(EPOCH_REF_MILLIS)),
+            ("nanosecond", Value::Int(2)),
+            ("timezone", Value::String("Europe/Stockholm".into())),
+        ])))
+        .unwrap()
+        .iso_string(),
+        "1984-11-11T12:31:14.000000002+01:00[Europe/Stockholm]"
+    );
+}
+
+/// The replace rule is the one sub-second policy, so it holds over an
+/// embedded source exactly as over an epoch instant (the epoch form's
+/// instant is only that form's source): the groups name the source's
+/// whole sub-second part, never an increment on it.
+#[test]
+fn subsecond_fields_replace_a_source_subsecond_part() {
+    let source = || Value::Temporal(parse_iso("localdatetime", "2020-01-01T12:30:30.5").unwrap());
+    assert_eq!(
+        construct_localdatetime(Some(&component_map(&[
+            ("datetime", source()),
+            ("nanosecond", Value::Int(2)),
+        ])))
+        .unwrap()
+        .iso_string(),
+        "2020-01-01T12:30:30.000000002"
+    );
+    // No sub-second field: the source's part carries.
+    assert_eq!(
+        construct_localdatetime(Some(&component_map(&[("datetime", source())])))
+            .unwrap()
+            .iso_string(),
+        "2020-01-01T12:30:30.5"
+    );
+}
+
 /// Only `datetime` has the epoch-map form: every other constructor rejects
 /// an epoch field the way the reference engine does (`Not supported:
 /// epochMillis`), instead of reading the same instant at a coarser kind.
@@ -407,5 +497,104 @@ fn epoch_fields_must_be_integers() {
     assert!(
         matches!(err, Error::ArgumentError(_)),
         "the 22G06 integer rejection, got {err:?}"
+    );
+}
+
+/// A `time` key holding null on the `datetime` component map is the time
+/// source the reference engine cannot construct — the `ArgumentError`
+/// `Cannot construct time from: NO_VALUE` — never a silently absent field
+/// defaulting to midnight or reading the clock. Every map route carries it:
+/// the component fields, the epoch form (the far civil instant included) and
+/// the clock reading.
+#[test]
+fn datetime_rejects_a_null_time_source() {
+    let date = Value::Temporal(parse_iso("date", "2024-02-29").unwrap());
+    for entries in [
+        vec![("date", date.clone()), ("time", Value::Null)],
+        vec![("year", Value::Int(2024)), ("time", Value::Null)],
+        vec![
+            ("date", date),
+            ("time", Value::Null),
+            ("timezone", Value::String("+01:00".into())),
+        ],
+        vec![("epochSeconds", Value::Int(0)), ("time", Value::Null)],
+        // A far epoch instant takes the civil route, which reads no
+        // validator of its own.
+        vec![("epochMillis", Value::Int(i64::MAX)), ("time", Value::Null)],
+        // The only non-null sibling is the zone: the clock-reading form.
+        vec![
+            ("time", Value::Null),
+            ("timezone", Value::String("+01:00".into())),
+        ],
+    ] {
+        assert_eq!(
+            construct_datetime(Some(&component_map(&entries))),
+            Err(Error::argument_error(
+                "Cannot construct time from: NO_VALUE"
+            )),
+            "{entries:?}"
+        );
+    }
+}
+
+/// The null-time rejection is strictly a present key holding null: the
+/// absent `time` key keeps the midnight default, a non-null source keeps
+/// its own reading, and the other null components keep the null-is-absent
+/// rule.
+#[test]
+fn datetime_null_time_rejection_is_present_key_only() {
+    let date = Value::Temporal(parse_iso("date", "2024-02-29").unwrap());
+    let absent = construct_datetime(Some(&component_map(&[("date", date.clone())]))).unwrap();
+    assert_eq!(absent.iso_string(), "2024-02-29T00:00Z");
+    let timed = construct_datetime(Some(&component_map(&[
+        ("date", date),
+        (
+            "time",
+            Value::Temporal(parse_iso("localtime", "12:30").unwrap()),
+        ),
+    ])))
+    .unwrap();
+    assert_eq!(timed.iso_string(), "2024-02-29T12:30Z");
+    let null_month = construct_datetime(Some(&component_map(&[
+        ("year", Value::Int(2024)),
+        ("month", Value::Null),
+    ])))
+    .unwrap();
+    assert_eq!(null_month.iso_string(), "2024-01-01T00:00Z");
+    // A map of nulls only names no unit before any source is read.
+    assert_eq!(
+        construct_datetime(Some(&component_map(&[("time", Value::Null)]))),
+        Err(field_rules::at_least_one_unit())
+    );
+}
+
+/// The sibling kinds sharing the `time` key keep the null-is-absent rule —
+/// their reference answer is not the datetime builder's — and
+/// `duration({days: null})` keeps naming no unit.
+#[test]
+fn sibling_kinds_keep_ignoring_a_null_time_source() {
+    let date = Value::Temporal(parse_iso("date", "2024-02-29").unwrap());
+    let ldt = construct_localdatetime(Some(&component_map(&[
+        ("date", date),
+        ("time", Value::Null),
+    ])))
+    .unwrap();
+    assert_eq!(ldt.iso_string(), "2024-02-29T00:00");
+    let hour = [("hour", Value::Int(1)), ("time", Value::Null)];
+    assert_eq!(
+        construct_time(Some(&component_map(&hour)))
+            .unwrap()
+            .iso_string(),
+        "01:00Z"
+    );
+    assert_eq!(
+        construct_localtime(Some(&component_map(&hour)))
+            .unwrap()
+            .iso_string(),
+        "01:00"
+    );
+    assert_eq!(
+        construct_duration(Some(&component_map(&[("days", Value::Null)]))),
+        Err(field_rules::at_least_one_unit())
     );
 }

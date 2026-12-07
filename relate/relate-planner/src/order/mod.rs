@@ -12,25 +12,35 @@ use relate_names::NamedToken;
 use crate::stats::{NoPatternStats, PatternStats};
 
 mod estimate;
+#[cfg(test)]
+mod estimator_matrix_tests;
 mod junction;
 mod selectivity;
 mod strategy;
 #[cfg(test)]
 mod strategy_tests;
+mod wcoj;
+#[cfg(test)]
+mod wcoj_tests;
 
 pub use estimate::{
-    best_seek, crossover_scan_rows, endpoint_estimate, range_seek_gated, where_conjuncts_of, Basis,
-    Bound, Estimate, SeekPick,
+    best_seek, crossover_scan_rows, endpoint_estimate, plain_limit_declines_mixed_union,
+    plan_value_buckets, range_seek_gated, where_conjuncts_of, Basis, Bound, Estimate, SeekPick,
 };
 use estimate::{endpoint_bound, label_hits, RANK_BARE};
 pub use junction::{
     can_reverse_varlen_leg, detect_junction_split, junction_legs_have_cross_inline_refs,
     reverse_varlen_leg, split_junction_legs, JunctionSplitPoint,
 };
+pub use selectivity::SelectivityBucket;
 pub(crate) use strategy::plan_match_strategies;
 pub use strategy::{
     evaluate_cross_clause_cost, CrossClauseCost, CrossClauseSearchEnd, MatchStrategy,
     HASH_JOIN_MIN_SIDE_ROWS,
+};
+pub use wcoj::{
+    collect_fused_wcoj_run, plan_wcoj, plan_wcoj_fused, FusedWcojRun, WcojBackEdge, WcojEdgeRef,
+    WcojPlan, WcojVertexPlan,
 };
 
 /// Named paths, named variable-length relationships, and non-alternating
@@ -43,6 +53,9 @@ pub use strategy::{
 fn orientation_locked(path: &PathPattern) -> bool {
     path.has_path_name()
         || !path.has_compact_alternating_elements()
+        // a quantified predicate over a later-declared name is decided
+        // against that name's final binding, in the written order
+        || relate_ir::path_defers_qpp_predicates(path)
         || path.nodes.len() < 2
         || path
             .rels
@@ -419,7 +432,10 @@ pub fn walk_cost<'a>(
     stats: &dyn PatternStats,
 ) -> u128 {
     match estimate {
-        Estimate::Measured(rows) => degree_walk(rows, hops, stats),
+        // The seed scan (or seek) is paid once before any hop expands, so a
+        // sparse outgoing rel type (e.g. 142 edges over 450k nodes) cannot
+        // undercut the scan cost of visiting all seed nodes.
+        Estimate::Measured(rows) => degree_walk(rows, hops, stats).max(rows),
         // the compound: the degree-scaled walk floored at the scan
         Estimate::Scanned { rows, scan, .. } => degree_walk(rows, hops, stats).max(scan),
         Estimate::Rank(rows) => rows,

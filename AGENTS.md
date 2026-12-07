@@ -50,6 +50,14 @@ and for reading one file's full prose once a query has named it.
 - Status lives in the frontmatter `status:` key; accepted ADRs are
   immutable — a later change is a new ADR plus a **Later references**
   note on the old one
+- **An implementation change merges only with its governing ADR
+  `accepted`** — the flip to `accepted` (or `superseded`) rides the
+  implementation PR or an earlier one. A PR that co-lands code beside an
+  ADR it adds lands that ADR already `accepted`, and every `ADR-NNNN`
+  an implementation PR's title cites must name an accepted or
+  superseded ADR — the `adr-numbers` CI check enforces both forms
+  (`--pr-title` in CI); a `proposed` ADR lands alone, ahead of its
+  implementation
 - Mint a number via `python3 scripts/adr_mint.py` only once the ADR text
   is written and the file lands in the same change; every added ADR
   carries the frontmatter `claim:` mint proof the `adr-numbers` CI check
@@ -488,6 +496,19 @@ Process, not code shape:
   into the released section as maintainer record, and the release-notes
   generator treats it as Internal-rollup source only, never as
   release-notes material
+- **Read the `changelog:` label before merging** — the pr-classify Action
+  labels every PR (drafts included) `changelog:none|internal|user-facing`
+  from the diff itself, the same three-way split as the fragment kinds
+  above. Before a merge, read it and reconcile: `changelog:user-facing`
+  with no `.changes/` fragment (or an empty *User-facing impact*) means
+  file the fragment first; `changelog:internal` on a notable change means
+  the `### Notes` fragment; `changelog:none` needs none. The label is a
+  recommendation, not a gate — a disagreement is resolved before the flip:
+  re-read the diff, then either match the fragment to the label or say on
+  the PR why the label is wrong. The pre-merge pass and the CI changelog
+  jobs stay in charge of enforcement. The labels are model reads of
+  untrusted PR text — advisory by construction; the merging agent
+  verifies against the diff, never the label alone
 
 ## Merge bar and review-loop bounds
 

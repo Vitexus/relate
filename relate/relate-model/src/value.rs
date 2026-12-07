@@ -1,8 +1,16 @@
 use crate::vector::coords::VectorCoords;
-use crate::vector::float16::{bfloat16_bits, f16_bits_to_f32, f32_to_f16_bits};
+use crate::vector::float16::{bf16_to_f64, f16_to_f64, f32_to_bf16_bits, f32_to_f16_bits};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use indexmap::IndexMap;
 use std::fmt;
+
+// The float-text vocabulary's own module (ADR-0743 item 5), re-exported
+// once — the one public path the engine's text forms already name.
+mod float_text;
+pub use float_text::{
+    float_text, java_double_text, non_finite_float_text_of, parse_non_finite_float_text,
+    split_scientific,
+};
 
 /// ISO 8601 duration with separate month, day, second, and nanosecond components.
 /// chrono::Duration does not support months/years, so we need a custom type.
@@ -147,7 +155,8 @@ impl PointValue {
     /// srid/dimensionality pair is outside the four `point()` codes (a
     /// decoder can produce such a value; `point()` cannot). The names come
     /// from [`crate::wire::crs_name`], the canonical mapping every surface
-    /// shares.
+    /// shares. Describing surfaces read [`PointValue::frame`] (in
+    /// `point.rs`), the CRS-or-srid decision built on this.
     pub fn crs_name(&self) -> Option<&'static str> {
         let canonical_3d = crate::point::srid_dimension(self.srid)? == 3;
         (canonical_3d == self.is_3d()).then(|| crate::wire::crs_name(self.srid))
@@ -169,31 +178,6 @@ impl fmt::Display for PointValue {
             ),
         }
     }
-}
-
-/// The engine's one float rendering policy: `NaN`, `Infinity`, `-Infinity`,
-/// otherwise Rust's shortest round-tripping decimal with a `.0` appended when
-/// `Display` emits no fractional part (so `1.0` never reads as the integer
-/// `1`), never scientific notation. The engine's own text forms — the
-/// `relate_core::Value` display/literal, the Query API v2 `Float` encoding and
-/// EWKT point text — read this one function. The ADR-0280 JSON wire
-/// (`wire::json_f64`, through `CypherValue`'s Display) keeps that ADR's own
-/// `Inf`/`-Inf` spelling by decision, so this is not a claim about it.
-pub fn float_text(f: f64) -> String {
-    if f.is_nan() {
-        return "NaN".into();
-    }
-    if f == f64::INFINITY {
-        return "Infinity".into();
-    }
-    if f == f64::NEG_INFINITY {
-        return "-Infinity".into();
-    }
-    let mut rendered = format!("{f}");
-    if !rendered.contains('.') {
-        rendered.push_str(".0");
-    }
-    rendered
 }
 
 /// Why [`VectorCoordKind::coerce`] rejected a coordinate — the reason
@@ -269,6 +253,45 @@ impl VectorCoordKind {
         })
     }
 
+    /// The Query API's `coordinatesType` spelling (ADR-0181 item 6): the
+    /// six names the typed wire carries -- `INT8`, `INT16`, `INT32`,
+    /// `INT64`, `FLOAT32`, `FLOAT64`. Distinct from
+    /// [`VectorCoordKind::canonical_name`], which spells the engine's
+    /// type names (`INTEGER8`, `INTEGER`, `FLOAT`, ...): only `FLOAT32`
+    /// agrees in both vocabularies, and a canonical spelling on the wire
+    /// answers HTTP 400 (verified against 2026.10). `None` for the kinds
+    /// with no wire name (`FLOAT16`, `BFLOAT16`). The one home of the
+    /// forward mapping: every surface that writes the wire (push's
+    /// parameter envelopes, serve's typed responses) consults this, and
+    /// the decode side resolves the same names through
+    /// [`VectorCoordKind::from_query_api_name`].
+    pub fn query_api_name(&self) -> Option<&'static str> {
+        match self {
+            VectorCoordKind::Int8 => Some("INT8"),
+            VectorCoordKind::Int16 => Some("INT16"),
+            VectorCoordKind::Int32 => Some("INT32"),
+            VectorCoordKind::Int64 => Some("INT64"),
+            VectorCoordKind::Float32 => Some("FLOAT32"),
+            VectorCoordKind::Float64 => Some("FLOAT64"),
+            VectorCoordKind::Float16 | VectorCoordKind::BFloat16 => None,
+        }
+    }
+
+    /// The inverse of [`VectorCoordKind::query_api_name`]: the kind a
+    /// wire `coordinatesType` name spells, `None` for anything else.
+    /// Derived, not copied — the wide [`VectorCoordKind::from_alias`]
+    /// table resolves the name to a kind and the forward mapping
+    /// confirms the name is exactly that kind's wire spelling — so the
+    /// six-name vocabulary lives only in `query_api_name` and the two
+    /// directions cannot drift. The decode side of the one wire-name
+    /// mapping: a wider alias such as `INTEGER8` answers HTTP 400 on a
+    /// real server, and `FLOAT16`/`BFLOAT16` have no wire name to
+    /// arrive under.
+    pub fn from_query_api_name(name: &str) -> Option<Self> {
+        let kind = Self::from_alias(name)?;
+        (kind.query_api_name() == Some(name)).then_some(kind)
+    }
+
     /// Resolves the full CIP-200 alias vocabulary accepted by the `vector()`
     /// constructor's `coordinateType` keyword argument (case-sensitive,
     /// already-uppercased input expected): every alias in the "Type Name
@@ -330,8 +353,8 @@ impl VectorCoordKind {
         let narrowed = match self {
             VectorCoordKind::Float64 => f,
             VectorCoordKind::Float32 => f as f32 as f64,
-            VectorCoordKind::Float16 => f16_bits_to_f32(f32_to_f16_bits(f as f32)) as f64,
-            VectorCoordKind::BFloat16 => f32::from_bits(bfloat16_bits(f as f32)) as f64,
+            VectorCoordKind::Float16 => f16_to_f64(f32_to_f16_bits(f as f32)),
+            VectorCoordKind::BFloat16 => bf16_to_f64(f32_to_bf16_bits(f as f32)),
             VectorCoordKind::Int8
             | VectorCoordKind::Int16
             | VectorCoordKind::Int32
@@ -380,13 +403,11 @@ impl VectorCoordKind {
         }
     }
 
-    /// Whether this kind lives in the packed `f32` family — the one
-    /// predicate every f32-membership test reads (ADR-0706).
-    pub fn is_f32_family(self) -> bool {
-        matches!(
-            self,
-            VectorCoordKind::Float16 | VectorCoordKind::BFloat16 | VectorCoordKind::Float32
-        )
+    /// Whether this kind is stored as a 2-byte family (FLOAT16, BFLOAT16;
+    /// ADR-0736) — the one predicate for the half-width kind pair, beside
+    /// [`Self::is_integer`].
+    pub fn is_half_width(self) -> bool {
+        matches!(self, VectorCoordKind::Float16 | VectorCoordKind::BFloat16)
     }
 
     /// Whether the integer `n` is a coordinate this kind holds — within
@@ -536,6 +557,11 @@ pub enum CypherValue {
     Int(i64),
     Float(f64),
     Str(String),
+    /// The UUID kind (ADR-0747): the engine's `Value::Uuid` crosses here
+    /// losslessly, renders as its canonical lowercase hyphenated string,
+    /// and classifies the column type `UUID`. Equality-only in Cypher —
+    /// `PartialOrd` never orders two UUIDs.
+    Uuid(u128),
     List(Vec<CypherValue>),
     Map(IndexMap<String, CypherValue>),
     Node {
@@ -613,6 +639,7 @@ impl CypherValue {
             | CypherValue::Int(_)
             | CypherValue::Float(_)
             | CypherValue::Str(_)
+            | CypherValue::Uuid(_)
             | CypherValue::List(_)
             | CypherValue::Map(_)
             | CypherValue::Node { .. }
@@ -624,6 +651,47 @@ impl CypherValue {
         }
     }
 
+    /// The constructor word a wire scalar's Cypher literal round-trips
+    /// through (`date('…')`, `duration('…')`, `uuid('…')`) — the ONE
+    /// table of the bare-Display set: every member names its constructor
+    /// here and nothing else enumerates the set. `None` = not a wire
+    /// scalar.
+    pub fn wire_constructor(&self) -> Option<&'static str> {
+        match self {
+            CypherValue::Date(_) => Some("date"),
+            CypherValue::Time(..) => Some("time"),
+            CypherValue::DateTime(..) => Some("datetime"),
+            CypherValue::LocalDateTime(_) => Some("localdatetime"),
+            CypherValue::Duration(_) => Some("duration"),
+            CypherValue::Uuid(_) => Some("uuid"),
+            // Every non-member spelled: a future variant is a compile
+            // error at this one table, never a silent None.
+            CypherValue::Null
+            | CypherValue::Bool(_)
+            | CypherValue::Int(_)
+            | CypherValue::Float(_)
+            | CypherValue::Str(_)
+            | CypherValue::List(_)
+            | CypherValue::Map(_)
+            | CypherValue::Node { .. }
+            | CypherValue::Relationship { .. }
+            | CypherValue::Path { .. }
+            | CypherValue::Geometry(_)
+            | CypherValue::Vector { .. }
+            | CypherValue::Point(_) => None,
+        }
+    }
+
+    /// True for the scalars whose `Display` is their wire form — the
+    /// temporals (their ISO-8601 spellings) and a UUID (its canonical
+    /// hyphenated text, ADR-0747): derived from
+    /// [`Self::wire_constructor`], the one table, so a renderer never
+    /// re-lists the variants and a new bare-Display scalar is declared
+    /// exactly once. [`Self::is_temporal`] is the subset.
+    pub fn is_wire_scalar(&self) -> bool {
+        self.wire_constructor().is_some()
+    }
+
     /// Returns the type name as a string (for the `type()` function).
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -632,6 +700,7 @@ impl CypherValue {
             CypherValue::Int(_) => "INTEGER",
             CypherValue::Float(_) => "FLOAT",
             CypherValue::Str(_) => "STRING",
+            CypherValue::Uuid(_) => "UUID",
             CypherValue::List(_) => "LIST",
             CypherValue::Map(_) => "MAP",
             CypherValue::Node { .. } => "NODE",
@@ -736,6 +805,10 @@ impl fmt::Display for CypherValue {
                 }
             }
             CypherValue::Str(s) => write!(f, "\"{s}\""),
+            // The canonical hyphenated text, bare — the same spelling the
+            // engine's display form gives a UUID (ADR-0747); a UUID is not
+            // a quoted string.
+            CypherValue::Uuid(u) => write!(f, "{}", crate::uuid::uuid_hyphenated(*u)),
             CypherValue::List(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
@@ -948,6 +1021,7 @@ impl PartialEq for CypherValue {
                 crate::canonical_key::eq_i64_f64(*b, *a)
             }
             (CypherValue::Str(a), CypherValue::Str(b)) => a == b,
+            (CypherValue::Uuid(a), CypherValue::Uuid(b)) => a == b,
             (CypherValue::List(a), CypherValue::List(b)) => a == b,
             (CypherValue::Map(a), CypherValue::Map(b)) => a == b,
             (CypherValue::Node { id: a, .. }, CypherValue::Node { id: b, .. }) => a == b,
@@ -1416,6 +1490,23 @@ mod tests {
         assert_eq!(VectorCoordKind::Int64.canonical_name(), "INTEGER");
         assert_eq!(VectorCoordKind::Float64.canonical_name(), "FLOAT");
         assert_eq!(VectorCoordKind::Float32.canonical_name(), "FLOAT32");
+
+        // The wire mapping is the exact inverse of from_alias over its six
+        // names, and the nameless kinds answer None (a push of one fails
+        // loudly; a serve response falls back to the canonical name).
+        for (kind, name) in [
+            (VectorCoordKind::Int8, "INT8"),
+            (VectorCoordKind::Int16, "INT16"),
+            (VectorCoordKind::Int32, "INT32"),
+            (VectorCoordKind::Int64, "INT64"),
+            (VectorCoordKind::Float32, "FLOAT32"),
+            (VectorCoordKind::Float64, "FLOAT64"),
+        ] {
+            assert_eq!(kind.query_api_name(), Some(name));
+            assert_eq!(VectorCoordKind::from_alias(name), Some(kind));
+        }
+        assert_eq!(VectorCoordKind::Float16.query_api_name(), None);
+        assert_eq!(VectorCoordKind::BFloat16.query_api_name(), None);
 
         // Coordinate-type ordering rank (CIP-200 "Ordering of the Vector
         // Type"): INTEGER8 < INTEGER16 < INTEGER32 < INTEGER64 < BFLOAT16

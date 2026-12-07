@@ -6,7 +6,7 @@
 
 #![cfg(target_arch = "wasm32")]
 
-use relate_wasm::RelateDb;
+use relate_wasm::{js_error_message, RelateDb};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use wasm_bindgen_test::*;
@@ -15,8 +15,35 @@ use web_sys::{Blob, BlobPropertyBag, Url, Worker, WorkerOptions, WorkerType};
 wasm_bindgen_test_configure!(run_in_browser);
 
 #[wasm_bindgen_test]
+fn an_options_object_reaches_the_engine_and_a_bad_key_is_refused() {
+    // The default 500-hop ceiling refuses *1..700; the options object raises it.
+    let stmt = "MATCH (a)-[*1..700]->(b) RETURN count(*) AS c";
+    let mut plain = RelateDb::new(None, None, None).expect("open :memory:");
+    assert!(
+        plain.execute(stmt, None).contains("traversal"),
+        "default refuses"
+    );
+
+    let options = js_sys::Object::new();
+    js_sys::Reflect::set(&options, &"maxTraversalDepth".into(), &800.into()).unwrap();
+    let mut raised = RelateDb::new(None, None, Some(options.into())).expect("open with options");
+    assert!(
+        !raised.execute(stmt, None).contains("traversal"),
+        "raised admits"
+    );
+
+    let bad = js_sys::Object::new();
+    js_sys::Reflect::set(&bad, &"maxTraversalDept".into(), &800.into()).unwrap();
+    let err = match RelateDb::new(None, None, Some(bad.into())) {
+        Ok(_) => panic!("an unknown key must refuse"),
+        Err(e) => e,
+    };
+    assert!(js_error_message(err).contains("maxTraversalDept"));
+}
+
+#[wasm_bindgen_test]
 fn return_one_round_trip() {
-    let mut db = RelateDb::new(None, None).expect("open :memory:");
+    let mut db = RelateDb::new(None, None, None).expect("open :memory:");
     let raw = db.execute("RETURN 1 AS n", None);
     let v: serde_json::Value = serde_json::from_str(&raw).expect("wire envelope");
     assert_eq!(v["columns"], serde_json::json!(["n"]));
@@ -26,7 +53,7 @@ fn return_one_round_trip() {
 
 #[wasm_bindgen_test]
 fn read_only_rejects_writes() {
-    let mut db = RelateDb::new(Some(true), None).expect("open :memory:");
+    let mut db = RelateDb::new(Some(true), None, None).expect("open :memory:");
     let raw = db.execute("RETURN 1 AS n", None);
     let v: serde_json::Value = serde_json::from_str(&raw).expect("wire envelope");
     assert!(v["error"].is_null(), "{raw}");
@@ -40,7 +67,7 @@ fn read_only_rejects_writes() {
         "reset must refuse a read-only handle"
     );
 
-    let mut writable = RelateDb::new(None, None).expect("open :memory:");
+    let mut writable = RelateDb::new(None, None, None).expect("open :memory:");
     let raw = writable.execute("CREATE ()", None);
     let v: serde_json::Value = serde_json::from_str(&raw).expect("wire envelope");
     assert!(v["error"].is_null(), "{raw}");
@@ -48,7 +75,7 @@ fn read_only_rejects_writes() {
 
 #[wasm_bindgen_test]
 fn syntax_error_is_wire_envelope_not_panic() {
-    let mut db = RelateDb::new(None, None).expect("open :memory:");
+    let mut db = RelateDb::new(None, None, None).expect("open :memory:");
     let raw = db.execute("NOT CYPHER", None);
     let v: serde_json::Value = serde_json::from_str(&raw).expect("wire envelope");
     assert!(v["error"].is_string(), "expected error envelope, got {raw}");
@@ -62,7 +89,7 @@ fn syntax_error_is_wire_envelope_not_panic() {
 
 #[wasm_bindgen_test]
 fn reset_discards_data() {
-    let mut db = RelateDb::new(None, None).expect("open :memory:");
+    let mut db = RelateDb::new(None, None, None).expect("open :memory:");
     db.execute("CREATE (:N)", None);
     db.reset().expect("reset opens a fresh :memory:");
     let raw = db.execute("MATCH (n) RETURN count(n) AS c", None);
@@ -70,9 +97,47 @@ fn reset_discards_data() {
     assert_eq!(v["rows"], serde_json::json!([{"c": 0}]));
 }
 
+/// ADR-0758: a deep var-length walk to a filtered endpoint is
+/// stack-safe on the wasm32 stack — the recursive engine it replaced
+/// overflowed at ~450 hops ("Maximum call stack size exceeded") on
+/// exactly this shape, because the answer (a path count) is one the
+/// frontier declines and the walk engine must serve. 600 hops here, on
+/// every spelling the machine serves.
+#[wasm_bindgen_test]
+fn deep_var_length_walks_to_filtered_endpoints_do_not_overflow_the_stack() {
+    let build = "UNWIND range(0, 600) AS i CREATE (:C {id: i}) \
+                 UNWIND range(0, 599) AS i \
+                 MATCH (a:C {id: i}), (b:C {id: i + 1}) CREATE (a)-[:NEXT_TO]->(b)";
+    for (label, query) in [
+        (
+            "bracket",
+            "MATCH (s:C {id: 0})-[:NEXT_TO*]->(e:C {id: 600}) RETURN count(*) AS c",
+        ),
+        (
+            "postfix",
+            "MATCH (s:C {id: 0})-[:NEXT_TO]->*(e:C {id: 600}) RETURN count(*) AS c",
+        ),
+        (
+            "qpp group",
+            "MATCH (s:C {id: 0}) (()-[:NEXT_TO]->()){1,} (e:C {id: 600}) RETURN count(*) AS c",
+        ),
+    ] {
+        let mut db = RelateDb::new(None, None, None).expect("open :memory:");
+        db.execute_script(build, None);
+        let raw = db.execute(query, None);
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("wire envelope");
+        assert!(v["error"].is_null(), "{label} failed: {raw}");
+        assert_eq!(
+            v["rows"],
+            serde_json::json!([{"c": 1}]),
+            "{label}: exactly one trail reaches the filtered end"
+        );
+    }
+}
+
 #[wasm_bindgen_test]
 fn execute_script_runs_each_statement() {
-    let mut db = RelateDb::new(None, None).expect("open :memory:");
+    let mut db = RelateDb::new(None, None, None).expect("open :memory:");
     let envelopes = db.execute_script(
         "CREATE (:N {s: 'a;b'}); // note ; here\nCREATE (:N);\n// trailing comment",
         None,
@@ -97,7 +162,7 @@ fn execute_script_runs_each_statement() {
 /// treated as a malformed envelope.
 #[wasm_bindgen_test]
 fn wire_envelope_carries_notifications() {
-    let mut db = RelateDb::new(None, None).expect("open :memory:");
+    let mut db = RelateDb::new(None, None, None).expect("open :memory:");
     let raw = db.execute("RETURN 1 AS n", None);
     let v: serde_json::Value = serde_json::from_str(&raw).expect("wire envelope");
     assert_eq!(v["notifications"], serde_json::json!([]), "{raw}");
@@ -132,7 +197,7 @@ fn wire_envelope_carries_notifications() {
 
 #[wasm_bindgen_test]
 fn render_result_renders_a_recording() {
-    let mut db = RelateDb::new(None, None).expect("open :memory:");
+    let mut db = RelateDb::new(None, None, None).expect("open :memory:");
     let envelopes = db.execute_script("CREATE (:N); RETURN 1 AS n", None);
     let raw = relate_wasm::render_result(envelopes).expect("recording");
     let r: serde_json::Value = serde_json::from_str(&raw).expect("recording JSON");
@@ -144,17 +209,9 @@ fn render_result_renders_a_recording() {
     assert_eq!(r["table"]["rows"], serde_json::json!([["1"]]));
 }
 
-fn js_error_message(err: JsError) -> String {
-    let value = JsValue::from(err);
-    js_sys::Reflect::get(&value, &JsValue::from_str("message"))
-        .ok()
-        .and_then(|text| text.as_string())
-        .unwrap_or_else(|| format!("{value:?}"))
-}
-
 #[wasm_bindgen_test]
 async fn opfs_open_on_the_page_requires_a_worker() {
-    let err = match RelateDb::open("opfs://page", None, None).await {
+    let err = match RelateDb::open("opfs://page", None, None, None).await {
         Ok(_) => panic!("page thread must not open OPFS"),
         Err(err) => err,
     };
@@ -164,7 +221,7 @@ async fn opfs_open_on_the_page_requires_a_worker() {
 
 #[wasm_bindgen_test]
 async fn opfs_open_rejects_a_bad_name_before_touching_storage() {
-    let err = match RelateDb::open("opfs://../x", None, None).await {
+    let err = match RelateDb::open("opfs://../x", None, None, None).await {
         Ok(_) => panic!("bad OPFS name must be rejected"),
         Err(err) => err,
     };

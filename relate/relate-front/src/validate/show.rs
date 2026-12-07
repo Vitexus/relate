@@ -23,7 +23,7 @@ use relate_core::Namespace;
 use relate_error::{EngineError, ErrorKind};
 use relate_parser::{Clause, Expr, Statement, YieldList, YieldMode};
 
-use super::static_literal::is_list_by_construction;
+use super::static_literal::is_graph_reading_construction;
 use crate::ast::collect::{check_expr_vars_defined, union_chain};
 
 /// Every explicitly YIELD'd column must be one the command accepts in a
@@ -83,6 +83,10 @@ fn validate_show_row_expressions(
             }
             relate_parser::PageStage::Skip(expr) | relate_parser::PageStage::Limit(expr) => {
                 check_expr_vars_defined(expr, &in_scope)?;
+                // A statically negative bound is the compile-time
+                // `SyntaxError`, the same rule the standalone page
+                // statement applies.
+                super::page_bounds::check_page_negative(expr)?;
             }
         }
     }
@@ -93,8 +97,12 @@ fn validate_show_row_expressions(
 /// projection: `YIELD *` makes the full column set referenceable, and every
 /// other mode both each source (raw) name and its output (alias-resolved)
 /// name (`show::where_probe` makes both resolvable at runtime). Composed-
-/// SHOW outer bindings are the caller's addition.
-fn show_where_scope(info: &crate::show_columns::CatalogInfo<'_>) -> IdentHashSet<SmallName> {
+/// SHOW outer bindings are the caller's addition. Read by the clause's own
+/// row-expression checks and by the scope carrier's expression view (a
+/// subquery body nested in a SHOW `WHERE` seeds from the same policy).
+pub(crate) fn show_where_scope(
+    info: &crate::show_columns::CatalogInfo<'_>,
+) -> IdentHashSet<SmallName> {
     match info.projection() {
         // The catalog descriptor's column vocabulary is text; this is the
         // one point the WHERE scope classifies it into the name domain.
@@ -423,7 +431,7 @@ fn system_graph_read_phrase(expr: &Expr) -> Option<&'static str> {
     match expr {
         Expr::ExistsSubquery(_) | Expr::PatternPredicate(_) => Some("an EXISTS expression"),
         Expr::CountSubquery(_) => Some("a COUNT expression"),
-        _ if is_list_by_construction(expr) => Some("a COLLECT expression"),
+        _ if is_graph_reading_construction(expr) => Some("a COLLECT expression"),
         _ => None,
     }
 }

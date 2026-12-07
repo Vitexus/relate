@@ -147,6 +147,11 @@ error_kinds! {
     InvalidLabelExpression => SyntaxError,
     InvalidNodePatternPredicate => SyntaxError,
     InvalidClauseComposition => SyntaxError,
+    // REL8-2518: a conditional whose arms disagree on their compatibility
+    // class — one returns rows, another updates the graph or explicitly
+    // finishes, a third only reads (Neo4j 42001 / 42N3A, live-verified
+    // 2026.10.1: every arm must "either return rows or update the graph").
+    IncompatibleConditionalQuery => SyntaxError,
     InvalidAggregation => SyntaxError,
     AmbiguousAggregationExpression => SyntaxError,
     NestedAggregation => SyntaxError,
@@ -231,6 +236,14 @@ error_kinds! {
     // Indexing a map with a non-string key (`{name: 'Apa'}[0]`) is a runtime
     // `TypeError: MapElementAccessByNonString` (Map2).
     MapElementAccessByNonString => TypeError,
+    // REL8-2829: the temporal truncation unit-vs-kind conditions' detail
+    // tokens — the typed `Error::TruncationUnit` condition selects its
+    // row for the Display, as the other token-carrying Type variants
+    // select theirs. Live reports both as `TypeError`, under GQLSTATUS
+    // `22G05` (too small) / `22000` (too large), probed 2026-12-04 on
+    // 2026.10.1.
+    TruncationUnitTooSmall => TypeError,
+    TruncationUnitTooLarge => TypeError,
     // --- Argument value / arithmetic errors ---
     ArgumentError => ArgumentError,
     // The `InvalidArgumentValue` detail is classified as TypeError by both the
@@ -302,6 +315,10 @@ error_kinds! {
     // the swap is a statement-level semantic rejection (the write-
     // policy twin of read-only's 42N18), never a storage failure.
     CommittedOntologyImmutable => SemanticError,
+    // ADR-0742: a write, read-write or schema statement run under a
+    // connection armed READ access mode (Neo4j's
+    // `Neo.ClientError.Statement.AccessMode`, GQLSTATUS 42N02).
+    AccessMode => SemanticError,
 }
 
 impl ErrorKind {

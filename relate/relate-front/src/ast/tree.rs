@@ -102,6 +102,36 @@ pub(crate) fn walk_with_expr_positions(
     Ok(())
 }
 
+/// [`for_each_projection_slot`]'s positional form over a projection's own
+/// fields — the one enumeration of a projection's expression slots
+/// (star-filtered items, `GROUP BY` keys, `ORDER BY`, `SKIP`, `LIMIT`)
+/// with each slot's evaluation position, so a scope-aware consumer that
+/// does not hold a whole `WithClause` (the ordered walk's projection
+/// step, over a `WITH` or a `RETURN` alike) checks each slot against the
+/// scope that position reads. The `WHERE` stays the caller's — the one
+/// WITH-only tail slot.
+pub(crate) fn walk_projection_expr_positions(
+    items: &[relate_parser::ReturnItem],
+    group_by: Option<&relate_parser::GroupBySpec>,
+    order_by: &[relate_parser::OrderByItem],
+    skip: Option<&Expr>,
+    limit: Option<&Expr>,
+    on_item: &mut ExprVisit<'_>,
+    on_tail: &mut ExprVisit<'_>,
+) -> Result<(), EngineError> {
+    for_each_projection_slot(
+        items,
+        group_by,
+        order_by,
+        skip,
+        limit,
+        &mut |slot| match slot {
+            ProjectionSlot::Item(expr) => on_item(expr),
+            ProjectionSlot::Tail(expr) => on_tail(expr),
+        },
+    )
+}
+
 /// A visit for one dynamic name operand and the token namespace its position
 /// implies: the inner expression of a dynamic label/type atom (`Label`), or a
 /// write site's dynamic property key / `labels()` assignment value
@@ -790,14 +820,9 @@ fn walk_expr_child(
     Ok(())
 }
 
-/// The boolean-operator vocabulary: the binary logical operators and the
-/// unary `NOT`. One table beside the walkers, so the predicate-position
-/// rule, the WHERE walk, the projection prune and the static-operand check
-/// all agree on which operator spellings read a boolean.
-pub(crate) fn is_boolean_operator(op: &str) -> bool {
-    matches!(op, "NOT" | "AND" | "OR" | "XOR")
-}
-
+/// The boolean-position vocabulary (the operator spellings, the slot
+/// kinds, the one slot enumeration) lives in its own sibling module,
+/// [`super::boolean_slot`], beside the walkers.
 /// Generic expression walker: one pre-order traversal of an expression tree,
 /// replacing the family of near-identical hand-rolled recursions that each
 /// re-encoded the same child-descent boilerplate. `visit` runs on every node
@@ -840,6 +865,27 @@ pub(crate) fn expr_contains(
 ) -> bool {
     try_expr_contains(expr, enter_child, admit, descend)
         .expect("the depth cap is rejected before validation")
+}
+
+/// [`expr_contains`]'s call-shaped specialization: whether `expr`
+/// contains a function call whose name satisfies `name`, through
+/// `enter_child`'s child reach. The two policies are the caller's
+/// parameters — the reach its context admits and the names its rule
+/// rejects — so a consumer states its own policy instead of inheriting
+/// another module's (the aggregation argument rule and the CALL
+/// subquery's `DISJOINT BY` rule are the two riders, each spelling its
+/// reach and names at its site).
+pub(crate) fn contains_call_matching(
+    expr: &Expr,
+    enter_child: impl Fn(&Expr, &Expr) -> bool,
+    name: impl Fn(&str) -> bool,
+) -> bool {
+    expr_contains(
+        expr,
+        enter_child,
+        |node| matches!(node, Expr::FunctionCall(fc) if fc.name.with_str(&name)),
+        SubqueryDescent::Opaque,
+    )
 }
 
 /// [`expr_contains`] for a caller that still propagates the depth-cap error:

@@ -13,7 +13,7 @@ use crate::order::{plan_match_strategies, MatchStrategy};
 use crate::pattern::{label_expr_contains_dynamic, pattern_contains_dynamic_operands};
 use crate::rewrite;
 use crate::stats::{NoPatternStats, PatternStats, StatsMemo};
-use crate::validate::chain::{validate_query_with_env, StageSeed};
+use crate::validate::chain::{validate_query_with_env, ConcludingScope, StageSeed};
 
 /// Logical plan is a pipeline of clauses (plus UNION).
 ///
@@ -76,14 +76,18 @@ impl LogicalPlan {
     }
 
     /// Whether the statement has the standalone call shape: the
-    /// [`single_part`](Self::single_part) whole-statement shape holding one
-    /// substantive clause (a leading `USE` routes and does not count:
-    /// `USE system CALL db.info()` is standalone). Any other part — a
-    /// `UNION` arm, a `NEXT` part, a longer clause list — is in-query. The
+    /// [`single_part`](Self::single_part) whole-statement shape whose one
+    /// substantive clause ([`clause_kind::sole_query_clause`]; a leading
+    /// `USE` routes and does not count: `USE system CALL db.info()` is
+    /// standalone) is a `CALL`. A lone clause of any other kind — a `WHEN`,
+    /// a `FOREACH`, a naked `CALL { … }` — is not the standalone call, and
+    /// the calls inside its body are in-query. Any other part — a `UNION`
+    /// arm, a `NEXT` part, a longer clause list — is in-query too. The
     /// plan side's spelling of the front end's `CallSite::of_statement`.
     pub fn is_standalone_call_shape(&self) -> bool {
         self.single_part()
-            .is_some_and(|part| crate::clause_kind::query_clause_count(part) == 1)
+            .and_then(crate::clause_kind::sole_query_clause)
+            .is_some_and(|clause| matches!(clause, Clause::Call { .. }))
     }
 }
 
@@ -135,6 +139,23 @@ pub(crate) fn walk_plan_exprs<'a>(plan: &'a LogicalPlan, on_expr: &mut impl FnMu
     walk_plan(plan, &mut |_| {}, on_expr);
 }
 
+/// The fallible form of [`walk_plan_exprs`]: `on_expr` judges each
+/// expression of the plan, and the first error is the walk's answer (the
+/// later expressions are not judged). The executor's compile-time
+/// builtin-call check reads it.
+pub fn try_walk_plan_exprs<'a>(
+    plan: &'a LogicalPlan,
+    on_expr: &mut impl FnMut(&'a Expr) -> Result<()>,
+) -> Result<()> {
+    let mut result = Ok(());
+    walk_plan_exprs(plan, &mut |expr| {
+        if result.is_ok() {
+            result = on_expr(expr);
+        }
+    });
+    result
+}
+
 /// [`walk_plan_clauses`]' full-descent walk, seeing every expression of
 /// the plan as well as every clause. Rides [`LogicalPlan::parts`], the one
 /// stage→parts flatten.
@@ -146,20 +167,6 @@ fn walk_plan<'a>(
     for part in plan.parts() {
         relate_ir::walk_clauses(part, on_clause, on_expr);
     }
-}
-
-/// Whether executing `plan` with these parameters would accept a float
-/// where the original literal is rejected at plan time (a slice bound or
-/// a list index). The plan-cache hit path uses this to fall back to the
-/// original statement, which reports the compile error.
-pub fn plan_has_bound_float_integer_site(
-    plan: &LogicalPlan,
-    params: &std::collections::BTreeMap<String, relate_core::Value>,
-) -> bool {
-    let _auto = relate_core::AutoLiteralGuard::install(params);
-    plan_any_expr(plan, &mut |expr| {
-        crate::literal::float_integer_site(expr).is_some()
-    })
 }
 
 /// The parameter names `plan` references (`$name`), each once, in the
@@ -419,12 +426,20 @@ pub(crate) fn plan_checked(
     is_write_procedure: &mut impl FnMut(&str) -> bool,
     stats: &dyn PatternStats,
 ) -> Result<LogicalPlan> {
-    validate_query_with_env(&query, StageSeed::statement(), is_write_procedure)?;
-    // The scan-order rewrite reads no scope, so it runs on the statement's
+    validate_query_with_env(
+        &query,
+        StageSeed::statement(),
+        is_write_procedure,
+        ConcludingScope::Judged,
+    )?;
+    // Both rewrites read no incoming scope, so they run on the statement's
     // first stage only: a `NEXT` stage can import a bound variable, which
-    // turns its `MATCH (n)` from a scan into a lookup.
+    // turns its `MATCH (n)` from a scan into a lookup and gives a leading
+    // `WITH` entering rows.
     let mut query = query;
     for part in &mut query.parts {
+        crate::const_with::propagate_and_elide_leading_const_with(&mut part.clauses);
+        crate::path_length::rewrite_length_only_paths(&mut part.clauses);
         crate::scan_order::drop_id_order_over_node_scan(&mut part.clauses);
     }
     Ok(plan_stages(query, stats))

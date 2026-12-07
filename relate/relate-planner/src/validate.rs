@@ -8,10 +8,11 @@ use relate_ir::{Clause, Query, SingleQuery};
 use relate_names::SmallName;
 
 use crate::binding::{Binding, Env, EnvBridge};
-use crate::expr_check::check_expr;
+use crate::expr_check::{check_expr, reject_label_target_on_non_node};
 
 pub(crate) mod chain;
 mod clause;
+mod conditional;
 mod in_transactions;
 mod subquery;
 pub(crate) mod write;
@@ -41,10 +42,13 @@ pub(crate) struct Scope {
 }
 
 impl Scope {
-    /// A plain stage: its seed bindings are its imports, and nothing is
-    /// shadowable (a same-scope rebinding is a type conflict).
-    pub(crate) fn stage(env: Env) -> Self {
-        let imports = env.keys().cloned().collect();
+    /// A plain stage: `imports` is the caller's own carried import set —
+    /// a statement chain's is empty at every stage, a `CALL { … }` body's
+    /// is its declared (or whole-row) imports, fixed at the body's seed
+    /// and threaded unchanged through its own `NEXT` stages
+    /// ([`chain::StageSeed::imports`]'s doc). Nothing is shadowable (a
+    /// same-scope rebinding is a type conflict).
+    pub(crate) fn stage(env: Env, imports: crate::agg::Imports) -> Self {
         Self {
             env,
             imports,
@@ -77,18 +81,6 @@ impl Scope {
         Self::expression_body(env)
     }
 
-    /// A `WHEN`/`ELSE` body: it shares the enclosing scope but is a fresh
-    /// branch — nothing is an aggregation import and nothing is shadowable
-    /// (a rebinding there is a type conflict like any other same-scope
-    /// rebinding).
-    pub(crate) fn branch_body(env: Env) -> Self {
-        Self {
-            env,
-            imports: crate::agg::Imports::new(),
-            shadowable: std::collections::HashSet::new(),
-        }
-    }
-
     /// A FOREACH body: it shares the enclosing scope (`outer`), so nothing is
     /// an aggregation import; the enclosing names are shadowable by the
     /// body's own CREATE/MERGE declarations, while the loop variable —
@@ -109,6 +101,64 @@ impl Scope {
     }
 }
 
+/// Refuse an empty query part — the rule every part validation opens
+/// with. Live Neo4j reports an empty/whitespace-only statement as a
+/// compile-time SyntaxError (42N45, unexpected end of input). The one
+/// spelling, read by [`validate_clauses_with_env`] for one clause slice,
+/// by the conditional arm-class pass for an arm body's whole final
+/// stage (a `WHEN true THEN` with no body lowers to an empty part; that
+/// pass runs ahead of the per-arm validation that used to be the first
+/// to refuse it, so it refuses the empty shape itself, keeping the
+/// 42N3A precedence for every non-empty arm), and by
+/// [`refuse_empty_body`]'s whole-stage walk.
+pub(crate) fn refuse_empty_part(clauses: &[Clause]) -> Result<()> {
+    if clauses.is_empty() {
+        return Err(Error::syntax(relate_ir::EMPTY_QUERY_PART));
+    }
+    Ok(())
+}
+
+/// Refuse a conditional arm body that lowered to an empty shape: any
+/// part of the body's final stage whose clause list is empty (a
+/// bodyless `THEN` lowers to exactly that, at any nesting depth — a
+/// nested conditional's arm, a nested subquery call's conditional arm
+/// the classification descends into). The arm-class pass folds the
+/// final stage ahead of the per-arm validation that owns the
+/// empty-part rule, so it refuses the empty shape itself through this
+/// one spelling, at its own entry, for every body the descent visits.
+/// The stage itself is never part-less — the front always pushes one
+/// part, the body-descent kit's stage assert states it — so only the
+/// clause lists are refused here.
+pub(crate) fn refuse_empty_arm_body(query: &Query) -> Result<()> {
+    for part in &query.final_stage().parts {
+        refuse_empty_part(&part.clauses)?;
+    }
+    Ok(())
+}
+
+/// Refuse a body that lowered to (or was hand-built as) an empty shape:
+/// a stage of its `NEXT` chain that carries no parts, or a part whose
+/// clause list is empty — [`refuse_empty_part`]'s rule folded over the
+/// whole body, every stage. Published for the executor's
+/// expression-subquery seam (`nested_body`): a hand-built body that
+/// bypasses validation meets the identical refusal there, ahead of any
+/// fold that would reach the part invariant's expect
+/// (`part_concluding_clause`'s). [`refuse_empty_arm_body`] is the
+/// final-stage-only arm-class spelling of the same rule.
+pub fn refuse_empty_body(query: &Query) -> Result<()> {
+    let mut stage = Some(query);
+    while let Some(current) = stage {
+        if current.parts.is_empty() {
+            return Err(Error::syntax(relate_ir::EMPTY_QUERY_PART));
+        }
+        for part in &current.parts {
+            refuse_empty_part(&part.clauses)?;
+        }
+        stage = current.next.as_deref();
+    }
+    Ok(())
+}
+
 /// The clause-slice core of the stage driver's part validation
 /// ([`chain::validate_part_with_env`]): a FOREACH body validates its
 /// borrowed clauses through it without cloning them into an owned
@@ -125,11 +175,7 @@ pub(crate) fn validate_clauses_with_env(
         imports,
         shadowable,
     } = scope;
-    if clauses.is_empty() {
-        // Live Neo4j reports an empty/whitespace-only statement as a
-        // compile-time SyntaxError (42N45, unexpected end of input).
-        return Err(Error::syntax("empty query part"));
-    }
+    refuse_empty_part(clauses)?;
     // A grammar-ending DDL command is standalone whichever AST carries
     // it (the family is `clause_kind::clause_is_ddl_command`'s — schema
     // DDL plus `ALTER DATABASE`): every continuation (`WITH`, `SET`,
@@ -295,6 +341,22 @@ fn refuse_unaliased_terminal_returns(query: &Query, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// `SET x:Label` / `SET labels(x) = …`'s compile-time non-node rejection
+/// text (REL8-2781): a label target whose binding is a statically-known
+/// non-node kind rejects at plan time — the phase and class the
+/// reference's semantic analysis rejects with (live 2026.10.1, probed:
+/// `Neo.ClientError.Statement.SyntaxError`, worded `Type mismatch:
+/// expected Node but was <kind>` there) — so a zero-row statement fails
+/// exactly like a matching one. Owned here, the gate's one home: the
+/// executor's resolver answers the runtime half (a per-row `TypeError`
+/// naming the found value) and never reads this text.
+const SET_LABEL_TARGET_ERR: &str = "SET labels() requires a node";
+
+/// `REMOVE x:Label`'s twin of [`SET_LABEL_TARGET_ERR`]: the reference
+/// rejects the REMOVE spelling with the same phase, class and sentence
+/// shape as SET's (probed), so the gate keeps the per-verb authored pair.
+const REMOVE_LABEL_TARGET_ERR: &str = "REMOVE labels requires a node";
+
 fn check_set_item(
     env: &Env,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
@@ -307,9 +369,13 @@ fn check_set_item(
             check_expr(env, is_write_procedure, target)?;
             check_expr(env, is_write_procedure, value)?;
         }
-        relate_ir::SetItem::Labels { target, .. } => check_expr(env, is_write_procedure, target)?,
+        relate_ir::SetItem::Labels { target, .. } => {
+            check_expr(env, is_write_procedure, target)?;
+            reject_label_target_on_non_node(env, target, SET_LABEL_TARGET_ERR)?;
+        }
         relate_ir::SetItem::LabelsFunction { target, value, .. } => {
             check_expr(env, is_write_procedure, target)?;
+            reject_label_target_on_non_node(env, target, SET_LABEL_TARGET_ERR)?;
             check_expr(env, is_write_procedure, value)?;
         }
     }
@@ -322,9 +388,12 @@ fn check_remove_item(
     item: &relate_ir::RemoveItem,
 ) -> Result<()> {
     match item {
-        relate_ir::RemoveItem::Property { target }
-        | relate_ir::RemoveItem::Labels { target, .. } => {
+        relate_ir::RemoveItem::Property { target } => {
             check_expr(env, is_write_procedure, target)?;
+        }
+        relate_ir::RemoveItem::Labels { target, .. } => {
+            check_expr(env, is_write_procedure, target)?;
+            reject_label_target_on_non_node(env, target, REMOVE_LABEL_TARGET_ERR)?;
         }
     }
     Ok(())

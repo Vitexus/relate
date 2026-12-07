@@ -30,6 +30,7 @@ internal enum NativeValueKind
     LocalDateTime = 15,
     Duration = 16,
     Vector = 17,
+    Uuid = 18,
 }
 
 /// <summary>
@@ -80,6 +81,9 @@ internal static unsafe partial class NativeMethods
 
     [LibraryImport(LibraryName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial RelateStatus relate_query_params(ConnectionHandle conn, string cypher, ParametersHandle parameters, out nint result, nint* errorJson);
+
+    [LibraryImport(LibraryName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial RelateStatus relate_classify_params(ConnectionHandle conn, string cypher, ParametersHandle parameters, out nint result, nint* errorJson);
 
     [LibraryImport(LibraryName)]
     internal static partial RelateStatus relate_conn_begin(ConnectionHandle conn, nint* errorJson);

@@ -6,6 +6,12 @@
 //! fold, so the scope concept has one home and the expression rules in
 //! [`crate::validate::expressions`] and the paren-entity gate in
 //! [`crate::validate::pattern`] both depend down on it.
+//!
+//! The payload-generic scope-ordered clause walk (`super::ordered`'s
+//! `walk_scope_ordered`, beside this carrier) is this home's second
+//! charter: which names are in scope at each clause, generalized over
+//! the payload a consumer carries. `ExprScope`'s own `classify_body`
+//! stays the kind-only consumers' simpler fold.
 
 use crate::ident_hash::{IdentHashMap, IdentHashSet};
 use relate_names::SmallName;
@@ -103,6 +109,29 @@ impl ExprScope {
         Ok(())
     }
 
+    /// The kinds-only body walk, from an empty carrier: per clause, bind
+    /// its pattern variables ([`Self::bind_clause`]), hand `visit` the
+    /// clause with the carrier its expressions read, then commit a
+    /// `WITH`'s projection ([`Self::projected`]). The one progression for
+    /// a rule that reads only the classification; the constraints walk
+    /// keeps its own interleaving, because its arms extend the name set
+    /// mid-clause and its `WITH … WHERE` reads the pre-commit view
+    /// ([`Self::with_projection`]).
+    pub(crate) fn classify_body(
+        clauses: &[Clause],
+        mut visit: impl FnMut(&Clause, &ExprScope) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let mut scope = ExprScope::default();
+        for clause in clauses {
+            scope.bind_clause(clause)?;
+            visit(clause, &scope)?;
+            if let Clause::With(wc) = clause {
+                scope = scope.projected(&wc.items);
+            }
+        }
+        Ok(())
+    }
+
     /// What a clause's own expressions — its WHEREs, and the subquery
     /// bodies inside them — see: the input scope, the clause's own
     /// bindings ([`Self::bind_clause`]'s names, already bound by the
@@ -113,6 +142,21 @@ impl ExprScope {
     pub(crate) fn expression_view(&self, clause: &Clause) -> ExprScope {
         match clause {
             Clause::With(wc) => self.with_projection(&self.projected(&wc.items)),
+            // A catalog clause's expressions — its `WHERE`, and the
+            // subquery bodies inside it — read the yield scope (source
+            // and output names alike), the same
+            // [`show::show_where_scope`](crate::validate::show) policy
+            // the clause's own row expressions read, so a body nested in
+            // a SHOW `WHERE` sees the clause's columns exactly as the
+            // `WHERE` itself does.
+            c if crate::show_columns::is_catalog_clause(c) => {
+                let mut view = self.clone();
+                if let Some(info) = crate::show_columns::catalog_info(c) {
+                    view.names
+                        .extend(crate::validate::show::show_where_scope(&info));
+                }
+                view
+            }
             _ => self.clone(),
         }
     }

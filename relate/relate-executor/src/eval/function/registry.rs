@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 
 use relate_core::temporal::{clock_spelling_rows, BetweenUnit, ClockKind, ClockMode};
 use relate_core::{
-    ArityContract, Result, Value, CHAR_LENGTH_ARITY, FORMAT_ARITY, NULLIF_ARITY, VECTOR_ARITY,
+    ArityContract, Result, Value, CHAR_LENGTH_ARITY, FORMAT_ARITY, KEYS_ARITY, NULLIF_ARITY,
+    VECTOR_ARITY,
 };
 use relate_ir::Expr;
 
@@ -20,15 +21,21 @@ use super::{
 
 /// Whether a builtin samples the clock or entropy on each call, so two
 /// evaluations in one statement can return different values. This is the
-/// one classification site: it reads the same rows the dispatch does,
-/// case-insensitively, and callers must not re-derive the list. The clock
-/// and truncate shapes sample the clock whatever their argument is (the
-/// one-argument truncate truncates the current value), so their determinism
-/// is derived from the shape; the callers treat a false positive as "no
-/// fast path", never as an error.
+/// one classification site: the statement-entropy half is core's one
+/// answer ([`relate_core::is_statement_volatile`] — `rand`,
+/// `randomUUID`, `uuid`, `timestamp`; the rows below carry no flag for
+/// them),
+/// and the row half reads the same rows the dispatch does,
+/// case-insensitively, and callers must not re-derive either list. The
+/// clock and truncate shapes sample the clock whatever their argument
+/// is (the one-argument truncate truncates the current value), so their
+/// determinism is derived from the shape — a conservative superset of
+/// core's realtime-only clock split; the callers treat a false positive
+/// as "no fast path", never as an error.
 pub(crate) fn is_nondeterministic(name: &str) -> bool {
-    lookup_builtin(&name.to_ascii_lowercase())
-        .is_some_and(|row| row.nondeterministic || row.implementation.samples_clock())
+    relate_core::is_statement_volatile(name)
+        || lookup_builtin(&name.to_ascii_lowercase())
+            .is_some_and(|row| row.nondeterministic || row.implementation.samples_clock())
 }
 
 /// Whether `expr` itself (not its children) makes an expression unsafe to
@@ -346,6 +353,11 @@ const ARITY_CHAR_LENGTH: Arity = shared_arity(
     &["char_length", "character_length"],
 );
 
+/// `keys()`: exactly one, from the shared contract (the compile-time
+/// layer owns the direction-split sentences; this row only states the
+/// count and the layer's 42I13 wording).
+const ARITY_KEYS: Arity = shared_arity(KEYS_ARITY, "requires exactly one argument", &["keys"]);
+
 /// The one spelling of the row-driven arity rejection (LABS-667): it names
 /// the function, the requirement, and the count — the Neo4j 42I13 shape.
 pub(super) fn arity_rejection(name: &str, requirement: &str, got: usize) -> String {
@@ -554,7 +566,7 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
     row("id", entity::bi_id, false, ARITY_AT_LEAST_ONE),
     row("isempty", list::bi_isempty, false, ARITY_AT_LEAST_ONE),
     row("isnan", math::bi_isnan, false, ARITY_EXACTLY_ONE),
-    row("keys", entity::bi_keys, false, ARITY_AT_LEAST_ONE),
+    row("keys", entity::bi_keys, false, ARITY_KEYS),
     row("labels", entity::bi_labels, false, ARITY_AT_LEAST_ONE),
     row("last", list::bi_last, false, ARITY_AT_LEAST_ONE),
     row("left", string::bi_left, false, ARITY_AT_LEAST_ONE),
@@ -636,8 +648,11 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
         ARITY_EXACTLY_TWO_FORMS,
     ),
     row("radians", math::bi_radians, false, ARITY_AT_LEAST_ONE),
-    row("rand", math::bi_rand, true, ARITY_EXACT_ZERO),
-    row("randomuuid", entity::bi_randomuuid, true, ARITY_EXACT_ZERO),
+    // No entropy flag: the statement-entropy trio (rand, randomUUID,
+    // timestamp) is core's one answer (`is_statement_volatile`), which
+    // `is_nondeterministic` consults beside the row flags.
+    row("rand", math::bi_rand, false, ARITY_EXACT_ZERO),
+    row("randomuuid", entity::bi_randomuuid, false, ARITY_EXACT_ZERO),
     row("range", list::bi_range, false, ARITY_TWO_TO_THREE),
     row(
         "relationships",
@@ -687,7 +702,7 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
     row("tanh", math::bi_tanh, false, ARITY_AT_LEAST_ONE),
     row("time", temporal::bi_date, true, ARITY_AT_MOST_TWO_TEMPORAL),
     truncate_row("time.truncate", ClockKind::Time),
-    row("timestamp", temporal::bi_timestamp, true, ARITY_EXACT_ZERO),
+    row("timestamp", temporal::bi_timestamp, false, ARITY_EXACT_ZERO),
     row("tobool", convert::bi_tobool, false, ARITY_AT_LEAST_ONE),
     row("toboolean", convert::bi_tobool, false, ARITY_AT_LEAST_ONE),
     // ADR-0497's `toBooleanList` add: the corpus's element-wise list
@@ -762,7 +777,7 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
     ),
     row("type", entity::bi_type, false, ARITY_AT_LEAST_ONE),
     row("upper", string::bi_upper, false, ARITY_AT_LEAST_ONE),
-    row("uuid", entity::bi_uuid, true, ARITY_AT_MOST_TWO),
+    row("uuid", entity::bi_uuid, false, ARITY_AT_MOST_TWO),
     row(
         "uuid.leastsignificantbits",
         entity::bi_uuid_leastsignificantbits,

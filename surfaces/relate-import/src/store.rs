@@ -11,8 +11,15 @@ use relate_storage::{checkpoint_at, init_empty_wal, parse_uri_creating, DESTINAT
 use crate::error::{ImportError, Result};
 use crate::graph::GraphBuilder;
 
-pub fn publish(database: &str, builder: GraphBuilder, indexes: Vec<IndexDef>) -> Result<()> {
-    let graph = builder.finish(indexes).map_err(ImportError::fatal)?;
+pub fn publish(
+    database: &str,
+    builder: GraphBuilder,
+    indexes: Vec<IndexDef>,
+    graph_type: Option<&str>,
+) -> Result<()> {
+    let graph = builder
+        .finish(indexes, graph_type)
+        .map_err(ImportError::fatal)?;
     let target = match parse_uri_creating(database, None, None) {
         Ok(t) => t,
         Err(relate_core::Error::Storage(m)) if m.starts_with(DESTINATION_EXISTS) => {
@@ -22,8 +29,10 @@ pub fn publish(database: &str, builder: GraphBuilder, indexes: Vec<IndexDef>) ->
         }
         Err(e) => return Err(ImportError::fatal(e)),
     };
+    // The dump's reported marker has no consumer here (the
+    // migrate-on-open report owns it, ADR-0747).
     let written = checkpoint_at(&target, &graph, 0, graph.commit_ts(), None)
-        .and_then(|()| init_empty_wal(&target, 0));
+        .and_then(|_| init_empty_wal(&target, 0));
     drop(target);
     written.map_err(|e| remove_created(database, ImportError::fatal(e)))?;
     // The checkpoint read the spill through `Option` accessors: a failure it

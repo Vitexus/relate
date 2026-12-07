@@ -24,6 +24,7 @@ mod config_dir;
 mod csv_remote;
 mod dot_info;
 mod eggs;
+mod env;
 mod errors;
 mod examples;
 mod exec_query;
@@ -83,6 +84,11 @@ mod import_cmd;
 mod info_cmd;
 mod params;
 mod parse_error;
+// The ADR-0199 statement-progress report: Position and Progress, the
+// arithmetic of how far a failed multi-statement run got and what of it is
+// durable. The error envelope renders its fields, the stderr line its
+// prose, the ADR-0402 zero-effect note its position.
+mod progress;
 // The one terminal-prompt answer kit (fail-closed): skill refresh's ask and
 // the feedback grant ask share it, so an unrecognized answer can never
 // grant anything.
@@ -181,8 +187,14 @@ fn main() {
         std::process::exit(1);
     }
     let open_mode = flags.open_mode();
+    // The store target's one resolution, taken before the destructure
+    // moves the fields — `open_mode`'s own precedent: the absent slot is
+    // the in-memory default, stated once in `flags` (REL8-2959 keeps the
+    // slot an `Option` so "given" and "absent" stay distinct for the
+    // rider conflict).
+    let db_path = flags.db_target().to_string();
     let flags::Flags {
-        db_path,
+        db_path: _,
         access: _,
         query,
         explicit_query,
@@ -198,12 +210,7 @@ fn main() {
         markdown_body_properties,
         wal_dir,
         checkpoint_interval_secs,
-        durability_mode,
-        logical_graph_size_limit,
-        expression_memory_limit,
-        concurrent_logical_workspace_limit,
-        max_traversal_depth,
-        safe,
+        knobs,
         vortex_store,
         preview,
         max_rows,
@@ -211,9 +218,11 @@ fn main() {
         width,
         timeout,
         load_csv_dir,
+        load_csv_max_bytes,
         load_csv_remote,
         namespace,
         load,
+        classify,
     } = flags;
 
     // Telemetry handle (ADR-0079): resolves the opt-out layers; when
@@ -230,10 +239,17 @@ fn main() {
     let stdout_is_tty = io::stdout().is_terminal();
 
     // The feedback surface this run has (ADR-0588 §3): the person's while
-    // agent mode is off, the agent's while it is on. One resolution feeds
-    // the top-level help, the per-command help gate and the dispatch gate,
-    // so they cannot disagree.
-    let feedback_surface = agent_mode::FeedbackSurface::from_env(agent, stdout_is_tty);
+    // agent mode is off, the agent's while it is on. The ladder resolves
+    // once, here — one read, one triage: the surface derives from the same
+    // Result the statement path later exits on. A bad RELATE_AGENT_MODE
+    // reads as the human surface here (help and the other no-side-effect
+    // exits never fail on it); the statement path's `resolve_or_exit`
+    // below is the one that fails loud (exit 2).
+    let agent_mode_resolved = agent_mode::effective_agent_mode_from_env(agent, stdout_is_tty);
+    let feedback_surface = match &agent_mode_resolved {
+        Ok(mode) => agent_mode::FeedbackSurface::of(*mode),
+        Err(_) => agent_mode::FeedbackSurface::Human,
+    };
     // LABS-1736: the once-per-run feedback pointer reads this one fact, set
     // from the one surface resolution so it can never disagree with the
     // dispatch gates below.
@@ -261,9 +277,10 @@ fn main() {
         exit_flushed(&mut telemetry, 0);
     }
 
-    // A query or a pre-verb access slot riding a lifecycle command has
-    // already exited inside flags::parse — see `conflict_error`'s doc for
-    // the ADR-0306 §6 policy.
+    // A rider riding a lifecycle command line — a query, a pre-verb
+    // access flag, or a pre-verb store flag — has already exited inside
+    // the lifecycle parse, between the help pre-scan and the sub-parser;
+    // see `rider_conflict`'s doc for the ADR-0306 §6 + REL8-2959 policy.
     if let Some(cmd) = lifecycle {
         lifecycle::run_lifecycle_command(cmd, &mut telemetry, feedback_surface);
     }
@@ -283,64 +300,21 @@ fn main() {
         None => exit_help(&mut telemetry, &help::top_level(feedback_surface)),
     };
 
-    // The env var is the default for `--logical-graph-size-limit`, resolved
-    // only once help, version, and lifecycle commands have exited. A bad
-    // value takes the same exit-2 path as a bad flag — the one resolve-or-exit
-    // scaffold every post-parse resolution rides (ADR-0407's round:
-    // one convention, no per-site exiting wrappers).
-    let logical_graph_size_limit = resolve_or_exit(
-        flags::logical_graph_size_limit_from_env_checked(logical_graph_size_limit),
-        &mut telemetry,
-        2,
-    );
-    // ADR-0463: the per-allocation expression cap. Unset keeps the engine
-    // default; an explicit none/0 disables it. A bad value exits 2 before
-    // the store opens, like the other memory knobs.
-    let expression_memory_limit = resolve_or_exit(
-        flags::expression_memory_limit_from_env_checked(expression_memory_limit),
-        &mut telemetry,
-        2,
-    );
-    // ADR-0452: the workspace pool is the same kind of open knob. A positive
-    // value turns admission on; unset leaves it off. A bad value exits 2
-    // before the store opens, the same path as the live-graph cap.
-    let concurrent_logical_workspace_limit = resolve_or_exit(
-        flags::concurrent_logical_workspace_limit_from_env_checked(
-            concurrent_logical_workspace_limit,
-        ),
-        &mut telemetry,
-        2,
-    );
-    // LABS-610: the traversal-depth admission limit is the same kind of open
-    // knob. Unset is the engine default (500); a bad flag or env value exits
-    // 2 before the store opens.
-    let max_traversal_depth = resolve_or_exit(
-        flags::max_traversal_depth_from_env_checked(max_traversal_depth),
-        &mut telemetry,
-        2,
-    );
-    // LABS-680 (ADR-0477): safe mode is the same kind of open knob —
-    // `--safe`/`--no-safe`, then `RELATE_SAFE_MODE=1/0`, then off. A bad
-    // environment value exits 2 before the store opens.
-    let safe_mode = resolve_or_exit(flags::safe_mode_from_env_checked(safe), &mut telemetry, 2);
-    // ADR-0470: the commit durability policy is the same kind of open knob.
-    // Unset is the engine default (full); a bad flag or env value exits 2
-    // before the store opens.
-    let durability_mode = resolve_or_exit(
-        flags::durability_mode_from_env_checked(durability_mode),
-        &mut telemetry,
-        2,
-    );
+    // The six env-backed open knobs (the live-graph cap, the expression
+    // cap, the workspace pool, the traversal-depth limit, safe mode, the
+    // durability policy) resolve together, through the one owner
+    // (`flags::env::resolve_open_knobs`), only once help, version, and
+    // lifecycle commands have exited. A bad value — flag or env — takes
+    // the same exit-2 path as a bad flag: the one resolve-or-exit
+    // scaffold every post-parse resolution rides (ADR-0407's round: one
+    // convention, no per-site exiting wrappers).
+    let knobs = resolve_or_exit(flags::env::resolve_open_knobs(&knobs), &mut telemetry, 2);
     // The agent mode (ADR-0407) resolves here for the same reason: a bad
     // RELATE_AGENT_MODE exits 2 only on a run that executes statements.
     // One resolution feeds its three consumers — the announcement, the row
     // cap's default, and the piped output-mode default (ADR-0426) — so they
     // can never disagree.
-    let agent_mode = resolve_or_exit(
-        agent_mode::effective_agent_mode_from_env(agent, stdout_is_tty),
-        &mut telemetry,
-        2,
-    );
+    let agent_mode = resolve_or_exit(agent_mode_resolved, &mut telemetry, 2);
     // ADR-0407: the one-line announcement — the deliberate acts confirm
     // themselves; detection stays silent (a per-command CLI never repeats
     // a banner). The mode owns the line whole; `main` only prints it.
@@ -382,7 +356,7 @@ fn main() {
     let db_path = resolve_store(
         db_path,
         load.as_deref(),
-        safe_mode,
+        knobs.safe_mode,
         load::CreateCodecs {
             to_snapshot_format: snapshot_format,
             markdown_body_properties: markdown_body_properties.clone(),
@@ -410,6 +384,32 @@ fn main() {
     // The hint's prefill fact: a statement run's failures name the query
     // surface, the one visible command a statement run is.
     agent_feedback_cmd::set_run_command("query");
+    // The run's open: the non-knob fields set here, the six env-backed
+    // knobs applied from the one resolved bundle (its `apply` owns the
+    // knobs→OpenOptions mapping for both surfaces). The fields with no
+    // CLI flag stay the constructor's defaults: their values resolve
+    // through the open preflight's own RELATE_* reads (RELATE_LOAD_THREADS,
+    // RELATE_WAL_PAYLOAD_LIMIT ADR-0650, RELATE_EXPRESSION_MEMO_BUDGET
+    // ADR-0657).
+    let mut open = relate::OpenOptions::with_mode(open_mode);
+    open.wal_dir = wal_dir;
+    open.checkpoint_interval = checkpoint_interval_secs.map(std::time::Duration::from_secs);
+    open.snapshot_codec = snapshot_format;
+    open.markdown_body_properties = markdown_body_properties;
+    open.load_csv_dir = load_csv_dir;
+    // ADR-0081: the per-file cap, range-checked at the flag's arm; `None`
+    // leaves the open's own resolution (`RELATE_LOAD_CSV_MAX_BYTES`, then
+    // the 8 MiB default).
+    open.load_csv_max_bytes = load_csv_max_bytes;
+    open.load_csv_remote = load_csv_remote;
+    // ADR-0703: the experimental store's opt-in (the flag exists
+    // only in feature builds; `false` carries nothing).
+    open.vortex_store = vortex_store;
+    // ADR-0719: the typed preview opt-in — the validated
+    // `--preview` list, unioned at the open with the variable
+    // and the store's `relate.yaml` declaration.
+    open.preview = preview;
+    knobs.apply(&mut open);
     run_relate(RunOpts {
         db_path: &db_path,
         session,
@@ -428,41 +428,9 @@ fn main() {
         // natural width so its output stays stable.
         width: width::effective_width(width),
         timeout,
-        open: relate::OpenOptions {
-            wal_dir,
-            checkpoint_interval: checkpoint_interval_secs.map(std::time::Duration::from_secs),
-            durability_mode,
-            logical_graph_size_limit,
-            expression_memory_limit,
-            snapshot_codec: snapshot_format,
-            markdown_body_properties,
-            load_csv_dir,
-            load_csv_max_bytes: None,
-            advertised_address: None,
-            load_csv_remote,
-            // The load thread count resolves through RELATE_LOAD_THREADS
-            // (the open preflight); the CLI carries no flag of its own.
-            load_threads: None,
-            mode: open_mode,
-            concurrent_logical_workspace_limit,
-            // The per-commit WAL payload cap resolves through
-            // RELATE_WAL_PAYLOAD_LIMIT (the open preflight, ADR-0650);
-            // the CLI carries no flag of its own.
-            wal_payload_limit: None,
-            // The memo budget resolves through RELATE_EXPRESSION_MEMO_BUDGET
-            // (the open preflight, ADR-0657); the CLI carries no flag.
-            expression_memo_budget: None,
-            max_traversal_depth,
-            safe_mode,
-            // ADR-0703: the experimental store's opt-in (the flag exists
-            // only in feature builds; `false` carries nothing).
-            vortex_store,
-            // ADR-0719: the typed preview opt-in — the validated
-            // `--preview` list, unioned at the open with the variable
-            // and the store's `relate.yaml` declaration.
-            preview,
-            follow_gap: Default::default(),
-        },
+        // ADR-0773: the `query` verb's plan-only classification run.
+        classify,
+        open,
         namespace,
         telemetry: &mut telemetry,
         query_ctx: QueryContext {

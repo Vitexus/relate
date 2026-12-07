@@ -10,6 +10,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::connection::Connection;
+use crate::procedures::{call_is_write, plan_mutates_store, validate_calls};
+use crate::{Error, Result, Value};
 use relate_core::{ce_messages, Namespace};
 use relate_executor::{is_ontology_store_op, is_ontology_write_procedure};
 use relate_ir::{Clause, Query};
@@ -18,10 +21,6 @@ use relate_planner::{
     composed_system_offence, is_database_admin_command, is_write, plan_with_tokens, query_type,
     unsupported_system_clause_names, LogicalPlan, QueryType, SystemComposition,
 };
-
-use crate::connection::Connection;
-use crate::procedures::{call_is_write, validate_calls};
-use crate::{Error, Result, Value};
 
 /// A statement's transaction-mixing class (ADR-0667) — the one
 /// three-valued fact behind the mixing rule, shared by the admission
@@ -160,7 +159,7 @@ impl Connection {
         query: Query,
         params: &BTreeMap<String, Value>,
     ) -> Result<LogicalPlan> {
-        self.plan_stamped_under_guard(query, params)
+        self.plan_stamped_under_guard(query, params, crate::stats::ValuePricing::FromValues)
             .map(|(plan, _)| plan)
     }
 
@@ -175,9 +174,11 @@ impl Connection {
         &self,
         query: Query,
         params: &BTreeMap<String, Value>,
+        pricing: crate::stats::ValuePricing,
     ) -> Result<(LogicalPlan, Option<u64>)> {
         let mut is_write_proc = |name: &str| call_is_write(&self.inner.graph, name);
-        let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, params);
+        let stats =
+            crate::stats::GraphPatternStats::new(&self.inner.graph, params).with_pricing(pricing);
         // Same bound-literal window the parameterized parse uses, so a
         // float slice bound fails here the way the original literal does.
         let _auto = relate_core::AutoLiteralGuard::install(params);
@@ -213,8 +214,10 @@ impl Connection {
         &self,
         plan: &LogicalPlan,
         params: &BTreeMap<String, Value>,
+        pricing: crate::stats::ValuePricing,
     ) -> crate::plan_footprint::PlanFootprint {
-        let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, params);
+        let stats =
+            crate::stats::GraphPatternStats::new(&self.inner.graph, params).with_pricing(pricing);
         crate::plan_footprint::plan_footprint(plan, &stats)
     }
 
@@ -257,6 +260,10 @@ impl Connection {
         // namespace.
         namespace.require_visible(self.inner.graph.preview())?;
         validate_calls(&self.inner.graph, logical, params)?;
+        // Every builtin call resolves against the executor's registry
+        // here, not first when a row evaluates it: a call the statement
+        // never evaluates is refused like one it does.
+        relate_executor::validate_function_calls(logical)?;
         passes(self.transaction_gate_error(logical))?;
         // ADR-0116 §2 (2026-11-04): the 42N79 auto-routing gate — after
         // CALL validation (a doubly-invalid statement reports the
@@ -286,6 +293,14 @@ impl Connection {
         // run — the metadata is per statement, never cached.
         let mut is_write_proc = |name: &str| call_is_write(&self.inner.graph, name);
         let qtype = query_type(logical, &mut is_write_proc);
+        // ADR-0742: the READ access-mode gate — the second state-reading
+        // gate, beside the mixing gate below: a connection armed `Read`
+        // refuses every statement that would change the graph or the
+        // catalog before any work is done, EXPLAIN/PROFILE included
+        // (plan-based, like its siblings). See `access_mode_gate_error`
+        // for the key — the statement's one write-attempt fact, never the
+        // query type.
+        passes(self.access_mode_gate_error(logical, namespace))?;
         // The statement's transaction-mixing class (ADR-0667), then the
         // mixing gate that reads it against the open transaction's
         // history at the sequence's tail — the one gate that reads
@@ -323,6 +338,29 @@ impl Connection {
     fn transaction_gate_error(&self, logical: &LogicalPlan) -> Option<Error> {
         (self.in_transaction() && relate_planner::plan_contains_in_transactions(logical))
             .then(ce_messages::call_in_transactions_implicit_only)
+    }
+
+    /// ADR-0742: the READ access-mode gate — a connection armed
+    /// [`crate::AccessMode::Read`] refuses every statement that would
+    /// change the graph or the catalog with the AccessMode error, naming
+    /// the namespace the statement was routed to. The key is the
+    /// statement's one write-attempt fact (ADR-0402 Decision 2,
+    /// `plan_mutates_store`), never the query type: the classifier
+    /// counts a read-only top-level `CALL { … }` and any
+    /// store-registered procedure call as writes (conservative, the
+    /// namespace gates' question), so keying on it would refuse reads.
+    /// The fact answers for the clauses themselves over the full-descent
+    /// walk (a read-only subquery body admits; the dynamic-label compat
+    /// writers are refused as the write clauses the front end rewrites
+    /// them into) and for calls through the effect question (a registered
+    /// procedure is a static row table; the direct writes-flagged
+    /// built-ins — the ontology family, `db.createLabel` — are refused).
+    /// The walk runs only under the mode it answers for: the default
+    /// `Write` path never pays it. The one access-mode decision point —
+    /// every statement's admission runs through this gate.
+    fn access_mode_gate_error(&self, logical: &LogicalPlan, namespace: Namespace) -> Option<Error> {
+        (self.access_mode == crate::AccessMode::Read && plan_mutates_store(logical))
+            .then(|| ce_messages::write_in_read_access_mode(namespace.as_str()))
     }
 
     /// ADR-0667: the transaction-mixing gate — the one gate that reads

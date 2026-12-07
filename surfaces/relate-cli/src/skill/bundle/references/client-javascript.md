@@ -40,6 +40,7 @@ const result = conn.query("RETURN 1 AS n");
 // result.plan: object | null — the relate.plan/v1 document (ADR-0381)
 // a seek-started MATCH nests display-only fused children (ADR-0622) — ordinary `children` entries; the wire plan marks them with `FusedInto`; this document adds `fused_into`/`fused_metrics` (null on a real operator)
 // a PROFILE operator's `actual.memo` — {probes, hits, inserts, refused, bytes, disabled_count[, kinds on the root]} — exists only when an expression memo was probed (ADR-0654); `bytes` is not part of `memory_bytes`
+// a vector SEARCH's scan operator carries `actual.vector_scan` — {value_scan, companion}, which path served it (ADR-0424; `value_scan: 1` = the companion declined to the exact sweep); `actual.expand_into` and `actual.hash_join` appear the same way, only when that operator ran
 // result.notifications: object[] — engine-native query notifications
 //                            (ADR-0363); [] on a plain run, populated by
 //                            EXPLAIN and PROFILE (PROFILE adds the
@@ -87,12 +88,19 @@ shared (acyclic) reference binds at each place it appears.
 - **Node 18+** — older runtimes are unsupported (`engines: node >=18`).
 - **No per-column types** (ADR-0502) — every cell carries its own kind
   through the typed value walker, so discriminate per value (`typeof`,
-  `kind`, `instanceof`), not per column. Byte arrays cross as a list of integers 0–255 and UUIDs as
-  strings; byte arrays cannot be stored as properties.
+  `kind`, `instanceof`), not per column. Byte arrays cross as a list of integers 0–255 and cannot
+  be stored as properties; a UUID crosses as its own kind (`UUID`) whose
+  value is the canonical hyphenated text (ADR-0747) — JavaScript has no
+  stdlib UUID type, so the text is the value and the kind discriminates it
+  from a STRING.
 - **Errors are typed, retry by flag** — every failure throws
   `RelateError` carrying the engine's own classification: `code` (the
   Neo4j status code), `gqlStatus`, `stage` (`"compile"` / `"runtime"` /
-  `"internal"`) and `retryable` (also `isRetriable`). Retry only
+  `"internal"`), `retryable` (also `isRetriable`) and `kind` (the
+  machine binding kind, ADR-0745: `"StorageError"`, `"SyntaxError"`,
+  `"WriteConflict"` — branch on it, never on the message; the message is
+  the engine's own text for every engine error but the engine-internal
+  variant, ADR-0745). Retry only
   `retryable === true` — the write-write conflict and the retryable
   workspace cap; never blind-retry. `stage === "internal"` (a poisoned
   handle, a caught panic): close and reopen instead of retrying.
@@ -103,7 +111,15 @@ shared (acyclic) reference binds at each place it appears.
   form) runs the call on koffi's worker thread and rejects with the same
   typed `RelateError`. Overlapping calls on one connection are serialized;
   any sync call (`query`, `begin`, `commit`, `rollback`, `setNamespace`)
-  while an async query is in flight on the same connection refuses.
+  while an async query is in flight on the same connection refuses with
+  `SyncRefusalError`.
+- **Classification without execution (ADR-0773)** —
+  `conn.classify(cypher, params?)` (tag form and `classifyAsync` too)
+  plans the statement **as sent** and never executes it: the resolved
+  `Result` carries `queryType`, `plan` and `notifications`, no rows.
+  `classify("PROFILE CREATE (n)")` answers `"w"` and creates nothing; a
+  syntax error throws the same text `query` reports (no `EXPLAIN`
+  prefix). Same refusal contract as `query`/`queryAsync`.
 - **Result ergonomics (ADR-0216)** — rows are column-keyed objects;
   `result.stats` carries the 11 mutation counters (snake_case, zeros
   included; Neo4j's counting: labels per node, every property write); `single()` throws `ResultNotSingleError` on zero or >1 rows;
@@ -138,6 +154,16 @@ shared (acyclic) reference binds at each place it appears.
   render the remedy rather than jumping to source.
 - **One writer process per database** — the same single-writer rule as the
   CLI applies; `:memory:` is ephemeral.
+- **Close handles; don't rely on GC** — `conn.close()` disconnects (an
+  open transaction rolls back) and `db.close()` releases the store: the
+  one way a file store becomes reopenable in this process (connections
+  hold the engine, so the store releases when the last one closes).
+  Both idempotent; every method but `close()` itself on a closed handle
+  throws `ClosedError` (an `instanceof` check, like Go's `ErrClosed`); a
+  synchronous call while an async query is in flight on the connection
+  throws its own type, `SyncRefusalError`; a garbage-collected handle is
+  closed by a finalizer — a safety net with nondeterministic timing,
+  never the prompt path.
 - **Experimental Vortex store (ADR-0703)** — set
   `process.env.RELATE_PREVIEW = "vortex-store"` before the **first** open:
   the variable is process-global, so every `Database.open` in the process

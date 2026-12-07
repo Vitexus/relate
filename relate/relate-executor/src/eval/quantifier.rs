@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use relate_core::{Error, Result, Value};
-use relate_ir::{Expr, QuantifierKind};
+use relate_ir::{BinaryOp, Expr, QuantifierKind};
 use relate_names::SmallName;
 
 use crate::ctx::EvalCtx;
@@ -13,18 +13,47 @@ use crate::row::Row;
 use super::items::list_argument;
 use super::{bool_or_null, eval, fold_quantifier, into_items};
 
-/// Whether `expression` is exactly `[<accumulator>]` — the canonical wrap
-/// whose container depth grows by exactly one per iteration. The reduce
-/// loops track that depth incrementally and build the list through
-/// [`Value::checked_list_with_depth`], so they never re-walk the
-/// accumulator (ADR-0462). Any other shape uses the general evaluator,
-/// whose checked constructors enforce the cap.
-fn wraps_accumulator(expression: &Expr, accumulator: &SmallName) -> bool {
-    matches!(
-        expression,
-        Expr::List(elems)
-            if matches!(elems.as_slice(), [Expr::Variable(name)] if name == accumulator)
-    )
+/// How the fold advances its accumulator, classified once from the update
+/// expression ([`AccUpdate::classify`]) — one decision, never re-derived per
+/// element.
+#[derive(Clone, Copy)]
+enum AccUpdate<'e> {
+    /// Exactly `[<accumulator>]` — the canonical wrap whose container depth
+    /// grows by exactly one per iteration. The reduce loops track that depth
+    /// incrementally and build the list through
+    /// [`Value::checked_list_with_depth`], so they never re-walk the
+    /// accumulator (ADR-0462).
+    Wrap,
+    /// `<accumulator> + <rhs>` — the fold evaluates `rhs`, then hands a list
+    /// accumulator to `+` unshared so it grows in place instead of being
+    /// copied per element (REL8-2699).
+    Append(&'e Expr),
+    /// Any other shape uses the general evaluator, whose checked
+    /// constructors enforce the cap.
+    General,
+}
+
+impl<'e> AccUpdate<'e> {
+    /// `initial` is the starting accumulator: the append path only ever runs
+    /// from a list whose level `start` measured, so any other start is
+    /// `General`.
+    fn classify(expression: &'e Expr, accumulator: &SmallName, initial: &Value) -> Self {
+        match expression {
+            Expr::List(elems) if matches!(elems.as_slice(), [Expr::Variable(name)] if name == accumulator) => {
+                Self::Wrap
+            }
+            Expr::Binary {
+                op: BinaryOp::Add,
+                left,
+                right,
+            } if matches!(initial, Value::List(_))
+                && matches!(&**left, Expr::Variable(name) if name == accumulator) =>
+            {
+                Self::Append(right)
+            }
+            _ => Self::General,
+        }
+    }
 }
 
 /// One iteration of the canonical wrap (ADR-0462): build `[acc]` through the
@@ -34,6 +63,29 @@ fn wrap_acc_once(acc: Value, acc_depth: &mut u32) -> Result<Value> {
     let child_depth = *acc_depth;
     *acc_depth = child_depth.saturating_add(1);
     Value::checked_list_with_depth(vec![acc], child_depth)
+}
+
+/// One iteration of the canonical append (REL8-2699): grow a list
+/// accumulator by `r` in place, deriving the new container level from the
+/// tracked level and the operand's own instead of re-walking the list. Any
+/// other pair is plain `+`.
+fn append_acc_once(
+    graph: &ExecGraph<'_>,
+    acc: Value,
+    r: Value,
+    acc_depth: &mut u32,
+) -> Result<Value> {
+    match (acc, r) {
+        (Value::List(a), r) if !r.is_null() => {
+            let operand_level = match &r {
+                Value::List(_) => r.depth(),
+                _ => r.depth().saturating_add(1),
+            };
+            *acc_depth = (*acc_depth).max(operand_level);
+            Value::checked_list_at_level(super::arithmetic::extend_list(graph, a, r)?, *acc_depth)
+        }
+        (acc, r) => super::arithmetic::add(graph, acc, r),
+    }
 }
 
 /// The accumulator's top-level allocation: the container the reduce loop just
@@ -167,10 +219,14 @@ pub(crate) struct AllReduceFold<'e> {
     acc: Value,
     started_as_integer: bool,
     acc_depth: u32,
-    wrap_acc: bool,
+    update: AccUpdate<'e>,
     acc_name: String,
     ident_name: String,
     expression: &'e Expr,
+    /// REL8-2745: a large list carried through the state is depth-measured
+    /// once. Owned by the fold so every driver (reduce, allReduce, the QPP
+    /// inliner) gets it, and cloned with it.
+    _depths: relate_core::SharedDepthScope,
 }
 
 /// One element's verdict, as the fold's driver consumes it.
@@ -201,11 +257,12 @@ impl<'e> AllReduceFold<'e> {
         Self {
             started_as_integer: matches!(acc, Value::Int(_)),
             acc_depth: acc.depth(),
-            wrap_acc: wraps_accumulator(expression, accumulator),
+            update: AccUpdate::classify(expression, accumulator, &acc),
             acc_name: accumulator.to_string(),
             ident_name: ident.to_string(),
             acc,
             expression,
+            _depths: relate_core::SharedDepthScope::enter(),
         }
     }
 
@@ -235,14 +292,30 @@ impl<'e> AllReduceFold<'e> {
         let before = accumulator_allocation_bytes(&self.acc);
         inner.insert(self.acc_name.clone(), self.acc.clone());
         inner.insert(self.ident_name.clone(), element.clone());
-        let next = if self.wrap_acc {
-            // ADR-0462: the canonical wrap grows one container level per
-            // element; the depth is tracked incrementally and the list is
-            // built with the known-child-depth constructor.
-            let acc = std::mem::replace(&mut self.acc, Value::Null);
-            wrap_acc_once(acc, &mut self.acc_depth)?
-        } else {
-            eval(graph, inner, self.expression, params)?
+        let next = match self.update {
+            AccUpdate::Wrap => {
+                // ADR-0462: the canonical wrap grows one container level per
+                // element; the depth is tracked incrementally and the list is
+                // built with the known-child-depth constructor.
+                let acc = std::mem::replace(&mut self.acc, Value::Null);
+                wrap_acc_once(acc, &mut self.acc_depth)?
+            }
+            AccUpdate::Append(rhs) => {
+                // REL8-2699: evaluate the right operand with the accumulator
+                // bound, then drop the row's reference and the fold's own so
+                // `+` extends the list in place (`Arc::unwrap_or_clone`).
+                let r = eval(graph, inner, rhs, params)?;
+                inner.insert(self.acc_name.clone(), Value::Null);
+                let acc = std::mem::replace(&mut self.acc, Value::Null);
+                let next = append_acc_once(graph, acc, r, &mut self.acc_depth)?;
+                // A non-list result (a NULL operand) ends the tracked path:
+                // the level no longer describes the accumulator.
+                if !matches!(next, Value::List(_)) {
+                    self.update = AccUpdate::General;
+                }
+                next
+            }
+            AccUpdate::General => eval(graph, inner, self.expression, params)?,
         };
         charge_growth(graph, before, &next)?;
         self.acc = next;
@@ -377,6 +450,26 @@ mod tests {
         // The canonical wrap: one level per iteration, exact value.
         let wrapped = single_value("RETURN reduce(acc = [], x IN range(1, 3) | [acc]) AS v");
         assert_eq!(wrapped.depth(), 4);
+    }
+
+    /// REL8-2745: a large list carried unchanged in the reduce state is
+    /// shared and depth-measured once, not re-walked each step (100k elements
+    /// x 10k steps took 3.3 s), and the answer is unchanged.
+    #[test]
+    fn a_large_list_carried_in_a_reduce_state_is_not_rewalked_per_step() {
+        let started = std::time::Instant::now();
+        assert_eq!(
+            single_value(
+                "WITH [i IN range(1, 100000) | i % 10] AS big \
+                 RETURN reduce(st = [big, 0], i IN range(1, 10000) | [st[0], st[1] + 1])[1]"
+            ),
+            Value::Int(10000)
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "per-step full walk is back: {:?}",
+            started.elapsed()
+        );
     }
 
     /// Regression (PR #547 round-4, F-4-1/F-4-3): the wrap fast path may skip

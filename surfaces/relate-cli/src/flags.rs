@@ -16,6 +16,18 @@ use crate::print_error;
 mod lifecycle;
 pub(crate) use lifecycle::LifecycleCommand;
 
+// The env-var default resolvers (one fail-open convention per knob):
+// extracted beside `lifecycle`/`snapshot_format`/`usage` so this file
+// stays under the repo's 1k-line budget; the re-exports keep the
+// `flags::…` call sites in `main` unchanged.
+pub(crate) mod env;
+
+// The LOAD CSV flag family (ADR-0081, ADR-0723): `--load-csv-dir`,
+// `--load-csv-max-bytes`, `--load-csv-remote` parse in their own module —
+// the `env`/`snapshot_format` extraction precedent, keeping this loop
+// under the file budget while the family grows.
+mod load_csv;
+
 // The --snapshot-format value: the grammar and the accepted-value list
 // (ADR-0163).
 mod snapshot_format;
@@ -45,10 +57,26 @@ pub(crate) use lifecycle::reserved_word;
 #[cfg(feature = "extensions")]
 pub(crate) use lifecycle::wants_help;
 
+/// The default store target (ADR-0286): what a run with no
+/// `-d`/`--database` opens — the in-memory store. Stated once here and
+/// consulted at every resolution site (the query path's store
+/// resolution, [`Flags::open_mode`]'s load-target classification, and
+/// the `run` host's own default), so no site hand-spells it.
+pub(crate) const DEFAULT_DB_TARGET: &str = ":memory:";
+
 /// Parsed command-line state: every knob the flag loop can set, with the
 /// same defaults `main` used before the extraction.
 pub(crate) struct Flags {
-    pub db_path: String,
+    /// `-d`/`--database`'s target (ADR-0200): the store a query run
+    /// opens, or a lifecycle verb's pre-verb store sighting — the
+    /// supplied-ness is the one fact `rider_conflict` reads (a row with
+    /// a `store_home` redirects the sighting to the verb's own
+    /// post-verb spelling, REL8-2959). `None` when the flag
+    /// was not given; [`DEFAULT_DB_TARGET`] is the query path's default,
+    /// resolved once at the store resolution, never parked here — a bare
+    /// `":memory:"` default would erase the difference between "given"
+    /// and "absent".
+    pub db_path: Option<String>,
     pub query: Option<String>,
     /// The `query` verb was the first positional. With no statement, that
     /// verb is the session (stdin script or the shell). Without it, no
@@ -77,26 +105,10 @@ pub(crate) struct Flags {
     pub markdown_body_properties: Option<relate::MarkdownBodyProperties>,
     pub wal_dir: Option<std::path::PathBuf>,
     pub checkpoint_interval_secs: Option<u64>,
-    /// `--durability-mode`. `None` defers to `RELATE_DURABILITY_MODE`,
-    /// then the engine default (`full`) — the shared resolution (ADR-0470).
-    pub durability_mode: Option<relate::DurabilityMode>,
-    pub logical_graph_size_limit: Option<u64>,
-    /// `--expression-memory-limit`. `None` defers to
-    /// `RELATE_EXPRESSION_MEMORY_LIMIT`; unset keeps the engine default;
-    /// `Some(0)` (the flag spelled `none` or `0`) disables the cap (ADR-0463).
-    pub expression_memory_limit: Option<u64>,
-    /// `--concurrent-logical-workspace-limit`. `None` defers to
-    /// `RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT`; unset leaves
-    /// admission off (ADR-0452).
-    pub concurrent_logical_workspace_limit: Option<u64>,
-    /// `--max-traversal-depth`. `None` defers to
-    /// `RELATE_MAX_TRAVERSAL_DEPTH`, then the engine default (LABS-610).
-    pub max_traversal_depth: Option<u32>,
-    /// The safe-mode override (LABS-680, ADR-0477): `Some(true)` for
-    /// `--safe`, `Some(false)` for `--no-safe`, `None` when neither was
-    /// given — the ladder (flag, then `RELATE_SAFE_MODE`, then off)
-    /// resolves after the no-side-effect exits.
-    pub safe: Option<bool>,
+    /// The six env-backed open knobs' flag slots, one embedded carrier —
+    /// the vocabulary is declared once (here), resolved once
+    /// (`resolve_open_knobs`), applied once (`OpenKnobs::apply`).
+    pub knobs: env::OpenKnobFlags,
     /// `--vortex-store` (ADR-0703): the experimental columnar property
     /// store's opt-in — `false` unless the flag was given. The arm that
     /// parses it exists only in `vortex-store` feature builds, so the
@@ -125,6 +137,13 @@ pub(crate) struct Flags {
     /// absent or `0` (no bound).
     pub timeout: Option<std::time::Duration>,
     pub load_csv_dir: Option<std::path::PathBuf>,
+    /// `--load-csv-max-bytes SIZE` (ADR-0081): the per-file byte cap for a
+    /// local or remote `LOAD CSV` source — the SIZE grammar of the other
+    /// memory knobs, `1` through the 64 MiB ceiling, both enforced at this
+    /// arm so a bad value is a usage error. `None` defers to
+    /// `RELATE_LOAD_CSV_MAX_BYTES`, then the 8 MiB default (both resolved
+    /// at the open).
+    pub load_csv_max_bytes: Option<u64>,
     /// `--load-csv-remote` (ADR-0723): allow http(s) `LOAD CSV` sources
     /// through the CLI's fetcher. Parses in every build (ADR-0270); a build
     /// without the `load-csv-remote` feature fails closed when it is set.
@@ -146,12 +165,18 @@ pub(crate) struct Flags {
     /// Parses in every build (the remote fetch fails closed without the
     /// `remote-database` feature).
     pub load: Option<String>,
+    /// `--classify` (ADR-0773): classify each statement instead of running
+    /// it — `Connection::classify`'s plan-only result, rendered exactly
+    /// like an `EXPLAIN` run's. Verb-scoped to `query` (the bare
+    /// path-first form never sees it: the parse arm matches only in the
+    /// `query` scope, so the flag is an unknown flag there).
+    pub classify: bool,
 }
 
 impl Default for Flags {
     fn default() -> Self {
         Self {
-            db_path: ":memory:".to_string(),
+            db_path: None,
             query: None,
             explicit_query: false,
             mode: None,
@@ -167,27 +192,35 @@ impl Default for Flags {
             preview: relate::PreviewFeatures::none(),
             wal_dir: None,
             checkpoint_interval_secs: None,
-            durability_mode: None,
-            logical_graph_size_limit: None,
-            expression_memory_limit: None,
-            concurrent_logical_workspace_limit: None,
-            max_traversal_depth: None,
-            safe: None,
+            knobs: env::OpenKnobFlags::default(),
             vortex_store: false,
             max_rows: None,
             agent: None,
             width: None,
             timeout: None,
             load_csv_dir: None,
+            load_csv_max_bytes: None,
             load_csv_remote: false,
             access: None,
             namespace: None,
             load: None,
+            classify: false,
         }
     }
 }
 
 impl Flags {
+    /// The store target's one absent→default resolution (REL8-2959):
+    /// `--database`'s slot when given, [`DEFAULT_DB_TARGET`] when not —
+    /// the single spelling every in-crate consumer reads ([`Self::open_mode`]'s
+    /// load-target classification, the parse tail's `--load` conflict,
+    /// and `main`'s store resolution), so the policy is stated once and
+    /// callers never re-derive it — the `access` slot's
+    /// [`Self::open_mode`] precedent.
+    pub(crate) fn db_target(&self) -> &str {
+        resolve_db_target(self.db_path.as_deref())
+    }
+
     /// The access slot's resolution — [`parse_error::resolve_access`]'s
     /// one statement of the no-flag default (ADR-0480) — with the one
     /// implication layered on it (LABS-903, ADR-0500): a `--load` whose
@@ -202,8 +235,16 @@ impl Flags {
     /// never sees them. The only open-mode resolution the query path has:
     /// callers never re-derive the default or the implication.
     pub(crate) fn open_mode(&self) -> relate::OpenMode {
-        crate::load::access_mode(&self.db_path, self.load.is_some(), self.access)
+        crate::load::access_mode(self.db_target(), self.load.is_some(), self.access)
     }
+}
+
+/// The one absent→default resolution for a store-target slot:
+/// [`Flags::db_target`] and the `run` host's own parsed flag both
+/// resolve through this, so the in-memory default policy has exactly
+/// one statement.
+pub(crate) fn resolve_db_target(db: Option<&str>) -> &str {
+    db.unwrap_or(DEFAULT_DB_TARGET)
 }
 
 /// Advance past a flag to its value. A missing value exits through
@@ -234,179 +275,6 @@ fn set_query(query: &mut Option<String>, value: &str) {
     *query = Some(value.to_string());
 }
 
-/// The env-var default for `--logical-graph-size-limit`, the fallible core
-/// (ADR-0390): reads `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` when
-/// `--logical-graph-size-limit` was omitted; a bad value is the caller's
-/// error (`invalid RELATE_LOGICAL_GRAPH_SIZE_LIMIT: …`), so the query
-/// path prints and exits 2 through [`parse_value`]'s message shape while
-/// `serve`'s setup fails through its own `Err(code)` contract (never a bare
-/// `process::exit` that bypasses the command's telemetry flush). Call this
-/// only after help, version, and lifecycle commands have exited, so those
-/// paths do not read the variable.
-pub(crate) fn logical_graph_size_limit_from_env_checked(
-    logical_graph_size_limit: Option<u64>,
-) -> Result<Option<u64>, String> {
-    if logical_graph_size_limit.is_some() {
-        return Ok(logical_graph_size_limit);
-    }
-    // Every malformed env state surfaces through the Result channel (round
-    // 2, F-2-2): NotPresent is the unset default (Ok(None)), NotUnicode — a
-    // present-but-malformed value — is the same Err class as a parse
-    // failure, never a silent fall-through to unlimited.
-    let raw = match std::env::var("RELATE_LOGICAL_GRAPH_SIZE_LIMIT") {
-        Ok(raw) => raw,
-        Err(std::env::VarError::NotPresent) => return Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err("invalid RELATE_LOGICAL_GRAPH_SIZE_LIMIT: value is not valid UTF-8".into());
-        }
-    };
-    if raw.trim().is_empty() {
-        return Ok(None);
-    }
-    relate::parse_memory_limit(&raw)
-        .map(Some)
-        .map_err(|e| format!("invalid RELATE_LOGICAL_GRAPH_SIZE_LIMIT: {e}"))
-}
-
-/// The env-var default for `--expression-memory-limit` (ADR-0463): reads
-/// `RELATE_EXPRESSION_MEMORY_LIMIT` when the flag was omitted. Unset or
-/// blank keeps the engine default (handled by the engine's resolver); a bad
-/// value is the caller's error. Call this only after help, version, and
-/// lifecycle commands have exited.
-pub(crate) fn expression_memory_limit_from_env_checked(
-    expression_memory_limit: Option<u64>,
-) -> Result<Option<u64>, String> {
-    if expression_memory_limit.is_some() {
-        return Ok(expression_memory_limit);
-    }
-    // The engine owns the env contract: blank is unset, and a present but
-    // unusable value (bad UTF-8 or a bad size) fails open, never silently
-    // falling back to the default. This runs after help/version/lifecycle
-    // commands have exited, so those paths do not read the variable.
-    relate::expression_limit_from_setting(std::env::var("RELATE_EXPRESSION_MEMORY_LIMIT"))
-        .map_err(semantic_message)
-}
-
-/// The env-var default for `--concurrent-logical-workspace-limit`
-/// (ADR-0452), the sibling of [`logical_graph_size_limit_from_env_checked`].
-/// A positive value turns admission on. Unset or blank leaves it off.
-/// `0` and a value that does not parse are the caller's error. Call this
-/// only after help, version, and lifecycle commands have exited.
-pub(crate) fn concurrent_logical_workspace_limit_from_env_checked(
-    concurrent_logical_workspace_limit: Option<u64>,
-) -> Result<Option<u64>, String> {
-    if let Some(n) = concurrent_logical_workspace_limit {
-        return relate::require_positive_memory_limit("--concurrent-logical-workspace-limit", n)
-            .map(Some)
-            .map_err(semantic_message);
-    }
-    // The engine owns the env contract (blank is off, a bad or non-UTF-8
-    // value fails open). This runs only after help, version, and lifecycle
-    // commands have exited, so those paths do not read the variable.
-    relate::workspace_limit_from_setting(std::env::var("RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT"))
-        .map_err(semantic_message)
-}
-
-/// The env-var default for `--max-traversal-depth` (LABS-610), the sibling
-/// of the two limit resolvers above. The flag's value wins; otherwise
-/// `RELATE_MAX_TRAVERSAL_DEPTH`; otherwise the engine default. A value
-/// outside 1 through `MAX_TRAVERSAL_DEPTH_CEILING` (2000) is the caller's
-/// error, as is a value that does not parse. Unset or blank is the default.
-/// Call this only after help, version, and lifecycle commands have exited.
-pub(crate) fn max_traversal_depth_from_env_checked(
-    max_traversal_depth: Option<u32>,
-) -> Result<Option<u32>, String> {
-    if let Some(n) = max_traversal_depth {
-        return relate::require_traversal_depth("--max-traversal-depth", n)
-            .map(Some)
-            .map_err(semantic_message);
-    }
-    match std::env::var("RELATE_MAX_TRAVERSAL_DEPTH") {
-        Ok(raw) if raw.trim().is_empty() => Ok(None),
-        Ok(raw) => {
-            let n = raw.trim().parse::<u32>().map_err(|_| {
-                format!("invalid RELATE_MAX_TRAVERSAL_DEPTH: '{raw}' is not a number")
-            })?;
-            relate::require_traversal_depth("RELATE_MAX_TRAVERSAL_DEPTH", n)
-                .map(Some)
-                .map_err(semantic_message)
-        }
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err("invalid RELATE_MAX_TRAVERSAL_DEPTH: value is not valid UTF-8".to_string())
-        }
-    }
-}
-
-/// The safe-mode ladder (LABS-680, ADR-0477): the explicit `--safe` /
-/// `--no-safe` wins, then `RELATE_SAFE_MODE` (`1` or `0`), then off.
-/// Unset or blank is off; any other value is a usage error naming the
-/// variable, the same contract as the sibling limit resolvers. Call this
-/// only after help, version, and lifecycle commands have exited.
-pub(crate) fn safe_mode_from_env_checked(safe: Option<bool>) -> Result<bool, String> {
-    if let Some(on) = safe {
-        return Ok(on);
-    }
-    match std::env::var("RELATE_SAFE_MODE") {
-        Ok(raw) if raw.trim().is_empty() => Ok(false),
-        Ok(raw) => match raw.trim() {
-            "1" => Ok(true),
-            "0" => Ok(false),
-            other => Err(format!("invalid RELATE_SAFE_MODE: '{other}' is not 1 or 0")),
-        },
-        Err(std::env::VarError::NotPresent) => Ok(false),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err("invalid RELATE_SAFE_MODE: value is not valid UTF-8".to_string())
-        }
-    }
-}
-
-/// The env-var default for `--durability-mode` (ADR-0470), the sibling of
-/// [`max_traversal_depth_from_env_checked`]: the flag's value wins;
-/// otherwise `RELATE_DURABILITY_MODE`; otherwise the option stays
-/// `None` and the engine's own resolution applies the default (`full`) at
-/// the open. The engine owns the setting contract (blank is unset, a bad
-/// or non-UTF-8 value fails open naming the variable) —
-/// [`relate::durability_mode_from_setting`] is that one parse, so the
-/// CLI wrapper never re-states the mode vocabulary. Call this only after
-/// help, version, and lifecycle commands have exited, so those paths do
-/// not read the variable.
-pub(crate) fn durability_mode_from_env_checked(
-    durability_mode: Option<relate::DurabilityMode>,
-) -> Result<Option<relate::DurabilityMode>, String> {
-    if durability_mode.is_some() {
-        return Ok(durability_mode);
-    }
-    relate::durability_mode_from_setting(std::env::var("RELATE_DURABILITY_MODE"))
-        .map_err(semantic_message)
-}
-
-/// The engine's [`relate::Error::Semantic`] payload, without the
-/// `semantic error:` display prefix the CLI's `Error:` line would repeat.
-fn semantic_message(err: relate::Error) -> String {
-    match err {
-        relate::Error::Semantic(msg) => msg,
-        other => other.to_string(),
-    }
-}
-
-/// `--max-traversal-depth`'s value parse (LABS-610): an integer in
-/// `1..=MAX_TRAVERSAL_DEPTH_CEILING`. The message is the `parse_value`
-/// reason only, which prefixes `invalid --max-traversal-depth:`.
-fn parse_traversal_depth(value: &str) -> Result<u32, String> {
-    let n = value
-        .parse::<u32>()
-        .map_err(|_| format!("'{value}' is not a number"))?;
-    if (1..=relate::MAX_TRAVERSAL_DEPTH_CEILING).contains(&n) {
-        Ok(n)
-    } else {
-        Err(format!(
-            "must be between 1 and {}",
-            relate::MAX_TRAVERSAL_DEPTH_CEILING
-        ))
-    }
-}
-
 /// `take_value`'s sibling epilogue: parse a flag's value or die with the
 /// shared "invalid" text.
 fn parse_value<T, E: std::fmt::Display>(
@@ -423,6 +291,23 @@ fn parse_value<T, E: std::fmt::Display>(
     }
 }
 
+/// `parse_value`'s sibling for a value whose rejection is already
+/// authored in full — the range-gated knobs whose enforcer names the flag
+/// (`--max-traversal-depth`, `--load-csv-max-bytes`): the engine's typed
+/// error carries the whole line, so it prints as the `Error:` line with
+/// no `invalid {arg}:` prefix added and no `semantic error:` display
+/// prefix left on ([`env::semantic_message`]). One epilogue, never a
+/// second inline print-and-exit beside an authored enforcer.
+fn parse_authored_value<T>(parse: impl FnOnce() -> relate::Result<T>) -> T {
+    match parse() {
+        Ok(v) => v,
+        Err(e) => {
+            print_error(format!("Error: {}", env::semantic_message(e)));
+            std::process::exit(2);
+        }
+    }
+}
+
 /// Apply one session flag into `state`. Returns `true` when `arg` was a
 /// known session flag. Unknown flags return `false` so the caller can emit
 /// a scoped usage error. `scope` selects the synopsis for a missing or
@@ -434,6 +319,13 @@ fn apply_session_flag(
     state: &mut Flags,
     scope: HelpScope,
 ) -> bool {
+    // The LOAD CSV family (ADR-0081, ADR-0723) probes first, before the
+    // general match: its module owns the family's membership outright (the
+    // three names are spelled once, there), and `apply` returns false for
+    // a non-family token without consuming any argv.
+    if load_csv::apply(arg, args, i, state, scope) {
+        return true;
+    }
     match arg {
         "-h" | "--help" => {
             // Help wins instantly: stop parsing (later args are never
@@ -482,26 +374,18 @@ fn apply_session_flag(
         }
         "-d" | "--database" => {
             // ADR-0200: the store is a flag, not a positional. The error
-            // names `--database` for both spellings. A value that starts
-            // with `-` is still a path (`-d -dashed`).
-            state.db_path = take_value(args, i, "--database", scope, "a path").to_string();
+            // names `--database` for both spellings (STORE_FLAG, the one
+            // vocabulary fact). A value that starts with `-` is still a
+            // path (`-d -dashed`).
+            state.db_path = Some(
+                take_value(args, i, crate::parse_error::STORE_FLAG, scope, "a path").to_string(),
+            );
             true
         }
         "--wal-dir" => {
             state.wal_dir = Some(std::path::PathBuf::from(take_value(
                 args, i, arg, scope, "a path",
             )));
-            true
-        }
-        "--load-csv-dir" => {
-            state.load_csv_dir = Some(std::path::PathBuf::from(take_value(
-                args, i, arg, scope, "a path",
-            )));
-            true
-        }
-        // Every build parses it (ADR-0270): only the fetch is feature-gated.
-        "--load-csv-remote" => {
-            state.load_csv_remote = true;
             true
         }
         "--checkpoint-interval-secs" => {
@@ -520,7 +404,7 @@ fn apply_session_flag(
                 scope,
                 "a value (full, everysecond, or snapshot)",
             );
-            state.durability_mode = Some(parse_value(arg, value, |v| {
+            state.knobs.durability_mode = Some(parse_value(arg, value, |v| {
                 v.parse::<relate::DurabilityMode>()
             }));
             true
@@ -541,7 +425,7 @@ fn apply_session_flag(
         }
         "--logical-graph-size-limit" => {
             let value = take_value(args, i, arg, scope, "a SIZE (bytes or mb/mib/gb/gib)");
-            state.logical_graph_size_limit =
+            state.knobs.logical_graph_size_limit =
                 Some(parse_value(arg, value, relate::parse_memory_limit));
             true
         }
@@ -553,7 +437,7 @@ fn apply_session_flag(
                 scope,
                 "a SIZE (bytes, mb/mib/gb/gib, or none)",
             );
-            state.expression_memory_limit = Some(parse_value(
+            state.knobs.expression_memory_limit = Some(parse_value(
                 arg,
                 value,
                 relate::parse_expression_memory_limit,
@@ -562,13 +446,25 @@ fn apply_session_flag(
         }
         "--concurrent-logical-workspace-limit" => {
             let value = take_value(args, i, arg, scope, "a SIZE (bytes or mb/mib/gb/gib)");
-            state.concurrent_logical_workspace_limit =
+            state.knobs.concurrent_logical_workspace_limit =
                 Some(parse_value(arg, value, relate::parse_memory_limit));
             true
         }
         "--max-traversal-depth" => {
             let value = take_value(args, i, arg, scope, "a hop count (1 through 2000)");
-            state.max_traversal_depth = Some(parse_value(arg, value, parse_traversal_depth));
+            // The range decision is the engine's one enforcer; its typed
+            // error already carries the full authored line, so this arm
+            // prints it through `parse_authored_value` — never re-spelled
+            // through `parse_value`'s prefix.
+            let n = parse_authored_value(|| {
+                value
+                    .parse::<u32>()
+                    .map_err(|_| {
+                        relate::Error::semantic(format!("invalid {arg}: '{value}' is not a number"))
+                    })
+                    .and_then(|n| relate::require_traversal_depth(arg, n))
+            });
+            state.knobs.max_traversal_depth = Some(n);
             true
         }
         "--load" => {
@@ -593,7 +489,7 @@ fn apply_session_flag(
         "--safe" | "--no-safe" => {
             // LABS-680 (ADR-0477): value-less, last one wins, resolved with
             // the environment after the no-side-effect exits.
-            state.safe = Some(arg == "--safe");
+            state.knobs.safe = Some(arg == "--safe");
             true
         }
         #[cfg(feature = "vortex-store")]
@@ -755,6 +651,22 @@ fn apply_session_flag(
             }
             true
         }
+        // ADR-0773: the plan-only classification run — a flag on the
+        // `query` statement-session verb (ADR-0069/ADR-0200: it configures
+        // the query-engine run), never the bare path-first form. The
+        // verb-scope membership's one home is the help table
+        // (`QUERY_OPTION_ENTRIES`); this arm — last, so every literal flag
+        // was tried above — consults it and applies the typed action; a
+        // non-scoped flag falls to the unknown-flag error.
+        flag if matches!(scope, HelpScope::Command(HelpTopic::Query)) => {
+            match crate::help::query_scoped(flag) {
+                Some(crate::help::QueryScoped::Classify) => {
+                    state.classify = true;
+                    true
+                }
+                None => false,
+            }
+        }
         _ => false,
     }
 }
@@ -839,10 +751,20 @@ pub(crate) fn parse(args: &[String]) -> Flags {
                         i += 1;
                         continue;
                     }
+                    // REL8-2959: the rider facts and the pending
+                    // `--version` exit ride the call so the conflict
+                    // runs inside, between the no-side-effect exits and
+                    // the sub-parser (its doc owns the ordering).
                     state.lifecycle = Some(lifecycle::parse_lifecycle_command(
                         word,
                         &args[i + 1..],
                         state.namespace,
+                        lifecycle::RiderSightings {
+                            query: state.query.is_some(),
+                            access: state.access.is_some(),
+                            store: state.db_path.is_some(),
+                        },
+                        state.show_version,
                     ));
                     break;
                 }
@@ -870,18 +792,16 @@ pub(crate) fn parse(args: &[String]) -> Flags {
     // no-side-effect exits still win — `--help` and `--version` (the
     // caller owns both) and a lifecycle verb's own help page (`Help`,
     // `RunHelp`, `NotIncluded` — `is_help_shaped`'s set, one gate with
-    // the flags') — so no conflict can precede any of them — and the two
-    // policies, the lifecycle's and `--load`'s, each contribute their
-    // answer here, one precedence for both. (`--help` breaks the parse
-    // loop above, so this stage is the first thing that can fire after
-    // it.) The lifecycle policy is `conflict_error`'s doc (ADR-0306 §6) —
-    // the sub-parsers consume everything after the verb, so nothing can
-    // change past this point; the `--load` policy is
+    // the flags') — so no conflict can precede any of them. The
+    // lifecycle riders' own conflict (ADR-0306 §6, REL8-2959) already
+    // answered inside `parse_lifecycle_command` — between the help
+    // pre-scan and the sub-parser, `rider_conflict`'s doc owns the
+    // ordering — so what remains here is the `--load` policy,
     // `load::parse_conflict`'s, stated once (LABS-903, ADR-0500) —
     // refused here at parse time, before any post-parse resolution (a
-    // `--fetch-params` source would otherwise be fetched before the usage
-    // error). This site only routes each answer through `usage_error`
-    // like every other usage error.
+    // `--fetch-params` source would otherwise be fetched before the
+    // usage error). This site only routes its answer through
+    // `usage_error` like every other usage error.
     if !(state.show_help
         || state.show_version
         || state
@@ -889,15 +809,8 @@ pub(crate) fn parse(args: &[String]) -> Flags {
             .as_ref()
             .is_some_and(LifecycleCommand::is_help_shaped))
     {
-        if let Some(cmd) = &state.lifecycle {
-            if let Some((topic, msg)) =
-                cmd.conflict_error(state.query.is_some(), state.access.is_some())
-            {
-                usage_error(HelpScope::Command(topic), &msg, None);
-            }
-        }
         if let Some(msg) =
-            crate::load::parse_conflict(&state.db_path, state.load.is_some(), state.access)
+            crate::load::parse_conflict(state.db_target(), state.load.is_some(), state.access)
         {
             usage_error(HelpScope::TopLevel, &msg, None);
         }

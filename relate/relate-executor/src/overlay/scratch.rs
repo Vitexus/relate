@@ -17,6 +17,7 @@ use relate_core::{Node, NodeId, RelId, Relationship, Result};
 use super::distinct_labels;
 use super::prop_ix::ScratchPropIndex;
 use super::redo_log::RedoLog;
+use super::unique::{GroupedWrites, UniqueSpecs};
 
 /// The per-batch state (ADR-0210): everything a `CALL { … } IN
 /// TRANSACTIONS` batch's checkpoint captures and a failed batch's
@@ -38,6 +39,11 @@ pub(super) struct PerBatchState {
     pub(super) rel_prop_ix: ScratchPropIndex<Relationship>,
     pub(super) deleted_nodes: HashSet<NodeId>,
     pub(super) deleted_rels: HashSet<RelId>,
+    /// Nodes a non-`DETACH` delete removed while they still had
+    /// relationships: the `DeleteConnectedNode` check is a commit-time
+    /// check (ADR-0760), so a later clause may still delete those
+    /// relationships. Checked and cleared at the write boundary.
+    pub(super) connected_deletes: HashSet<NodeId>,
     pub(super) created_nodes: HashSet<NodeId>,
     pub(super) created_rels: HashSet<RelId>,
     pub(super) out_adj: HashMap<NodeId, Vec<RelId>>,
@@ -110,6 +116,14 @@ impl PerBatchState {
         }
     }
 
+    /// Whether this batch created `entity`.
+    pub(super) fn created(&self, entity: EntityId) -> bool {
+        match entity {
+            EntityId::Node(id) => self.created_nodes.contains(&id),
+            EntityId::Rel(id) => self.created_rels.contains(&id),
+        }
+    }
+
     /// Net `delta` onto each distinct label's live-carrier count. The one
     /// home of the accounting: every write verb and the rollback consult it.
     pub(super) fn bump_live_labels(&mut self, labels: &[String], delta: i32) {
@@ -120,8 +134,9 @@ impl PerBatchState {
 }
 
 /// The statement-spanning scratch state (ADR-0309 counters, ADR-0402 applied
-/// fact, REL8-1188 statement-local created sets): the four facts that outlive
-/// one `CALL { … } IN TRANSACTIONS` batch (ADR-0210). One struct, and one
+/// fact, REL8-1188 statement-local created sets, ADR-0765 write-time
+/// uniqueness violation): the facts that outlive one `CALL { … } IN
+/// TRANSACTIONS` batch (ADR-0210). One struct, and one
 /// unit on both edges of a batch's life:
 ///
 /// - **carried** by [`WriteScratch::rebase`] — a batch commit moves it whole
@@ -162,6 +177,15 @@ pub(super) struct StatementState {
     /// The relationship ids *this statement* created: the rel half of
     /// [`Self::created_nodes`]'s rule.
     pub(super) created_rels: HashSet<RelId>,
+    /// The first uniqueness constraint a write of this statement violated
+    /// when it landed (ADR-0765): raised at the write boundary whatever a
+    /// later write did, and part of the rollback image, so a rolled-back
+    /// batch or statement takes its violation with it.
+    pub(super) unique_violation: Option<String>,
+    /// The entity whose grouped property change is open, if any
+    /// ([`ExecGraph::with_grouped_writes`](super::ExecGraph::with_grouped_writes)):
+    /// open only for the span of one SET's writes on that entity.
+    pub(super) grouped_writes: Option<GroupedWrites>,
 }
 
 /// Per-attempt write buffer. The shared `Graph` is not mutated until `apply_redo`.
@@ -182,6 +206,62 @@ pub struct WriteScratch {
     pub(super) rel_id_alloc: Arc<AtomicU64>,
     /// Owned workspace of entities this statement created. Released on drop.
     pub(super) workspace: relate_core::tokens::WorkspaceCharge,
+    /// Moves whenever the catalog this scratch's views read may have
+    /// changed: a catalog op through the redo funnel, a redo drain, a
+    /// batch rebase, a restore or a statement rollback. Never repeats, so
+    /// the cached uniqueness constraints keyed on it cannot be served for a
+    /// different catalog.
+    pub(super) catalog_epoch: u64,
+    /// The uniqueness constraints the write-time check reads (ADR-0765),
+    /// as read at one catalog epoch.
+    pub(super) unique_specs: Option<UniqueSpecs>,
+    /// The commit-deferred property-existence checks of an explicit
+    /// transaction (ADR-0797). Transaction-spanning, so it lives beside the
+    /// log rather than in the per-statement state.
+    pub(super) existence_deferral: ExistenceDeferral,
+}
+
+/// Where a scratch stands on commit-deferred property-existence checks
+/// (ADR-0797): the one three-state fact, so the impossible
+/// pending-without-deferral combination is unrepresentable.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ExistenceDeferral {
+    /// Statement-time checks: auto-commit and the pipelined write batch.
+    #[default]
+    Immediate,
+    /// An explicit transaction: the checks wait for the commit, and no
+    /// statement boundary has seen a violation yet.
+    Armed,
+    /// A statement boundary saw a violation it deferred: the commit owes
+    /// the re-check.
+    Pending,
+}
+
+impl ExistenceDeferral {
+    pub(super) fn defers(self) -> bool {
+        self != Self::Immediate
+    }
+
+    pub(super) fn owes_commit_check(self) -> bool {
+        self == Self::Pending
+    }
+
+    /// Arm a scratch for commit-time checks; a pending one stays pending.
+    pub(super) fn arm(self) -> Self {
+        match self {
+            Self::Immediate => Self::Armed,
+            other => other,
+        }
+    }
+
+    /// Record a deferred violation; a scratch that does not defer stays so.
+    pub(super) fn note_pending(self) -> Self {
+        if self.defers() {
+            Self::Pending
+        } else {
+            self
+        }
+    }
 }
 
 impl Clone for WriteScratch {
@@ -193,6 +273,9 @@ impl Clone for WriteScratch {
             node_id_alloc: Arc::clone(&self.node_id_alloc),
             rel_id_alloc: Arc::clone(&self.rel_id_alloc),
             workspace: relate_core::tokens::WorkspaceCharge::empty(),
+            catalog_epoch: self.catalog_epoch,
+            unique_specs: self.unique_specs.clone(),
+            existence_deferral: self.existence_deferral,
         };
         // One walk, and only while a ledger is installed. Later writes add
         // a delta on top of this total.
@@ -210,19 +293,25 @@ impl WriteScratch {
         Self::with_statement(
             snapshot_ts,
             StatementState::default(),
+            ExistenceDeferral::default(),
             node_id_alloc,
             rel_id_alloc,
+            0,
         )
     }
 
-    /// Build a scratch at `snapshot_ts` carrying `statement` — the one
-    /// constructor [`Self::new`] and [`Self::rebase`] share, so the rebase
-    /// survivor set is exactly the [`StatementState`] handed over here.
+    /// Build a scratch at `snapshot_ts` carrying `statement` and
+    /// `existence_deferral` at `catalog_epoch` — the one constructor
+    /// [`Self::new`] and [`Self::rebase`] share, so the rebase survivor set
+    /// is exactly the [`StatementState`], the transaction-spanning
+    /// existence deferral and the epoch handed over here.
     fn with_statement(
         snapshot_ts: u64,
         statement: StatementState,
+        existence_deferral: ExistenceDeferral,
         node_id_alloc: Arc<AtomicU64>,
         rel_id_alloc: Arc<AtomicU64>,
+        catalog_epoch: u64,
     ) -> Self {
         Self {
             batch: PerBatchState {
@@ -233,6 +322,7 @@ impl WriteScratch {
                 rel_prop_ix: ScratchPropIndex::default(),
                 deleted_nodes: HashSet::new(),
                 deleted_rels: HashSet::new(),
+                connected_deletes: HashSet::new(),
                 created_nodes: HashSet::new(),
                 created_rels: HashSet::new(),
                 out_adj: HashMap::new(),
@@ -245,6 +335,9 @@ impl WriteScratch {
             node_id_alloc,
             rel_id_alloc,
             workspace: relate_core::tokens::WorkspaceCharge::empty(),
+            catalog_epoch,
+            unique_specs: None,
+            existence_deferral,
         }
     }
 
@@ -412,10 +505,26 @@ impl WriteScratch {
         statement.created_rels.clear();
         let node_id_alloc = Arc::clone(&self.node_id_alloc);
         let rel_id_alloc = Arc::clone(&self.rel_id_alloc);
-        *self = Self::with_statement(new_ts, statement, node_id_alloc, rel_id_alloc);
+        *self = Self::with_statement(
+            new_ts,
+            statement,
+            self.existence_deferral,
+            node_id_alloc,
+            rel_id_alloc,
+            self.catalog_epoch + 1,
+        );
+    }
+
+    /// Defer this scratch's property-existence constraint checks to the
+    /// transaction's commit (ADR-0797). Set once when an explicit
+    /// transaction opens; auto-commit statements and the pipelined write
+    /// batch never call it.
+    pub fn defer_existence_to_commit(&mut self) {
+        self.existence_deferral = self.existence_deferral.arm();
     }
 
     pub fn take_redo(&mut self) -> Vec<RedoOp> {
+        self.catalog_epoch += 1;
         self.redo.take()
     }
 
@@ -434,6 +543,7 @@ impl WriteScratch {
         self.workspace
             .resize(self.workspace.bytes().saturating_add(final_redo_bytes))?;
         let workspace = std::mem::replace(&mut self.workspace, WorkspaceCharge::empty());
+        self.catalog_epoch += 1;
         Ok((self.redo.take(), workspace))
     }
 
@@ -458,6 +568,9 @@ impl WriteScratch {
     /// equality indexes, account the ADR-0309 update counters, then append
     /// it to the redo log.
     pub fn push_redo(&mut self, op: RedoOp) {
+        if op.is_catalog() {
+            self.catalog_epoch += 1;
+        }
         self.post_to_indexes(&op);
         self.account_update_counters(&op);
         let before = self.redo.reserved_bytes();
@@ -670,6 +783,7 @@ impl WriteScratch {
         self.batch = checkpoint.batch;
         self.statement = checkpoint.statement;
         self.redo.restore_cursor(checkpoint.redo);
+        self.catalog_epoch += 1;
         self.sync_workspace_best_effort();
     }
 
@@ -739,6 +853,7 @@ impl WriteScratch {
             self.batch.uncreate_node(id);
         }
         self.redo.restore_cursor(mark.redo);
+        self.catalog_epoch += 1;
         self.statement = mark.statement;
         self.sync_workspace_best_effort();
         Ok(())

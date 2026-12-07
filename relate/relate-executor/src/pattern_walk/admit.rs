@@ -32,7 +32,7 @@ use crate::props::{admit_props, props_all_match, NullPolicy};
 use crate::row::{Row, RowRung};
 use crate::store::RelTypes;
 
-use super::binds::commit_trail;
+use super::binds::{bind_rel_stub, commit_trail};
 use super::{binding, hop_bounds, within_hop_bounds, PathRow, UsedRels, VarWalk};
 
 /// The one canonical pattern-property evaluator (LABS-668, F-1-1): every
@@ -194,6 +194,50 @@ pub(crate) fn rel_props_ok(
     Ok(props_all_match(&want, |key| {
         graph.rel_prop_resolved(rid, key)
     }))
+}
+
+/// The row an inline per-relationship predicate reads — the binder name
+/// bound to the one relationship's stub in a clone of `row` — the one
+/// per-edge predicate-row spelling (ADR-0776): the GPM walk's
+/// per-neighbor admission (the rel's variable), the shortest route's
+/// per-relationship admission (the same), and each lowered fold's
+/// per-relationship body (the fold's iteration variable) evaluate their
+/// predicates over this same binding, so a route's per-edge verdict
+/// matches the walk's and the fold's. Property reads go through the
+/// graph (`prop`'s graph-first policy). The caller owns the clone
+/// policy: the walk keeps this off its no-WHERE candidates, the route's
+/// memo pays it once per relationship.
+pub(crate) fn rel_predicate_row(
+    graph: &ExecGraph<'_>,
+    row: &Row,
+    binder: Option<&relate_names::SmallName>,
+    rid: RelId,
+) -> Row {
+    let mut predicate_row = row.clone();
+    if let Some(name) = binder {
+        predicate_row.insert(name.to_string(), bind_rel_stub(graph, rid));
+    }
+    predicate_row
+}
+
+/// One relationship's inline `WHERE` over its per-edge predicate row
+/// (ADR-0776): the crate's one absent gate opened exactly once, the
+/// stub row built only where a predicate reads it, and the caller's
+/// `read` as the one differing knob — the GPM walk defers an unready
+/// predicate to its completion check, the shortest route's admission
+/// answers it strictly (the guard admitted only decidable predicates,
+/// so an unready one cannot arise there).
+pub(crate) fn rel_inline_where_ok(
+    graph: &ExecGraph<'_>,
+    row: &Row,
+    rel: &RelPattern,
+    rid: RelId,
+    read: impl FnOnce(&Row, &Expr) -> Result<bool>,
+) -> Result<bool> {
+    crate::eval::optional_gate(rel.where_clause.as_ref(), |predicate| {
+        let predicate_row = rel_predicate_row(graph, row, rel.variable.as_ref(), rid);
+        read(&predicate_row, predicate)
+    })
 }
 
 /// One rel pattern's resolved walk facts (LABS-801), computed once at the
@@ -412,7 +456,7 @@ pub(crate) fn walk_exact_trail(
         ids,
         graph,
         rel_idx,
-        path.has_path_name(),
+        path.binds_path_value(),
         rung,
     ) {
         return Ok(());
@@ -475,7 +519,7 @@ pub(crate) fn walk_var_length(
     state: PathRow,
     vw: VarWalk,
     admit: &dyn Fn(&Row, &UsedRels, &[RelId], NodeId, RelId) -> Result<Option<NodeId>>,
-    descend: &mut dyn FnMut(Row, UsedRels, NodeId) -> Result<bool>,
+    descend: &mut dyn FnMut(Row, UsedRels, NodeId, u32) -> Result<bool>,
 ) -> Result<bool> {
     let PathRow { row, used } = state;
     let VarWalk {
@@ -492,9 +536,9 @@ pub(crate) fn walk_var_length(
         // The one commit step (reconcile → bind → consume, stamping the
         // walk's precomputed rel rung); a trail that does not reconcile
         // with a pre-bound binding is skipped as an answer, never a
-        // prune of the walk (LABS-811): a pre-bound trail longer than
-        // this prefix extends through the rejected prefix, so the
-        // enumeration below must keep going.
+        // prune of the walk: a pre-bound trail longer than this prefix
+        // extends through the rejected prefix, so the enumeration below
+        // must keep going.
         if commit_trail(
             &mut row2,
             &mut used2,
@@ -502,10 +546,10 @@ pub(crate) fn walk_var_length(
             &trail,
             graph,
             rel_idx,
-            path.has_path_name(),
+            path.binds_path_value(),
             rung,
         ) {
-            halted = descend(row2, used2, current)?;
+            halted = descend(row2, used2, current, hops)?;
         }
     }
     if hops >= max_h || halted {

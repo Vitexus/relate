@@ -39,30 +39,42 @@ mod access;
 mod agg;
 mod binding;
 mod clause_kind;
+mod const_with;
 mod expr_check;
 mod expr_text;
+mod hit_veto;
 mod inline;
 mod literal;
 mod names;
 mod namespaces;
 mod order;
+mod path_length;
 mod pattern;
 mod plan;
 mod query_type;
 mod resolve;
 mod rewrite;
+mod rewrite_exprs;
 mod scan_order;
 mod stats;
 mod use_target;
 mod validate;
 
 pub use crate::clause_kind::{
-    clause_is_ddl_command, clause_keyword, clause_mutates_store, clause_projects_rows,
-    clause_writes_store,
+    clause_is_ddl_command, clause_is_with, clause_keyword, clause_mutates_store,
+    clause_projects_rows, clause_reads_graph, clause_writes_store, refused_arm_conclusion,
+    ClauseReadsGraph,
 };
 pub use crate::expr_text::expr_text;
+/// The plan-cache hit veto's one verb — the facade's admission calls it
+/// on every cache hit (ADR-0651), so a value-dependent statement falls
+/// to an uncached compile that re-derives the class under those
+/// parameters.
+pub use crate::hit_veto::plan_has_bound_value_dependent_site;
 pub use crate::inline::{hit_is_inline_safe, plan_is_bounded_work, plan_references_auto_parameter};
-pub use crate::names::{conditional_declared_columns, query_with_persistent_imports};
+pub use crate::names::{
+    branch_arm_declared_columns, conditional_declared_columns, query_with_persistent_imports,
+};
 pub use crate::namespaces::{
     admin_command_heads_statement, composed_show_current_user, composed_show_databases,
     composed_system_offence, is_database_admin_command, is_show_databases_with_next, is_write,
@@ -70,28 +82,31 @@ pub use crate::namespaces::{
 };
 pub use crate::order::{
     apply_degree, apply_hop_bound, apply_path_degree, best_seek, can_reverse_path,
-    can_reverse_varlen_leg, detect_junction_split, endpoint_estimate, evaluate_cross_clause_cost,
-    junction_legs_have_cross_inline_refs, reverse_path, reverse_varlen_leg, seed_on_rel_start,
-    seed_rows, split_junction_legs, walk_cost, where_conjuncts_of, Basis, Bound, CrossClauseCost,
-    CrossClauseSearchEnd, Estimate, Hop, JunctionSplitPoint, MatchStrategy, SeekPick,
+    can_reverse_varlen_leg, collect_fused_wcoj_run, detect_junction_split, endpoint_estimate,
+    evaluate_cross_clause_cost, junction_legs_have_cross_inline_refs, plan_value_buckets,
+    plan_wcoj, plan_wcoj_fused, reverse_path, reverse_varlen_leg, seed_on_rel_start, seed_rows,
+    split_junction_legs, walk_cost, where_conjuncts_of, Basis, Bound, CrossClauseCost,
+    CrossClauseSearchEnd, Estimate, FusedWcojRun, Hop, JunctionSplitPoint, MatchStrategy, SeekPick,
+    SelectivityBucket, WcojBackEdge, WcojEdgeRef, WcojPlan, WcojVertexPlan,
     HASH_JOIN_MIN_SIDE_ROWS,
 };
 /// ADR-0493's range-seek crossover policy — `pub` for the executor
 /// funnel, the policy's second consumer (the ladder is the first).
-pub use crate::order::{crossover_scan_rows, range_seek_gated};
+pub use crate::order::{crossover_scan_rows, plain_limit_declines_mixed_union, range_seek_gated};
 pub use crate::plan::{
     plan, plan_any_clause, plan_contains_dynamic_operands, plan_contains_in_transactions,
-    plan_has_bound_float_integer_site, plan_is_create_only, plan_missing_parameters,
-    plan_output_names, plan_output_names_expect, plan_parameter_names, plan_with_stats,
-    plan_with_tokens, query_any_clause, walk_plan_clauses, walk_plan_parts, walk_query_parts,
-    LogicalPlan,
+    plan_is_create_only, plan_missing_parameters, plan_output_names, plan_output_names_expect,
+    plan_parameter_names, plan_with_stats, plan_with_tokens, query_any_clause, try_walk_plan_exprs,
+    walk_plan_clauses, walk_plan_parts, walk_query_parts, LogicalPlan,
 };
 pub use crate::query_type::{query_type, QueryType};
 pub use crate::stats::{
-    ContainsCount, DegreeMoments, HeavyValue, KeyStats, NoPatternStats, PatternStats, Provenance,
-    RowEstimate,
+    ContainsCount, DegreeDir, DegreeMoments, DirectionalDegreeStats, HeavyValue, KeyStats,
+    NoPatternStats, PatternStats, Provenance, RowEstimate, TwoHopShape,
 };
 pub use crate::validate::check_union_joiners;
+pub use crate::validate::refuse_empty_body;
+pub use crate::validate::write::reject_subquery_expression_body;
 
 /// Test helper: parse `cypher` and plan it with no write procedures
 /// registered. Shared by the `namespaces`, `query_type` and `inline` test
@@ -118,7 +133,7 @@ pub(crate) fn part_error(query: &relate_ir::Query) -> String {
     };
     validate::validate_clauses_with_env(
         &part.clauses,
-        validate::Scope::stage(binding::Env::new()),
+        validate::chain::StageSeed::statement().stage_scope(),
         validate::write::WriteHistory::empty(),
         &mut |_| false,
     )

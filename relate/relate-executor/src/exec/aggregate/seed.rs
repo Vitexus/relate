@@ -99,11 +99,7 @@ impl Kept {
     /// Heap beyond the inline slot: the box of an `Other`, plus the
     /// payload the group solely owns (a shared payload adds nothing).
     fn heap_bytes(value: &Value) -> u64 {
-        let boxed = if Self::boxes(value) {
-            size_of::<Value>() as u64
-        } else {
-            0
-        };
+        let boxed = u64::from(Self::boxes(value)) * size_of::<Value>() as u64;
         boxed + owned_heap(value)
     }
 }
@@ -229,26 +225,6 @@ pub(super) enum ItemRole {
     Leaf,
 }
 
-/// The columns a narrowed seed keeps, fixed by the first row that lands.
-pub(super) struct Resolved {
-    /// The kept columns, in the first row's column order.
-    names: RowNames,
-}
-
-impl Resolved {
-    /// Resolve the kept columns from a group's first row.
-    fn from_first_row(wanted: &HashSet<String>, row: &Row) -> Self {
-        Self {
-            names: RowNames::new(&kept_columns(wanted, row)),
-        }
-    }
-
-    /// The kept column names, in the first row's column order.
-    fn columns(&self) -> &[String] {
-        self.names.names()
-    }
-}
-
 /// The invariant error: every input row carries the columns its first row
 /// had.
 fn lost_column() -> Error {
@@ -262,10 +238,7 @@ fn lost_column() -> Error {
 pub(super) enum SeedStore {
     Whole(Vec<Row>),
     Columns {
-        wanted: HashSet<String>,
-        /// Resolved once, by whichever of the landing bill or the landing
-        /// sees the first row first.
-        resolved: OnceCell<Resolved>,
+        resolved: Resolved,
         /// The key positions whose first-seen values a group keeps, one per
         /// kept slot — the dedup the classification builds as items
         /// restate keys.
@@ -299,16 +272,118 @@ fn key_position(key_exprs: &[Cow<'_, Expr>], expr: &Expr) -> Option<usize> {
     key_exprs.iter().position(|key| **key == *expr)
 }
 
-/// The columns of a group's first row the seed keeps — those of `wanted`
-/// the row has, in its column order. The one selection both the landing
-/// bill and the landing itself read, so what is billed and what is kept
-/// cannot disagree.
-fn kept_columns(wanted: &HashSet<String>, first_row: &Row) -> Vec<String> {
-    first_row
-        .keys()
-        .filter(|name| wanted.contains(*name))
-        .cloned()
-        .collect()
+/// The seed-read plan: the consumer chain, minus the items a key's
+/// first-seen value answers — planned before the roles are built, so no
+/// role is ever rewritten.
+fn seed_reads<'e>(
+    items: &'e [Projection],
+    key_exprs: &[Cow<'_, Expr>],
+    consumers: impl IntoIterator<Item = &'e Expr>,
+) -> SeedPlan {
+    SeedPlan::plan(
+        items
+            .iter()
+            .map(|item| &item.expr)
+            .filter(|expr| key_position(key_exprs, expr).is_none())
+            .chain(consumers),
+    )
+}
+
+/// A bare-variable grouping key is in scope *by its own name* inside a
+/// nested body of the projection's expressions (`RETURN a, COUNT {
+/// RETURN a.p + 1 + count(a) }` — GroupByAcceptance 696), which the
+/// item's own evaluation scope supplies and a sibling item's does not,
+/// so the group keeps it whatever the consumers read. A property key
+/// (`WITH n.g AS g, count(*)`) exposes no such name: `n` is out of
+/// scope there, and a body that re-uses it binds it fresh
+/// (REL8-2023 issue 64).
+fn widen_with_bare_variable_keys(wanted: &mut HashSet<String>, key_exprs: &[Cow<'_, Expr>]) {
+    for key in key_exprs {
+        if let Expr::Variable(name) = &**key {
+            wanted.insert(name.to_string());
+        }
+    }
+}
+
+/// The kept slot of grouping key `key`, minted on first use: the only
+/// place a slot number is assigned and the only mutation of `key_slots`.
+fn intern_key_slot(key_slots: &mut Vec<usize>, key: usize) -> usize {
+    key_slots
+        .iter()
+        .position(|kept| *kept == key)
+        .unwrap_or_else(|| {
+            key_slots.push(key);
+            key_slots.len() - 1
+        })
+}
+
+/// The role of each item and the kept key slots they share. Two items
+/// restating one key share its slot; the slot is assigned here, in the
+/// classification, and read nowhere else.
+fn classify_items(
+    items: &[Projection],
+    key_exprs: &[Cow<'_, Expr>],
+) -> (Vec<ItemRole>, Vec<usize>) {
+    let mut key_slots = Vec::new();
+    let roles = items
+        .iter()
+        .map(|item| match base_role(item) {
+            Some(role) => role,
+            None => match key_position(key_exprs, &item.expr) {
+                Some(key) => ItemRole::Key(intern_key_slot(&mut key_slots, key)),
+                None => ItemRole::Leaf,
+            },
+        })
+        .collect();
+    (roles, key_slots)
+}
+
+/// The kept first-row columns of a narrowed seed: the names the finish
+/// reads, and the subset of them the first row has, resolved once. The one
+/// owner of the selection, so what the bill probes and what the landing
+/// keeps cannot disagree.
+pub(super) struct Resolved {
+    wanted: HashSet<String>,
+    /// The kept columns, in the first row's column order, fixed by the
+    /// first row that lands. Only [`Resolved::land`] writes it; the bill
+    /// reads it, or probes the row it is about to land.
+    names: OnceCell<RowNames>,
+}
+
+impl Resolved {
+    fn new(wanted: HashSet<String>) -> Self {
+        Self {
+            wanted,
+            names: OnceCell::new(),
+        }
+    }
+
+    /// The columns of a group's first row the seed keeps: those of
+    /// `wanted` the row has, in its column order.
+    fn select(&self, first_row: &Row) -> Vec<String> {
+        first_row
+            .keys()
+            .filter(|name| self.wanted.contains(*name))
+            .cloned()
+            .collect()
+    }
+
+    /// The kept columns for `row`: the fixed set once a landing resolved
+    /// it, else what `row` would resolve — a pure probe, so the bill
+    /// (charged ahead of the landing, which a refusal must leave
+    /// unretained) never writes the store's state.
+    fn columns_for(&self, row: &Row) -> Cow<'_, [String]> {
+        match self.names.get() {
+            Some(names) => Cow::Borrowed(names.names()),
+            None => Cow::Owned(self.select(row)),
+        }
+    }
+
+    /// The fixed kept columns, resolved from `row` on the first landing.
+    /// The only write.
+    fn land(&self, row: &Row) -> &RowNames {
+        self.names.get_or_init(|| RowNames::new(&self.select(row)))
+    }
 }
 
 impl SeedStore {
@@ -326,61 +401,15 @@ impl SeedStore {
         key_exprs: &[Cow<'_, Expr>],
         consumers: impl IntoIterator<Item = &'e Expr>,
     ) -> (Self, Vec<ItemRole>) {
-        // A key's first-seen value answers its items, so the seed-read
-        // analysis skips the items a key answers — planned before the
-        // roles are built, so no role is ever rewritten.
-        let plan = SeedPlan::plan(
-            items
-                .iter()
-                .map(|item| &item.expr)
-                .filter(|expr| key_position(key_exprs, expr).is_none())
-                .chain(consumers),
-        );
-        let SeedPlan::Columns(mut wanted) = plan else {
-            // The whole row answers: no item reads a kept key value, so no
-            // item is answered by one.
-            let roles = items
-                .iter()
-                .map(|item| base_role(item).unwrap_or(ItemRole::Leaf))
-                .collect();
-            return (Self::Whole(Vec::new()), roles);
+        let SeedPlan::Columns(mut wanted) = seed_reads(items, key_exprs, consumers) else {
+            // No item reads a kept key value, so no item is answered by one:
+            // the classification over no keys.
+            return (Self::Whole(Vec::new()), classify_items(items, &[]).0);
         };
-        // A bare-variable grouping key is in scope *by its own name* inside a
-        // nested body of the projection's expressions (`RETURN a, COUNT {
-        // RETURN a.p + 1 + count(a) }` — GroupByAcceptance 696), which the
-        // item's own evaluation scope supplies and a sibling item's does not,
-        // so the group keeps it whatever the consumers read. A property key
-        // (`WITH n.g AS g, count(*)`) exposes no such name: `n` is out of
-        // scope there, and a body that re-uses it binds it fresh
-        // (REL8-2023 issue 64).
-        for key in key_exprs {
-            if let Expr::Variable(name) = &**key {
-                wanted.insert(name.to_string());
-            }
-        }
-        // Two items restating one key share its kept slot; the slot is
-        // assigned here, in the classification, and read nowhere else.
-        let mut key_slots: Vec<usize> = Vec::new();
-        let roles = items
-            .iter()
-            .map(|item| {
-                base_role(item).unwrap_or_else(|| {
-                    key_position(key_exprs, &item.expr).map_or(ItemRole::Leaf, |key| {
-                        let slot = key_slots
-                            .iter()
-                            .position(|kept| *kept == key)
-                            .unwrap_or_else(|| {
-                                key_slots.push(key);
-                                key_slots.len() - 1
-                            });
-                        ItemRole::Key(slot)
-                    })
-                })
-            })
-            .collect();
+        widen_with_bare_variable_keys(&mut wanted, key_exprs);
+        let (roles, key_slots) = classify_items(items, key_exprs);
         let store = Self::Columns {
-            wanted,
-            resolved: OnceCell::new(),
+            resolved: Resolved::new(wanted),
             key_slots,
             values: Vec::new(),
         };
@@ -395,16 +424,12 @@ impl SeedStore {
         match self {
             Self::Whole(_) => Ok(row_entry_bytes(row.values())),
             Self::Columns {
-                wanted,
                 resolved,
                 key_slots,
                 ..
             } => {
-                // The first row resolves the columns once; `land` and every
-                // later row read the fixed set.
-                let resolved = resolved.get_or_init(|| Resolved::from_first_row(wanted, row));
-                let cols: Vec<&Value> = resolved
-                    .columns()
+                let columns = resolved.columns_for(row);
+                let cols: Vec<&Value> = columns
                     .iter()
                     .map(|name| row.get(name).ok_or_else(lost_column))
                     .collect::<Result<_>>()?;
@@ -428,20 +453,20 @@ impl SeedStore {
         match self {
             Self::Whole(rows) => rows.push(row),
             Self::Columns {
-                wanted,
                 resolved,
                 key_slots,
                 values,
             } => {
-                let resolved = resolved.get_or_init(|| Resolved::from_first_row(wanted, &row));
+                // The first row resolves the columns once; every later row
+                // reads the fixed set.
+                let names = resolved.land(&row);
                 // Materialize the whole slot run first, then push: a missing
                 // column leaves the buffer at a whole number of strides.
-                let mut slots =
-                    Vec::with_capacity(slot_stride(key_slots, resolved.columns().len()));
+                let mut slots = Vec::with_capacity(slot_stride(key_slots, names.names().len()));
                 for slot in key_slots.iter() {
                     slots.push(Kept::new(keys.take(*slot)));
                 }
-                for name in resolved.columns() {
+                for name in names.names() {
                     slots.push(Kept::new(row.take_value(name).ok_or_else(lost_column)?));
                 }
                 values.extend(slots);
@@ -465,20 +490,20 @@ impl SeedStore {
                 values,
                 ..
             } => {
-                let Some(resolved) = resolved.get() else {
+                let Some(names) = resolved.names.get() else {
                     return Taken {
                         row: None,
                         keys: Vec::new(),
                     };
                 };
-                let stride = slot_stride(key_slots, resolved.columns().len());
+                let stride = slot_stride(key_slots, names.names().len());
                 let mut slots = values[group * stride..(group + 1) * stride]
                     .iter_mut()
                     .map(|kept| std::mem::take(kept).into_value());
                 let keys = slots.by_ref().take(key_slots.len()).collect();
                 let columns = slots.collect();
                 Taken {
-                    row: Some(Row::from_names(&resolved.names, columns)),
+                    row: Some(Row::from_names(names, columns)),
                     keys,
                 }
             }
@@ -576,8 +601,7 @@ mod tests {
     #[test]
     fn a_failed_landing_leaves_the_buffer_whole() {
         let mut store = SeedStore::Columns {
-            wanted: ["a", "b"].map(String::from).into_iter().collect(),
-            resolved: OnceCell::new(),
+            resolved: Resolved::new(["a", "b"].map(String::from).into_iter().collect()),
             key_slots: vec![0],
             values: Vec::new(),
         };

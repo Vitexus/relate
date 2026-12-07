@@ -1,38 +1,76 @@
 //! Parsing of temporal values: ISO-8601 forms, CIP-228 patterns, and durations.
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 
 use crate::{Error, Result, Value};
 
+use super::arith::days_in_month;
 use super::clock::ClockKind;
-use super::construct::date_from_week;
+use super::constructor_name::constructor_kind;
 use super::duration::parse_duration_iso;
 use super::duration_pattern::parse_duration_pattern;
-use super::field::first_month_of_quarter;
 use super::pattern::{invalid_value, parse_instant_pattern};
-use super::zone::{
-    parse_offset, resolve_wall_forward, sub_offset, zone_kind, zone_offset_mismatch, OverlapPolicy,
-    WrittenZone,
-};
-use super::{decimal_comma_as_dot, range_err, weekday_from_i, CivilZonedFields, Temporal};
+use super::rejection::{checked_clock, unparseable_temporal_text};
+use super::zone::{is_zone_name_text, parse_offset, ZONE_DESIGNATOR_SPELLINGS};
+use super::zoned::ZoneTailRule;
+use super::{decimal_comma_as_dot, Temporal, TemporalKind};
 
 pub fn parse_iso(kind: &str, s: &str) -> Result<Temporal> {
-    // The one literal-entry trim: the offset scans and the form parsers
-    // all read the trimmed text (the leaf parsers' own trims are
-    // idempotent).
-    let s = s.trim();
+    // The one kind classification: the constructor vocabulary's own
+    // table ([`constructor_kind`] — case-insensitive over the alias
+    // spellings, the same classifier every constructor-name reader
+    // uses); its `None` is the unknown-kind rejection. The whitespace
+    // rule and the arms below read this one classification — no second
+    // table over the kind vocabulary exists here.
+    let Some(known) = constructor_kind(kind) else {
+        return Err(Error::ty(format!("unknown temporal kind {kind}")));
+    };
+    parse_iso_typed(known, s, ZoneTailRule::Reject, YearRule::Strict)
+}
+
+/// The value-decode entry (the WAL's tagged-JSON value form, the Query
+/// API v2 typed-value codec): [`parse_iso`]'s grammar on the codec's
+/// already-typed kind, but a decoded zone id is never re-rejected and a
+/// decoded year is never re-width-capped — the decode replays what a
+/// write seam or a peer engine already accepted, it is not the Cypher
+/// literal's acceptance gate (the width cap is the literal's; the
+/// stored model's civil fields are `i64`, and an older engine parsed
+/// and WAL-persisted years the cap now declines, so the decode seam
+/// reads them back under [`YearRule::Replay`]).
+pub fn parse_stored_iso(kind: TemporalKind, s: &str) -> Result<Temporal> {
+    parse_iso_typed(kind, s, ZoneTailRule::Admit, YearRule::Replay)
+}
+
+fn parse_iso_typed(
+    kind: TemporalKind,
+    s: &str,
+    zone_tail: ZoneTailRule,
+    year_rule: YearRule,
+) -> Result<Temporal> {
+    // The one whitespace rule, in the classified kind's own spelling,
+    // read by both seams this funnel serves: the ISO temporal grammar
+    // admits no whitespace — surrounding (`date(' 2024-02-29')`), against
+    // the designator or the zone cut (`…T 10:15`, `…10:15 Z`), or between
+    // fields (`2024- 02-29`, `12: 00`, `+02: 00`) — where the entry trim
+    // and chrono's numeric fields silently skipped it. The reference
+    // engine rejects each as unparseable text of the kind. The decode
+    // seam ([`parse_stored_iso`]) replays canonical forms, which never
+    // carry whitespace, so the rule declines nothing a write seam or a
+    // peer engine accepted. The guarded body is the text before the zone
+    // bracket ([`split_bracket`], which also declines a bracket the text
+    // does not close at its end); a bracket's content is a zone id, whose
+    // whitespace the zone lookup answers with its own rejection.
+    let (body, _) = split_bracket(s, kind)?;
+    if body.contains(char::is_whitespace) {
+        return Err(unparseable_temporal_text(kind));
+    }
     match kind {
-        "date" => parse_date_str(s),
-        // One arm and one parser per time kind: a `localtime` literal never
-        // carries an offset, and its parser says so (`cannot parse time`),
-        // rather than the kind falling out of a shared guard into the
-        // "unknown temporal kind" arm.
-        "localtime" => parse_naive_time(s).map(Temporal::LocalTime),
-        "time" => parse_time_str(s),
-        "localdatetime" => parse_localdatetime_str(s),
-        "datetime" => parse_zoned_dt(s),
-        "duration" => parse_duration_iso(s),
-        _ => Err(Error::ty(format!("unknown temporal kind {kind}"))),
+        TemporalKind::Date => parse_date_str(s, year_rule),
+        TemporalKind::LocalTime => parse_local_time(s),
+        TemporalKind::Time => parse_zoned_time(s),
+        TemporalKind::LocalDateTime => parse_localdatetime_str(s, year_rule),
+        TemporalKind::DateTime => super::zoned::parse_zoned_dt(s, zone_tail, year_rule),
+        TemporalKind::Duration => parse_duration_iso(s),
     }
 }
 
@@ -53,27 +91,90 @@ fn compact_time_offset(body: &str, off: &str) -> bool {
         && parse_offset(off).is_ok()
 }
 
-/// Whether a time literal carries an offset marker: a `+`/`Z` suffix, or a
-/// `-` past the first byte (a `-` in the first position is a sign the time
-/// grammar never has, so it is left to the parser's own rejection).
-fn time_has_offset(s: &str) -> bool {
-    s.contains('+') || s.contains('Z') || s.get(1..).unwrap_or("").contains('-')
+/// The time kinds' one funnel: the decode, the kind's own
+/// unparseable-text rejection, and the one classify→error step
+/// ([`checked_clock`] — the leap second first, then the
+/// seconds-fraction budget) — the one owner both time-kind parses
+/// call, so neither policy can drift between them. The text a time
+/// kind's parse hands the step is already the time part (a time-of-day
+/// body carries no separator), so no split precedes the check. The
+/// datetime kinds never pass through here: their bodies hand the
+/// decoded clock to the wall seam ([`parse_wall`]), where the same
+/// step answers for them.
+fn time_component(kind: TemporalKind, text: &str) -> Result<NaiveTime> {
+    let time = decode_time_of_day(text).ok_or_else(|| unparseable_temporal_text(kind))?;
+    checked_clock(kind, time, text)
 }
 
-/// A `time` literal: the zone-less spelling builds the offset-zero wall
-/// clock, a carrying one goes through [`parse_zoned_time`]. A `time` literal
-/// has no date, so a bracketed zone name is not assignable to it; the
-/// reference engine rejects the literal rather than dropping the zone.
-fn parse_time_str(s: &str) -> Result<Temporal> {
-    if s.contains('[') {
+/// The ISO 8601 `T` designator a time-kind literal may carry, stripped
+/// at the kind's own parser before the offset split and the time-of-day
+/// ladder read the text. The accepted spellings are the kind's own row
+/// ([`TemporalKind::designator_spellings`]), so the parser names its
+/// kind once and the charset cannot drift from it. One strip per kind,
+/// so neither the split nor the ladder re-reads the designator, and a
+/// datetime body's `T`-split time part (never prefixed) is untouched.
+fn strip_time_designator(s: &str, kind: TemporalKind) -> &str {
+    s.strip_prefix(kind.designator_spellings()).unwrap_or(s)
+}
+
+/// A zoned literal split at its bracket: the core before it and the
+/// bracket's content when one is present — the one split the datetime
+/// and time literals share, beside the offset splits. The reference
+/// engine matches the whole text, so a bracket the text does not close
+/// exactly once at its end (`[UTC`, `[UTC]]`, `[UTC]x`, `[[UTC]`) is the
+/// kind's unparseable-text rejection.
+pub(super) fn split_bracket(s: &str, kind: TemporalKind) -> Result<(&str, Option<&str>)> {
+    let Some((core, rest)) = s.split_once('[') else {
+        return Ok((s, None));
+    };
+    rest.strip_suffix(']')
+        .filter(|zone| !zone.contains(['[', ']']))
+        .map(|zone| (core, Some(zone)))
+        .ok_or_else(|| unparseable_temporal_text(kind))
+}
+
+/// The whole-text match's zone-name half: a bracket outside the
+/// zone-name character grammar (a colon, as in `[+02:00]`) is the
+/// kind's unparseable-text rejection before the zone is ever read — the
+/// one gate the datetime and time literals share.
+pub(super) fn ensure_zone_name_text(zone: &str, kind: TemporalKind) -> Result<()> {
+    if is_zone_name_text(zone) {
+        Ok(())
+    } else {
+        Err(unparseable_temporal_text(kind))
+    }
+}
+
+/// A `time` literal: the bracketed-zone rejection and the offset split
+/// are the kind's whole grammar — a literal carrying no offset marker
+/// reads as the offset-zero wall clock. A `time` literal has no date, so
+/// a bracketed zone name is not assignable to it; the reference engine
+/// rejects the literal rather than dropping the zone.
+fn parse_zoned_time(s: &str) -> Result<Temporal> {
+    if let Some(bracket) = split_bracket(s, TemporalKind::Time)?.1 {
+        // A bracket outside the zone-name grammar (`[+02:00]`) is the
+        // unparseable `time` text, not the named-zone refusal.
+        ensure_zone_name_text(bracket, TemporalKind::Time)?;
         return Err(Error::argument_error(
             "Using a named time zone is not valid for a time without a date.",
         ));
     }
-    if time_has_offset(s) {
-        return parse_zoned_time(s);
-    }
-    parse_naive_time(s).map(|time| Temporal::Time { time, offset: 0 })
+    let (body, off) = split_time_offset(strip_time_designator(s, TemporalKind::Time));
+    let time = time_component(TemporalKind::Time, body)?;
+    let offset = off.map(parse_offset).transpose()?.unwrap_or(0);
+    Ok(Temporal::Time { time, offset })
+}
+
+/// A `localtime` literal: the time kinds' funnel in the local kind's own
+/// spelling. One arm and one parser per time kind: a `localtime` literal
+/// never carries an offset, and its own parser says so with the kind's
+/// unparseable-text rejection, rather than the kind falling out of a
+/// shared guard into the unknown-kind arm.
+fn parse_local_time(s: &str) -> Result<Temporal> {
+    Ok(Temporal::LocalTime(time_component(
+        TemporalKind::LocalTime,
+        strip_time_designator(s, TemporalKind::LocalTime),
+    )?))
 }
 
 pub fn parse_pattern(kind: &str, value: &str, pattern: &str) -> Result<Temporal> {
@@ -88,101 +189,218 @@ pub fn parse_pattern(kind: &str, value: &str, pattern: &str) -> Result<Temporal>
     parse_instant_pattern(kind, value, pattern)
 }
 
-/// Whether `year` is inside chrono's `NaiveDate` range — the one statement
-/// of the chrono/civil representation split, consulted by the date parse,
-/// the far-year body parse, and the named-zone rejection's bounds.
-fn in_chrono_year_range(year: i64) -> bool {
-    (i64::from(NaiveDate::MIN.year())..=i64::from(NaiveDate::MAX.year())).contains(&year)
+/// Chrono's minimum representable year — one bound of the pair
+/// [`in_chrono_year_range`] compares against and the far-year
+/// named-zone rejection's message names. (A `const` cannot read
+/// chrono's bound — `year()` is not const — so the one home is this
+/// fn pair, and no reader re-derives the pair from `NaiveDate`.)
+pub(super) fn chrono_year_min() -> i32 {
+    NaiveDate::MIN.year()
 }
 
-fn parse_civil_ymd(s: &str) -> Option<(i64, u32, u32)> {
-    let t = s.trim();
-    let (sign, rest) = if let Some(rest) = t.strip_prefix('+') {
-        (1i64, rest)
-    } else if let Some(rest) = t.strip_prefix('-') {
-        if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-            (-1i64, rest)
-        } else {
-            (1i64, t)
-        }
+/// Chrono's maximum representable year — the pair's other bound.
+pub(super) fn chrono_year_max() -> i32 {
+    NaiveDate::MAX.year()
+}
+
+/// The year inside chrono's `NaiveDate` range as the `i32` that range
+/// proves it fits — `None` outside it, the civil side of the
+/// chrono-then-civil decode (ADR-0683). The one statement of the
+/// chrono/civil representation split and its one narrowing, consulted
+/// by the dashed decoder ([`decode_strict_date`]'s) and the flexible
+/// ladder's decode helpers (`date_forms`') alike.
+pub(super) fn chrono_year(year: i64) -> Option<i32> {
+    (i64::from(chrono_year_min())..=i64::from(chrono_year_max()))
+        .contains(&year)
+        .then(|| i32::try_from(year).expect("the range check admits only i32 years"))
+}
+
+/// The seam a year field is admitted for — the one policy dimension
+/// the year admission carries, threaded from the entry the way the
+/// zoned literal's [`ZoneTailRule`] is. The literal seam applies the
+/// reference engine's widths ([`YearRule::Strict`]); the stored-decode
+/// seam replays any year a write seam or a peer engine already
+/// accepted ([`YearRule::Replay`]) — the widths are the literal's gate,
+/// not the stored model's bound.
+#[derive(Clone, Copy)]
+pub(super) enum YearRule {
+    /// The reference engine's year-field widths: a signed year is the
+    /// sign plus one to nine digits, an unsigned one exactly four.
+    Strict,
+    /// Any well-formed year the stored model can hold: the sign and
+    /// digit grammar ([`admissible_year`]'s parse) still applies, the
+    /// widths do not — an older engine could have parsed and persisted
+    /// any year the digits named.
+    Replay,
+}
+
+/// The one year-field admission — width and value together, so a field
+/// that passes one test never waits on another for its decline:
+/// signed is ISO 8601's expanded spelling — the sign is the marker,
+/// one to nine digits behind it, leading zeros included
+/// (`+999-01-01`, `-500-01-01`, `+0010000-01-01` is +10000) — and
+/// unsigned is exactly four digits, the reference engine's own year
+/// rule (its manual's years 0000..=9999 carry four digits, so
+/// `999-01-01` is as unparseable there as `10000-01-01` is). The
+/// nine-digit cap is the reference engine's year-field bound too
+/// (live-verified 2026.10.1: `+999999999-01-01` parses there, while
+/// `+1000000000-01-01` and the zero-padded `+0999999999-01-01` — ten
+/// digits for an in-range value — are unparseable text, so the cap
+/// counts digits, not value), and it is what keeps the far-year civil
+/// body inside ±999999999. The decimal parse inside the admission owns
+/// the sign-and-digits grammar — at most one leading sign, digits
+/// after (`++2024-01-01`, `-+2024-01-01` and `+abc-01-01` are not
+/// years) — so a width-passing field that names no number declines
+/// here. The one rule every year reader states — inside
+/// [`parse_dashed_calendar`] for both of its grammars, inside the two
+/// week rows that keep their sign ([`dashed_week_date`],
+/// [`compact_week_alone_date`]), and inside the flexible ladder's
+/// quarter, year-month, ordinal and year-alone rows
+/// ([`date_forms`]'s field readers); the seam's
+/// [`YearRule`] widens or keeps the widths.
+pub(super) fn admissible_year(field: &str, rule: YearRule) -> Option<i64> {
+    // The sign is one byte, so one to nine digits behind it is a field
+    // of two to ten; an unsigned year is exactly its four digits.
+    // Everything else — the sign grammar, the digits, the value — is
+    // the parse's, reading the field whole. The replay seam keeps the
+    // parse and drops the widths.
+    let width = if field.starts_with(['+', '-']) {
+        matches!(rule, YearRule::Replay) || (2..=10).contains(&field.len())
     } else {
-        (1i64, t)
+        matches!(rule, YearRule::Replay) || field.len() == 4
     };
-    let mut parts = rest.split('-');
-    let year = parts.next()?.parse::<i64>().ok()? * sign;
-    let month = parts.next()?.parse().ok()?;
-    let day = parts.next()?.parse().ok()?;
+    width.then(|| field.parse().ok()).flatten()
+}
+
+/// The field grammar a dashed calendar spelling reads under — the two
+/// policies its two readers genuinely differ on, and only those: each
+/// month and day field's digit width.
+/// Both grammars read digit runs — a `+`-prefixed field is a month or a
+/// day in neither (`2024-+1-01` declines under both, as it does in the
+/// reference engine; `u32`'s own from_str would admit one, so the
+/// strict arm spells its digit test instead of inheriting it).
+/// `Strict` is the civil walk's whole-segment run (any digit
+/// width — `2024-001-001` and `2024-012-01` are values);
+/// `Lenient` is chrono's numeric field (one or two digits, nothing
+/// after — `2024-1-1` parses and `2024-001-001` does not).
+#[derive(Clone, Copy)]
+pub(super) enum FieldGrammar {
+    Strict,
+    Lenient,
+}
+
+/// One month or day field of a dashed calendar spelling, read under the
+/// caller's [`FieldGrammar`] — the one field parse; the grammar is the
+/// only difference between the readers, and the digit set is not a
+/// difference: both arms read ASCII digits only.
+fn dashed_field(segment: &str, grammar: FieldGrammar) -> Option<u32> {
+    let width_admitted = match grammar {
+        // The civil walk's whole-segment read: a digit run of any
+        // width, the parse itself only the overflow check.
+        FieldGrammar::Strict => true,
+        // Chrono's numeric field: one or two digits, the segment
+        // consumed whole.
+        FieldGrammar::Lenient => matches!(segment.len(), 1 | 2),
+    };
+    (width_admitted && segment.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| segment.parse().ok())
+        .flatten()
+}
+
+/// The dashed calendar spelling's one reader — the skeleton the civil
+/// walk and the dashed calendar row of [`DATE_FORMS`] share, their one
+/// difference named as the grammar argument. The fields read
+/// right-to-left, the year last: the year admission
+/// ([`admissible_year`]) owns the whole year field — its width and its
+/// sign-and-digits grammar (at most one leading sign, digits after —
+/// `++2024-01-01` and `-+2024-01-01` are not years) — the three-part
+/// split owns the field count (a fourth dash field joins the year
+/// part, which then cannot parse — `2024-01-01-05` has no slot), the
+/// same three-field rule [`parse_duration_date`] carries, and the year
+/// part is the split's leftmost segment, leading sign included — the
+/// expanded spelling `-999-01-01`'s year part is `-999`. An unsigned
+/// year is exactly four digits and a signed one at most nine digits
+/// behind its sign — [`admissible_year`]'s widths under the literal
+/// seam's [`YearRule::Strict`], stated once for both grammars: a year
+/// past 9999 is ISO 8601's expanded form, which carries its sign
+/// (`+10000-01-01`, never `+1000000000-01-01`), and a year under four
+/// digits is no four-digit year at all. The part this reader sees is
+/// the one split's ([`split_date_time`]'s) date part; the whole-literal
+/// entry has no whitespace ([`parse_iso`]'s rule rejected it).
+pub(super) fn parse_dashed_calendar(
+    s: &str,
+    grammar: FieldGrammar,
+    year_rule: YearRule,
+) -> Option<(i64, u32, u32)> {
+    let mut parts = s.rsplitn(3, '-');
+    let day = dashed_field(parts.next()?, grammar)?;
+    let month = dashed_field(parts.next()?, grammar)?;
+    let year = admissible_year(parts.next()?, year_rule)?;
     Some((year, month, day))
 }
 
-/// The ISO quarter date form `YYYYQn` — the first day of that quarter,
-/// as a built date (the fall-through family's contract, like
-/// [`parse_week_date`] beside it). Live-verified contract (2026.10.1): a
-/// leading `+` is optional (the caller strips it), the year is exactly
-/// four unsigned digits, `Q` is uppercase and the quarter 1-4 — lowercase
-/// `q`, short years and `-` signs are rejections, never quarter
-/// spellings. The month is [`first_month_of_quarter`], the field
-/// module's one derivation of the quarter→month relation.
-fn quarter_date(t: &str) -> Option<NaiveDate> {
-    let b: &[u8; 6] = t.as_bytes().try_into().ok()?;
-    match *b {
-        // The guard proves the four year digits, so the year reads
-        // straight off them — no second (infallible) parse to keep in
-        // step with the pattern.
-        [a, b_, c, d, b'Q', q @ b'1'..=b'4'] if [a, b_, c, d].iter().all(u8::is_ascii_digit) => {
-            let year = i32::from(a - b'0') * 1000
-                + i32::from(b_ - b'0') * 100
-                + i32::from(c - b'0') * 10
-                + i32::from(d - b'0');
-            let month = first_month_of_quarter(u32::from(q - b'0'))
-                .expect("the byte pattern bounds the quarter to 1..=4");
-            NaiveDate::from_ymd_opt(year, month, 1)
-        }
-        _ => None,
+fn parse_date_str(s: &str, year_rule: YearRule) -> Result<Temporal> {
+    // The one date decoder's split, dispatched: chrono's representation
+    // inside the range, the civil fields outside it; a decline hands the
+    // literal to the flexible ladder, whose own rows answer this same
+    // decode ([`DecodedDate`]'s, the widened spellings' years included).
+    let decoded = match decode_strict_date(s, year_rule)? {
+        Some(decoded) => decoded,
+        None => super::date_forms::parse_date_flexible(s, year_rule)?
+            .ok_or_else(|| unparseable_temporal_text(TemporalKind::Date))?,
+    };
+    match decoded {
+        DecodedDate::Chrono(date) => Ok(Temporal::Date(date)),
+        DecodedDate::Civil { year, month, day } => Ok(Temporal::CivilDate { year, month, day }),
     }
-}
-
-fn parse_date_str(s: &str) -> Result<Temporal> {
-    if let Some((year, month, day)) = parse_civil_ymd(s) {
-        // One calendar check per branch: inside chrono's range
-        // `NaiveDate::from_ymd_opt` is the calendar, and outside it
-        // `is_civil_date` is (the check chrono cannot make for an i64 year).
-        // The split only chooses the representation.
-        if in_chrono_year_range(year) {
-            let date =
-                NaiveDate::from_ymd_opt(i32::try_from(year).map_err(|_| range_err())?, month, day)
-                    .ok_or_else(|| Error::ty(format!("invalid date '{s}'")))?;
-            return Ok(Temporal::Date(date));
-        }
-        if !is_civil_date(year, month, day) {
-            return Err(Error::ty(format!("invalid date '{s}'")));
-        }
-        return Ok(Temporal::CivilDate { year, month, day });
-    }
-    let t = s.trim().trim_start_matches('+');
-    parse_date_flexible(t)
-        .map(Temporal::Date)
-        .ok_or_else(|| Error::ty(format!("cannot parse date '{s}'")))
 }
 
 /// Whether `(year, month, day)` names a proleptic-Gregorian calendar date
 /// for any `i64` year — the check chrono cannot make outside its own range.
-fn is_civil_date(year: i64, month: u32, day: u32) -> bool {
+/// The far-year calendar check both civil readers state: the dashed
+/// decoder's ([`decode_strict_date`]'s) and the flexible ladder's
+/// ([`date_forms::civil_date_flexible`]'s).
+pub(super) fn is_civil_date(year: i64, month: u32, day: u32) -> bool {
     days_in_month(year, month).is_some_and(|length| (1..=length).contains(&day))
 }
 
-/// The proleptic-Gregorian length of `month` in `year`, or `None` when
-/// `month` is not a month: February follows the 4/100/400 leap rule.
-/// Divisibility tests read the same for negative years, so the calendar
-/// stays proleptic on both sides of year zero.
-fn days_in_month(year: i64, month: u32) -> Option<u32> {
-    Some(match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
-        2 => 28,
-        _ => return None,
-    })
+/// The date part a strict dashed read decodes to — the date analogue of
+/// [`Wall`]: chrono's representation for a year inside its range, the
+/// civil fields for one outside it (ADR-0683's chrono-then-civil
+/// ladder, the date half of it). One decoder answers the range and
+/// calendar checks for both of its consumers — [`parse_date_str`] and
+/// the flexible ladder's widened rows ([`date_forms`]'s, which yield
+/// this same decode so one walk serves both representations) — and
+/// [`parse_date_str`] dispatches on the variant, [`civil_wall`] claims
+/// only the civil arm — so the split is stated once.
+pub(super) enum DecodedDate {
+    Chrono(NaiveDate),
+    Civil { year: i64, month: u32, day: u32 },
+}
+
+/// Decode a dashed calendar date under the strict grammar into the one
+/// representation its year picks, the calendar checked on both sides of
+/// the range: inside it [`NaiveDate::from_ymd_opt`] is the calendar,
+/// and outside it [`is_civil_date`] is (the check chrono cannot make
+/// for an `i64` year) — each refusal the one typed `invalid date`
+/// rejection naming the text. `Ok(None)` is the declined read (no
+/// dashed spelling), which each consumer answers its own way: the
+/// flexible ladder, or the civil fallback's decline. The caller's
+/// [`YearRule`] is the seam's: the literal keeps the reference's
+/// widths, the stored decode replays any persisted year.
+fn decode_strict_date(s: &str, year_rule: YearRule) -> Result<Option<DecodedDate>> {
+    let Some((year, month, day)) = parse_dashed_calendar(s, FieldGrammar::Strict, year_rule) else {
+        return Ok(None);
+    };
+    if let Some(year) = chrono_year(year) {
+        let date = NaiveDate::from_ymd_opt(year, month, day)
+            .ok_or_else(|| Error::ty(format!("invalid date '{s}'")))?;
+        return Ok(Some(DecodedDate::Chrono(date)));
+    }
+    if !is_civil_date(year, month, day) {
+        return Err(Error::ty(format!("invalid date '{s}'")));
+    }
+    Ok(Some(DecodedDate::Civil { year, month, day }))
 }
 
 /// `date(s)` for the exact padded-ISO calendar form `YYYY-MM-DD` —
@@ -208,133 +426,182 @@ pub fn padded_iso_date_value(s: &str) -> Option<Value> {
     NaiveDate::from_ymd_opt(year, month, day).map(|d| Value::Temporal(Temporal::Date(d)))
 }
 
-/// The date-part spellings `parse_date_flexible` accepts, in try order:
-/// the quarter form, the dashed and compact ISO calendars, the year-month,
-/// compact year-month and year-alone completions, then the week and
-/// ordinal forms. One entry per spelling — adding one is a row, not a
-/// branch in the chain.
-const DATE_FORMS: &[fn(&str) -> Option<NaiveDate>] = &[
-    quarter_date,
-    |t| NaiveDate::parse_from_str(t, "%Y-%m-%d").ok(),
-    |t| NaiveDate::parse_from_str(t, "%Y%m%d").ok(),
-    |t| {
-        (t.len() == 7 && t.as_bytes().get(4) == Some(&b'-'))
-            .then(|| NaiveDate::from_ymd_opt(t[..4].parse().ok()?, t[5..].parse().ok()?, 1))
-            .flatten()
-    },
-    |t| {
-        (t.len() == 6 && t.chars().all(|c| c.is_ascii_digit()))
-            .then(|| NaiveDate::parse_from_str(&format!("{t}01"), "%Y%m%d").ok())
-            .flatten()
-    },
-    |t| {
-        (t.len() == 4 && t.chars().all(|c| c.is_ascii_digit()))
-            .then(|| NaiveDate::from_ymd_opt(t.parse().ok()?, 1, 1))
-            .flatten()
-    },
-    parse_week_date,
-    parse_ordinal_date,
-];
-
-fn parse_date_flexible(s: &str) -> Option<NaiveDate> {
-    let t = s.trim().trim_start_matches('+');
-    DATE_FORMS.iter().find_map(|form| form(t))
+/// A civil wall clock — the far-year fields `civil_wall` reads and
+/// `civil_zoned_dt` completes (ADR-0683): one named shape, so the wall
+/// clock is decoded once at construction and never re-packed by position
+/// at a use site.
+pub(super) struct CivilWall {
+    pub(super) year: i64,
+    pub(super) month: u32,
+    pub(super) day: u32,
+    pub(super) time: NaiveTime,
 }
 
-fn parse_week_date(s: &str) -> Option<NaiveDate> {
-    let compact = s.contains('W') && !s.contains('-');
-    let rest = s.split_once('W')?.1;
-    let year: i32 = s.split(['W', '-']).next()?.parse().ok()?;
-    if compact {
-        if rest.len() >= 3 {
-            let week: u32 = rest.get(..2)?.parse().ok()?;
-            let dow = rest.get(2..)?.parse::<u32>().unwrap_or(1);
-            return date_from_week(year, week, weekday_from_i(i64::from(dow))).ok();
-        }
-        let week: u32 = rest.parse().ok()?;
-        return date_from_week(year, week, Weekday::Mon).ok();
-    }
-    let parts: Vec<&str> = rest.split('-').collect();
-    let week: u32 = parts.first()?.parse().ok()?;
-    let dow = parts
-        .get(1)
-        .and_then(|p| p.parse::<i64>().ok())
-        .unwrap_or(1);
-    date_from_week(year, week, weekday_from_i(dow)).ok()
+/// The wall clock a datetime body names — the one chrono-then-civil
+/// ladder (ADR-0683) the localdatetime and zoned-literal paths share:
+/// chrono first, the civil body claiming only a year outside chrono's
+/// range, both declining meaning the unparseable body, which
+/// [`parse_wall`] words on the consumer's kind.
+pub(super) enum Wall {
+    Chrono(NaiveDateTime),
+    Civil(CivilWall),
 }
 
-fn parse_ordinal_date(s: &str) -> Option<NaiveDate> {
-    if let Some((y, d)) = s.split_once('-') {
-        if y.len() == 4 && d.len() == 3 && d.chars().all(|c| c.is_ascii_digit()) {
-            return NaiveDate::from_yo_opt(y.parse().ok()?, d.parse().ok()?);
-        }
-    }
-    if s.len() == 7 && s.chars().all(|c| c.is_ascii_digit()) {
-        return NaiveDate::from_yo_opt(s[..4].parse().ok()?, s[4..].parse().ok()?);
-    }
-    None
-}
-
-fn parse_localdatetime_str(s: &str) -> Result<Temporal> {
-    let (body, _) = split_offset(s);
-    if let Ok(dt) = parse_naive_dt(body) {
-        return Ok(Temporal::LocalDateTime(dt));
-    }
-    if let Some((year, month, day, time)) = parse_civil_body(body) {
-        return Ok(Temporal::CivilDateTime {
+/// The chrono-then-civil ladder (ADR-0683) on the consumer's own kind:
+/// the one clock decode first ([`wall_body_clock`] on the one split's
+/// time part — empty on a date-only body or a bare trailing separator,
+/// naming midnight, a declining one the kind's own unparseable-text
+/// rejection), then the date representation
+/// the split's date part names — the flexible date ladder
+/// ([`date_forms::parse_date_flexible`], which owns the date part grammar beside
+/// [`DATE_FORMS`], every year slot reading the reference engine's
+/// expanded year through the one admission, its own rows answering the
+/// chrono-then-civil decode) first, the civil fallback ([`civil_wall`])
+/// claiming only the dashed spelling's year outside chrono's range, and
+/// both declining the
+/// same unparseable rejection. Only a date-time separator
+/// ([`DATE_TIME_SEPARATORS`], either case — ISO 8601, as the reference
+/// engine reads it) separates the date from the time: a space-separated
+/// text is a rejection, never a silent rewrite, and neither part may
+/// touch whitespace ([`parse_iso_typed`]'s rule). The decoded clock then
+/// answers the one classify→error step both decode seams share
+/// ([`checked_clock`] — the leap second first, then the
+/// seconds-fraction budget), on the same kind before the wall is
+/// handed on: no consumer can build the value a rejected text names,
+/// the precedence between the two rejections lives in the classifier
+/// alone, and every rejection — the decline and the classified alike —
+/// rides the seam's one error channel.
+pub(super) fn parse_wall(
+    kind: TemporalKind,
+    split: DateTimeSplit<'_>,
+    year_rule: YearRule,
+) -> Result<Wall> {
+    // The one split of the body, each outcome named, handed in by the
+    // seam that made it (the zoned seam's guard reads the same value),
+    // and the time text a plain part: empty on a date-only body (the
+    // same midnight wall a bare trailing separator names) — never an
+    // `Option` the arms below re-open or a sentinel the classifier is
+    // handed.
+    let (date_s, time_s) = match split {
+        DateTimeSplit::DateTime { date, time } => (date, time),
+        DateTimeSplit::DateOnly(date) => (date, ""),
+    };
+    // The one clock decode, ahead of the ladder: the ladder below picks
+    // only the date representation.
+    let time = wall_body_clock(time_s).ok_or_else(|| unparseable_temporal_text(kind))?;
+    let wall = match super::date_forms::parse_date_flexible(date_s, year_rule)? {
+        Some(DecodedDate::Chrono(date)) => Wall::Chrono(date.and_time(time)),
+        Some(DecodedDate::Civil { year, month, day }) => Wall::Civil(CivilWall {
             year,
             month,
             day,
             time,
-        });
-    }
-    Err(Error::ty(format!("cannot parse localdatetime '{s}'")))
+        }),
+        // The dashed spelling's far year is the fallback's alone: the
+        // ladder's dashed row reads the lenient grammar, the fallback
+        // the strict one ([`decode_strict_date`]'s).
+        None => Wall::Civil(
+            civil_wall(date_s, time, year_rule).ok_or_else(|| unparseable_temporal_text(kind))?,
+        ),
+    };
+    // The check only — the clock it returns is the one decoded above,
+    // and the text it reads is the split's own time part, the empty
+    // text of a date-only body included (its constructed midnight
+    // carries no fraction to budget and no second to name).
+    checked_clock(kind, time, time_s)?;
+    Ok(wall)
 }
 
-fn parse_naive_time(input: &str) -> Result<NaiveTime> {
-    // The decimal-separator policy at the time-of-day funnel; the parsed
-    // text carries the normalized separator while a rejection quotes the
-    // caller's own spelling. The literal-entry trim is [`parse_iso`]'s —
-    // every caller here already carries trimmed text.
+fn parse_localdatetime_str(s: &str, year_rule: YearRule) -> Result<Temporal> {
+    let (body, off) = split_offset(s);
+    // A local datetime carries no offset and no zone: when the shared
+    // split finds an offset marker, the whole literal is refused — the
+    // reference engine rejects the text, it never reads the wall clock
+    // out of it and silently drops the zone. A bracketed zone without an
+    // offset marker reaches the body parse below and fails there under
+    // the same rejection.
+    if off.is_some() {
+        return Err(unparseable_temporal_text(TemporalKind::LocalDateTime));
+    }
+    // The seam words every rejection on the local kind: the unparseable
+    // decline its own text, the classified rejections their messages —
+    // the leap second the reference engine's component text, the
+    // over-wide seconds fraction the fraction family's per-type text.
+    match parse_wall(
+        TemporalKind::LocalDateTime,
+        split_date_time(body),
+        year_rule,
+    )? {
+        Wall::Chrono(dt) => Ok(Temporal::LocalDateTime(dt)),
+        Wall::Civil(CivilWall {
+            year,
+            month,
+            day,
+            time,
+        }) => Ok(Temporal::CivilDateTime {
+            year,
+            month,
+            day,
+            time,
+        }),
+    }
+}
+
+/// The time-of-day ladder's decode, before any policy: the one spelling
+/// every time-text reader shares — the time kinds' funnel
+/// ([`time_component`]) and the wall clock's decode
+/// ([`wall_body_clock`], read once at the wall seam), which hand the
+/// decoded clock to the funnels and the wall seam, where the one
+/// classify→error step ([`checked_clock`]) answers for every reader.
+/// `None` — no ladder row matched — is the unparseable text, which
+/// every reader's kind owner words with its own rejection
+/// ([`unparseable_temporal_text`]).
+fn decode_time_of_day(input: &str) -> Option<NaiveTime> {
+    compact_time_text(input)
+        .as_deref()
+        .and_then(parse_time_formats)
+}
+
+/// The text the time-of-day ladder parses: the literal with its decimal
+/// separator normalized, and a bare digit run completed into its
+/// six-digit compact spelling (hour alone, hour and minute). Every other
+/// shape — the six-digit form, the colon spellings, junk — parses as
+/// written. A digit run of any other length is not a compact form, and a
+/// digit run under a fraction is a form only at six digits (`12345.5` is
+/// not `12:34:05.5` — the ladder's numeric rows read one-or-two digits):
+/// `None`, the unparseable text the kind owner words.
+fn compact_time_text(input: &str) -> Option<std::borrow::Cow<'_, str>> {
     let s = decimal_comma_as_dot(input);
-    for fmt in ["%H:%M:%S%.f", "%H:%M:%S", "%H:%M", "%H%M%S", "%H%M"] {
-        if let Ok(t) = NaiveTime::parse_from_str(&s, fmt) {
-            return Ok(t);
-        }
-    }
-    if let Some((hms, frac)) = s.split_once('.') {
-        if hms.len() == 6 && hms.chars().all(|c| c.is_ascii_digit()) {
-            let h: u32 = hms[..2].parse().unwrap_or(0);
-            let m: u32 = hms[2..4].parse().unwrap_or(0);
-            let sec: u32 = hms[4..].parse().unwrap_or(0);
-            let mut nano = 0u32;
-            let mut place = 100_000_000u32;
-            for c in frac.chars().filter(|c| c.is_ascii_digit()) {
-                nano += (c as u32 - b'0' as u32) * place;
-                place /= 10;
-                if place == 0 {
-                    break;
-                }
-            }
-            if let Some(t) = NaiveTime::from_hms_nano_opt(h, m, sec, nano) {
-                return Ok(t);
+    if !s.chars().all(|c| c.is_ascii_digit()) {
+        // A fraction form is the ladder's own six-digit run; a shorter
+        // one is a near-miss, not a form.
+        if let Some((run, frac)) = s.split_once('.') {
+            if run.chars().all(|c| c.is_ascii_digit())
+                && frac.chars().all(|c| c.is_ascii_digit())
+                && run.len() != 6
+            {
+                return None;
             }
         }
+        return Some(s);
     }
-    if s.chars().all(|c| c.is_ascii_digit()) {
-        let padded = match s.len() {
-            1 | 2 => format!("{s:0>2}0000"),
-            4 => format!("{s}00"),
-            6 => s.to_string(),
-            _ => String::new(),
-        };
-        if padded.len() == 6 {
-            if let Ok(t) = NaiveTime::parse_from_str(&padded, "%H%M%S") {
-                return Ok(t);
-            }
-        }
+    match s.len() {
+        1 | 2 => Some(std::borrow::Cow::Owned(format!("{s:0>2}0000"))),
+        4 => Some(std::borrow::Cow::Owned(format!("{s}00"))),
+        6 => Some(s),
+        _ => None,
     }
-    Err(Error::ty(format!("cannot parse time '{input}'")))
+}
+
+/// The one time-of-day spelling mechanism, shared by the literal and its
+/// padded compact form: the format ladder. The `%.f` rows own the
+/// optional fraction, so a tail that is not a pure digit run — an offset
+/// marker, junk — matches no row. `None` — no row matched; the funnel
+/// owns the rejection.
+fn parse_time_formats(s: &str) -> Option<NaiveTime> {
+    ["%H:%M:%S%.f", "%H:%M", "%H%M%S%.f"]
+        .iter()
+        .find_map(|fmt| NaiveTime::parse_from_str(s, fmt).ok())
 }
 
 pub fn datetime_from_epoch(seconds: i64, nanos: i64) -> Result<Temporal> {
@@ -352,46 +619,91 @@ pub fn datetime_from_epoch_millis(ms: i64) -> Result<Temporal> {
     datetime_from_epoch(ms.div_euclid(1000), (ms.rem_euclid(1000)) * 1_000_000)
 }
 
-fn parse_naive_dt(s: &str) -> Result<NaiveDateTime> {
-    // Only `T` separates the date from the time (ISO 8601, as Neo4j reads
-    // it): a space-separated text is a rejection, never a silent rewrite.
-    let (body, _) = split_offset(s);
-    // chrono's `%Y` needs the sign for a year outside `0000..=9999`
-    // (`+275760-09-13T00:00`, the reference engine's maximum datetime), so
-    // try the text as written before the unsigned spelling the shorter
-    // fast paths expect. Trimming first would turn a signed six-digit year
-    // into an unparseable unsigned one.
-    let unsigned = body.trim_start_matches('+');
-    for candidate in [body, unsigned] {
-        for fmt in [
-            "%Y-%m-%dT%H:%M:%S%.f",
-            "%Y-%m-%dT%H:%M:%S",
-            "%Y-%m-%dT%H:%M",
-            "%Y-%m-%dT%H",
-        ] {
-            if let Ok(dt) = NaiveDateTime::parse_from_str(candidate, fmt) {
-                return Ok(dt);
-            }
-        }
-        if let Ok(d) = NaiveDate::parse_from_str(candidate, "%Y-%m-%d") {
-            return Ok(d.and_time(NaiveTime::MIN));
-        }
-    }
-    // A text with no `T` is a date alone; an empty time part is midnight.
-    let (date_s, time_s) = unsigned.split_once('T').unwrap_or((unsigned, ""));
-    let date = parse_date_flexible(date_s)
-        .ok_or_else(|| Error::ty(format!("cannot parse localdatetime '{s}'")))?;
-    let time = if time_s.is_empty() {
-        NaiveTime::MIN
-    } else {
-        parse_naive_time(time_s)?
-    };
-    Ok(date.and_time(time))
+/// The date-time separator's accepted spellings: ISO 8601's `T` and the
+/// lowercase twin the reference engine accepts beside it
+/// (`localdatetime('2024-02-29t10:15')` answers `2024-02-29T10:15`
+/// there, either case in either position) — one table for every reader
+/// of the separator fact: the one body split ([`split_date_time`]) and
+/// the offset split's `-`-arm shape test ([`split_offset`]). Not the
+/// time kinds' leading designator vocabulary
+/// ([`TemporalKind::designator_spellings`]): that prefix position is
+/// its own rule, and the reference engine accepts a lowercase `t` there
+/// for `time` only. No date spelling carries either letter, so the
+/// splits and the shape test need no other guard.
+pub(super) const DATE_TIME_SEPARATORS: [char; 2] = ['T', 't'];
+
+/// The one date-time split of a datetime body, each outcome named: the
+/// date part and the time text around the first separator spelling
+/// ([`DATE_TIME_SEPARATORS`]), or the date part alone when the body
+/// carries no separator (a date-only body). The body carries no
+/// whitespace by now ([`parse_iso_typed`]'s rule). Every reader of the
+/// parts reads this one split: the zoned seam's date-only guard
+/// ([`DateTimeSplit::names_time_part`]) and the wall seam — its one
+/// clock decode ([`wall_body_clock`]) and its date ladder — and the
+/// rejection classifier, which the seam hands the same time part; no
+/// second split of the body exists.
+pub(super) enum DateTimeSplit<'a> {
+    DateTime { date: &'a str, time: &'a str },
+    DateOnly(&'a str),
 }
 
-fn split_offset(s: &str) -> (&str, Option<&str>) {
-    if let Some(i) = s.find('Z') {
-        return (&s[..i], Some("Z"));
+impl DateTimeSplit<'_> {
+    /// Whether the split's body names a time part — the classification
+    /// [`wall_body_clock`] states: a part is named only when the split
+    /// found a separator and the part it split off is non-empty
+    /// (`2024-02-29` and `2024-02-29T` both name no time part — the wall
+    /// seam reads the latter as midnight, the same class as the former).
+    /// The zoned literal's
+    /// date-only guard (`zoned::parse_zoned_dt`) reads this same fact
+    /// off the one split it hands the wall seam, so the whole-literal
+    /// rejection and the midnight completion answer one classification
+    /// — no site re-derives it, and the body is split once.
+    pub(super) fn names_time_part(&self) -> bool {
+        matches!(self, DateTimeSplit::DateTime { time, .. } if !time.is_empty())
+    }
+}
+
+pub(super) fn split_date_time(body: &str) -> DateTimeSplit<'_> {
+    match body.split_once(DATE_TIME_SEPARATORS) {
+        Some((date, time)) => DateTimeSplit::DateTime { date, time },
+        None => DateTimeSplit::DateOnly(body),
+    }
+}
+
+/// The wall clock a datetime body's split names — the one time decode,
+/// read once at the wall seam ([`parse_wall`]) ahead of the date
+/// ladder, from the one split's ([`split_date_time`]) time part: an
+/// empty part is midnight (a date-only body's absent part and a bare
+/// trailing separator's empty part name the same wall), and any other
+/// is decoded through the time-of-day ladder, its own grammar (`None`
+/// is the unparseable time part, a decline never a midnight
+/// substitution).
+fn wall_body_clock(time: &str) -> Option<NaiveTime> {
+    if time.is_empty() {
+        return Some(NaiveTime::MIN);
+    }
+    decode_time_of_day(time)
+}
+
+/// Split a trailing offset off a temporal literal's body. The zone
+/// designator — [`ZONE_DESIGNATOR_SPELLINGS`], the one spelling table
+/// the offset grammar and the zone classifier read — and `+` split
+/// wherever they are found: neither spelling appears in a date
+/// spelling, so its position needs no body-shape test, and the found
+/// spelling onward is the offset string handed to the one grammar
+/// ([`zone::parse_offset`]), so a tail after the designator (`…Zjunk`)
+/// is that grammar's rejection, never a silently dropped suffix. A `-`
+/// does — the month's own dash is a `-` a date body legitimately
+/// carries — so the `-` arm splits only after a body carrying a
+/// date-time separator ([`DATE_TIME_SEPARATORS`]) or `:`, the one shape
+/// a legal offset takes in a date-bearing kind (`2024-02` is
+/// year-month, not the year `2024` with a `-02` offset). The `time`
+/// kind's compact-dash rule — a body with neither separator nor `:` can
+/// still be a compact time-of-day whose tail is its offset — is
+/// [`split_time_offset`]'s own, on top of this split.
+pub(super) fn split_offset(s: &str) -> (&str, Option<&str>) {
+    if let Some(i) = s.find(ZONE_DESIGNATOR_SPELLINGS) {
+        return (&s[..i], Some(&s[i..]));
     }
     if let Some(i) = s.rfind('+') {
         if i > 0 {
@@ -399,184 +711,62 @@ fn split_offset(s: &str) -> (&str, Option<&str>) {
         }
     }
     if let Some(i) = s.rfind('-') {
-        if i > 0 && s.as_bytes()[i - 1].is_ascii_digit() {
-            if s[..i].contains('T') || s[..i].contains(':') {
-                return (&s[..i], Some(&s[i..]));
-            }
-            if compact_time_offset(&s[..i], &s[i + 1..]) {
-                return (&s[..i], Some(&s[i..]));
-            }
+        if i > 0
+            && s.as_bytes()[i - 1].is_ascii_digit()
+            && (s[..i].contains(DATE_TIME_SEPARATORS) || s[..i].contains(':'))
+        {
+            return (&s[..i], Some(&s[i..]));
         }
     }
     (s, None)
 }
 
-/// A `time` literal's offset. The bracketed-zone rejection lives in
-/// [`parse_time_str`], which every `time` literal passes through first, so
-/// there is no second copy here.
-fn parse_zoned_time(s: &str) -> Result<Temporal> {
-    let (body, off) = split_offset(s);
-    let time = parse_naive_time(body)?;
-    let offset = off.map(parse_offset).transpose()?.unwrap_or(0);
-    Ok(Temporal::Time { time, offset })
-}
-
-/// The one spelling of a named zone contradicted by a supplied offset.
-/// A supplied offset must name the zone's own offset at that wall clock; a
-/// contradicting offset is rejected, never silently replaced by the zone's.
-/// The one check every non-overlap zone arm shares.
-fn check_matching_offset(zone: &str, want: Option<i32>, actual: i32) -> Result<()> {
-    if want.is_some_and(|want| want != actual) {
-        return Err(zone_offset_mismatch(zone));
-    }
-    Ok(())
-}
-
-fn parse_zoned_dt(s: &str) -> Result<Temporal> {
-    let (body, zone_part) = if let Some(i) = s.find('[') {
-        (&s[..i], Some(s[i + 1..].trim_end_matches(']')))
-    } else {
-        let (b, o) = split_offset(s);
-        (b, o)
-    };
-    // An offset written beside a bracketed zone disambiguates the wall clock
-    // inside a DST overlap: `datetime('2020-10-25T02:30+01:00[Europe/Stockholm]')`
-    // is the post-transition 02:30, not an error.
-    let (body, body_offset) = split_offset(body);
-    // The chrono parse stays first so its own rejections — a malformed
-    // time, an unparsable date — answer exactly as before; the civil
-    // fallback (ADR-0683) only claims a body whose year is outside
-    // chrono's range, and only an offset or `Z` zone spec can complete it.
-    let local = match parse_naive_dt(body) {
-        Ok(dt) => dt,
-        Err(chrono_err) => {
-            return match parse_civil_body(body) {
-                Some(wall) => civil_zoned_dt(s, zone_part, body_offset, wall),
-                None => Err(chrono_err),
-            }
+/// A `time` literal's offset split: [`split_offset`]'s grammar plus the
+/// compact-dash rule only that kind earns — a `time` body with no
+/// date-time separator and no `:` is a compact time-of-day, so a
+/// digits-and-separator run before a trailing `-` is the time and the
+/// tail its offset ([`compact_time_offset`], the time kind's one
+/// spelling of it — its digit-and-dot body test is itself the
+/// no-separator/no-`:` test, so the rule is stated once there).
+fn split_time_offset(s: &str) -> (&str, Option<&str>) {
+    if let Some(i) = s.rfind('-') {
+        if i > 0
+            && s.as_bytes()[i - 1].is_ascii_digit()
+            && compact_time_offset(&s[..i], &s[i + 1..])
+        {
+            return (&s[..i], Some(&s[i..]));
         }
-    };
-    if let Some(z) = zone_part {
-        let want = body_offset.map(parse_offset).transpose()?;
-        // Every arm answers the same three facts — the (possibly
-        // gap-shifted) wall clock, its offset, and the zone spelling to
-        // keep — and the value is built once.
-        let spec = zone_kind(z);
-        let (local, offset, zone) = match spec.written() {
-            // A supplied offset must name the zone's own occurrence of
-            // the wall clock (never silently replaced), an overlap needs
-            // one, and a gap shifts forward only when none was written.
-            None => {
-                let policy = want.map_or(OverlapPolicy::Reject, OverlapPolicy::Require);
-                let (local, offset) = resolve_wall_forward(z, local, policy)?;
-                (local, offset, Some(z.to_string()))
-            }
-            Some(written) => {
-                let (offset, zone) = resolve_written_zone(written, z, want)?;
-                (local, offset, zone)
-            }
-        };
-        return Ok(Temporal::DateTime {
-            utc: sub_offset(local, offset)?,
-            offset,
-            zone,
-        });
     }
-    Ok(Temporal::DateTime {
-        utc: local,
-        offset: 0,
-        zone: Some("Z".into()),
-    })
+    split_offset(s)
 }
 
-/// The far-year civil body of a zoned literal (ADR-0683): a wall clock
-/// whose year is outside chrono's range, or `None` — an in-range body
-/// never reaches the caller (the chrono parse took it), and a malformed
-/// one stays with the chrono parse's own error.
-/// The far-year civil wall clock one `Y-M-D` body names — the one body
-/// parse the localdatetime and zoned-literal paths share (ADR-0683):
-/// `None` unless the year is outside chrono's range (an in-range body
-/// reached a civil fallback only because the chrono parse rejected it,
-/// and its rejection stands), an absent or empty time part is midnight,
-/// and a present malformed time declines — never a midnight substitution.
-fn parse_civil_body(body: &str) -> Option<(i64, u32, u32, NaiveTime)> {
-    // A date-alone body is midnight, the chrono parse's own rule.
-    let (date_s, time_s) = body.split_once('T').unwrap_or((body, ""));
-    let (year, month, day) = parse_civil_ymd(date_s)?;
-    if in_chrono_year_range(year) {
+/// The far-year civil half of the wall ladder (ADR-0683): the civil
+/// fields a dashed date part whose year is outside chrono's range
+/// names, from the clock the seam already decoded — or `None`, when
+/// the date part declines and the unparseable body's rejection stands
+/// at the seam. The dashed spelling alone: the flexible ladder's own
+/// widened rows answer their civil fields themselves
+/// ([`date_forms::parse_date_flexible`]'s), where the ladder's dashed
+/// row reads the lenient grammar and this half the strict one
+/// ([`decode_strict_date`]'s) — an in-range year is not the
+/// fallback's to take (an in-range body reached the civil fallback
+/// only because the flexible ladder declined it, and the decline
+/// stands), and an impossible calendar declines the same way. The body
+/// parts are the one split's ([`split_date_time`]'s); the clock
+/// arrives already decoded, and the rejection classification is not
+/// this half's: it happens once at the wall seam's one classify→error
+/// step ([`checked_clock`]), where both halves meet.
+fn civil_wall(date_s: &str, time: NaiveTime, year_rule: YearRule) -> Option<CivilWall> {
+    // The date part is claimed only through the decoder's civil arm.
+    let Some(DecodedDate::Civil { year, month, day }) =
+        decode_strict_date(date_s, year_rule).ok().flatten()
+    else {
         return None;
-    }
-    // The calendar check `parse_date_str` applies to its civil branch: an
-    // impossible far-year date declines, so the chrono parse's `invalid
-    // date` rejection stands instead of a stored impossible value.
-    if !is_civil_date(year, month, day) {
-        return None;
-    }
-    let time = if time_s.is_empty() {
-        NaiveTime::MIN
-    } else {
-        parse_naive_time(time_s).ok()?
     };
-    Some((year, month, day, time))
-}
-
-/// Complete a far-year zoned datetime (ADR-0683): the civil wall clock
-/// plus an offset or `Z` zone spec — the two spellings whose completion
-/// never runs a zone-calendar resolution. A named zone at a far year keeps
-/// the rejection; the resolver is chrono-bound there.
-fn civil_zoned_dt(
-    s: &str,
-    zone_part: Option<&str>,
-    body_offset: Option<&str>,
-    wall: (i64, u32, u32, NaiveTime),
-) -> Result<Temporal> {
-    let (year, month, day, time) = wall;
-    let want = body_offset.map(parse_offset).transpose()?;
-    let (offset, zone) = match zone_part {
-        // No offset and no bracket: the UTC reading, as the chrono path.
-        None => (0, Some("Z".to_string())),
-        Some(z) => match zone_kind(z).written() {
-            Some(written) => resolve_written_zone(written, z, want)?,
-            None => {
-                return Err(Error::ty(format!(
-                    "cannot parse datetime '{s}': a named time zone needs a year within \
-                     {}..={}",
-                    NaiveDate::MIN.year(),
-                    NaiveDate::MAX.year()
-                )))
-            }
-        },
-    };
-    Ok(Temporal::CivilZoned(Box::new(CivilZonedFields {
+    Some(CivilWall {
         year,
         month,
         day,
         time,
-        offset,
-        zone,
-    })))
-}
-
-/// The `(offset, zone spelling)` a written-offset zone spec completes to
-/// — the one policy the chrono path and the far-year civil fallback
-/// share: `Z` and a numeric offset stay offset-only, a `GMT`/`UTC`
-/// prefixed one keeps its spelling as the value's zone, and a supplied
-/// offset must match the zone's own (never silently replaced).
-fn resolve_written_zone(
-    written: WrittenZone,
-    z: &str,
-    want: Option<i32>,
-) -> Result<(i32, Option<String>)> {
-    match written {
-        WrittenZone::Utc => {
-            check_matching_offset(z, want, 0)?;
-            Ok((0, Some("Z".to_string())))
-        }
-        WrittenZone::Fixed | WrittenZone::Prefixed => {
-            let offset = parse_offset(z)?;
-            check_matching_offset(z, want, offset)?;
-            let zone = matches!(written, WrittenZone::Prefixed).then(|| z.to_string());
-            Ok((offset, zone))
-        }
-    }
+    })
 }

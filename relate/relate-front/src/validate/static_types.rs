@@ -1,44 +1,45 @@
-//! Compile-time checks decidable from *literal* operand types, and the
+//! Compile-time checks decidable from *literal* operand types — plus the
+//! temporal-returning builtin family's declared result domain and, in
+//! boolean positions, the derived result types of [`super::static_result`]
+//! — and the
 //! literal-type vocabulary ([`super::static_literal`]) they share:
-//! boolean-operator operands, `IN` list operands, and quantifier-variable
-//! arithmetic over a statically non-numeric list literal. The builtin-call
+//! boolean-operator operands, unary-minus temporal operands, `IN` list
+//! operands, and quantifier-variable arithmetic over a statically
+//! non-numeric list literal. The builtin-call
 //! argument rules — `properties()` and the rest — live in
 //! [`super::static_calls`]; page bounds live in [`super::page_bounds`], the
 //! `reduce()` accumulator rule in [`super::static_reduce`]. Everything whose
 //! type depends on runtime data is deliberately left to the runtime evaluator.
 
+use relate_core::PreviewFeatures;
 use relate_error::{EngineError, ErrorKind};
 use relate_parser::{Clause, Expr};
 
-use crate::ast::tree::{is_boolean_operator, walk_clause_list_tree_with_clauses, SubqueryDescent};
+use crate::ast::boolean_slot::{for_each_boolean_slot, BooleanSlot};
+use crate::ast::collect::for_each_pattern_where;
+use crate::ast::tree::{walk_clause_list_tree_with_clauses, SubqueryDescent};
 
+use super::boolean_position::{reject_boolean_operand, reject_boolean_predicate};
 use super::static_arithmetic::check_quantifier_arithmetic;
 use super::static_literal::{
-    boolean_operand_check, is_concat_operator, is_regex_operator, list_returning_builtin_error,
-    require_static_type, require_static_type_kind, BooleanOperandCheck, LIST_OR_NULL,
-    STRING_OR_LIST_OR_NULL, STRING_OR_NULL,
+    is_concat_operator, is_negate_operator, is_regex_operator, reject_static_type_in,
+    reject_temporal_operand, require_list_operand, require_static_type_kind, string_type_mismatch,
+    STRING_DENIED, STRING_OR_LIST_OR_NULL, STRING_OR_NULL,
 };
 use super::static_reduce::{check_reduce_accumulator_type, check_reduce_temporal_arithmetic};
 
-/// One boolean position's operand contract, stated once: both rules'
-/// authored rejections — the literal rule's operand-mismatch sentence
-/// (the `InvalidArgumentType` class the `require_static_type` gate
-/// carries) and the builtin rule's reference-server coercion sentence
-/// ([`list_returning_builtin_error`], ADR-0715). The operator arms read
-/// this; positions that pin their own literal-rule sentence
-/// (`static_calls`' `allReduce()` predicate) read [`boolean_operand_check`]
-/// and match its answer directly.
-fn require_boolean_operand(operand: &Expr) -> Result<(), EngineError> {
-    match boolean_operand_check(operand) {
-        BooleanOperandCheck::NonBooleanLiteral(kind) => Err(EngineError::semantic(
-            ErrorKind::InvalidArgumentType,
-            format!("Type mismatch: expected Boolean but was {}", kind.name()),
-        )),
-        BooleanOperandCheck::ListReturning => Err(list_returning_builtin_error()),
-        // A gated name is the admission gate's to answer; this position
-        // defers ([`BooleanOperandCheck::DeferredToAdmission`]).
-        BooleanOperandCheck::DeferredToAdmission | BooleanOperandCheck::Admitted => Ok(()),
-    }
+/// One boolean position's operand contract, stated once: the rules'
+/// authored rejections through the dispatcher
+/// ([`super::boolean_position::BooleanOperandCheck::reject`]) — the
+/// operand-mismatch sentence (a literal's kind and a derived type, a
+/// temporal kind or a union included, render one shape through
+/// [`boolean_mismatch`]) and the builtin rule's reference-server coercion sentence
+/// (ADR-0715's, in the dispatcher). The operator arms read this;
+/// positions that pin their own operand-mismatch sentence (`static_calls`'
+/// `allReduce()` predicate) read [`boolean_operand_check`] and the
+/// dispatcher directly.
+fn require_boolean_operand(operand: &Expr, preview: PreviewFeatures) -> Result<(), EngineError> {
+    reject_boolean_operand(operand, preview, &|_| None)
 }
 
 /// `||` admits strings and lists, plus NULL. Its rejection carries the
@@ -61,65 +62,165 @@ fn require_string_or_list_literal_operand(operand: &Expr) -> Result<(), EngineEr
 /// `=~` compares strings; a statically-known non-string operand is the
 /// compile-time 42001 live Neo4j reports (`WHERE a.age =~ 13`, cause 22NB1).
 fn require_string_literal_operand(operand: &Expr) -> Result<(), EngineError> {
-    require_static_type_kind(operand, STRING_OR_NULL, ErrorKind::UnexpectedSyntax, |ty| {
-        format!("Type mismatch: expected String but was {}", ty.name())
-    })
+    require_static_type_kind(
+        operand,
+        STRING_OR_NULL,
+        ErrorKind::UnexpectedSyntax,
+        string_type_mismatch,
+    )
+}
+
+/// A range subscript is a list operation: a statically-known STRING operand
+/// is the compile-time half of the single-index subscript's runtime
+/// rejection — the one [`relate_core::SUBSCRIPT_LIST_OR_MAP_DETAIL`]
+/// sentence, this layer choosing the class. Live Neo4j 2026.11 (Cypher 25)
+/// reports the mismatch during semantic analysis (`Type mismatch: expected
+/// List<T> but was String`), where Relate's runtime answered the substring.
+/// Every other operand keeps its per-row slice: null and lists are answers,
+/// an undecided type (a variable, a parameter) is the runtime's, and a
+/// statically-known non-string literal already errors there — so the string
+/// form's silent substring is this rule's one removal. The decision is
+/// [`super::static_literal::reject_static_type_in`]'s, the deny-set gate
+/// beside the allowed-set family.
+fn reject_string_slice_operand(operand: &Expr) -> Result<(), EngineError> {
+    reject_static_type_in(
+        operand,
+        STRING_DENIED,
+        ErrorKind::InvalidArgumentType,
+        || relate_core::SUBSCRIPT_LIST_OR_MAP_DETAIL.to_string(),
+    )
 }
 
 /// Compile-time type checking for operators/functions whose operand type is
-/// statically knowable from a *literal*. Neo4j/openCypher rejects these during
-/// semantic analysis (a compile-time `SyntaxError: InvalidArgumentType`), not at
-/// runtime — so `RETURN NOT [1]`, `RETURN 1 IN 2`, and
-/// `RETURN properties(1)` are compile errors. This validator reproduces exactly
-/// that boundary and *only* for literal operands; every non-literal operand
-/// (variable, parameter, function result, …) is left to the runtime evaluator,
-/// so no valid query is affected. It rides the shared clause walk
-/// ([`walk_clause_list_tree_with_clauses`]) over every clause shape's expressions — the
-/// `MERGE` `ON CREATE`/`ON MATCH SET` values, `FOREACH` lists, `CALL`
-/// arguments and `WHERE`, `SKIP`/`LIMIT` bounds and write-clause property
-/// maps included — exactly as [`super::static_calls`]' pass does; nested
-/// statement bodies stay opaque, because the validation battery already
+/// statically knowable: from a *literal*, or — the one exception — from the
+/// temporal-returning builtin family's declared result domain, which no
+/// argument list can change. Live Neo4j rejects these during semantic
+/// analysis (a compile-time `SyntaxError: InvalidArgumentType`), not at
+/// runtime — so `RETURN NOT [1]`, `RETURN 1 IN 2`, and `RETURN properties(1)`
+/// are compile errors. This validator reproduces exactly that boundary and
+/// leaves every operand whose type is only known per row (a variable, a
+/// parameter, any other function result, …) to the runtime evaluator, so no
+/// valid query is affected. It rides the shared clause walk
+/// ([`walk_clause_list_tree_with_clauses`]) over every clause shape's
+/// expressions — the `MERGE` `ON CREATE`/`ON MATCH SET` values, `FOREACH`
+/// lists, `CALL` arguments and `WHERE`, `SKIP`/`LIMIT` bounds and write-clause
+/// property maps included — exactly as [`super::static_calls`]' pass does;
+/// nested statement bodies stay opaque, because the validation battery already
 /// visits each as its own node.
 ///
-/// Covered (all `expressions/…` TCK features):
-/// - `NOT` / `AND` / `OR` / `XOR` require boolean operands (Boolean1-4).
-/// - `x IN <list>` requires a list right operand (List5 scenario 42).
-pub fn validate_static_operator_types(clauses: &[Clause]) -> Result<(), EngineError> {
+/// Covered:
+/// - `NOT` / `AND` / `OR` / `XOR` require boolean operands — a literal of
+///   another kind, or a temporal-returning builtin call (a constructor, a
+///   clock spelling like `date.realtime()`, an accessor like
+///   `duration.between()` — whose declared result domain is one temporal
+///   value or null, never a boolean), so the absorbing-constant fold can
+///   no longer swallow the mismatch next to `OR true` / `AND false`.
+/// - unary `-` requires a number: a temporal-returning builtin call
+///   (constructor or accessor) is the compile-time mismatch naming its
+///   kind, never a negated temporal value.
+/// - `x IN <list>` requires a list right operand.
+/// - `x IN <temporal-returning builtin call>` rejects the same way: the
+///   family's declared result domain is one temporal value or null, never
+///   a list.
+/// - A list comprehension in a boolean position (a predicate root or a
+///   boolean-operator operand) is a statically-known LIST type the
+///   reference server refuses during semantic analysis: the list rule's
+///   one coercion sentence under the `SyntaxError` class, naming the
+///   `NOT isEmpty(…)` remedy — however the list arrived (a construction,
+///   a list-returning call, a binding — live 2026.10.2 answers the one
+///   sentence for every arm).
+/// - An aggregating operand is deliberately out of this pass: it is
+///   position-blind, so an aggregate's boolean typing (a projection
+///   item's, live 2026.10.2) is the scope-ordered pass's to state, and
+///   every other position's aggregate keeps the aggregation-placement
+///   rules' own answer.
+/// - A boolean position (a predicate root or a boolean-operator operand)
+///   rejects a derived non-boolean result type the same way: a builtin
+///   call's declared return (`WHERE size(n.name)`), an arithmetic result
+///   — a union over operands of unknown type (`WHERE null * 2`: `Float,
+///   Integer or Duration`) — whatever the row count
+///   ([`super::static_result`]).
+pub fn validate_static_operator_types(
+    clauses: &[Clause],
+    preview: PreviewFeatures,
+) -> Result<(), EngineError> {
     walk_clause_list_tree_with_clauses(
         clauses,
         SubqueryDescent::Opaque,
-        &mut check_static_operator_types,
-        &mut check_where_root,
+        &mut |e| check_static_operator_types(e, preview),
+        &mut |c| check_where_root(c, preview),
     )
 }
 
 /// ADR-0715's predicate-position roots: the `WHERE` of a `MATCH`, `WITH`
-/// or `CALL … YIELD … WHERE` (the one table: [`Clause::predicate_where`])
-/// is itself a boolean position, so its root expression answers the same
-/// builtin-list rejection the operator operands get. Only the builtin
-/// half of the policy applies here — the literal half's root rejection is
-/// the planner's own (its 42N06 SyntaxError class is pinned), and nested
-/// boolean positions inside the root (an `AND`, a `NOT`) are the
-/// expression visitor's. A path pattern's own per-element `WHERE` is
-/// deliberately out of scope (ADR-0715): it is a row-level predicate
-/// inside the pattern, evaluated like the dynamically-typed shapes, and
-/// no reference rejection pins it.
-fn check_where_root(clause: &Clause) -> Result<(), EngineError> {
+/// or `CALL … YIELD … WHERE` (the one table: [`Clause::predicate_where`]),
+/// a pattern's own element `WHERE`s (`(n WHERE …)`, a group's trailing
+/// `WHERE`), and a standalone conditional's `WHEN` predicates — each is
+/// itself a boolean position, so its root expression answers the same
+/// rejections the operator operands get (the list rule's arms, the
+/// operand-mismatch rule over a derived type, an arithmetic operand
+/// error), and — since the temporal rule joined the policy — the same
+/// operand-mismatch rejection: a bare `WHERE date('2024-01-01')` is the
+/// compile-time `Type mismatch` live's semantic analysis reports, not a
+/// runtime TypeError one operator short. A literal *spelling* is
+/// deliberately left alone here: that root rejection is the planner's own
+/// (its 42N06 SyntaxError class is pinned), so a bare `WHERE 1` keeps the
+/// planner's sentence. The planner knows only literal spellings, so every
+/// other operand answers the policy like everywhere else: `WHERE 1 + 1`,
+/// `WHERE size(n.name)`, `WHERE null * 2`. Nested boolean positions
+/// inside the root (an `AND`, a `NOT`, a `CASE WHEN`) are the expression
+/// visitor's.
+fn check_where_root(clause: &Clause, preview: PreviewFeatures) -> Result<(), EngineError> {
+    // The clause's own predicate WHERE root.
     if let Some(expr) = clause.predicate_where() {
-        if matches!(
-            boolean_operand_check(expr),
-            BooleanOperandCheck::ListReturning
-        ) {
-            return Err(list_returning_builtin_error());
+        check_predicate_root(expr, preview)?;
+    }
+    // A MATCH pattern's element WHEREs — the per-element and per-group
+    // predicates (live 2026.10.2 types them like every other predicate
+    // root: `MATCH (n WHERE size('a'))` is `… but was Integer`).
+    if let Clause::Match(mc) = clause {
+        for_each_pattern_where(&mc.pattern, &mut |expr| check_predicate_root(expr, preview))?;
+    }
+    // A standalone conditional's WHEN predicates (live 2026.10.2:
+    // `WHEN 1 THEN …` is `… but was Integer`).
+    if let Clause::Conditional(cc) = clause {
+        for branch in &cc.branches {
+            check_predicate_root(&branch.predicate, preview)?;
         }
     }
     Ok(())
 }
 
-/// The per-node visitor for [`validate_static_operator_types`].
-fn check_static_operator_types(e: &Expr) -> Result<(), EngineError> {
+/// One predicate root's boolean-position answer, with the literal
+/// carve-out: a literal *spelling* keeps the planner's own pinned
+/// rejection, every other operand answers the policy — the one
+/// predicate-slot policy ([`super::boolean_position::reject_boolean_predicate`]),
+/// env-less.
+fn check_predicate_root(expr: &Expr, preview: PreviewFeatures) -> Result<(), EngineError> {
+    reject_boolean_predicate(expr, preview, &|_| None)
+}
+
+/// The per-node visitor for [`validate_static_operator_types`]: the one
+/// boolean-slot enumeration answers every structural boolean position
+/// the node carries (an operator's operands — no carve-out — and the
+/// nested predicate roots, carve-out included), then the node's own
+/// non-boolean rules.
+fn check_static_operator_types(e: &Expr, preview: PreviewFeatures) -> Result<(), EngineError> {
+    for_each_boolean_slot(e, &mut |operand, slot| match slot {
+        BooleanSlot::Operand => require_boolean_operand(operand, preview),
+        BooleanSlot::Predicate => check_predicate_root(operand, preview),
+    })?;
     match e {
-        Expr::Unary(u) if is_boolean_operator(u.op) => require_boolean_operand(&u.expr)?,
+        // Unary `-` reads a number: the temporal-returning builtin
+        // family's declared domain (one temporal value or null) never is
+        // one, so negating it is the compile-time mismatch naming the
+        // kind — the runtime used to negate the value instead. The one
+        // temporal-domain gate the list positions read
+        // ([`reject_temporal_operand`]) owns the rejection; this
+        // position's sentence names the classified kind.
+        Expr::Unary(u) if is_negate_operator(u.op) => reject_temporal_operand(&u.expr, |kind| {
+            relate_core::negate_mismatch_detail(kind.camel_name())
+        })?,
         // `||` concatenates strings or lists; any other statically-known
         // literal operand is the compile-time type mismatch live Neo4j
         // reports (42001 with cause 22NB1: "expected to be STRING or LIST
@@ -128,10 +229,6 @@ fn check_static_operator_types(e: &Expr) -> Result<(), EngineError> {
             require_string_or_list_literal_operand(&b.left)?;
             require_string_or_list_literal_operand(&b.right)?;
         }
-        Expr::Binary(b) if is_boolean_operator(b.op) => {
-            require_boolean_operand(&b.left)?;
-            require_boolean_operand(&b.right)?;
-        }
         // `=~` compares strings; a statically-known non-string operand is
         // the compile-time 42001 live Neo4j reports
         // (`WHERE a.age =~ 13`, cause 22NB1).
@@ -139,11 +236,13 @@ fn check_static_operator_types(e: &Expr) -> Result<(), EngineError> {
             require_string_literal_operand(&c.left)?;
             require_string_literal_operand(&c.right)?;
         }
-        Expr::In(ie) => {
-            require_static_type(&ie.list, LIST_OR_NULL, |ty| {
-                format!("IN requires a list, got {}", ty.name())
-            })?;
-        }
+        // The `IN` list rule: one position contract, both halves stated in
+        // the shared `require_list_operand` gate.
+        Expr::In(ie) => require_list_operand(&ie.list, "IN requires a list")?,
+        // The range-subscript string rule: `expr[from..to]` over a
+        // statically-known STRING operand is the compile-time list
+        // requirement; the single-index form keeps its runtime rejection.
+        Expr::Subscript(s) if s.slice => reject_string_slice_operand(&s.expr)?,
         // A list quantifier's arithmetic rule: its decision lives in
         // `static_arithmetic` beside every piece it reads.
         Expr::Quantifier(q) => check_quantifier_arithmetic(q)?,
@@ -168,304 +267,34 @@ fn check_static_operator_types(e: &Expr) -> Result<(), EngineError> {
 #[cfg(test)]
 pub(super) fn parse_and_check_static_ops(query: &str) -> Result<(), EngineError> {
     let stmt = relate_parser::parse(query).expect("parse");
-    validate_static_operator_types(&stmt.clauses)
+    validate_static_operator_types(&stmt.clauses, PreviewFeatures::none())
 }
+
+/// The shared contract every static-rule rejection asserts, stated once:
+/// the refusal is compile-time (a `Semantic` error) under the rule's own
+/// kind. Returns the error so each rule's test adds only its own facet on
+/// top (the detail it carries, the class it maps to). The one home, beside
+/// the pass's own entry point — the sibling rules' test helpers
+/// (`static_reduce`'s temporal-fault assert) call it too.
+#[cfg(test)]
+pub(super) fn static_rejection(query: &str, kind: ErrorKind) -> EngineError {
+    let err = parse_and_check_static_ops(query)
+        .expect_err(&format!("`{query}` must be rejected statically"));
+    assert!(
+        matches!(err, EngineError::Semantic { .. }),
+        "`{query}` must fail at compile time (Semantic), got {err:?}"
+    );
+    assert_eq!(err.kind(), kind, "`{query}` must carry the {kind:?} detail");
+    err
+}
+
+/// The reference server's list-coercion sentence, hand-spelled once for
+/// the comprehension rule's tests (a pin never composes its expectation
+/// from the production helper it pins) — the integration file's
+/// `COERCION` convention, at this pass's own test home.
+#[cfg(test)]
+pub(super) const COERCION: &str =
+    "Coercion of list to boolean is not allowed. Please use `NOT isEmpty(...)` instead.";
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ast::tree::tests::return_expr_of;
-
-    use super::super::static_arithmetic::{
-        list_literal_all_non_numeric, predicate_applies_arithmetic_to_var,
-    };
-
-    // ---- Quantifier over a non-numeric list literal: compile-time TypeError ----
-    //
-    // openCypher rejects `all/any/none/single(x IN <non-numeric list literal>
-    // WHERE <arith on x>)` during semantic analysis, as a `SyntaxError … :
-    // InvalidArgumentType` at compile time (expressions/quantifier/Quantifier1-4
-    // "[15]/[16] Fail … quantifier on type mismatch between list elements and
-    // predicate"). Relate's runtime evaluator would otherwise raise the same
-    // TypeError one phase too late.
-
-    /// Parse `query`, run only the narrow static operator/type pass, and return
-    /// its verdict.
-    fn parse_and_check_static_ops(query: &str) -> Result<(), EngineError> {
-        let stmt = relate_parser::parse(query).expect("parse");
-        validate_static_operator_types(&stmt.clauses)
-    }
-
-    #[test]
-    fn quantifier_over_string_literal_arith_predicate_is_compile_time_type_error() {
-        // Every quantifier keyword, over both a STRING and a BOOLEAN list literal
-        // (the exact Quantifier1-4 [15]/[16] examples). Each must be a *compile*
-        // (Semantic) error whose kind is InvalidArgumentType — the detail the
-        // TCK step pins.
-        for q in ["all", "any", "none", "single"] {
-            for list in [
-                "['Clara']",
-                "['Clara', 'Bob', 'Dave', 'Alice']",
-                "[false, true]",
-            ] {
-                let query = format!("RETURN {q}(x IN {list} WHERE x % 2 = 0) AS result");
-                let err = parse_and_check_static_ops(&query)
-                    .expect_err(&format!("expected a compile-time type error for `{query}`"));
-                assert!(
-                    matches!(err, EngineError::Semantic { .. }),
-                    "`{query}` must fail at compile time (Semantic), got {err:?}"
-                );
-                assert_eq!(
-                    err.kind(),
-                    ErrorKind::InvalidArgumentType,
-                    "`{query}` must carry the InvalidArgumentType detail"
-                );
-                assert_eq!(err.tck_class(), relate_error::TckErrorClass::TypeError);
-            }
-        }
-    }
-
-    #[test]
-    fn quantifier_over_numeric_literal_is_untouched() {
-        // The numeric-list quantifier the tested type-mismatch scenarios are the
-        // negative of: `x % 2 = 0` over integers/floats is perfectly valid and
-        // must pass the static pass unchanged (no false positive).
-        for query in [
-            "RETURN all(x IN [1, 2] WHERE x % 2 = 0) AS result",
-            "RETURN any(x IN [1.5, 2.5] WHERE x / 2 > 0) AS result",
-            "RETURN none(x IN [1, 2, 3] WHERE x - 1 = 0) AS result",
-            "RETURN single(x IN [10] WHERE x * 2 = 20) AS result",
-            // A list mixing numbers and null is not statically all-non-numeric.
-            "RETURN all(x IN [1, null, 3] WHERE x % 2 = 0) AS result",
-        ] {
-            assert!(
-                parse_and_check_static_ops(query).is_ok(),
-                "`{query}` must not be rejected by the static pass"
-            );
-        }
-    }
-
-    #[test]
-    fn quantifier_non_arithmetic_predicate_over_strings_is_untouched() {
-        // The *valid* Quantifier[5]/[6]/[7]/[11] scenarios use `size(x)`, `x.a`,
-        // `x IS NULL`, `x = …` — never arithmetic on the loop variable — and must
-        // not be mistaken for the type-mismatch case.
-        for query in [
-            "RETURN all(x IN ['abc', 'ef'] WHERE size(x) = 3) AS result",
-            "RETURN any(x IN [{a: 2}, {a: 4}] WHERE x.a = 2) AS result",
-            "RETURN none(x IN ['a', 'b'] WHERE x IS NULL) AS result",
-            "RETURN single(x IN [[1, 2, 3]] WHERE size(x) = 3) AS result",
-            // `+` on strings is concatenation, not arithmetic — never a
-            // compile-time error.
-            "RETURN all(x IN ['a', 'b'] WHERE x + 'y' = 'ay') AS result",
-            // Arithmetic applies to a *derived* value, not the bare loop var.
-            "RETURN all(x IN ['1', '2'] WHERE toInteger(x) % 2 = 0) AS result",
-        ] {
-            assert!(
-                parse_and_check_static_ops(query).is_ok(),
-                "`{query}` must not be rejected by the static pass"
-            );
-        }
-    }
-
-    #[test]
-    fn quantifier_shadowing_inner_numeric_var_is_not_a_false_positive() {
-        // The inner `any` rebinds `x` to a numeric list; the outer `all`'s
-        // string binding never reaches the inner `x % 2`. The shadow guard in
-        // `predicate_applies_arithmetic_to_var` must keep this valid.
-        let query = "RETURN all(x IN ['a'] WHERE any(x IN [1, 2] WHERE x % 2 = 0)) AS result";
-        assert!(
-            parse_and_check_static_ops(query).is_ok(),
-            "shadowed inner numeric quantifier must not trip the outer static check"
-        );
-    }
-
-    #[test]
-    fn quantifier_static_helpers_are_narrow() {
-        // list_literal_all_non_numeric: only fully-known non-numeric literals.
-        let all_non_numeric =
-            |q: &str| list_literal_all_non_numeric(&return_expr_of(&format!("RETURN {q}")));
-        assert!(all_non_numeric("['a', 'b']"));
-        assert!(all_non_numeric("[false, true]"));
-        assert!(all_non_numeric("[[1], ['a']]"));
-        assert!(all_non_numeric("[{a: 1}]"));
-        assert!(!all_non_numeric("[]")); // empty ⇒ nothing to constrain
-        assert!(!all_non_numeric("[1, 2]")); // numeric
-        assert!(!all_non_numeric("['a', 1]")); // heterogeneous ⇒ runtime-dependent
-        assert!(!all_non_numeric("['a', null]")); // null ⇒ arithmetic yields null
-        assert!(!all_non_numeric("$p")); // not a list literal
-
-        // predicate_applies_arithmetic_to_var: bare-var operand under a failing op.
-        let hits = |q: &str| {
-            let e = return_expr_of(&format!("RETURN {q}"));
-            predicate_applies_arithmetic_to_var(&e, "x")
-        };
-        assert!(hits("x % 2 = 0"));
-        assert!(hits("2 - x > 0"));
-        assert!(hits("x ^ 2 = 4"));
-        assert!(hits("x = 1 OR x / 2 = 0"));
-        assert!(!hits("x + 'y' = 'z'")); // `+` excluded (concat/append)
-        assert!(!hits("size(x) = 3")); // no arithmetic on x
-        assert!(!hits("toInteger(x) % 2 = 0")); // operand is derived, not bare x
-        assert!(!hits("y % 2 = 0")); // different variable
-    }
-
-    #[test]
-    fn quantifier_type_mismatch_surfaces_through_full_engine_at_compile_time() {
-        // End-to-end through the engine: the query must error, as a compile
-        // (Semantic) InvalidArgumentType, before any row evaluation.
-        // Compile-time validation: a static list of strings under `%` is InvalidArgumentType.
-        let err =
-            parse_and_check_static_ops("RETURN all(x IN ['Clara'] WHERE x % 2 = 0) AS result")
-                .expect_err("quantifier type mismatch must error");
-        assert_eq!(err.kind(), ErrorKind::InvalidArgumentType);
-        assert!(
-            matches!(err, EngineError::Semantic { .. }),
-            "must be a compile-time (Semantic) error, got {err:?}"
-        );
-        assert_eq!(err.kind(), ErrorKind::InvalidArgumentType);
-    }
-
-    // ---- The pass rides the shared clause walk: every clause shape's
-    // expressions are checked, not just the projection/where roots the
-    // retired hand-rolled clause match reached ----
-
-    /// A `MERGE`'s `ON CREATE`/`ON MATCH SET` value with a statically
-    /// mistyped operand is rejected at compile time — the pinned shape of
-    /// the wider walk (F-1-53: the check fires before any row exists, as
-    /// a Semantic InvalidArgumentType).
-    #[test]
-    fn merge_on_create_and_on_match_set_value_type_errors_are_compile_time() {
-        for query in [
-            "MERGE (n:Person {id: 1}) ON CREATE SET n.flag = NOT [1]",
-            "MERGE (n:Person {id: 1}) ON MATCH SET n.flag = NOT [1]",
-        ] {
-            let err = parse_and_check_static_ops(query)
-                .expect_err(&format!("`{query}` must be rejected statically"));
-            assert!(
-                matches!(err, EngineError::Semantic { .. }),
-                "`{query}` must fail at compile time (Semantic), got {err:?}"
-            );
-            assert_eq!(
-                err.kind(),
-                ErrorKind::InvalidArgumentType,
-                "`{query}` must carry the InvalidArgumentType detail"
-            );
-        }
-    }
-
-    /// The other clause shapes the retired hand-rolled match never reached:
-    /// FOREACH lists, CALL arguments and WHERE, SKIP/LIMIT bounds and
-    /// write-clause property maps all carry their expressions into the
-    /// shared walk, so a statically mistyped operand fails there too.
-    #[test]
-    fn every_clause_shapes_expressions_are_compile_time_checked() {
-        for query in [
-            // FOREACH's list expression.
-            "FOREACH (x IN NOT [1] | CREATE (n {v: 1}))",
-            // A CALL procedure argument and its WHERE filter.
-            "CALL db.labels(NOT [1]) YIELD label WHERE label IN 2",
-            // SKIP and LIMIT bounds.
-            "RETURN 1 AS n ORDER BY n SKIP NOT [1] LIMIT NOT [1]",
-            // CREATE and MERGE property-map values.
-            "CREATE (n {flag: NOT [1]})",
-            "MERGE (n:Person {flag: NOT [1]})",
-        ] {
-            let err = parse_and_check_static_ops(query)
-                .expect_err(&format!("`{query}` must be rejected statically"));
-            assert!(
-                matches!(err, EngineError::Semantic { .. }),
-                "`{query}` must fail at compile time (Semantic), got {err:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn genuinely_runtime_arithmetic_type_error_stays_runtime_typeerror() {
-        // A non-static operand (bound at row time by UNWIND) is NOT caught by the
-        // static pass — it must still raise at RUNTIME, now correctly classed as
-        // a TypeError (InvalidArgumentType) rather than the old Uncategorized/
-        // SemanticError.
-        // A non-static operand is NOT caught by the static pass.
-        assert!(parse_and_check_static_ops("UNWIND ['abc'] AS x RETURN x % 2").is_ok());
-    }
-    /// ADR-0715: a builtin call whose catalog-declared return type is a
-    /// list, in a boolean position, is the compile-time coercion
-    /// rejection — the WHERE root and every boolean-operator operand —
-    /// with the reference server's 22N37 sentence. Dynamically-typed shapes (a
-    /// parameter, a property read) keep the runtime conversion, and a
-    /// projection position is never a boolean position.
-    #[test]
-    fn a_list_by_construction_or_builtin_call_in_a_boolean_position_rejects() {
-        for query in [
-            "WITH 1 AS x WHERE tail([1, 2, 3]) RETURN x",
-            "MATCH (n) WHERE tail([1, 2, 3]) RETURN n",
-            "RETURN true AND tail([1])",
-            "RETURN NOT tail([1])",
-            "WITH [1] AS l RETURN l = [] OR labels(null)",
-            // Paren-transparent: the wrapped spellings reject exactly
-            // like their bare twins (the literal half's contract).
-            "WITH 1 AS x WHERE (tail([1, 2, 3])) RETURN x",
-            "RETURN true AND (tail([1]))",
-            "RETURN NOT (tail([1]))",
-            // A `COLLECT { … }` subquery is a list by construction: the
-            // same rule, in `WHERE`, `FILTER` and an operator operand.
-            "MATCH (n) WHERE COLLECT { MATCH (m) RETURN m } RETURN n",
-            "MATCH (n) FILTER COLLECT { MATCH (m) RETURN m } RETURN n",
-            "RETURN true AND COLLECT { MATCH (m) RETURN m }",
-            "RETURN NOT (COLLECT { MATCH (m) RETURN m })",
-            // A pattern comprehension is the same construction.
-            "MATCH (n) WHERE [(n)-->(m) | m] RETURN n",
-        ] {
-            let error = parse_and_check_static_ops(query)
-                .expect_err("a list in a boolean position must reject");
-            assert_eq!(error.kind(), ErrorKind::TypeError, "{query}: {error}");
-            assert!(
-                error.to_string().contains("Cannot coerce LIST to BOOLEAN"),
-                "{query}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_dynamically_typed_and_projection_shapes_keep_their_answers() {
-        for query in [
-            // A parameter and a property read: the deprecated runtime
-            // conversion, pinned by the reference server's passing behavior.
-            "WITH 1 AS x WHERE $list RETURN x",
-            "MATCH (n:R) WHERE n.coll RETURN n",
-            "RETURN true AND $list",
-            // A projection position: returning the list is the point.
-            "RETURN tail([1, 2, 3])",
-            // A comparison against a list result is not a boolean
-            // position for the call itself.
-            "RETURN tail([1]) = [1]",
-            // A `COLLECT { … }` projection or comparison is no boolean
-            // position either.
-            "RETURN COLLECT { MATCH (m) RETURN m } AS l",
-            "MATCH (n) WHERE COLLECT { MATCH (m) RETURN m } = [] RETURN n",
-            // A non-list builtin is unaffected.
-            "WITH 1 AS x WHERE toString(1) RETURN x",
-        ] {
-            assert!(
-                parse_and_check_static_ops(query).is_ok(),
-                "{query} keeps its answer"
-            );
-        }
-    }
-
-    /// The CALL `WHERE` root answers the same rejection as MATCH/WITH —
-    /// ADR-0715's "wherever a boolean is required", reaching every
-    /// clause-level predicate root the walk hands over.
-    #[test]
-    fn a_call_yield_where_root_rejects_the_list_returning_call() {
-        let error = parse_and_check_static_ops(
-            "CALL db.labels() YIELD label WHERE tail([label]) RETURN label",
-        )
-        .expect_err("a CALL WHERE root is a boolean position");
-        assert!(
-            error.to_string().contains("Cannot coerce LIST to BOOLEAN"),
-            "{error}"
-        );
-    }
-}
+mod tests;

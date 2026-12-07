@@ -19,6 +19,7 @@ use count_state::{CountDelta, CountStats};
 // The count-only reader's probe shape (LABS-370 round 3, F-1-5): re-exported
 // for the recognizer in `exec` — the window itself lives on `Graph`.
 pub(crate) use count_state::{CountProbe, LabelSetCount};
+pub(crate) use homogeneity::{EndpointLabelFilter, HomogeneityProof};
 
 /// A live entity addressed by kind: an id alone does not say whether it names
 /// a node or a relationship, so every kind-dependent decision takes this pair
@@ -32,15 +33,22 @@ pub(crate) enum EntityId {
 }
 
 mod access;
+#[allow(unused_imports)]
+pub(crate) use access::{NodeScanRange, DEFAULT_SCAN_CHUNK};
 mod accounting;
 #[cfg(any(test, feature = "test-hooks"))]
-mod build_counter;
+pub(crate) mod build_counter;
 #[cfg(test)]
 pub(crate) use build_counter::BuildCounter;
 mod engine_api;
 
+mod adj_guards;
+pub(crate) use adj_guards::{
+    AdjReadGuards, LabelRequest, MorselReadGuards, NodeReadGuard, RelReadGuard,
+};
 mod adjacency;
 mod apply_redo;
+mod homogeneity;
 // The research-only heap-census harness (ADR-0476 quarantine shape): the
 // testing example of the same name reads it through the research feature.
 // Private module with root re-exports only (one public path per item).
@@ -49,18 +57,22 @@ pub(crate) mod census;
 mod chain;
 mod conflict;
 pub(crate) mod constraint_keys;
+mod contains_memo;
 mod count_state;
 mod declared;
 mod degree_stats;
 mod degree_stats_estimate;
 mod degree_stats_incident;
 mod derived_migration;
+mod dirty_span;
 mod entity_mutation;
+mod fulltext_corpus_cache;
 mod id_vec;
 mod index;
 mod index_lookup;
 mod index_postings;
 mod key_stats;
+mod two_hop_stats;
 pub(crate) use key_stats::{
     heavy_count as key_heavy_count, is_admitted as key_value_admitted, PublishedKeyStats,
 };
@@ -105,13 +117,17 @@ mod theater;
 mod token_changes;
 pub use token_changes::AppliedTokenChanges;
 mod unposted;
-mod vector_matrix;
+mod vector_companion;
+pub(crate) use vector_companion::Companion as VectorCompanion;
+mod vector_dirty;
 
+use contains_memo::ContainsMemo;
+#[cfg(test)]
+pub(crate) use contains_memo::CONTAINS_SAMPLE_BOUND;
 pub(crate) use declared::{spatial_holds, trigram_count, Extremum, RangeSeek, SpatialSeek};
 use declared::{GramIndex, PointIndex, RangeIndex};
-#[cfg(test)]
-pub(crate) use index::CONTAINS_SAMPLE_BOUND;
-use index::{ContainsMemo, Indexes};
+use fulltext_corpus_cache::FulltextWriteScope;
+use index::Indexes;
 // One canonical provenance type (LABS-643): defined beside the planner's
 // `PatternStats` contract that consumes it, re-exported so the executor's
 // construction sites and tests keep the one path.
@@ -124,11 +140,15 @@ pub use query_stats::QueryStats;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use index::take_index_rebuilds;
-// The vector matrix's served-search count (ADR-0705), read by the facade's
+// The vector companion's served-search count (ADR-0424), read by the facade's
 // differential test.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use vector_matrix::take_vector_matrix_serves;
+pub use vector_companion::take_vector_companion_serves;
+// The graph-level fulltext corpus cache's build and serve counts (ADR-0781).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use fulltext_corpus_cache::{take_fulltext_corpus_builds, take_fulltext_corpus_serves};
 // The adjacency side the `test-hooks` sealed-chunk seam is read by, so the
 // storage open tests can name the direction across the crate boundary.
 #[cfg(feature = "test-hooks")]
@@ -333,6 +353,10 @@ pub struct Graph {
     /// Last published commit (ADR-0012 / ADR-0013). Stored after apply (ADR-0018).
     published_ts: AtomicU64,
     write_ts: AtomicU64,
+    /// Monotonic counter incremented on every write start and abort rebuild so
+    /// optimistic degree-count readers detect any intervening write without
+    /// ABA races (ADR-0739).
+    write_epoch: AtomicU64,
     in_write: AtomicBool,
     /// The graph's restore phase: one latch, born open and closed once by
     /// `graph/restore.rs::close_restoring` (`finish_restore`, a published
@@ -379,6 +403,9 @@ pub struct Graph {
     /// Estimate state the counting operator never reads — it stays
     /// beside the count bundle, not inside it.
     degree_histograms: Mutex<degree_stats::DegreeHistograms>,
+    /// Bounded exact two-hop (Markov-2) middle-node counts computed at
+    /// seal/compaction and wholesale rebuild (`two_hop_stats.rs`).
+    two_hop_stats: Mutex<two_hop_stats::TwoHopTable>,
     /// ADR-0439: the maintained, single-version per-constraint committed
     /// tuple map (`unique`/`key` constraints, node and relationship). Unlike
     /// the lazily built postings in [`Indexes`], this map is eagerly current;
@@ -438,6 +465,7 @@ impl Default for Graph {
             next_rel_id: AtomicI64::new(0),
             published_ts: AtomicU64::new(0),
             write_ts: AtomicU64::new(0),
+            write_epoch: AtomicU64::new(0),
             in_write: AtomicBool::new(false),
             restoring: AtomicBool::new(true),
             record_redo: AtomicBool::new(true),
@@ -449,6 +477,7 @@ impl Default for Graph {
             sealed_in: SealedArena::default(),
             count_stats: Mutex::new(CountStats::default()),
             degree_histograms: Mutex::new(degree_stats::DegreeHistograms::default()),
+            two_hop_stats: Mutex::new(two_hop_stats::TwoHopTable::default()),
             constraint_keys: Mutex::new(ConstraintKeyIndex::default()),
             interner,
             catalog: Mutex::new(Catalog::default()),
@@ -560,6 +589,13 @@ impl Graph {
         self.in_write.load(Ordering::Acquire)
     }
 
+    /// Snapshot of monotonic `write_epoch` used to verify that no write
+    /// started, committed, or aborted across an optimistic degree-count pass
+    /// (ADR-0739).
+    pub(crate) fn write_epoch_snapshot(&self) -> u64 {
+        self.write_epoch.load(Ordering::Acquire)
+    }
+
     pub fn set_commit_ts(&self, ts: u64) {
         self.published_ts.store(ts, Ordering::Release);
     }
@@ -570,6 +606,13 @@ impl Graph {
 
     pub fn set_next_node_id(&self, id: NodeId) {
         self.next_node_id.store(id, Ordering::Relaxed);
+    }
+
+    /// Raise the next-node-id floor to `id`, never lower it — the
+    /// [`GraphImport::bump_next_node_id`](relate_engine_api::GraphImport::bump_next_node_id)
+    /// seeding op.
+    pub fn bump_next_node_id(&self, id: NodeId) {
+        self.next_node_id.fetch_max(id, Ordering::Relaxed);
     }
 
     pub fn next_rel_id(&self) -> RelId {
@@ -591,6 +634,13 @@ impl Graph {
 
     pub fn set_next_rel_id(&self, id: RelId) {
         self.next_rel_id.store(id, Ordering::Relaxed);
+    }
+
+    /// Raise the next-rel-id floor to `id`, never lower it — the
+    /// [`GraphImport::bump_next_rel_id`](relate_engine_api::GraphImport::bump_next_rel_id)
+    /// seeding op.
+    pub fn bump_next_rel_id(&self, id: RelId) {
+        self.next_rel_id.fetch_max(id, Ordering::Relaxed);
     }
 
     fn read_ts(&self) -> u64 {
@@ -618,6 +668,7 @@ impl Graph {
         if write_ts == u64::MAX {
             return Err(relate_core::Error::execution("write timestamp exhausted"));
         }
+        self.write_epoch.fetch_add(1, Ordering::Release);
         self.in_write.store(true, Ordering::Release);
         self.write_ts.store(write_ts, Ordering::Release);
         self.pending_redo.lock().unwrap().clear();
@@ -683,9 +734,10 @@ impl Graph {
         self.rels.retain(|_, vers| vers.abort(ts));
         // An aborted write never reaches the attached store's feed.
         self.attached_store.clear();
-        self.close_window();
         self.rebuild_adj();
         self.rebuild_indexes();
+        self.write_epoch.fetch_add(1, Ordering::Release);
+        self.close_window();
     }
 
     pub fn reset_stats(&self) {
@@ -718,6 +770,14 @@ impl Graph {
         self.rels
             .get(&id)
             .and_then(|vers| visible_version(&vers, ts).map(|v| (v.live.start, v.live.end)))
+    }
+
+    /// Snapshot-visible `(start, end, type_id)` without materializing properties
+    /// (ADR-0739).
+    pub(crate) fn rel_identity_at(&self, id: RelId, ts: u64) -> Option<(NodeId, NodeId, u32)> {
+        self.rels.get(&id).and_then(|vers| {
+            visible_version(&vers, ts).map(|v| (v.live.start, v.live.end, v.live.type_id))
+        })
     }
 
     /// The rel's LIVE identity — its endpoints and type (round 3,
@@ -820,6 +880,15 @@ impl Graph {
 
     pub fn live_node_count(&self) -> usize {
         self.all_node_ids().len()
+    }
+
+    /// O(1) one-sided upper estimate of visible nodes (dense slot span plus
+    /// overflow entries, holes and deleted version chains included). Because
+    /// this never under-estimates live rows, cost gates comparing it against
+    /// visible label counts stay conservative under delete churn without
+    /// scanning or allocating.
+    pub(crate) fn approx_node_count(&self) -> u64 {
+        self.nodes.upper_len() as u64
     }
 
     /// True inside a write that records redo; replay (`apply_redo_inner`) does not.

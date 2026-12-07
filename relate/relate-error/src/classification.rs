@@ -16,12 +16,12 @@
 //! [`ErrorInfo`] cannot change what that surface sends today.
 
 use crate::nested_class::{
-    nested_error_class, stringly_gql_status, NestedErrorClass,
-    GQLSTATUS_CONSTRAINT_CREATION_FAILED, GQLSTATUS_DATABASE_NOT_FOUND, GQLSTATUS_GENERAL,
-    GQLSTATUS_INTERNAL, GQLSTATUS_PARAMETER_MISSING, GQLSTATUS_PROCEDURE_CALL, GQLSTATUS_SYNTAX,
-    GQLSTATUS_TYPE,
+    nested_error_class, nested_own_code, stringly_gql_status, GQLSTATUS_CONSTRAINT_CREATION_FAILED,
+    GQLSTATUS_DATABASE_NOT_FOUND, GQLSTATUS_GENERAL, GQLSTATUS_INTERNAL,
+    GQLSTATUS_PARAMETER_MISSING, GQLSTATUS_PROCEDURE_CALL, GQLSTATUS_SYNTAX,
+    GQLSTATUS_TRUNCATION_UNIT_TOO_LARGE, GQLSTATUS_TRUNCATION_UNIT_TOO_SMALL, GQLSTATUS_TYPE,
 };
-use relate_core::{ArgumentFault, ArithmeticFailure, Error};
+use relate_core::{ArgumentFault, ArithmeticFailure, Error, TruncationCondition};
 
 /// The `code` of a statement the parser rejects (engine `Syntax`).
 pub const SYNTAX_ERROR_CODE: &str = "Neo.ClientError.Statement.SyntaxError";
@@ -46,11 +46,6 @@ pub const DATABASE_NOT_FOUND_CODE: &str = "Neo.ClientError.Database.DatabaseNotF
 /// engine error.
 pub const SEMANTIC_ERROR_CODE: &str = "Neo.ClientError.Statement.SemanticError";
 
-/// The `code` of a well-formed reference to something that does not exist
-/// (`EntityNotFound:` token): what Neo4j 2026.10.1 sends for
-/// `db.nameFromElementId` over an element id naming an unknown database.
-pub const ENTITY_NOT_FOUND_CODE: &str = "Neo.ClientError.Statement.EntityNotFound";
-
 /// The `code` of a type failure (`Type`, `TypeError`, `InvalidArgumentType`).
 pub const TYPE_ERROR_CODE: &str = "Neo.ClientError.Statement.TypeError";
 
@@ -74,8 +69,22 @@ fn argument_fault_gql_status(fault: ArgumentFault) -> &'static str {
         ArgumentFault::UnknownCrs => "22N21",
         ArgumentFault::InvalidLatitude => "22N23",
         ArgumentFault::NonFiniteCoordinate => "22N24",
+        ArgumentFault::Overflow => "22N28",
         ArgumentFault::WrongType => GQLSTATUS_TYPE,
         ArgumentFault::General(_) => GQLSTATUS_GENERAL,
+    }
+}
+
+/// The GQLSTATUS of a temporal truncation unit-vs-kind condition — the
+/// one mapping the typed `TruncationUnit` row reads (the
+/// [`argument_fault_gql_status`] shape): the documented condition codes
+/// (`nested_class`), live's per-condition answers (probed 2026-12-04 on
+/// 2026.10.1 — `22G05` for the too-small family, `22000` for the
+/// too-large one).
+fn truncation_condition_gql_status(condition: TruncationCondition) -> &'static str {
+    match condition {
+        TruncationCondition::TooSmall => GQLSTATUS_TRUNCATION_UNIT_TOO_SMALL,
+        TruncationCondition::TooLarge => GQLSTATUS_TRUNCATION_UNIT_TOO_LARGE,
     }
 }
 
@@ -194,6 +203,66 @@ pub fn client_message(e: &Error) -> std::borrow::Cow<'_, str> {
     match error_info(e).stage {
         ErrorStage::Compile | ErrorStage::Runtime => std::borrow::Cow::Owned(e.to_string()),
         ErrorStage::Internal => std::borrow::Cow::Borrowed(INTERNAL_MESSAGE),
+    }
+}
+
+/// The message an **in-process** embedder may show for `e` (ADR-0745):
+/// the engine's Display text for every engine error but the
+/// engine-internal variant — the other side of
+/// the boundary taxonomy from [`client_message`]. The embedder owns the
+/// process, supplied the store path, and is debugging its own machine,
+/// so a message naming the host's own path is a fact the host already
+/// has, not a disclosure. The C ABI and Python read this helper; wasm's
+/// Display conversion yields the same text for every error but the
+/// engine-internal variant, where wasm keeps its raw Display — the one
+/// recorded divergence, to be closed by the future policy change that
+/// adds wasm's typed port (ADR-0745 item 4); the remote boundaries
+/// (Bolt, HTTP) keep [`client_message`]. This doc is the taxonomy's one
+/// canonical statement — the surface docs cite it, they do not
+/// re-spell it.
+/// A caught panic payload is not an engine error and never rides this
+/// helper — the C ABI's panic channel keeps the fixed
+/// [`INTERNAL_MESSAGE`], and so does the engine's own panic
+/// containment: `Error::Internal` text is where a wrapped payload
+/// travels (`query worker thread panicked: …`), so the engine-internal
+/// variant keeps the fixed text here too, while the rest of the
+/// internal *stage* — storage, locked, IO, whose messages name the
+/// host's own store — crosses.
+///
+/// Unlike [`client_message`], this helper owns its text (an owned
+/// [`String`], not a [`Cow`](std::borrow::Cow)): every error it renders
+/// produces fresh Display bytes, so there is nothing to borrow — the
+/// return type states exactly what the caller gets.
+///
+/// ```
+/// use relate_error::{client_message, embedded_message, INTERNAL_MESSAGE};
+///
+/// let locked = relate_core::Error::Locked("/store".into());
+/// // The remote boundary genericizes the internal stage (ADR-0260) …
+/// assert_eq!(client_message(&locked).as_ref(), "internal error");
+/// // … the in-process embedder sees the storage text (ADR-0745): the
+/// // path names the store its caller supplied.
+/// assert_eq!(embedded_message(&locked), "storage locked: /store");
+/// // The engine-internal variant stays behind every boundary: its text
+/// // is engine internals — including the panic payloads the engine's
+/// // own containment wraps into it.
+/// let internal = relate_core::Error::internal("query worker thread panicked: boom");
+/// assert_eq!(embedded_message(&internal), INTERNAL_MESSAGE);
+/// ```
+pub fn embedded_message(e: &Error) -> String {
+    // The exposure decision reads the classification's own stage table
+    // (the one vocabulary `client_message` reads), with one guard for
+    // the single member the stage cannot decide: the engine-internal
+    // variant, whose Display is where the engine's own panic
+    // containment ships wrapped payloads (`query worker thread
+    // panicked: …`) — it keeps the fixed text (ADR-0745 items 1–2),
+    // while the rest of the internal stage (storage, locked, IO)
+    // names the host's own store and crosses.
+    match error_info(e).stage {
+        // The caller-facing classes cross at both boundaries.
+        ErrorStage::Compile | ErrorStage::Runtime => e.to_string(),
+        ErrorStage::Internal if matches!(e, Error::Internal(_)) => INTERNAL_MESSAGE.to_string(),
+        ErrorStage::Internal => e.to_string(),
     }
 }
 
@@ -324,6 +393,19 @@ pub fn error_info(e: &Error) -> ErrorInfo {
             stage: Runtime,
             retryable: false,
         },
+        // The temporal truncation unit-vs-kind rejection is one typed
+        // condition (REL8-2829, the `ArgumentValue`/`ArgumentFault`
+        // shape): the condition selects live's per-condition GQLSTATUS
+        // while the class, the code and the stage stay the type family's
+        // — live reports every shape as
+        // `Neo.ClientError.Statement.TypeError` (probed 2026-12-04 on
+        // 2026.10.1).
+        Error::TruncationUnit { condition, .. } => ErrorInfo {
+            neo4j_code: TYPE_ERROR_CODE,
+            gql_status: truncation_condition_gql_status(*condition),
+            stage: Runtime,
+            retryable: false,
+        },
         // Division and modulo by zero were historically `Type` (the
         // bindings' TypeError class); rounding necessary was a nameless
         // `Execution` token — the GQLSTATUS column keeps that split.
@@ -395,10 +477,14 @@ pub fn error_info(e: &Error) -> ErrorInfo {
         Error::Semantic(payload) | Error::Execution(payload) => {
             let nested = nested_error_class(payload);
             ErrorInfo {
-                neo4j_code: match nested {
-                    Some(NestedErrorClass::EntityNotFound) => ENTITY_NOT_FOUND_CODE,
-                    _ => SEMANTIC_ERROR_CODE,
-                },
+                // ADR-0502 §2: a nested class may carry its own Neo4j code
+                // instead of the family's `SemanticError` default — the
+                // one exception table, kept beside the vocabulary it reads
+                // (`nested_class`), so a new coded class is decided in one
+                // module.
+                neo4j_code: nested
+                    .and_then(nested_own_code)
+                    .unwrap_or(SEMANTIC_ERROR_CODE),
                 gql_status: stringly_gql_status(nested, GQLSTATUS_GENERAL),
                 stage: Runtime,
                 retryable: false,

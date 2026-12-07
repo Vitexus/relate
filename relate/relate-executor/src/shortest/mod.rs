@@ -18,8 +18,12 @@
 //!
 //! Searches take the graph and the pattern's direction, types and hop
 //! bounds, and return relationship-id trails; callers build paths with
-//! [`path_from_trail`]. Every node entry is one cancellation check
-//! (ADR-0111) and every followed relationship one counted expansion.
+//! [`path_from_trail`]. A route may also hand the searches a
+//! per-relationship admission (ADR-0776) — an inline rel `WHERE` or
+//! property map compiled once — consulted in the one hop reader below,
+//! so every search applies it during the search. Every node entry and
+//! every followed relationship is one cancellation check (ADR-0111,
+//! ADR-0757), and every followed relationship one counted expansion.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -37,6 +41,11 @@ pub(crate) mod layered;
 pub(crate) mod multi_source;
 mod pair;
 mod reach;
+mod scratch;
+
+#[cfg(test)]
+pub(crate) use scratch::take_bfs_scratch_stats;
+pub(crate) use scratch::BfsScratch;
 
 /// 51N23: what a shortest-path route does when a start and end pair
 /// resolves to one node.
@@ -122,6 +131,62 @@ pub(crate) fn take_shortest_expands() -> u64 {
     EXPANDS.with(|c| c.replace(0))
 }
 
+/// A route's per-relationship admission (ADR-0776): the compiled
+/// predicate with its per-route memo, whether it reads only parameters
+/// (row-invariant, so the pair partition's reach cache may share its
+/// sets across the clause's rows) or the input row, and the serial id
+/// its route's clause-scoped caches minted for it — the reach cache's
+/// name for this one admission, never an allocation address a later
+/// route could reuse. One value on [`Search::rels`]; every derived
+/// search (`reversed`, a pair side, a closed-trail back search) clones
+/// it and shares the `Rc`, so one memo survives them all.
+#[derive(Clone)]
+pub(crate) struct RelAdmission<'a> {
+    /// `Ok(true)` when `rid` may be followed — memoised inside, one
+    /// verdict per relationship per route whatever the searches scan.
+    check: Rc<dyn Fn(RelId) -> Result<bool> + 'a>,
+    /// Whether `check` reads only parameters (row-invariant).
+    row_invariant: bool,
+    /// This admission's serial id, minted by the route's clause-scoped
+    /// caches.
+    id: u64,
+}
+
+impl<'a> RelAdmission<'a> {
+    /// The admission's constructor: the compiled check, its
+    /// row-invariance fact (computed from the predicate's free
+    /// variables — own-name-only reads parameters; a row-bound name
+    /// does not), and the serial id the route's caches minted.
+    pub(crate) fn new(
+        check: Rc<dyn Fn(RelId) -> Result<bool> + 'a>,
+        row_invariant: bool,
+        id: u64,
+    ) -> Self {
+        Self {
+            check,
+            row_invariant,
+            id,
+        }
+    }
+
+    /// Whether `rid` may be followed.
+    pub(crate) fn admits(&self, rid: RelId) -> Result<bool> {
+        (self.check)(rid)
+    }
+
+    /// Whether the admission reads only parameters: row-invariant, so
+    /// its reach sets are valid across the clause's rows.
+    pub(crate) fn row_invariant(&self) -> bool {
+        self.row_invariant
+    }
+
+    /// The admission's serial id: the reach cache's name for the one
+    /// route that compiled it.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
 /// What one pattern's searches follow. Every search returns trails of at
 /// least one relationship and assumes `min` ≤ 1 (ADR-0189 sends larger
 /// minimums to enumeration): callers answer `min` = 0 with the zero-length
@@ -146,10 +211,20 @@ pub(crate) struct Search<'a, 'g> {
     /// The batched hop reader's reusable buffers, held for the search's
     /// life instead of allocated per node entered.
     pub scratch: RefCell<HopBuf>,
+    /// Optional clause-hoisted BFS scratchpad shared across rows and
+    /// derived searches (`reversed`). `None` falls back to per-search
+    /// scratch buffers.
+    pub bfs: Option<&'a RefCell<BfsScratch>>,
     /// Optional admission predicate for interior nodes (used by 1-hop
     /// quantified path patterns carrying inner node labels or predicates).
     /// `None` admits every interior node without overhead.
     pub interior: Option<Rc<dyn Fn(NodeId) -> Result<bool> + 'a>>,
+    /// Optional admission for the relationships the searches follow
+    /// (ADR-0776): an inline rel `WHERE` or property map, or a lowered
+    /// universal clause fold, the route compiled once. `None` admits
+    /// every relationship without overhead; a set admission turns the
+    /// hop reader's handoffs into one-hop batches.
+    pub rels: Option<RelAdmission<'a>>,
 }
 
 impl Search<'_, '_> {
@@ -163,6 +238,22 @@ impl Search<'_, '_> {
         match &self.interior {
             None => Ok(true),
             Some(pred) => pred(node),
+        }
+    }
+
+    /// Whether this search filters followed relationships through an
+    /// admission predicate (ADR-0776).
+    pub(super) fn filters_rels(&self) -> bool {
+        self.rels.is_some()
+    }
+
+    /// Whether `rid` may be followed (ADR-0776): `true` with no
+    /// admission, the admission's memoised verdict otherwise.
+    #[inline]
+    pub(super) fn admits_rel(&self, rid: RelId) -> Result<bool> {
+        match &self.rels {
+            None => Ok(true),
+            Some(admission) => admission.admits(rid),
         }
     }
 
@@ -189,29 +280,82 @@ impl Search<'_, '_> {
         })
     }
 
+    /// Call `f` with each relationship followed out of `node` using a
+    /// caller-owned [`HopBuf`], avoiding `RefCell` borrows inside tight BFS
+    /// loops that already hold [`BfsScratch`].
+    pub(super) fn each_hop_with_buf(
+        &self,
+        buf: &mut HopBuf,
+        node: NodeId,
+        mut f: impl FnMut(NodeId, RelId) -> Result<()>,
+    ) -> Result<()> {
+        self.each_hop_batch_with_buf(self.dir, buf, node, |hops| {
+            hops.iter().try_for_each(|hop| f(hop.peer, hop.rid))
+        })
+    }
+
     /// Call `f` once per batch of at most `HOP_BATCH` relationships
     /// followed out of `node` along `dir`, each with the node it reaches,
-    /// resolved at the snapshot. This is the one place a node entry is
-    /// polled for cancellation: the sampled tick runs once per entry, never
-    /// per relationship, so callers do not tick again before calling it.
+    /// resolved at the snapshot. This is the one place a node entry and
+    /// the relationships it follows are polled for cancellation
+    /// (ADR-0757): the entry ticks once, and each batch ticks once per
+    /// relationship it hands out, so callers do not tick again around a
+    /// call. The window therefore counts relationships, not entries — a
+    /// hub's one entry can follow thousands of relationships, and the
+    /// kill latency stays bounded by one window of them.
+    ///
+    /// The per-relationship admission (ADR-0776) sits between the
+    /// counted batch and the consumer: every scanned relationship still
+    /// ticks and counts — the window stays conservative — while the
+    /// consumer sees only admitted hops, in one-hop batches while any
+    /// admission is set; the no-admission search keeps its whole-batch
+    /// handoffs.
     fn each_hop_batch_along(
         &self,
         dir: Direction,
         node: NodeId,
+        f: impl FnMut(&[PeerHop]) -> Result<()>,
+    ) -> Result<()> {
+        // Prefer the clause-hoisted `HopBuf` when available and not already
+        // borrowed (e.g., by an enclosing `bidir` or re-entrant callback);
+        // fall back to `self.scratch` for re-entrancy safety.
+        let (mut buf, from_bfs) = match self.bfs.and_then(|c| c.try_borrow_mut().ok()) {
+            Some(mut bfs) => (std::mem::take(bfs.hop_buf_mut()), true),
+            None => (std::mem::take(&mut *self.scratch.borrow_mut()), false),
+        };
+        let result = self.each_hop_batch_with_buf(dir, &mut buf, node, f);
+        if from_bfs {
+            if let Some(mut bfs) = self.bfs.and_then(|c| c.try_borrow_mut().ok()) {
+                *bfs.hop_buf_mut() = buf;
+            }
+        } else {
+            *self.scratch.borrow_mut() = buf;
+        }
+        result
+    }
+
+    fn each_hop_batch_with_buf(
+        &self,
+        dir: Direction,
+        buf: &mut HopBuf,
+        node: NodeId,
         mut f: impl FnMut(&[PeerHop]) -> Result<()>,
     ) -> Result<()> {
         self.graph.cancel_tick()?;
-        // Taken out of the cell so a re-entrant walk from `f` gets its own
-        // buffers instead of a double borrow.
-        let mut buf = std::mem::take(&mut *self.scratch.borrow_mut());
-        let result = self
-            .graph
-            .try_for_each_hop_batch(node, dir, &self.types, &mut buf, |hops| {
+        self.graph
+            .try_for_each_hop_batch(node, dir, &self.types, buf, |hops| {
+                self.graph.cancel_ticks_n(hops.len())?;
                 note_expands(hops.len());
-                f(hops)
-            });
-        *self.scratch.borrow_mut() = buf;
-        result
+                if !self.filters_rels() {
+                    return f(hops);
+                }
+                for hop in hops {
+                    if self.admits_rel(hop.rid)? {
+                        f(std::slice::from_ref(hop))?;
+                    }
+                }
+                Ok(())
+            })
     }
 
     /// Every relationship followed out of `node`, with the node it reaches.
@@ -230,15 +374,15 @@ impl Search<'_, '_> {
     }
 }
 
-/// Whether the searches follow `start-rel-end` exactly: relationship types
-/// absent or a static disjunction that `rel.types` spells out, no
-/// relationship property map (the searches check types only), and endpoint
-/// labels absent or a static conjunction.
+/// Whether the searches follow `start-rel-end` exactly: relationship
+/// types absent or a static disjunction that `rel.types` spells out, and
+/// endpoint labels absent or a static conjunction. A relationship
+/// property map or inline `WHERE` no longer disqualifies (ADR-0776): it
+/// rides the search's per-relationship admission, and the route's guard
+/// decides whether it is decidable per relationship — this check covers
+/// only what the searches themselves read.
 pub(crate) fn followable(start: &NodePattern, rel: &RelPattern, end: &NodePattern) -> bool {
-    rel.types_are_complete_filter()
-        && rel.properties.is_none()
-        && start.has_static_labels()
-        && end.has_static_labels()
+    rel.types_are_complete_filter() && start.labels_serve_by_name() && end.labels_serve_by_name()
 }
 
 /// Whether no relationship occurs twice in `trail`.

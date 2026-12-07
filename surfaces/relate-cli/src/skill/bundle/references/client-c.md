@@ -61,7 +61,13 @@ explicit transaction — `"relate:<n>"`, the engine's commit sequence.
 - **One error shape, two channels** — statement failures are result-owned
   (never freed); every other failure fills the call's trailing
   `char **error_json` out-param (caller-owned, free with
-  `relate_free_string`). Parse it once and map `retryable` to your
+  `relate_free_string`). The JSON carries `code`, `gql_status`, `stage`,
+  `retryable`, `kind` (the machine binding kind, ADR-0745: branch on
+  `"StorageError"` / `"SyntaxError"` / `"WriteConflict"`) and `message`
+  (the engine's own text for every engine error but the engine-internal
+  variant, ADR-0745; the fixed `internal error` for engine-internal
+  failures and caught panics). Parse it once, branch on
+  `kind`, and map `retryable` to your
   transient class; never sniff message text. No thread-local slot, so the
   channel is async-safe.
 - **`relate_conn_commit` reports through its status** —
@@ -98,4 +104,5 @@ explicit transaction — `"relate:<n>"`, the engine's commit sequence.
 
 Full contract: `docs/api/c/spec.md` (symbol table, ownership, walker, params
 builder, bookmarks, threading, panic safety).
+- **Classification without execution (ADR-0773):** `relate_classify_params(conn, cypher, params, &r, &err)` plans the statement **as sent** — params bound like `relate_query_params`, nothing executed, a caller-typed `PROFILE` included — and answers the EXPLAIN run's result shape: `relate_result_query_type` / `_plan_json` / `_notifications` populated, no columns or rows. A syntax error rides the result echoing the caller's own statement (caret at the caller's column), byte-identical to the plain run's report. Same error channels as `relate_query_params`.
 - **Statement timeout (ADR-0692):** `relate_conn_set_statement_timeout(conn, ms, &err)` bounds each statement on that connection (`0` clears; the embedded default is none). A statement past it is an *error result* (`relate_result_is_error`, code `…TransactionTimedOutClientConfiguration`), not a failed call; the connection stays usable.

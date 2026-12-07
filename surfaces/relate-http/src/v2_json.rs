@@ -74,8 +74,10 @@ impl Form {
         }
     }
 
-    /// A temporal value: the canonical ISO-8601 string, tagged when typed.
-    fn temporal(self, value: &CypherValue, tag: &str) -> Json {
+    /// A bare-Display scalar — a temporal's canonical ISO-8601 string, a
+    /// UUID's canonical hyphenated text (ADR-0747): the text is the wire
+    /// form, tagged when typed.
+    fn display_scalar(self, value: &CypherValue, tag: &str) -> Json {
         self.encode(tag, Json::String(value.to_string()))
     }
 }
@@ -142,6 +144,10 @@ pub(crate) fn v2_value_json_at(
             }
         }
         V::Str(s) => form.encode("String", json!(s)),
+        // A UUID echoes under its own tag on the typed wire — the Neo4j
+        // Query API v2 spelling — and as its canonical hyphenated text on
+        // the plain one (ADR-0747).
+        V::Uuid(_) => form.display_scalar(value, "UUID"),
         V::List(items) => {
             let Some(next) = relate::next_depth(depth) else {
                 return Ok(Json::Null);
@@ -198,12 +204,12 @@ pub(crate) fn v2_value_json_at(
         }
         // Temporal values: canonical ISO-8601 strings (the wire codec's
         // documented Display), tagged with the Neo4j type name when typed.
-        V::Date(_) => form.temporal(value, "Date"),
-        V::LocalDateTime(_) => form.temporal(value, "LocalDateTime"),
+        V::Date(_) => form.display_scalar(value, "Date"),
+        V::LocalDateTime(_) => form.display_scalar(value, "LocalDateTime"),
         V::DateTime(_, zone) => {
             // A fixed offset is OffsetDateTime; an IANA zone name is
             // ZonedDateTime (the server's split).
-            form.temporal(
+            form.display_scalar(
                 value,
                 if zone.is_some() {
                     "ZonedDateTime"
@@ -212,7 +218,7 @@ pub(crate) fn v2_value_json_at(
                 },
             )
         }
-        V::Time(_, offset) => form.temporal(
+        V::Time(_, offset) => form.display_scalar(
             value,
             if offset.is_some() {
                 "Time"
@@ -220,7 +226,7 @@ pub(crate) fn v2_value_json_at(
                 "LocalTime"
             },
         ),
-        V::Duration(_) => form.temporal(value, "Duration"),
+        V::Duration(_) => form.display_scalar(value, "Duration"),
         // The Neo4j Query API carries a point as its EWKT string in both
         // encodings (ADR-0236); the `{coordinates, crs}` object was the
         // Relate-only shape, which a client's Point decoder does not know.
@@ -439,19 +445,15 @@ pub(crate) fn refuse_entities_without_element_ids(
     Ok(())
 }
 
-/// The Neo4j `coordinatesType` vocabulary for a vector's coordinate kind.
+/// The Neo4j `coordinatesType` vocabulary for a vector's coordinate kind:
+/// the one shared mapping ([`VectorCoordKind::query_api_name`]). A kind
+/// with no Query API name (`FLOAT16`, `BFLOAT16` — relate-specific
+/// extensions) falls back to its canonical engine name, the spelling the
+/// pull decoder's alias vocabulary resolves.
 fn vector_coord_name(coord: &relate_model::VectorCoordKind) -> &'static str {
-    use relate_model::VectorCoordKind as K;
-    match coord {
-        K::Int8 => "INT8",
-        K::Int16 => "INT16",
-        K::Int32 => "INT32",
-        K::Int64 => "INT64",
-        K::Float16 => "FLOAT16",
-        K::BFloat16 => "BFLOAT16",
-        K::Float32 => "FLOAT32",
-        K::Float64 => "FLOAT64",
-    }
+    coord
+        .query_api_name()
+        .unwrap_or_else(|| coord.canonical_name())
 }
 
 /// The `values` array: each row an array of its v2-encoded values.

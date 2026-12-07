@@ -20,15 +20,18 @@ use std::cmp::Ordering;
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 
+use super::field::average_length_seconds;
 use super::zone::{add_offset, zone_region};
 use super::{
-    utc_time_nanos, CivilZonedFields, Temporal, TemporalKind, WallClockParts, ZoneId, ZonedParts,
+    utc_epoch_nanos, utc_time_nanos, CivilZonedFields, Temporal, TemporalKind, WallClockParts,
+    ZoneId, ZonedParts, NANOS_PER_SECOND,
 };
 
 /// The one view over the zoned partition (ADR-0683) — the facts the
 /// zoned relations read, matched out of either representation by
 /// [`kind_key`]: the UTC instant (wide `i128` epoch nanoseconds), the
-/// offset, the IANA region (`None` for a plain offset spelling) and the
+/// offset, the named-zone id (an IANA region or a `UTC`/`GMT`-prefixed
+/// zone; `None` for a plain offset spelling) and the
 /// matched-out source, from which the local wall clock
 /// ([`ZonedView::wall`]) is derived on demand — the ordering relations
 /// and the group key never read it, so their comparisons skip the offset
@@ -106,8 +109,10 @@ enum KindKey<'a> {
     Time { utc_nanos: i64, offset: i32 },
     /// The DATETIME kind: the one zoned view.
     Zoned(ZonedView<'a>),
-    /// The DURATION kind: the stored `(months, days, nanos)` triple,
-    /// which `=` compares as-is and [`Temporal::total_cmp`] ranks.
+    /// The DURATION kind: the stored `(months, days, nanos)` triple, which
+    /// `=` compares as-is (component-wise: `P1D` and `PT24H` stay unequal)
+    /// and [`Temporal::total_cmp`] ranks by [`duration_order_nanos`], never
+    /// the triple itself.
     Duration((i64, i64, i128)),
 }
 
@@ -178,30 +183,14 @@ fn compare_keys(a: KindKey<'_>, b: KindKey<'_>) -> Option<Ordering> {
                 offset: ob,
             },
         ) => Some(a.cmp(&b).then_with(|| oa.cmp(&ob))),
-        // A zoned pair — both representations — orders by the one instant
-        // both representations share (ADR-0683), then offset, then zone.
-        (KindKey::Zoned(a), KindKey::Zoned(b)) => Some(
-            a.parts
-                .instant
-                .cmp(&b.parts.instant)
-                .then_with(|| a.parts.offset.cmp(&b.parts.offset))
-                // A named (IANA) zone sorts after the plain offset it
-                // equals, by name: `None < Some(_)`.
-                .then_with(|| a.parts.region.cmp(&b.parts.region)),
-        ),
+        // A zoned pair — both representations — orders by the one zoned
+        // ordering [`ZonedParts`] derives: instant, then offset, then the
+        // named-zone id with the offset-only spellings first.
+        (KindKey::Zoned(a), KindKey::Zoned(b)) => Some(a.parts.cmp(&b.parts)),
         // Unlike kinds, and durations (not orderable at all — only `=`
         // is defined for them), answer the null result.
         _ => None,
     }
-}
-
-/// The wide epoch nanoseconds of a chrono UTC datetime: through the
-/// seconds pair, never `timestamp_nanos` (an `i64` that overflows far
-/// inside chrono's range). The chrono half of the one instant derivation
-/// — [`CivilZonedFields::epoch_nanos`] is the civil half.
-fn utc_epoch_nanos(utc: NaiveDateTime) -> i128 {
-    let instant = utc.and_utc();
-    i128::from(instant.timestamp()) * 1_000_000_000 + i128::from(instant.timestamp_subsec_nanos())
 }
 
 impl Temporal {
@@ -331,15 +320,61 @@ impl Temporal {
     }
 
     /// Total order for `ORDER BY`, `min` and `max`: [`Self::compare`] where it
-    /// is defined, the duration triple for durations (which equality alone
-    /// cannot rank), and `Equal` across unlike kinds — the callers keep
+    /// is defined, [`duration_order_nanos`] ranked first and the stored
+    /// triple as its tiebreak for durations (the documented
+    /// approximate-length conversion `<`/`>` cannot use, since `=` stays
+    /// component-wise), and `Equal` across unlike kinds — the callers keep
     /// unlike temporals distinct by the value type rank.
+    ///
+    /// The tiebreak matters: two distinct triples can land on the exact
+    /// same approximate length (`P1D` and `PT24H`, unequal under `=` but
+    /// the same length), and without a second key `total_cmp` would answer
+    /// `Equal` for them — a proper `Ord` can rank `Equal` only between
+    /// values that are otherwise indistinguishable to every consumer, and
+    /// this fold's `Equal` instead fed a `min`/`max` tie-break
+    /// (`fold::extreme_offer`/`fold_extreme`) that keeps whichever of the
+    /// two the executor visited first: a plan-order-dependent answer, not
+    /// a value-dependent one. The triple is a total order on its own
+    /// (lexicographic `(months, days, nanos)`, already `Ord` on the
+    /// representable range `duration_checked` enforces), so chaining it
+    /// after the length key costs nothing and makes `min`/`max` pick the
+    /// same duration no matter how the executor orders its input.
     pub(crate) fn total_cmp(&self, other: &Temporal) -> Ordering {
         match (kind_key(self), kind_key(other)) {
-            (KindKey::Duration(a), KindKey::Duration(b)) => a.cmp(&b),
+            (KindKey::Duration((am, ad, an)), KindKey::Duration((bm, bd, bn))) => {
+                duration_order_nanos(am, ad, an)
+                    .cmp(&duration_order_nanos(bm, bd, bn))
+                    .then_with(|| (am, ad, an).cmp(&(bm, bd, bn)))
+            }
             (a, b) => compare_keys(a, b).unwrap_or(Ordering::Equal),
         }
     }
+}
+
+/// The duration ranking key `ORDER BY`/`min`/`max` read — never `=`, which
+/// stays the stored `(months, days, nanos)` triple compared component-wise
+/// (`P1D` and `PT24H` stay unequal). The Cypher manual's one fixed
+/// conversion for ordering durations ("Equality, ordering, and comparison
+/// of value types"): a year is 365.2425 days and a month is 30.436875
+/// days (`1/12` of that year), a day is always 24 hours — folded here as
+/// total nanoseconds at the duration's approximate length, over the one
+/// months/days average-length fold [`Temporal::duration_checked`]'s
+/// overflow guard also reads ([`average_length_seconds`]) — so the two
+/// never restate the months/days term with their own arithmetic.
+/// [`average_length_seconds`]'s per-month factor already *is* 30.436875
+/// days in seconds, exactly (`2_629_746 == 3_652_425 * 86_400 / (10_000 *
+/// 12)`, pinned by `field::tests::average_month_nanos_matches_the_second_factor`),
+/// so the whole fold is exact `i128` integer arithmetic — months are
+/// never rounded through `f64` the way `DurationValue.approximate`'s
+/// construction-time fold is, which is what keeps a near-tie (`P1M` vs
+/// `P31D`, `PT8765H` vs `P1Y`) from a float rounding error landing on the
+/// wrong side of the comparison. Plain (not checked) arithmetic: a
+/// representable duration's stored triple is bounded by
+/// `Temporal::duration_checked`'s average-length-fits-`i64`-seconds rule,
+/// so the months term alone is already orders of magnitude inside
+/// `i128::MAX` — nowhere near this product overflowing.
+fn duration_order_nanos(months: i64, days: i64, nanos: i128) -> i128 {
+    average_length_seconds(months, days) * NANOS_PER_SECOND + nanos
 }
 
 /// The calendar ordering key of a representable date — the same triple a

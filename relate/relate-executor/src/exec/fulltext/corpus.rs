@@ -1,273 +1,207 @@
-//! The fulltext corpus subsystem: one index's tokenized documents and
-//! per-field statistics, their retained-byte estimate, and the
-//! bounded-recency memo that caches them — the scan substrate
-//! [`super`]'s orchestration reads, re-exported through
-//! `exec::fulltext` like the analyzer and query modules.
+//! The fulltext corpus builder and per-statement fallback memo (ADR-0778,
+//! ADR-0781): builds the shared [`Corpus`] layout (`crate::fulltext_corpus`),
+//! serves committed reads from the graph-level cache
+//! (`Graph::cached_fulltext_corpus`), and falls back to the bounded-recency
+//! per-statement [`CorpusMemo`] when a view holds uncommitted scratch writes or
+//! the graph cache declines an older snapshot.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use relate_core::{PropertyMap, Value};
 
 use super::Analyzer;
-use crate::exec::candidates::index_population;
+use crate::exec::candidates::{enumerated_node_prop, index_population, node_population_ids};
 use crate::exec::kernels::memo::MemoLedger;
+use crate::fulltext_corpus::{Corpus, CorpusField, FieldStats, FulltextCorpusKey, TermPostings};
 use crate::metrics::MemoCounters;
 use crate::overlay::ExecGraph;
 use crate::recency::RecencySlots;
 use crate::redo::IndexDetailSpec;
 
-/// One indexed property's tokens for one document. The property travels
-/// with its tokens, so a clause's `property:` filter reads fields directly
-/// instead of indexing back into `detail.properties`.
-pub(super) struct DocField {
-    pub(super) property: Arc<str>,
-    pub(super) tokens: Vec<String>,
+/// Where a document's field value comes from, typed by arm — never a
+/// nullable record standing in for the node arm's graph read.
+enum DocumentSource {
+    /// The node arm: each value read from the graph by single key
+    /// (ADR-0706 decision 3 — no per-candidate full-map rebuild).
+    Keyed,
+    /// The relationship arm: the value from the population sweep's
+    /// already-read record, tokenized and not retained.
+    Record(Arc<PropertyMap>),
 }
 
-impl DocField {
-    /// The field's retained allocation: the token slots' capacity beside
-    /// each token's text.
-    fn heap_bytes(&self) -> usize {
-        let mut bytes = self.tokens.capacity() * std::mem::size_of::<String>();
-        for token in &self.tokens {
-            bytes += token.len();
+impl DocumentSource {
+    /// The document's value for one indexed property: borrowed from the
+    /// record the sweep already read (tokenized in place, no copy), or
+    /// owned from the node arm's single-key graph read.
+    fn value<'a>(
+        &'a self,
+        graph: &ExecGraph<'_>,
+        id: i64,
+        property: &Arc<str>,
+    ) -> Option<std::borrow::Cow<'a, Value>> {
+        match self {
+            DocumentSource::Keyed => {
+                enumerated_node_prop(graph, id, property).map(std::borrow::Cow::Owned)
+            }
+            DocumentSource::Record(properties) => {
+                properties.get(property).map(std::borrow::Cow::Borrowed)
+            }
         }
-        bytes
     }
 }
 
-/// Per-field corpus statistics: how many indexed entities carry the field,
-/// the field's total token count (for `avgdl`), and the document frequency
-/// of each term.
-#[derive(Default)]
-pub(super) struct FieldStats {
-    pub(super) docs: usize,
-    pub(super) total_len: usize,
-    pub(super) df: HashMap<String, usize>,
-}
-
-impl FieldStats {
-    /// The statistics' retained allocation: the `df` map's slot array
-    /// beside each term's text.
-    fn heap_bytes(&self) -> usize {
-        let mut bytes =
-            self.df.capacity() * (std::mem::size_of::<String>() + std::mem::size_of::<usize>());
-        for term in self.df.keys() {
-            bytes += term.len();
-        }
-        bytes
-    }
-}
-
-/// The tokens a value contributes to a fulltext field: a string through
-/// the index's analyzer, a list element-wise, recursively (Neo4j fulltext
-/// indexes string arrays), anything else nothing. The recursion is
-/// unreachable for stored data — a nested list cannot be a property value
-/// at all (live 2026.10.1 rejects it with 22N39, "cannot be stored in
-/// properties") — but it keeps the walker total over the value model
-/// instead of silently dropping an inner list.
-fn value_tokens(value: &Value, index: Analyzer) -> Vec<String> {
-    match value {
-        Value::String(text) => index.analyze(text),
-        Value::List(values) => values
-            .iter()
-            .flat_map(|value| value_tokens(value, index))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn doc_fields(properties: &[Arc<str>], values: &PropertyMap, index: Analyzer) -> Vec<DocField> {
-    // A field is emitted only when it carries tokens: the property's
-    // value is present AND tokenizes to at least one term. An absent
-    // property, a non-string value, or a string the analyzer strips bare
-    // all yield no tokens to match — a `DocField` for them would only be
-    // filtered back out by every reader downstream, and the BM25
-    // statistics pass counts documents per carried field, so a zero-term
-    // field must not reach it either (Lucene's own document count counts
-    // only documents with terms in the field).
-    properties
+/// Build one index's inverted corpus over `graph`'s snapshot.
+fn build_corpus(graph: &ExecGraph<'_>, detail: &IndexDetailSpec, index: Analyzer) -> Corpus {
+    // The index's fields in definition order, one row per entry; the
+    // length columns allocate once, sized to the population.
+    let mut fields: Vec<CorpusField> = detail
+        .properties
         .iter()
-        .filter_map(|property| {
-            let tokens = values
-                .get(property)
-                .map(|value| value_tokens(value, index))
-                .unwrap_or_default();
-            (!tokens.is_empty()).then(|| DocField {
-                property: Arc::clone(property),
-                tokens,
-            })
+        .map(|property| CorpusField {
+            property: Arc::from(&**property),
+            stats: FieldStats::default(),
         })
-        .collect()
-}
-
-/// The corpus statistics pass over the scan's documents: how many
-/// documents carry each indexed property, each field's total token count
-/// (for `avgdl`), and every carried term's document frequency. Every
-/// indexed property gets an entry from the property list itself — a
-/// property no document carries keeps its zero entry — so the score read
-/// is an invariant, not a lookup that can miss.
-fn field_stats(docs: &[CorpusDoc], properties: &[Arc<str>]) -> HashMap<Arc<str>, FieldStats> {
-    let mut stats: HashMap<Arc<str>, FieldStats> = properties
-        .iter()
-        .map(|property| (Arc::clone(property), FieldStats::default()))
         .collect();
-    for doc in docs {
-        for field in &doc.fields {
-            let stat = stats
-                .get_mut(&*field.property)
-                .expect("statistics exist for every indexed property");
+    // The population's documents in one enumeration — each with its
+    // entity id and its typed value source: the node arm enumerates
+    // ids and reads each indexed property by single key (ADR-0706
+    // decision 3, the vector scan's own population read: no
+    // per-candidate full-map rebuild), while the relationship arm
+    // keeps the shared sweep as its value source, because the base
+    // has no per-type postings — its records are read once here,
+    // tokenized, and not retained. One list carries both arms;
+    // nothing is re-indexed by position, and the arm a document
+    // reads through is a typed variant, never a nullable record.
+    let documents: Vec<(i64, DocumentSource)> = if detail.relationship {
+        index_population(graph, detail)
+            .into_iter()
+            .map(|(id, values)| (id, DocumentSource::Record(values)))
+            .collect()
+    } else {
+        node_population_ids(graph, detail)
+            .into_iter()
+            .map(|id| (id, DocumentSource::Keyed))
+            .collect()
+    };
+    let docs: Vec<i64> = documents.iter().map(|(id, _)| *id).collect();
+    for field in &mut fields {
+        field.stats.lengths = vec![0; docs.len()];
+    }
+    for (doc, (id, source)) in documents.iter().enumerate() {
+        // The corpus's document index is a `u32` into `docs`: a
+        // population past `u32::MAX` would hold more than four
+        // billion token-carrying documents, far past the memo's
+        // byte ceiling — an invariant, not a handled failure.
+        let doc = u32::try_from(doc).expect("a corpus holds at most u32::MAX documents");
+        for field in &mut fields {
+            // A field counts only when it carries tokens: the
+            // property's value is present AND tokenizes to at least
+            // one term. An absent property, a non-string value, or a
+            // string the analyzer strips bare all yield no tokens to
+            // match — a tokenized field for them would only be
+            // filtered back out by every reader downstream, and the
+            // BM25 statistics count documents per carried field, so a
+            // zero-term field must not reach them either (Lucene's
+            // own document count counts only documents with terms in
+            // the field).
+            let mut tokens = source
+                .value(graph, *id, &field.property)
+                .map(|value| index.value_positioned_tokens(value.as_ref()))
+                .unwrap_or_default();
+            if tokens.is_empty() {
+                continue;
+            }
+            let stat = &mut field.stats;
             stat.docs += 1;
-            stat.total_len += field.tokens.len();
-            let mut seen = HashSet::new();
-            for token in &field.tokens {
-                if seen.insert(token.as_str()) {
-                    *stat.df.entry(token.clone()).or_insert(0) += 1;
+            stat.total_len += tokens.len();
+            // The sibling policy of the document index's own narrow:
+            // a guarded `try_from`, never a silent cast — a field
+            // past `u32::MAX` tokens is far past the memo's byte
+            // ceiling, an invariant, not a handled failure.
+            let length = u32::try_from(tokens.len())
+                .expect("a fulltext field holds at most u32::MAX tokens");
+            stat.lengths[doc as usize] = length;
+            // One posting per distinct term the document carries in
+            // the field, beside its strictly ascending positions —
+            // `PositionedToken` orders by `(term, pos)`, so one
+            // `sort_unstable` groups runs and orders positions without
+            // a per-document hash table, and the term is looked up
+            // before cloning so a repeated term never allocates its
+            // key again.
+            tokens.sort_unstable();
+            for run in tokens.chunk_by(|a, b| a.term == b.term) {
+                match stat.postings.get_mut(run[0].term.as_str()) {
+                    Some(term_postings) => {
+                        term_postings.push_doc(doc, run.iter().map(|t| t.pos));
+                    }
+                    None => {
+                        let mut term_postings = TermPostings::default();
+                        term_postings.push_doc(doc, run.iter().map(|t| t.pos));
+                        stat.postings.insert(run[0].term.clone(), term_postings);
+                    }
                 }
             }
         }
     }
-    stats
+    Corpus { docs, fields }
 }
 
-/// One indexed document: its id, its entity's own properties (the same
-/// `Arc` the read snapshot holds — no copy, no extra fetch, so the SEARCH
-/// inner-WHERE gate filters a matching document without re-reading the
-/// record or re-deriving its entity kind, ADR-0678), and its tokenized
-/// fields.
-pub(super) struct CorpusDoc {
-    pub(super) id: i64,
-    pub(super) properties: Arc<PropertyMap>,
-    pub(super) fields: Vec<DocField>,
-}
-
-impl CorpusDoc {
-    /// The document's retained allocation: the field slots' capacity
-    /// beside each field's own total. The property map is Arc-shared
-    /// with the store and deliberately not counted: its bytes are the
-    /// store's, not the memo's.
-    fn heap_bytes(&self) -> usize {
-        let mut bytes = self.fields.capacity() * std::mem::size_of::<DocField>();
-        for field in &self.fields {
-            bytes += field.heap_bytes();
-        }
-        bytes
-    }
-}
-
-/// One index's tokenized documents and per-field statistics: a pure
-/// function of the graph and the index's detail and analyzer, so it is
-/// built once and read by every scan over the same index.
-pub(super) struct Corpus {
-    pub(super) docs: Vec<CorpusDoc>,
-    pub(super) stats: HashMap<Arc<str>, FieldStats>,
-}
-
-impl Corpus {
-    /// The corpus's retained allocation — each level of the layout
-    /// estimates its own beside its declaration, and this sum adds only
-    /// the two facts the corpus alone owns: the documents' slot array,
-    /// and the statistics map's slots with each indexed property name's
-    /// `Arc<str>` payload once (the fields and the statistics share the
-    /// arcs). Every retained text is in the estimate and every container
-    /// charges its capacity, so the memo's charge and refund bound the
-    /// set the memo actually keeps alive.
-    fn heap_bytes(&self) -> usize {
-        let mut bytes = self.docs.capacity() * std::mem::size_of::<CorpusDoc>();
-        for doc in &self.docs {
-            bytes += doc.heap_bytes();
-        }
-        bytes += self.stats.capacity()
-            * (std::mem::size_of::<Arc<str>>() + std::mem::size_of::<FieldStats>());
-        for (property, stat) in &self.stats {
-            bytes += property.len() + stat.heap_bytes();
-        }
-        bytes
-    }
-
-    fn build(graph: &ExecGraph<'_>, detail: &IndexDetailSpec, index: Analyzer) -> Self {
-        let properties: Vec<Arc<str>> = detail.properties.iter().map(|p| Arc::from(&**p)).collect();
-        // The shared index population (exec::candidates); the document
-        // build and the corpus statistics are this scan's own.
-        let docs: Vec<CorpusDoc> = index_population(graph, detail)
-            .iter()
-            .map(|(id, values)| CorpusDoc {
-                id: *id,
-                properties: Arc::clone(values),
-                fields: doc_fields(&properties, values, index),
-            })
-            .collect();
-        let stats = field_stats(&docs, &properties);
-        Self { docs, stats }
-    }
-}
-
-/// How many distinct `(index, analyzer)` corpora one memo keeps alive —
-/// the constant bound on retained *slot count* regardless of who owns the
-/// memo. A SEARCH clause's source list is statement text (a COMBINE
+/// How many distinct `(index, analyzer)` corpora one fallback memo keeps
+/// alive — the constant bound on retained *slot count* regardless of who
+/// owns the memo. A SEARCH clause's source list is statement text (a COMBINE
 /// alternating its sources hits every slot); the `db.index.fulltext.query*`
 /// path evaluates `indexName` per input row, so an `UNWIND` over many
 /// index names would otherwise retain one fully-tokenized corpus per name
 /// touched — memory scaling with runtime data, never with the statement.
-/// The slot count and the charged byte total bound the memo together
+/// The slot count and the charged byte total bound the fallback memo together
 /// ([`CorpusMemo`]): whichever the next insert would cross first stops
 /// the growth.
 const MEMO_CAPACITY: usize = 16;
 
-/// One retained corpus beside the bytes its insert charged — the refund
-/// on eviction is exactly what the charge added, so the running total
+/// One retained fallback corpus beside the bytes its insert charged — the
+/// refund on eviction is exactly what the charge added, so the running total
 /// cannot drift from the retained set.
 struct CorpusSlot {
-    detail: IndexDetailSpec,
-    analyzer: Analyzer,
-    corpus: Rc<Corpus>,
+    key: FulltextCorpusKey,
+    corpus: Arc<Corpus>,
     charged: u64,
 }
 
 /// The corpora a SEARCH clause or `db.index.fulltext.query*` call scans,
-/// keyed by `(index detail, index analyzer)`. Those scans run once per
-/// input row (and per growth round), yet each index's corpus is the same
-/// every time: the memo builds each on its first scan and hands every
-/// following scan of that index the shared copy.
+/// keyed by `(index detail, index analyzer)`.
 ///
-/// Retained memory is bounded twice over, for both callers (a clause's
-/// sources are statement text; a procedure call's index names are
-/// runtime data): at most [`MEMO_CAPACITY`] slots, and — the bound that
-/// holds in *bytes* — the charged total of every retained corpus stays
-/// under the kernel memos' own ceiling (`MemoLive::table_ceiling`). Every
-/// charge is the kernel memo's own settle protocol
-/// (`MemoLedger::settle`): through the statement's retained-container meter
-/// (ADR-0463), into the query's shared live-bytes counter (ADR-0657, so
-/// the joint per-statement bound sees the corpora — an evicted slot
-/// releases its share at once, and the memo's drop returns the rest)
-/// and into PROFILE's memo group, the retained bytes folded at the
-/// memo's drop (`MemoState::drop`'s own fold, ADR-0654). A refusal on
-/// either meter is not an error to the query: the memo is an
-/// optimisation, so it freezes — the entry stays, the overshoot is at
-/// most this one corpus, and no further insert is attempted. The memo
-/// lives as long as the one clause or call that owns it, over a graph
-/// view that cannot change beneath it, so nothing invalidates it.
+/// For committed reads without uncommitted scratch writes, [`Self::corpus`]
+/// consults the graph-level cross-statement cache
+/// (`Graph::cached_fulltext_corpus`, ADR-0781), which is not governed by or
+/// charged to the per-statement meters. When the graph cache declines — an
+/// uncommitted write overlay, an older pinned snapshot, or an in-flight write
+/// window — [`Self::corpus`] falls back to this per-statement bounded-recency
+/// memo.
+///
+/// Retained fallback memory is bounded twice over: at most [`MEMO_CAPACITY`]
+/// slots, and — the bound that holds in *bytes* — the charged total of every
+/// retained fallback corpus stays under the kernel memos' own ceiling
+/// (`MemoLive::table_ceiling`), settled through [`MemoLedger::settle`]
+/// (ADR-0463, ADR-0654, ADR-0657).
 pub(crate) struct CorpusMemo {
     state: RefCell<CorpusMemoState>,
 }
 
-/// The memo's live state: the recency-ordered slots and the shared
+/// The fallback memo's live state: the recency-ordered slots and the shared
 /// two-meter books ([`MemoLedger`]), whose charged total is the retained
 /// set's sum and whose live counter is the graph's own `memo_live` — the
-/// same counter every kernel memo of the statement charges, so the corpora
-/// join the joint per-statement bound from the first insert.
+/// same counter every kernel memo of the statement charges, so fallback
+/// corpora join the joint per-statement bound from the first insert.
 struct CorpusMemoState {
     slots: RecencySlots<CorpusSlot>,
     ledger: MemoLedger,
 }
 
 impl Drop for CorpusMemoState {
-    /// The memo dies with its clause or call: the retained bytes fold
-    /// into PROFILE's memo group when an arm is armed (the kernel
+    /// The memo dies with its clause or call: any fallback retained bytes
+    /// fold into PROFILE's memo group when an arm is armed (the kernel
     /// memo's own drop fold, `MemoState::drop`, ADR-0654 — otherwise
     /// nothing is read); the ledger then returns every corpus still
     /// retained to the query's shared counter as it drops.
@@ -281,7 +215,7 @@ impl Drop for CorpusMemoState {
 
 impl CorpusMemo {
     /// An empty memo — the shared recency table at the slot-count cap,
-    /// charging the graph's live counter from the first insert.
+    /// charging the graph's live counter on fallback inserts.
     pub(crate) fn new(graph: &ExecGraph<'_>) -> Self {
         Self {
             state: RefCell::new(CorpusMemoState {
@@ -298,15 +232,34 @@ impl CorpusMemo {
         graph: &ExecGraph<'_>,
         detail: &IndexDetailSpec,
         index: Analyzer,
-    ) -> Rc<Corpus> {
+    ) -> Arc<Corpus> {
+        let key = FulltextCorpusKey::from_detail(detail, index);
+        if graph.has_no_pending_writes() {
+            if let Some(corpus) =
+                graph
+                    .base()
+                    .cached_fulltext_corpus(&key, graph.snapshot_ts(), || {
+                        build_corpus(graph, detail, index)
+                    })
+            {
+                return corpus;
+            }
+        }
+        self.statement_corpus(graph, detail, index, key)
+    }
+
+    fn statement_corpus(
+        &self,
+        graph: &ExecGraph<'_>,
+        detail: &IndexDetailSpec,
+        index: Analyzer,
+        key: FulltextCorpusKey,
+    ) -> Arc<Corpus> {
         let mut state = self.state.borrow_mut();
         // The one recency policy (the shared `RecencySlots`): a hit
         // refreshes its slot to the back.
-        if let Some(slot) = state
-            .slots
-            .hit(|slot| slot.detail == *detail && slot.analyzer == index)
-        {
-            return Rc::clone(&slot.corpus);
+        if let Some(slot) = state.slots.hit(|slot| slot.key == key) {
+            return Arc::clone(&slot.corpus);
         }
         // The kernel memo's own freeze gate
         // (`exec::kernels::memo::Memo::remember`): the scan's corpus is
@@ -316,7 +269,7 @@ impl CorpusMemo {
         // rides back uncached and unmeasured; a kept slot settles both
         // meters by the one comparison — the new corpus against the
         // evicted refund.
-        let corpus = Rc::new(Corpus::build(graph, detail, index));
+        let corpus = Arc::new(build_corpus(graph, detail, index));
         if !state
             .ledger
             .admits(state.ledger.charged(), state.ledger.table_ceiling())
@@ -327,9 +280,8 @@ impl CorpusMemo {
         let refund = state
             .slots
             .insert(CorpusSlot {
-                detail: detail.clone(),
-                analyzer: index,
-                corpus: Rc::clone(&corpus),
+                key,
+                corpus: Arc::clone(&corpus),
                 charged: bytes,
             })
             .map_or(0, |evicted| evicted.charged);
@@ -342,6 +294,9 @@ impl CorpusMemo {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use super::super::analyzer::POSITION_INCREMENT_GAP;
     use super::*;
 
     /// One named source's index detail, the tests' own shape.
@@ -355,11 +310,12 @@ mod tests {
         }
     }
 
-    /// A memo over an empty graph, for the tests that only read the slot
-    /// table and the books.
-    fn with_memo(check: impl FnOnce(&ExecGraph<'_>, &CorpusMemo)) {
+    /// A behind-head snapshot so the graph cache declines and `memo.corpus`
+    /// exercises the per-statement fallback slot table and books directly.
+    fn with_fallback_memo(check: impl FnOnce(&ExecGraph<'_>, &CorpusMemo)) {
         let g = crate::graph::Graph::default();
-        let graph = ExecGraph::read(&g);
+        g.set_commit_ts(1);
+        let graph = ExecGraph::read_at(&g, 0);
         let memo = CorpusMemo::new(&graph);
         check(&graph, &memo);
     }
@@ -375,10 +331,35 @@ mod tests {
     }
 
     #[test]
+    fn committed_head_reads_share_one_graph_corpus_across_statements_without_charging_memo() {
+        let g = crate::graph::Graph::default();
+        let g1 = ExecGraph::read(&g);
+        let g2 = ExecGraph::read(&g);
+        let prior = crate::exec::arm_store_profiling();
+        let before = crate::exec::memo_counters();
+        let m1 = CorpusMemo::new(&g1);
+        let m2 = CorpusMemo::new(&g2);
+        let first = m1.corpus(&g1, &detail("a"), Analyzer::Standard);
+        let second = m2.corpus(&g2, &detail("a"), Analyzer::Standard);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(live_slots(&m1), 0);
+        assert_eq!(live_slots(&m2), 0);
+        assert_eq!(charged_bytes(&m1), 0);
+        assert_eq!(charged_bytes(&m2), 0);
+        assert_eq!(g1.memo_live().live_bytes(), 0);
+        assert_eq!(g2.memo_live().live_bytes(), 0);
+        drop(m1);
+        drop(m2);
+        let after = crate::exec::memo_counters();
+        crate::exec::restore_store_profiling(prior);
+        assert_eq!(after.since(before).bytes, 0);
+    }
+
+    #[test]
     fn the_same_index_and_analyzer_share_one_corpus() {
-        with_memo(|graph, memo| {
+        with_fallback_memo(|graph, memo| {
             let first = memo.corpus(graph, &detail("a"), Analyzer::Standard);
-            assert!(Rc::ptr_eq(
+            assert!(Arc::ptr_eq(
                 &first,
                 &memo.corpus(graph, &detail("a"), Analyzer::Standard)
             ));
@@ -387,23 +368,23 @@ mod tests {
 
     #[test]
     fn a_different_analyzer_or_index_is_its_own_corpus() {
-        with_memo(|graph, memo| {
+        with_fallback_memo(|graph, memo| {
             let first = memo.corpus(graph, &detail("a"), Analyzer::Standard);
             // A different analyzer tokenizes differently and a different
             // index holds different documents: each is kept alive for the
             // statement's lifetime — a COMBINE alternating sources hits
             // both slots instead of thrashing one.
             let folding = memo.corpus(graph, &detail("a"), Analyzer::StandardFolding);
-            assert!(!Rc::ptr_eq(&first, &folding));
+            assert!(!Arc::ptr_eq(&first, &folding));
             let other = memo.corpus(graph, &detail("b"), Analyzer::Standard);
-            assert!(!Rc::ptr_eq(&folding, &other));
-            assert!(Rc::ptr_eq(
+            assert!(!Arc::ptr_eq(&folding, &other));
+            assert!(Arc::ptr_eq(
                 &other,
                 &memo.corpus(graph, &detail("b"), Analyzer::Standard)
             ));
             // Re-scanning the first index after the others hits its slot
             // (the old one-slot memo would have rebuilt it).
-            assert!(Rc::ptr_eq(
+            assert!(Arc::ptr_eq(
                 &first,
                 &memo.corpus(graph, &detail("a"), Analyzer::Standard)
             ));
@@ -418,7 +399,7 @@ mod tests {
     /// resident.
     #[test]
     fn the_overflow_evicts_the_least_recently_used_slot() {
-        with_memo(|graph, memo| {
+        with_fallback_memo(|graph, memo| {
             let first = memo.corpus(graph, &detail("a"), Analyzer::Standard);
             let folding = memo.corpus(graph, &detail("a"), Analyzer::StandardFolding);
             memo.corpus(graph, &detail("b"), Analyzer::Standard);
@@ -429,15 +410,15 @@ mod tests {
             // a-std was touched last of the original three, so its slot is
             // the freshest — the overflow evicts a-folding.
             let refreshed = memo.corpus(graph, &detail("a"), Analyzer::Standard);
-            assert!(Rc::ptr_eq(&first, &refreshed));
+            assert!(Arc::ptr_eq(&first, &refreshed));
             memo.corpus(graph, &detail("one-too-many"), Analyzer::Standard);
             assert_eq!(live_slots(memo), MEMO_CAPACITY);
-            assert!(Rc::ptr_eq(
+            assert!(Arc::ptr_eq(
                 &first,
                 &memo.corpus(graph, &detail("a"), Analyzer::Standard)
             ));
             // The untouched a-folding is gone — its next scan rebuilds.
-            assert!(!Rc::ptr_eq(
+            assert!(!Arc::ptr_eq(
                 &folding,
                 &memo.corpus(graph, &detail("a"), Analyzer::StandardFolding)
             ));
@@ -459,7 +440,7 @@ mod tests {
     /// built.
     #[test]
     fn the_charged_total_is_the_retained_slots_sum() {
-        with_memo(|graph, memo| {
+        with_fallback_memo(|graph, memo| {
             overflowed(graph, memo);
             assert_eq!(charged_bytes(memo), retained_sum(memo));
             assert!(retained_sum(memo) > 0);
@@ -473,41 +454,102 @@ mod tests {
     /// to the joint bound the kernel memos charge against.
     #[test]
     fn the_shared_live_counter_tracks_the_retained_sum() {
-        with_memo(|graph, memo| {
+        with_fallback_memo(|graph, memo| {
             overflowed(graph, memo);
             assert_eq!(graph.memo_live().live_bytes(), retained_sum(memo));
         });
     }
 
-    /// The retained estimate covers every retained text — the tokens',
-    /// the property name's payload, the `df` keys' — not just the
+    /// The retained estimate covers every retained text — the postings'
+    /// term keys and the property name's payload — not just the
     /// containers' slots: the same corpus with empty strings estimates
     /// exactly the texts' bytes less.
     #[test]
     fn the_retained_estimate_counts_every_retained_text() {
-        let corpus = |property: &str, token: &str| Corpus {
-            docs: vec![CorpusDoc {
-                id: 1,
-                properties: Arc::default(),
-                fields: vec![DocField {
+        let corpus = |property: &str, token: &str| {
+            let mut tp = TermPostings::default();
+            tp.push_doc(0, [0]);
+            Corpus {
+                docs: vec![1],
+                fields: vec![CorpusField {
                     property: Arc::from(property),
-                    tokens: vec![token.to_string()],
+                    stats: FieldStats {
+                        docs: 1,
+                        total_len: 1,
+                        lengths: vec![1],
+                        postings: HashMap::from([(token.to_string(), tp)]),
+                    },
                 }],
-            }],
-            stats: HashMap::from([(
-                Arc::from(property),
-                FieldStats {
-                    docs: 1,
-                    total_len: 1,
-                    df: HashMap::from([(token.to_string(), 1)]),
-                },
-            )]),
+            }
         };
-        let texts = "lampa".len() * 2 + "name".len();
+        let texts = "lampa".len() + "name".len();
         assert_eq!(
             corpus("name", "lampa").heap_bytes() - corpus("", "").heap_bytes(),
             texts
         );
+    }
+
+    /// The inverted invariants of one build: a term's document frequency
+    /// is its posting list's length, the entries sit ascending with
+    /// non-zero term frequencies and strictly ascending positions, and a
+    /// length is recorded exactly where the field counted a document.
+    #[test]
+    fn the_postings_carry_the_document_frequencies() {
+        use crate::exec::test_support::exec_autocommit;
+        let g = crate::graph::Graph::default();
+        exec_autocommit(
+            &g,
+            "CREATE FULLTEXT INDEX t_name FOR (t:Doc) ON EACH [t.text]",
+        )
+        .unwrap();
+        exec_autocommit(
+            &g,
+            "CREATE (:Doc {text: 'alpha beta'}), (:Doc {text: 'beta beta'}), \
+             (:Doc {text: ['gamma', 'delta']}), (:Doc {other: 'alpha'}), (:Other {text: 'alpha'})",
+        )
+        .unwrap();
+        let graph = ExecGraph::read(&g);
+        let corpus = build_corpus(&graph, &detail("text"), Analyzer::Standard);
+        let stat = &corpus.fields[0].stats;
+        assert_eq!(stat.docs, 3);
+        let postings =
+            |term: &str| -> Vec<(u32, u32)> { stat.postings[term].doc_tf_iter().collect() };
+        // `beta`: two documents, twice in the second.
+        assert_eq!(postings("beta"), [(0, 1), (1, 2)]);
+        assert_eq!(stat.postings["beta"].positions_at(0), &[1]);
+        assert_eq!(stat.postings["beta"].positions_at(1), &[0, 1]);
+        // `alpha`: the first document only — the `:Other` node is outside
+        // the index population.
+        assert_eq!(postings("alpha"), [(0, 1)]);
+        assert_eq!(stat.postings["alpha"].positions_at(0), &[0]);
+        // List elements are separated by POSITION_INCREMENT_GAP so a phrase
+        // cannot bridge across array entries.
+        assert_eq!(stat.postings["gamma"].positions_at(0), &[0]);
+        assert_eq!(
+            stat.postings["delta"].positions_at(0),
+            &[1 + POSITION_INCREMENT_GAP]
+        );
+        // The vocabulary is the field's distinct tokens, every list is
+        // ascending with a positive term frequency, and a carrying
+        // document has its field length recorded.
+        assert_eq!(stat.postings.len(), 4);
+        for (term, list) in &stat.postings {
+            assert!(
+                list.postings()
+                    .windows(2)
+                    .all(|pair| pair[0].doc < pair[1].doc),
+                "{term}"
+            );
+            for (idx, (doc, tf)) in list.doc_tf_iter().enumerate() {
+                assert!(tf > 0, "{term}");
+                let positions = list.positions_at(idx);
+                assert_eq!(positions.len(), tf as usize, "{term}");
+                assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{term}");
+                assert!(stat.lengths[doc as usize] > 0);
+            }
+        }
+        // The fourth document carries no tokens in the field: no length.
+        assert_eq!(stat.lengths[3], 0);
     }
 
     /// The live slot count, read through the private state for the
@@ -522,8 +564,8 @@ mod tests {
         memo.state.borrow().ledger.charged()
     }
 
-    /// The memo's retained bytes fold into PROFILE's memo group at the
-    /// memo's drop (the kernel memo's own drop fold, ADR-0654): the
+    /// The fallback memo's retained bytes fold into PROFILE's memo group at
+    /// the memo's drop (the kernel memo's own drop fold, ADR-0654): the
     /// thread's group is a never-reset accumulator, so the pin reads it
     /// as a delta — the snapshot pattern every canonical reader uses —
     /// and the arm restores what it was (a pre-armed test thread stays
@@ -531,7 +573,8 @@ mod tests {
     #[test]
     fn the_retained_bytes_fold_into_the_profile_memo_group() {
         let g = crate::graph::Graph::default();
-        let graph = ExecGraph::read(&g);
+        g.set_commit_ts(1);
+        let graph = ExecGraph::read_at(&g, 0);
         let prior = crate::exec::arm_store_profiling();
         let before = crate::exec::memo_counters();
         let memo = CorpusMemo::new(&graph);

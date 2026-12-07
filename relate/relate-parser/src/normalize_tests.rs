@@ -2,7 +2,10 @@
 //! rewritten text, and the not-cacheable bailouts.
 
 use super::*;
-use crate::auto_parameter::{authored_spellings, substitute_auto_parameters, AuthoredSpellings};
+use crate::auto_parameter::{
+    authored_spellings, auto_parameter_number_kind, substitute_auto_parameters, AuthoredSpellings,
+    NumberKind,
+};
 use NormalizedValue::Int;
 
 /// Normalize with every preview gate closed (the dialect floor).
@@ -328,20 +331,28 @@ fn brackets_after_a_dash_render_as_written() {
     );
 }
 
-/// A string followed by `:` is a map-literal key: parameters are not map
+/// A string followed by `:` is a property-map key: parameters are not map
 /// keys and the key is structural, so it stays in the template (quoted);
-/// the value position still normalizes.
+/// the value position still normalizes. A map-literal *expression* no
+/// longer accepts a string key (rejected, as in Neo4j), so the reachable
+/// form is a pattern property map.
 #[test]
 fn map_key_strings_stay() {
     assert_eq!(
-        template("RETURN {'a': 1}"),
-        "RETURN { 'a' : $__AUTO_INT_0__ }"
+        template("CREATE (n {'a': 1})"),
+        "CREATE ( n { 'a' : $__AUTO_INT_0__ } )"
     );
     // Different keys, different templates — never a shared plan.
-    assert_ne!(template("RETURN {'a': 1}"), template("RETURN {'b': 1}"));
+    assert_ne!(
+        template("CREATE (n {'a': 1})"),
+        template("CREATE (n {'b': 1})")
+    );
     // The quoted and identifier spellings of one key keep distinct
     // templates (a miss, never a wrong key).
-    assert_ne!(template("RETURN {'a': 1}"), template("RETURN {a: 1}"));
+    assert_ne!(
+        template("CREATE (n {'a': 1})"),
+        template("CREATE (n {a: 1})")
+    );
 }
 
 /// LOAD CSV's `FIELDTERMINATOR` requires a literal string; the URL, an
@@ -370,6 +381,21 @@ fn quantifier_bounds_stay() {
     // A `*` from arithmetic is the same shape — a false positive that
     // costs a miss, never a wrong key.
     assert_ne!(template("RETURN 2 * 3"), template("RETURN 2 * 4"));
+}
+
+/// A float zero directly after `-` stays in the template: `-0.0` is the
+/// negative-zero literal, while a negated placeholder would answer `0.0`.
+/// Every other signed number still normalizes.
+#[test]
+fn signed_float_zero_stays() {
+    assert_eq!(template("RETURN -0.0 AS z"), "RETURN - 0.0 AS z");
+    assert_eq!(template("RETURN - 0.0E0 AS z"), "RETURN - 0.0E0 AS z");
+    assert_eq!(
+        template("RETURN -1.5 AS z"),
+        "RETURN - $__AUTO_FLOAT_0__ AS z"
+    );
+    assert_eq!(template("RETURN -0 AS z"), "RETURN - $__AUTO_INT_0__ AS z");
+    assert_eq!(template("RETURN 0.0 AS z"), "RETURN $__AUTO_FLOAT_0__ AS z");
 }
 
 /// A function call's first string argument stays literal: it feeds the
@@ -554,7 +580,7 @@ fn rewritten_statement_parses() {
         "MATCH (n:User {id: 'alice'}) RETURN n.name",
         "MATCH (n) WHERE n.age > 21 AND n.name STARTS WITH 'a' RETURN n ORDER BY n.age LIMIT 5",
         "MATCH (n) WHERE n.t IN [1, 2, 3] RETURN n",
-        "RETURN { 'name': 'x', age: 5 } AS m",
+        "RETURN { name: 'x', age: 5 } AS m",
         "UNWIND [1, 2] AS x RETURN x",
         "MATCH (n {id: $uid}) RETURN n",
         "match (n:person) return n limit 10",
@@ -565,7 +591,10 @@ fn rewritten_statement_parses() {
         "RETURN [1, 2, 3][0] AS first",
         "MATCH (n) RETURN n.tags[1] AS t",
         "RETURN xs[1..3] AS s",
-        "RETURN {'a': 1}['a'] AS v",
+        "RETURN {a: 1}['a'] AS v",
+        // The pattern-position string key (the still-reachable form of a
+        // quoted map key — an expression map literal rejects one).
+        "CREATE (n {'a': 1})",
         "RETURN [[1, 2][0], 3] AS xs",
         // The keyword-operand positions the preceding-token-only form of
         // the rule missed (stellar round 1): atoms, a CASE's END, and
@@ -832,5 +861,36 @@ mod substitute {
                 "{text:?} copies verbatim"
             );
         }
+    }
+}
+
+/// The number-kind reader (ADR-0779) reads back exactly the tags the
+/// normalizer writes: an extracted integer or float literal's placeholder
+/// is that number kind, a string or list placeholder none, and so is any
+/// name that is not one whole placeholder — a caller's own parameter, a
+/// truncated or padded shape.
+#[test]
+fn number_placeholders_read_back_as_their_kind() {
+    let kinds: Vec<_> = values("RETURN 1, 2.5, 'a', [1]")
+        .iter()
+        .map(|(name, _)| auto_parameter_number_kind(name))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            Some(NumberKind::Integer),
+            Some(NumberKind::Float),
+            None,
+            None
+        ]
+    );
+    for name in [
+        "p",
+        "__AUTO_INT_",
+        "__AUTO_INT_0__x",
+        "x__AUTO_INT_0__",
+        "__AUTO_REAL_0__",
+    ] {
+        assert_eq!(auto_parameter_number_kind(name), None, "{name}");
     }
 }

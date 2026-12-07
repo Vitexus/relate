@@ -134,3 +134,127 @@ fn calls_above_their_rows_contract_are_arity_errors() {
         );
     }
 }
+
+/// The four shared-contract rows the reference server answers with its
+/// direction-split sentence family (live 2026.10.2, probed 2026-12-05):
+/// `tail`, `size`, `char_length` and `nullIf` — too few is `Insufficient
+/// parameters for function '<canonical name>'`, too many `Too many
+/// parameters for …`, the canonical spelling however the user spelled
+/// the name (`character_length` for both alias spellings, `nullIf`'s
+/// CamelCase for every casing).
+#[test]
+fn the_shared_contract_rows_answer_the_reference_directed_sentences() {
+    let mut conn = common::connection();
+    for (query, sentence) in [
+        (
+            "RETURN tail()",
+            "Insufficient parameters for function 'tail'",
+        ),
+        (
+            "RETURN tail([1], 2)",
+            "Too many parameters for function 'tail'",
+        ),
+        (
+            "RETURN size()",
+            "Insufficient parameters for function 'size'",
+        ),
+        (
+            "RETURN size(1, 2)",
+            "Too many parameters for function 'size'",
+        ),
+        (
+            "RETURN char_length()",
+            "Insufficient parameters for function 'character_length'",
+        ),
+        (
+            "RETURN character_length('a', 'b')",
+            "Too many parameters for function 'character_length'",
+        ),
+        (
+            "RETURN nullIf()",
+            "Insufficient parameters for function 'nullIf'",
+        ),
+        (
+            "RETURN NULLIF(1)",
+            "Insufficient parameters for function 'nullIf'",
+        ),
+        (
+            "RETURN nullif(1, 2, 3)",
+            "Too many parameters for function 'nullIf'",
+        ),
+    ] {
+        let text = common::err_text(conn.execute(query));
+        assert!(
+            text.contains("InvalidNumberOfArguments") && text.contains(sentence),
+            "{query}: {text}"
+        );
+    }
+}
+
+/// Name and arity are resolved when the statement compiles, not when a row
+/// first evaluates the call: an empty `MATCH` table (no row ever reaches
+/// the projection), a short-circuited operand and an empty list's
+/// comprehension body still refuse an unknown name or a call outside its
+/// contract, with the error the evaluated call reports.
+#[test]
+fn an_unevaluated_call_is_resolved_at_compile_time() {
+    let mut conn = common::connection();
+    for (query, token) in [
+        (
+            "MATCH (n:Nope) RETURN toInteger() AS v",
+            "InvalidNumberOfArguments: tointeger() requires at least one argument",
+        ),
+        (
+            "RETURN toInteger() AS v",
+            "InvalidNumberOfArguments: tointeger() requires at least one argument",
+        ),
+        (
+            "MATCH (n:Nope) RETURN range(1) AS v",
+            "InvalidNumberOfArguments: range() requires two to three arguments",
+        ),
+        (
+            "RETURN false AND toString(1, 2) = 'x' AS v",
+            "InvalidNumberOfArguments: tostring() requires exactly one argument",
+        ),
+        (
+            "MATCH (n:Nope) RETURN ANY(1) AS v",
+            "UnknownFunction: unknown function ANY()",
+        ),
+        (
+            "RETURN ANY(1) AS v",
+            "UnknownFunction: unknown function ANY()",
+        ),
+        (
+            "RETURN [x IN [] | single(x)] AS v",
+            "UnknownFunction: unknown function single()",
+        ),
+    ] {
+        let text = common::err_text(conn.execute(query));
+        assert!(text.contains(token), "{query}: {text}");
+    }
+}
+
+/// The compile-time resolution leaves every valid call over an empty table
+/// answering its rows: the aggregates, a quantifier in its list-predicate
+/// form, and a builtin within its contract.
+#[test]
+fn valid_calls_over_an_empty_table_keep_their_answers() {
+    let mut conn = common::connection();
+    let result = conn
+        .query("MATCH (n:Nope) RETURN count(n) AS c, collect(n) AS l")
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![relate::Value::Int(0), common::list(vec![])]]
+    );
+    for query in [
+        "MATCH (n:Nope) RETURN toInteger('1') AS v",
+        "MATCH (n:Nope) RETURN any(x IN [1] WHERE x > 0) AS v",
+    ] {
+        assert!(conn.query(query).unwrap().rows.is_empty(), "{query}");
+    }
+    assert_eq!(
+        common::scalar_one(&mut conn, "RETURN any(x IN [1] WHERE x > 0) AS v"),
+        relate::Value::Bool(true)
+    );
+}

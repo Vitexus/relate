@@ -133,7 +133,7 @@ enum Frame<'a> {
         out: Vec<CypherValue>,
     },
     Map {
-        entries: std::collections::btree_map::Iter<'a, String, Value>,
+        entries: crate::value::map::Iter<'a>,
         /// The key of the child being converted, stashed when it was
         /// handed out and consumed when its value is placed.
         pending: Option<String>,
@@ -369,12 +369,11 @@ pub(crate) fn value_to_cypher_walk(
             Input::Value(Value::Int(i)) => Some(CypherValue::Int(*i)),
             Input::Value(Value::Float(f)) => Some(CypherValue::Float(*f)),
             Input::Value(Value::String(s)) => Some(CypherValue::Str(String::from(&**s))),
-            // CIP-246 documented deviation: the model-level CypherValue
-            // (FFI / Python surface) has no UUID variant, so UUIDs cross
-            // as their canonical STRING form.
-            Input::Value(Value::Uuid(u)) => {
-                Some(CypherValue::Str(crate::value::uuid_hyphenated(*u)))
-            }
+            // The lossless UUID crossing (ADR-0747): the model value
+            // carries the kind, so every CypherValue surface — the typed
+            // HTTP response, the checkpoint codecs, the FFI walker,
+            // Python — renders a real UUID, not its string.
+            Input::Value(Value::Uuid(u)) => Some(CypherValue::Uuid(*u)),
             // ADR-0327 documented deviation: CypherValue has no byte-array
             // variant, so bytes cross as the LIST<INTEGER> of their byte
             // values 0-255 — the representation ADR-0219 gives Python

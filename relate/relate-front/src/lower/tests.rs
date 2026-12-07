@@ -293,6 +293,7 @@ fn wrap_in_call(stmt: cl::Statement) -> cl::Statement {
             scope: cl::CallScope::None,
             optional: false,
             in_transactions: None,
+            origin: relate_parser::CallOrigin::Written,
         })],
         ..cl::Statement::default()
     }
@@ -749,8 +750,8 @@ fn temporal_fold_declines_parameters_and_clock_forms() {
     );
 }
 /// ADR-0497 §4's hidden-name contract through the boundary's own
-/// validation sequence: the boolean-position policy defers a gated name
-/// (`BooleanOperandCheck::DeferredToAdmission`), and the function-name
+/// validation sequence: the boolean-position policy admits a gated name
+/// whose feature the resolved preview set leaves off, and the function-name
 /// admission gate — later in the same sequence — answers for it, so a
 /// gated-off list-returning call in a boolean position answers
 /// UnknownFunction — never ADR-0715's coercion sentence, which would
@@ -760,7 +761,8 @@ fn a_gated_list_returning_call_in_a_boolean_position_answers_the_admission_gate(
     let error = lower_err("RETURN true AND coll.zip([1], [2])");
     assert!(error.contains("UnknownFunction"), "{error}");
     assert!(
-        !error.contains("Cannot coerce LIST to BOOLEAN"),
+        !error.contains("Cannot coerce LIST to BOOLEAN")
+            && !error.contains("Coercion of list to boolean"),
         "the boolean-position rule must not answer for a hidden name: {error}"
     );
 }

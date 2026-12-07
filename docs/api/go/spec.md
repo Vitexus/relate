@@ -30,12 +30,13 @@ result, err := conn.QueryParams("RETURN $n AS n", map[string]any{"n": 1})
 a missing store at open, in both target forms (a Native directory and a
 `.rl` bundle).
 
-## Errors (ADR-0502 §2, §3)
+## Errors (ADR-0502 §2, §3; ADR-0745)
 
 Two classes of error reach the caller:
 
 - **Engine and boundary failures** are a `*relate.Error`, decoded from the
-  ABI's error shape (`code`, `gql_status`, `stage`, `retryable`, `message`).
+  ABI's error shape (`code`, `gql_status`, `stage`, `retryable`, `kind`,
+  `message`).
 - **Client-side refusals** are plain `error` values, not `*Error`. See the
   end of this section.
 
@@ -47,7 +48,8 @@ type Error struct {
     GQLStatus string // five-character GQLSTATUS, e.g. "22G03"
     Stage     Stage  // StageCompile | StageRuntime | StageInternal
     Retryable bool   // true exactly when re-running the same work may succeed
-    Message   string // the engine's message, or the boundary's for StageInternal
+    Kind      string // the binding kind (ADR-0745): "StorageError", "SyntaxError", "WriteConflict" — the class to branch on
+    Message   string // the engine's own text for every engine error but Error::Internal (the internal stage's storage/locked/IO messages name the store the caller supplied, ADR-0745; the engine-internal variant keeps the fixed text); the boundary's for StageInternal
 }
 func (e *Error) Error() string // returns Message
 ```
@@ -116,7 +118,9 @@ maps to one Go type:
 
 Temporals are components. The zoned kinds report their local wall clock; `Zone`
 is the IANA id, or `""` when the value carries only an offset. Byte arrays come
-back as `[]any` of `int64`, and a UUID as `string`. A node's `ElementID` is `""`
+back as `[]any` of `int64`; a UUID comes back as its kind's canonical
+hyphenated `string` (ADR-0747 — Go's stdlib has no UUID type, so the text
+is the value). A node's `ElementID` is `""`
 in the `system` namespace, which has no element ids. Every entity also carries
 the deprecated numeric entity ids (ADR-0506): `Node.ID` / `Relationship.ID` are
 exactly the INTEGER Cypher `id()` returns for the same entity, and
@@ -258,6 +262,7 @@ alive:
   statement's list and in a plan node's `Warnings` — as an ABI contract
   violation naming the key and the offending value (`ABI contract violated:
   notification entry carries an unknown severity "LOUD": {...}`), the same
+
   strictness as the Java and Swift clients.
 
   `OperatorID` is set only on operator-scoped kinds and names the raising
@@ -269,6 +274,22 @@ alive:
 
 See [`examples/result_metadata.go`](examples/result_metadata.go) and
 [`examples/stats.go`](examples/stats.go).
+
+## Statement classification (ADR-0773)
+
+`Classify(cypher)` / `ClassifyParams(cypher, params)` plan a statement
+**without executing it** and return the EXPLAIN run's `Result`:
+`QueryType` (the plan-derived classification), `Plan` and
+`Notifications` populated, no rows. The statement is classified **as
+sent** — no `EXPLAIN` keyword is wrapped around the caller's text, so a
+syntax error returns the same `*Error` text `QueryParams` reports for it,
+caret at the caller's own column. `params` binds exactly as
+`QueryParams`'s, so the plan is the run's. Nothing executes under any
+preamble: `Classify("PROFILE CREATE (n)")` answers `QueryTypeWrite` and
+leaves the graph untouched. `Classify` is `ClassifyParams` with a nil
+map; the lifecycle and error-channel rules are `QueryParams`'s.
+
+See [`examples/classify.go`](examples/classify.go).
 
 **Byte arrays (ADR-0327).** The engine's statement-scoped byte array enters only through Bolt or a Rust `Value::Bytes` parameter, never through this surface's own parameters. A result value holding one renders as a list of integers 0–255 (the `value_to_cypher` crossing) and its column stamps `BINARY`; byte arrays cannot be stored as properties.
 

@@ -316,7 +316,7 @@ fn test_inline_where_lookahead_tokens() {
 
     // (query, element extractor, expected variable of the element the
     // keyword sits in, whether the element carries an inline WHERE)
-    let cases: [(&str, Element, Option<&str>, bool); 10] = [
+    let cases: [(&str, Element, Option<&str>, bool); 12] = [
         (
             "MATCH (WHERE) RETURN `WHERE`",
             node_element,
@@ -355,6 +355,18 @@ fn test_inline_where_lookahead_tokens() {
         ),
         (
             "MATCH (WHERE)<--(b) RETURN `WHERE`",
+            node_element,
+            Some("WHERE"),
+            false,
+        ),
+        (
+            "MATCH (WHERE)––(b) RETURN `WHERE`",
+            node_element,
+            Some("WHERE"),
+            false,
+        ),
+        (
+            "MATCH (WHERE)⟨–[r]–(b) RETURN `WHERE`",
             node_element,
             Some("WHERE"),
             false,
@@ -513,6 +525,77 @@ fn test_is_label_starter_lookahead_is_shared_and_offset_aware() {
         }
         other => panic!("expected a label predicate, got {other:?}"),
     }
+}
+
+/// A doubled `IS` in a pattern element: the second `IS` can start a label
+/// spec, yet the first still binds the element variable — the
+/// introducer-first reading of `IS IS` needs the second `IS` alone to be
+/// the whole label body (a label named `IS`), viable only when the token
+/// after it cannot continue a label expression. Live Neo4j 2026.11
+/// accepts `MATCH (a:Movie)<-[ IS IS !DIRECTED]-(b:Person)` — the
+/// variable `IS` beside the label expression `IS !DIRECTED` — so the
+/// doubled form reads variable-then-introducer while `[ IS IS]` keeps the
+/// introducer + label-named-`IS` reading.
+#[test]
+fn test_doubled_is_binds_the_variable_then_introduces_the_label_spec() {
+    // The reported shape: the first `IS` the relationship variable,
+    // `!DIRECTED` the type expression.
+    let stmt = parse_ok("MATCH (a:Movie)<-[ IS IS !DIRECTED]-(b:Person) RETURN count(*) AS c");
+    let rel = second_rel(&stmt);
+    assert_eq!(rel.variable.as_ref(), Some(&SmallName::from_name("IS")));
+    assert_eq!(
+        rel.type_expr,
+        Some(LabelExpr::Not(Box::new(LabelExpr::Label(
+            "DIRECTED".into()
+        )))),
+        "{rel:?}"
+    );
+    assert_eq!(rel.direction, Direction::Left);
+
+    // A plain type name after the doubled `IS`.
+    let stmt = parse_ok("MATCH ()-[ IS IS KNOWS]->() RETURN 1 AS r");
+    let rel = second_rel(&stmt);
+    assert_eq!(rel.variable.as_ref(), Some(&SmallName::from_name("IS")));
+    assert_eq!(rel.type_expr, Some(LabelExpr::Label("KNOWS".into())));
+
+    // Node patterns share the lookahead: same variable-then-introducer.
+    let stmt = parse_ok("MATCH ( IS IS !A) RETURN 1 AS r");
+    let node = first_node(&stmt);
+    assert_eq!(node.variable.as_ref(), Some(&SmallName::from_name("IS")));
+    assert_eq!(
+        node.label_expr,
+        Some(LabelExpr::Not(Box::new(LabelExpr::Label("A".into())))),
+        "{node:?}"
+    );
+
+    // `[ IS IS]`: the token after the second `IS` cannot continue a label
+    // expression, so the introducer-first reading stands — a type named
+    // `IS`, no variable.
+    let stmt = parse_ok("MATCH ()-[ IS IS]->() RETURN 1 AS r");
+    let rel = second_rel(&stmt);
+    assert_eq!(rel.variable, None, "{rel:?}");
+    assert_eq!(
+        rel.type_expr,
+        Some(LabelExpr::Label("IS".into())),
+        "{rel:?}"
+    );
+
+    // The single-`IS` and colon spellings keep their readings: the
+    // introducer-only form, the colon with a variable.
+    let stmt = parse_ok("MATCH ()-[ IS !DIRECTED]->() RETURN 1 AS r");
+    let rel = second_rel(&stmt);
+    assert_eq!(rel.variable, None, "{rel:?}");
+    assert_eq!(
+        rel.type_expr,
+        Some(LabelExpr::Not(Box::new(LabelExpr::Label(
+            "DIRECTED".into()
+        )))),
+        "{rel:?}"
+    );
+    let stmt = parse_ok("MATCH ()-[IS:KNOWS]->() RETURN count(IS) AS c");
+    let rel = second_rel(&stmt);
+    assert_eq!(rel.variable.as_ref(), Some(&SmallName::from_name("IS")));
+    assert_eq!(rel.type_expr, Some(LabelExpr::Label("KNOWS".into())));
 }
 
 /// ADR-0191 Consequences: `[true IN [1]]` (no `|`) becomes a list
@@ -710,16 +793,21 @@ fn test_pattern_comprehension_gate_reads_the_real_grammar() {
         }
     }
 
-    // Bodies that are not plain node-relationship: a bare node, juxtaposed
-    // nodes, a parenthesized subpath, and the shortestPath wrapper around
-    // one. (A named subpath inside the group is Neo4j's 42N42 -- a
+    // Bodies that are not plain node-relationship: a bare node, a
+    // parenthesized subpath, and the shortestPath wrapper around one.
+    // (A named subpath inside the group is Neo4j's 42N42 -- a
     // non-selective search cannot assign a sub-path variable -- so the
-    // group here is unnamed.)
+    // group here is unnamed.) The legal juxtapositions -- a node beside a
+    // parenthesized quantified path pattern, and group beside group --
+    // read through the same gate; the juxtaposed *node* pair is the one
+    // body the comprehension grammar refuses (see
+    // `pattern_comprehension_bodies_reject_juxtaposed_node_patterns`).
     for q in [
         "RETURN [p = (n) | p] AS r",
-        "RETURN [p = (a)(b) | p] AS r",
         "RETURN [p = ((a)-->(b)) | p] AS r",
         "RETURN [p = shortestPath(((a)-->(b))) | p] AS r",
+        "RETURN [p = (n)((a)-->(b))+ | p] AS r",
+        "RETURN [p = ((a)-->(b))+ ((c)-->(d)){2,3} | p] AS r",
     ] {
         match return_expr(&parse_ok(q)) {
             Expr::PatternComprehension(pc) => {
@@ -761,6 +849,45 @@ fn test_pattern_comprehension_gate_reads_the_real_grammar() {
             }
             other => panic!("{q}: expected a list literal, got {other:?}"),
         }
+    }
+}
+
+/// A pattern comprehension's body is the one pattern-reading grammar
+/// without node-pattern juxtaposition: the reference engine rejects
+/// `[p = (a)(b) | p]` at the `(` of the second element (a syntax error --
+/// pattern positions answer the planner's `Juxtaposition is currently
+/// only supported for quantified path patterns` instead, so this is not
+/// that message). The `=`-gate probe stays on the general grammar -- a
+/// juxtaposed body still *is* a pattern, so the comprehension reading
+/// commits -- and the committing parse refuses the adjacent node pair at
+/// the second element's `(`: the error's position is the pair's own
+/// (line, column, token), never a later one. Every juxtaposed spelling
+/// answers alike: the pair at the body's head, a longer run of bare
+/// nodes (rejected at the *second* element's `(`), anonymous nodes, a
+/// pair mid-body after a relationship chain, the segments joined at a
+/// shared boundary variable, a `WHERE`-committed body, and a keyword
+/// path-variable spelling (ADR-0191).
+#[test]
+fn pattern_comprehension_bodies_reject_juxtaposed_node_patterns() {
+    for (q, col) in [
+        ("RETURN [p = (a)(b) | p] AS r", 16),
+        ("RETURN [p = (a)(b)(c) | p] AS r", 16),
+        ("RETURN [p = ()() | p] AS r", 15),
+        ("RETURN [p = (a)-[:R]->(b) (c) | p] AS r", 27),
+        ("RETURN [p = (a)-[:R]->(b) (b)-[:S]->(c) | p] AS r", 27),
+        ("RETURN [p = (a)(b) WHERE a.x | p] AS r", 16),
+        ("RETURN [MATCH = (a)(b) | MATCH] AS r", 20),
+        ("MATCH (n) RETURN [p = (n)(m) | p] AS r", 26),
+    ] {
+        assert!(q[col - 1..].starts_with('('), "{q}: no '(' at col {col}");
+        let err = parse(q).expect_err(q);
+        assert_eq!(
+            err.message,
+            "JuxtaposedNodePatterns: a pattern comprehension body cannot juxtapose node \
+             patterns",
+            "{q}: {err}"
+        );
+        assert_eq!((err.line, err.col), (1, col), "{q}: {err}");
     }
 }
 
@@ -822,13 +949,24 @@ fn test_keyword_path_variable_after_mode_prefix_still_rejected() {
 /// before the head), so `MATCH (WHERE) < - [:R] - (b)` binds `WHERE` as
 /// the node variable and reads the relationship as incoming — the same
 /// reading live Neo4j 2026.10 gives it. The spaced head never reaches the
-/// WHERE lookahead itself (see `peek_pattern_name_is_variable`).
+/// WHERE lookahead itself (see `peek_pattern_name_is_variable`); the
+/// Unicode left-head spellings compose the same way — the
+/// `oC_LeftArrowHead` character, and the ASCII `<` spaced from a
+/// `oC_Dash` head dash.
 #[test]
 fn spaced_left_head_composes_with_a_where_named_variable() {
-    let stmt = parse_ok("MATCH (WHERE) < - [:R] - (b) RETURN b");
-    assert_eq!(
-        first_node(&stmt).variable.as_ref(),
-        Some(&SmallName::from_name("WHERE"))
-    );
-    assert_eq!(second_rel(&stmt).direction, Direction::Left);
+    for (q, want) in [
+        ("MATCH (WHERE) < - [:R] - (b) RETURN b", Direction::Left),
+        ("MATCH (WHERE) ⟨ – [:R] - (b) RETURN b", Direction::Left),
+        ("MATCH (WHERE) < – [:R] – (b) RETURN b", Direction::Left),
+        ("MATCH (WHERE) ⟨–[r]–(b) RETURN b", Direction::Left),
+    ] {
+        let stmt = parse_ok(q);
+        assert_eq!(
+            first_node(&stmt).variable.as_ref(),
+            Some(&SmallName::from_name("WHERE")),
+            "{q}"
+        );
+        assert_eq!(second_rel(&stmt).direction, want, "{q}");
+    }
 }

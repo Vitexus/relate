@@ -7,7 +7,7 @@ use relate_names::NamedToken;
 
 use crate::{plan_with_stats, ContainsCount, MatchStrategy, NoPatternStats, PatternStats};
 
-struct StubStats {
+pub(super) struct StubStats {
     labels: HashMap<String, u64>,
     rels: HashMap<String, u64>,
     eq_hits: HashMap<(String, String), u64>,
@@ -15,7 +15,7 @@ struct StubStats {
 }
 
 impl StubStats {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             labels: HashMap::new(),
             rels: HashMap::new(),
@@ -24,23 +24,23 @@ impl StubStats {
         }
     }
 
-    fn label(mut self, name: &str, count: u64) -> Self {
+    pub(super) fn label(mut self, name: &str, count: u64) -> Self {
         self.labels.insert(name.to_string(), count);
         self
     }
 
-    fn rel(mut self, name: &str, count: u64) -> Self {
+    pub(super) fn rel(mut self, name: &str, count: u64) -> Self {
         self.rels.insert(name.to_string(), count);
         self
     }
 
-    fn eq(mut self, label: &str, prop: &str, hits: u64) -> Self {
+    pub(super) fn eq(mut self, label: &str, prop: &str, hits: u64) -> Self {
         self.eq_hits
             .insert((label.to_string(), prop.to_string()), hits);
         self
     }
 
-    fn tail(mut self, label: &str, rel: &str, tail: u64) -> Self {
+    pub(super) fn tail(mut self, label: &str, rel: &str, tail: u64) -> Self {
         self.degree_tails
             .insert((label.to_string(), rel.to_string()), tail);
         self
@@ -83,7 +83,11 @@ impl PatternStats for StubStats {
     }
 }
 
-fn plan_strategy(cypher: &str, clause_idx: usize, stats: &dyn PatternStats) -> MatchStrategy {
+pub(super) fn plan_strategy(
+    cypher: &str,
+    clause_idx: usize,
+    stats: &dyn PatternStats,
+) -> MatchStrategy {
     let query = relate_front::parse_and_lower(cypher).expect("valid cypher");
     let plan = plan_with_stats(query, &mut |_| false, stats).expect("valid plan");
     plan.match_strategy(0, clause_idx)
@@ -265,5 +269,82 @@ fn cross_leg_inline_where_declines_junction_split() {
     assert_eq!(
         plan_strategy(cross_inline, 0, &shape_a),
         MatchStrategy::FrontierNfa
+    );
+}
+
+#[test]
+fn wcoj_intersect_selected_on_cyclic_patterns_and_declined_on_acyclic_or_guarded() {
+    let stats = StubStats::new()
+        .label("Person", 500)
+        .rel("KNOWS", 5_000)
+        .eq("Person", "name", 1);
+
+    let cyclic = [
+        "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) RETURN count(*)",
+        "MATCH (a:Person)-[:KNOWS]-(b:Person)-[:KNOWS]-(c:Person)-[:KNOWS]-(a) RETURN count(*)",
+        "MATCH (a:Person)-[:KNOWS]->(b:Person), (b)-[:KNOWS]->(c:Person), (a)-[:KNOWS]->(c) RETURN count(*)",
+        "MATCH (a:Person {name: 'Alice'})-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) RETURN a, b, c",
+        "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) WHERE a.name = $who RETURN a, b, c",
+        "MATCH (a)-[:KNOWS]->(b)-[:KNOWS]->(c), (a)-[:KNOWS]->(d)-[:KNOWS]->(c) RETURN count(*)",
+        "MATCH (a)-[:T1|T2]->(b)-[:T1|T2]->(c)-[:T1|T2]->(a) RETURN count(*)",
+        "MATCH REPEATABLE ELEMENTS (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) RETURN count(*)",
+        // Multi-MATCH fused cyclic patterns (including single-node anchor)
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) MATCH (b)-[:KNOWS]->(c:Person) MATCH (c)-[:KNOWS]->(a) RETURN count(*)",
+        "MATCH (c:Country) MATCH (p1:Person)-[:LIVES_IN]->(c) MATCH (p2:Person)-[:LIVES_IN]->(c) MATCH (p3:Person)-[:LIVES_IN]->(c) MATCH (p1)-[:KNOWS]-(p2) MATCH (p2)-[:KNOWS]-(p3) MATCH (p3)-[:KNOWS]-(p1) RETURN count(*)",
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) MATCH (b)-[:KNOWS]->(c:Person) MATCH (c)-[:KNOWS]->(a) MATCH (x:Country) RETURN a, b, c, x",
+    ];
+    for q in cyclic {
+        assert_eq!(
+            plan_strategy(q, 0, &stats),
+            MatchStrategy::WcojIntersect,
+            "expected WcojIntersect for: {q}"
+        );
+    }
+
+    let non_wcoj = [
+        // Acyclic 3-hop chain
+        "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(d:Person) RETURN count(*)",
+        // OPTIONAL MATCH
+        "OPTIONAL MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) RETURN count(*)",
+        // Named path variable
+        "MATCH p = (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) RETURN p",
+        // Varlen cycle
+        "MATCH (a:Person)-[:KNOWS*1..2]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) RETURN count(*)",
+        // Disconnected patterns
+        "MATCH (a:Person)-[:KNOWS]->(b:Person), (c:Person)-[:KNOWS]->(d:Person) RETURN count(*)",
+        // Conjunction rel-type expression (types_are_complete_filter is false)
+        "MATCH (a)-[:T1&T2]->(b)-[:T1]->(c)-[:T2]->(a) RETURN count(*)",
+    ];
+    for q in non_wcoj {
+        assert_ne!(
+            plan_strategy(q, 0, &stats),
+            MatchStrategy::WcojIntersect,
+            "expected non-WcojIntersect for: {q}"
+        );
+    }
+}
+
+#[test]
+fn cross_clause_declines_unfiltered_high_fanin_unshared_end() {
+    // SNW q6 shape: 100k Person, 100 City, 100k LIVES_IN (1 outgoing per Person,
+    // 1,000 incoming per City). Carrying ~2,500 filtered Persons into
+    // `MATCH (p)-[:LIVES_IN]->(c:City)` costs ~2,500 lookups via nested loop,
+    // whereas reversing to scan from `c:City` walks all 100,000 incoming edges.
+    let snw_q6 = StubStats::new()
+        .label("Person", 100_000)
+        .label("City", 100)
+        .label("Interest", 500)
+        .rel("LIVES_IN", 100_000)
+        .rel("HAS_INTEREST", 500_000)
+        .eq("Interest", "interest", 1);
+
+    let q6 = "MATCH (p:Person)-[:HAS_INTEREST]->(i:Interest {interest: 'Rust'}) \
+              WITH p, i \
+              MATCH (p)-[:LIVES_IN]->(c:City) \
+              RETURN count(p) AS n, c.city";
+    assert_eq!(
+        plan_strategy(q6, 2, &snw_q6),
+        MatchStrategy::MorselPipeline,
+        "unfiltered high-fan-in unshared City end must not reverse into HashJoinCrossClause"
     );
 }

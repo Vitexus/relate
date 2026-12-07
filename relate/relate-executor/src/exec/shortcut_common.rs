@@ -46,10 +46,15 @@ pub(super) enum Pop<'a> {
     No,
 }
 
+/// The node-level predicate fields whole-population and range-count
+/// shortcuts never check, one spelling: no inline properties and no
+/// inline `WHERE`.
+pub(super) fn node_has_no_inline_predicates(np: &relate_ir::NodePattern) -> bool {
+    np.properties.is_none() && np.where_clause.is_none()
+}
+
 pub(super) fn node_population(np: &relate_ir::NodePattern) -> Pop<'_> {
-    // The node-level predicate fields the counts never check, one
-    // spelling: no properties, no inline WHERE.
-    let plain = np.properties.is_none() && np.where_clause.is_none();
+    let plain = node_has_no_inline_predicates(np);
     if np.labels.len() == 1 && plain && super::label_expr_ok(&np.label_expr, &np.labels) {
         Pop::Label(&np.labels[0].0)
     } else if np.is_unconstrained() {
@@ -133,11 +138,11 @@ pub(super) fn single_label_node(pattern: &PathPattern) -> Option<(&SmallName, &S
 /// `None` every other expression — the one spelling every count-shaped
 /// consumer (`is_node_count`, the count-only recognizer) derives from.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Count<'a> {
+pub(crate) enum Count<'a> {
     Star,
     Of(&'a SmallName),
 }
-pub(super) fn count_of(expr: &Expr) -> Option<Count<'_>> {
+pub(crate) fn count_of(expr: &Expr) -> Option<Count<'_>> {
     match expr {
         Expr::CountStar => Some(Count::Star),
         Expr::Function {

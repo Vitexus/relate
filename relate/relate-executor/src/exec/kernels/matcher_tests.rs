@@ -92,19 +92,31 @@ fn matched_plan_shapes() {
         "MATCH (a)-[:x]->(b)-[:y]->(c) WHERE b.k = 1 OR NOT b.j IS NULL RETURN a",
         "chain",
     );
-    // 1-hop, 5+ hops, and cyclic patterns match the composable morsel pipeline:
+    // 1-hop, 5+ hops, cyclic patterns, and disjunctive static rel types
+    // match the composable morsel pipeline:
     matched("MATCH (a)-[:x]->(b) RETURN a", "chain");
     matched(
         "MATCH (a)-[:x]->(b)-[:y]->(c)-[:z]->(d)-[:w]->(e)-[:v]->(f) RETURN a",
         "chain",
     );
     matched("MATCH (a)-[:x]->(a)-[:y]->(c) RETURN a", "chain");
+    matched("MATCH (a)-[:x|:y]->(b)-[:z]->(c) RETURN a", "chain");
+    // Static label disjunctions compile via InternedLabels + CandidateStream::LabelUnion:
+    matched(
+        "MATCH (a:Person|Place)-[:x]->(b)-[:y]->(c) RETURN a",
+        "chain",
+    );
 }
 
 // Acceptance 1: the unmatched plan shapes — every structural proof's
 // decline, each keeping the per-row walker.
 #[test]
 fn unmatched_plan_shapes() {
+    // Non-disjunctive relationship type expressions keep the walker's
+    // `type_expr` evaluation (`types_are_complete_filter` is false).
+    declined("MATCH (a)-[:!x]->(b)-[:z]->(c) RETURN a");
+    declined("MATCH (a)-[:x&y]->(b)-[:z]->(c) RETURN a");
+    declined("MATCH (a)-[:%]->(b)-[:z]->(c) RETURN a");
     // Scan segment only: the batch chain's family, not a traversal.
     declined("MATCH (c:Comment) WHERE c.k > 1 RETURN c");
     // Var-length past the unroll bound MAX_UNROLL_HOPS (32) keeps the recursive walker / frontier.
@@ -118,8 +130,9 @@ fn unmatched_plan_shapes() {
     declined("MATCH (a)-[:x {k: 1}]->(b)-[:y]->(c) RETURN a");
     // A repeated rel variable keeps the walker's reconciliation.
     declined("MATCH (a)-[r:x]->(b)-[r:y]->(c) RETURN a");
-    // A dynamic label expression keeps the walker's label evaluation.
-    declined("MATCH (a:Person|Place)-[:x]->(b)-[:y]->(c) RETURN a");
+    // Negated or wildcard node label expressions keep the walker's label evaluation.
+    declined("MATCH (a:!Person)-[:x]->(b)-[:y]->(c) RETURN a");
+    declined("MATCH (a:%)-[:x]->(b)-[:y]->(c) RETURN a");
     // Predicates outside the bytecode vocabulary: a function over the row.
     declined("MATCH (a)-[:x]->(b)-[:y]->(c) WHERE size(b.k) > 1 RETURN a");
     // Hub-star declines: three patterns; no shared variable; a 3-hop

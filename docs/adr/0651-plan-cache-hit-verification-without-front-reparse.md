@@ -5,7 +5,7 @@ claim: 258b2fb58369a29c498717c7d8f6635db7ad637e
 date: 2026-11-21
 deciders: Relate maintainers
 name: 0651-plan-cache-hit-verification-without-front-reparse
-status: proposed
+status: accepted
 tags:
   - perf
   - planner
@@ -99,3 +99,11 @@ where compile and runtime verdicts can diverge pays the second run.
 - The insert gate's dynamic-operand exclusion is load-bearing in the
   same way — relaxing it would re-open a class this design no longer
   checks.
+
+## Later references
+
+[ADR-0789](./0789-list-element-and-projection-aggregate-typed-operands.md)
+adds an eager hit check: a plan reading a list with a value-decided
+element kind through a subscript, anywhere but as terminal output,
+runs its original compile, since such a hit can answer without the
+runtime type error the retry keys on.

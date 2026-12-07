@@ -41,6 +41,15 @@ picks one of the fixed namespaces (`"neo4j"`, `"system"`,
 `"system_ontologies"`, case-insensitive) and `conn.setNamespace(name)`
 switches it between transactions. Omitting the argument keeps `"neo4j"`.
 
+Handles are caller-owned (the ABI's ownership rules): `conn.close()`
+disconnects — an open transaction rolls back — and `db.close()` releases
+the store, the one way a file store becomes reopenable in the same
+process. Both are idempotent, every method but `close()` itself on a
+closed handle throws `ClosedError`, and a garbage-collected handle is
+closed by a finalizer — a safety net; `close()` is the prompt path. The
+synchronous-call refusal while an async query is in flight is its own
+type too: `SyncRefusalError`.
+
 For callers who prefer interpolation over a separate params object,
 `conn.query` doubles as a template tag (ADR-0222):
 ``conn.query`MATCH (p {name: ${name}}) RETURN p` `` — each interpolated
@@ -53,6 +62,11 @@ when the statement carries one, else the session namespace — and
 `result.queryType` is the plan-time classification as its Neo4j Query API v2
 wire code (`"r"`, `"w"`, `"rw"` or `"s"`), so a caller can tell reads from
 writes and learn which namespace a `USE`-routed statement actually ran in.
+`conn.classify(cypher, params?)` (ADR-0773) — and its async and
+template-tag forms — plans a statement as sent and never executes it: the
+resolved `Result` carries the plan-derived `queryType`, the structured
+`plan` and the plan-time `notifications`, no rows, and a syntax error
+throws the same text `query` reports for it.
 
 `result.consume().elapsedMs` is the engine-reported wall-clock elapsed
 for the statement (ADR-0221), in milliseconds — parse, plan and run,

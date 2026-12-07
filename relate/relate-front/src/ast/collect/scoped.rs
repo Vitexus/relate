@@ -163,6 +163,15 @@ struct BinderScope<'a> {
     binders: Vec<&'a SmallName>,
 }
 
+/// The names a node binds inside it, from the one binder table — the
+/// per-node read the scoped passes' shadow sets fold
+/// ([`super::binder_names`]), so the binder vocabulary exists once and
+/// no fold can drift from the table (a construct the table knows, the
+/// fold knows).
+pub(super) fn binder_names_of(expr: &Expr) -> Option<Vec<&SmallName>> {
+    binder_scope(expr).map(|scope| scope.binders)
+}
+
 fn binder_scope(expr: &Expr) -> Option<BinderScope<'_>> {
     match expr {
         Expr::ListComprehension(c) => Some(BinderScope {
@@ -193,10 +202,17 @@ fn binder_scope(expr: &Expr) -> Option<BinderScope<'_>> {
             binders: vec![&q.variable],
         }),
         // The pattern edge comes first in the table: its names are read
-        // there, then bound around the WHERE and projection.
+        // there, then bound around the WHERE and projection. The
+        // comprehension's own path variable (`p = (n)-[:R]->(m) | p`)
+        // binds beside the pattern's names.
         Expr::PatternComprehension(c) => Some(BinderScope {
             outer: 0,
-            binders: pattern_vars(std::slice::from_ref(&c.pattern)),
+            binders: c
+                .path_variable
+                .as_ref()
+                .into_iter()
+                .chain(pattern_vars(std::slice::from_ref(&c.pattern)))
+                .collect(),
         }),
         _ => None,
     }

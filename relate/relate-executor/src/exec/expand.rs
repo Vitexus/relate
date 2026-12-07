@@ -27,8 +27,8 @@ use relate_ir::{Direction, NodePattern, PathPattern};
 use crate::ctx::ExecCtx;
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{
-    bind_pattern_node, node_candidates, rel_list_binding, Binding, PathRow, RelFilter, RelHop,
-    Selection, UsedRels, VarWalk, WalkLadder,
+    bind_path_length, bind_pattern_node, node_candidates_for_want, rel_list_binding, Binding,
+    PathRow, RelFilter, RelHop, Selection, UsedRels, VarWalk, WalkLadder,
 };
 use crate::row::Row;
 
@@ -198,7 +198,15 @@ pub(crate) fn match_resolved_path(
     // gate, and the cheapest-start fallback — in one place
     // (exec/pivot.rs, beside the two selections it orchestrates):
     // `None` is the index-0 forward walk.
-    let selection = choose_start(graph, path, &row, params, residual.conjuncts, &seek);
+    let selection = choose_start(
+        graph,
+        path,
+        &row,
+        params,
+        residual.conjuncts,
+        &seek,
+        Some(plans),
+    );
     // LABS-369: record the start this walk chose (the clause's first walk
     // wins; `pivot::walk_start` owns the metric-vocabulary mapping).
     super::record_walk_start(pivot::walk_start(selection.as_ref(), &seek));
@@ -230,7 +238,7 @@ pub(crate) fn match_resolved_path(
     match selection {
         Some(Selection::Pivot((k, id))) => match_backward(&pm, k, k, id, row, used, sink),
         Some(Selection::Cheapest(k)) => cheapest_start_expansion(&pm, k, row, used, sink),
-        None => match_node(&pm, 0, row, used, forced, sink),
+        None => match_node(&pm, 0, row, used, forced, 0, sink),
     }
 }
 
@@ -304,12 +312,14 @@ pub(super) fn admit_far_node_at(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn match_node(
     pm: &PathMatch<'_, '_>,
     idx: usize,
     row: Row,
     used: UsedRels,
     forced: Option<NodeId>,
+    path_len: u32,
     sink: &mut dyn BindingSink,
 ) -> Result<()> {
     let PathMatch {
@@ -321,12 +331,16 @@ pub(crate) fn match_node(
         ..
     } = *pm;
     let np = &path.nodes[idx];
+    let start_scan = idx == 0 && path.rels.is_empty();
     let candidates = match forced {
         Some(id) => match forced_candidate(np, probe, id) {
             Some(ids) => ids,
             None => return Ok(()),
         },
-        None => node_candidates(graph, np, &row, params, residual.conjuncts)?,
+        None => {
+            let plain_want = start_scan.then(|| sink.plain_want()).flatten();
+            node_candidates_for_want(graph, np, &row, params, residual.conjuncts, plain_want)?
+        }
     };
     // The residual's ready conjuncts, derived once for the whole candidate
     // loop (every candidate binds the same names before the residual
@@ -352,10 +366,7 @@ pub(crate) fn match_node(
     // the candidates ascend strictly (checked, never assumed — an index seek
     // or a bound start need not), so no later id enters the window.
     let id_ordered_var = np.variable.as_ref().filter(|_| {
-        idx == 0
-            && path.rels.is_empty()
-            && forced.is_none()
-            && candidates.windows(2).all(|pair| pair[0] < pair[1])
+        start_scan && forced.is_none() && candidates.windows(2).all(|pair| pair[0] < pair[1])
     });
     for id in candidates {
         graph.cancel_tick()?;
@@ -388,7 +399,7 @@ pub(crate) fn match_node(
             np,
             id,
             idx,
-            path.has_path_name(),
+            path.binds_path_value(),
             node_rung,
         ) {
             continue;
@@ -397,15 +408,17 @@ pub(crate) fn match_node(
             continue;
         }
         if idx >= path.rels.len() {
-            bind_named_path(graph, path, &mut row2, complete_rung);
+            if path.binds_path_value() {
+                bind_named_path(graph, path, &mut row2, complete_rung);
+            } else if path.length_variable.is_some() {
+                bind_path_length(&mut row2, path, complete_rung, path_len);
+            }
             sink.offer(graph, row2, &used)?;
             if sink.halted() {
                 return Ok(());
             }
         } else {
-            // LABS-448: the walk phase, through the one wrapper —
-            // inclusive of the nested phases the recursion performs.
-            crate::ctx::phase_walk(|| expand_rel(pm, idx, id, row2, used.clone(), sink))?;
+            crate::ctx::phase_walk(|| expand_rel(pm, idx, id, row2, used.clone(), path_len, sink))?;
             if sink.halted() {
                 return Ok(());
             }
@@ -414,6 +427,7 @@ pub(crate) fn match_node(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_bound_rel_list(
     pm: &PathMatch<'_, '_>,
     rel_idx: usize,
@@ -421,6 +435,7 @@ fn expand_bound_rel_list(
     row: Row,
     used: UsedRels,
     ids: &[RelId],
+    path_len: u32,
     sink: &mut dyn BindingSink,
 ) -> Result<()> {
     let PathMatch {
@@ -466,16 +481,28 @@ fn expand_bound_rel_list(
                 pm.tallies,
             )
         },
-        |row, used, current| match_node(pm, rel_idx + 1, row, used, Some(current), sink),
+        |row, used, current| {
+            match_node(
+                pm,
+                rel_idx + 1,
+                row,
+                used,
+                Some(current),
+                path_len + ids.len() as u32,
+                sink,
+            )
+        },
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_rel(
     pm: &PathMatch<'_, '_>,
     rel_idx: usize,
     from: NodeId,
     row: Row,
     used: UsedRels,
+    path_len: u32,
     sink: &mut dyn BindingSink,
 ) -> Result<()> {
     let PathMatch { path, .. } = *pm;
@@ -502,19 +529,19 @@ fn expand_rel(
         // against, so the two sites cannot drift.
         match rel_list_binding(rp, &row) {
             Binding::Bound(ids) => {
-                return expand_bound_rel_list(pm, rel_idx, from, row, used, &ids, sink);
+                return expand_bound_rel_list(pm, rel_idx, from, row, used, &ids, path_len, sink);
             }
             Binding::Mismatch => return Ok(()),
             Binding::Unbound(_) | Binding::Anonymous => {}
         }
     }
     let (min_h, max_h) = crate::pattern_walk::hop_bounds(rp);
-    // LABS-161: resolve the forced first hop before entering the walk, so
+    // Resolve the forced first hop before entering the walk, so
     // walk stays coordinate-free — the seeked rel goes through the same
     // per-candidate step ([`walk_candidate`]) the enumeration applies per
     // neighbor. A seek bypasses the adjacency's type filter, so
     // `resolve_rel_seek` applied the pattern's static type filter once,
-    // at resolve time, in place of the enumeration's (LABS-801). A seek
+    // at resolve time, in place of the enumeration's. A seek
     // only exists for a fixed-length first rel (min_h = max_h = 1), so no
     // zero-hop binding coexists with it.
     if rel_idx == 0 {
@@ -530,6 +557,7 @@ fn expand_rel(
                 &[],
                 from,
                 rid,
+                path_len,
                 sink,
             );
         }
@@ -547,7 +575,15 @@ fn expand_rel(
                     row,
                     used,
                     &mut |row2, used2| {
-                        match_node(pm, rel_idx + 1, row2, used2, Some(target), sink)?;
+                        match_node(
+                            pm,
+                            rel_idx + 1,
+                            row2,
+                            used2,
+                            Some(target),
+                            path_len + 1,
+                            sink,
+                        )?;
                         Ok(sink.halted())
                     },
                 );
@@ -566,6 +602,7 @@ fn expand_rel(
             hops: 0,
             trail: Vec::new(),
         },
+        path_len,
         sink,
     )
 }
@@ -658,6 +695,7 @@ fn walk_candidate(
     trail: &[RelId],
     current: NodeId,
     rid: RelId,
+    path_len: u32,
     sink: &mut dyn BindingSink,
 ) -> Result<()> {
     let PathMatch {
@@ -706,6 +744,7 @@ fn walk_candidate(
             hops: hops + 1,
             trail: trail2,
         },
+        path_len,
         sink,
     )
 }
@@ -725,6 +764,7 @@ fn walk(
     current: NodeId,
     state: PathRow,
     vw: VarWalk,
+    path_len: u32,
     sink: &mut dyn BindingSink,
 ) -> Result<()> {
     let PathMatch {
@@ -752,8 +792,16 @@ fn walk(
             pm.tallies,
         )
     };
-    let mut descend = |row: Row, used: UsedRels, current: NodeId| {
-        match_node(pm, rel_idx + 1, row, used, Some(current), sink)?;
+    let mut descend = |row: Row, used: UsedRels, current: NodeId, hops: u32| {
+        match_node(
+            pm,
+            rel_idx + 1,
+            row,
+            used,
+            Some(current),
+            path_len + hops,
+            sink,
+        )?;
         Ok(sink.halted())
     };
     crate::pattern_walk::walk_var_length(

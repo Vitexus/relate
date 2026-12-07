@@ -4,6 +4,8 @@ use relate_names::SmallName;
 
 use relate_core::{temporal, Value};
 
+use crate::ast::number_token::is_negative_zero_spelling;
+
 /// Lowers a property access: the dynamic bracket form (`n[<expr>]`) to
 /// `DynamicProperty`, the static `n.key` form to a property expression whose
 /// key token is minted `Unresolved` for planning to resolve (ADR-0541).
@@ -222,10 +224,7 @@ pub fn lower_expr(e: &cl::Expr) -> Result<mdb::Expr> {
             })
         }
         cl::Expr::Binary(b) => binary_expr(b)?,
-        cl::Expr::Unary(u) => mdb::Expr::Unary {
-            op: unary_op(u.op)?,
-            expr: Box::new(lower_expr(&u.expr)?),
-        },
+        cl::Expr::Unary(u) => unary_expr(u)?,
         cl::Expr::Comparison(c) => super::existence::comparison_expr(
             cmp_op(c.op)?,
             lower_expr(&c.left)?,
@@ -276,7 +275,7 @@ pub fn lower_expr(e: &cl::Expr) -> Result<mdb::Expr> {
             else_expr: lower_boxed(c.else_expr.as_ref(), lower_expr)?,
         },
         cl::Expr::ExistsSubquery(s) => mdb::Expr::ExistsSubquery {
-            query: lower_statement_impl(&s.statement)?,
+            query: lower_statement_stages(&s.statement)?,
         },
         cl::Expr::ListComprehension(l) => mdb::Expr::ListComp {
             ident: l.variable.clone(),
@@ -365,10 +364,10 @@ pub fn lower_expr(e: &cl::Expr) -> Result<mdb::Expr> {
             mdb::Expr::PatternPred { path }
         }
         cl::Expr::CountSubquery(s) => mdb::Expr::CountSubquery {
-            query: lower_statement_impl(&s.statement)?,
+            query: lower_statement_stages(&s.statement)?,
         },
         cl::Expr::CollectSubquery(s) => mdb::Expr::CollectSubquery {
-            query: lower_statement_impl(&s.statement)?,
+            query: lower_statement_stages(&s.statement)?,
             // A user-written `collect { … }` shadows nothing: rebinding
             // an outer name in its body is the ordinary
             // `VariableAlreadyBound` rejection.
@@ -501,12 +500,6 @@ pub fn lower_type_expr(t: &cl::TypeExpr) -> mdb::TypeExpr {
     }
 }
 
-/// Whether `e` is the boolean literal `want` — the absorbing constant of
-/// `x OR true` / `x AND false`.
-fn is_bool_literal(e: &cl::Expr, want: bool) -> bool {
-    matches!(e, cl::Expr::Literal(cl::LiteralValue::Bool(v)) if *v == want)
-}
-
 /// The top-level `AND` conjuncts of a boolean expression, flattened
 /// left-recursively and paren-transparent — the one spelling every
 /// AND-splitting reader of the parser AST calls (the SEARCH inner-WHERE
@@ -559,6 +552,21 @@ pub(super) fn cmp_op(op: &str) -> Result<mdb::BinaryOp> {
     })
 }
 
+/// A unary operator over its lowered operand. A minus written on a float
+/// zero token is the negative-zero literal itself: the runtime negation is
+/// a subtraction from zero, which would answer `0.0`. Every other negative
+/// literal keeps its unary plan shape — off zero the two agree.
+fn unary_expr(u: &cl::UnaryExpr) -> Result<mdb::Expr> {
+    let op = unary_op(u.op)?;
+    if op == mdb::UnaryOp::Minus && is_negative_zero_spelling(&u.expr) {
+        return Ok(mdb::Expr::Float(-0.0));
+    }
+    Ok(mdb::Expr::Unary {
+        op,
+        expr: Box::new(lower_expr(&u.expr)?),
+    })
+}
+
 pub(super) fn unary_op(op: &str) -> Result<mdb::UnaryOp> {
     Ok(match op {
         "NOT" => mdb::UnaryOp::Not,
@@ -568,27 +576,27 @@ pub(super) fn unary_op(op: &str) -> Result<mdb::UnaryOp> {
     })
 }
 
-/// A boolean connective's absorbing-constant fold (the reference engine's
-/// rewriter folds it before variable resolution, so the unreachable operand
-/// is never planned or evaluated: `MiscAcceptance` "IN predicate with
-/// undefined variable is accepted when it can be rewritten away"). Exact
-/// under Cypher's three-valued logic (`null OR true` is `true`, `null AND
-/// false` is `false`).
+/// A boolean connective lowers both operands unconditionally — including
+/// one that is an absorbing boolean constant (`x OR true`, `x AND
+/// false`): live Neo4j still resolves the other operand's variables in
+/// that shape (`true OR zz` raises `Variable 'zz' not defined`), so
+/// folding the dead operand away here, before the planner's variable
+/// resolution ever sees it, would silently accept what live rejects.
+/// [`mdb::BinaryOp::absorbing_constant`] reads the same shape after
+/// lowering: the planner uses it to exempt a statically non-boolean dead
+/// operand from the static-type rule (ADR-0511), and the executor uses it
+/// to skip evaluating the dead operand's value, so neither needs a fold
+/// here.
 fn binary_expr(b: &cl::BinaryExpr) -> Result<mdb::Expr> {
     let op = bin_op(b.op)?;
-    match op {
-        mdb::BinaryOp::Or if is_bool_literal(&b.left, true) || is_bool_literal(&b.right, true) => {
-            Ok(mdb::Expr::Bool(true))
-        }
-        mdb::BinaryOp::And
-            if is_bool_literal(&b.left, false) || is_bool_literal(&b.right, false) =>
-        {
-            Ok(mdb::Expr::Bool(false))
-        }
-        _ => Ok(mdb::Expr::Binary {
-            op,
-            left: Box::new(lower_expr(&b.left)?),
-            right: Box::new(lower_expr(&b.right)?),
-        }),
+    // A product lowers in the reference's number-literal regrouped form
+    // (ADR-0779).
+    if op == mdb::BinaryOp::Mul {
+        return super::literal_chain::lower_product(&b.left, &b.right);
     }
+    Ok(mdb::Expr::Binary {
+        op,
+        left: Box::new(lower_expr(&b.left)?),
+        right: Box::new(lower_expr(&b.right)?),
+    })
 }

@@ -15,16 +15,65 @@ pub const FUNCTION_REQUIRES_ONE_ARGUMENT: &str = "function requires one argument
 /// layer composes (the [`FUNCTION_REQUIRES_ONE_ARGUMENT`] precedent).
 pub const LENGTH_REQUIRES_A_PATH: &str = "length() needs a path";
 
-/// The one spelling of `nullif()`'s two-argument arity requirement: the
-/// front-end static-argument check and the executor's implementation both
-/// state it from here, so the compile-time and runtime halves cannot drift
-/// (the [`FUNCTION_REQUIRES_ONE_ARGUMENT`] precedent).
-pub(crate) const NULLIF_REQUIRES_TWO_ARGUMENTS: &str = "nullif() requires two arguments";
+/// The one spelling of `char_length()`'s too-few arity sentence — the
+/// reference server's own (live 2026.10.2, probed 2026-12-05: a
+/// zero-argument call is `Insufficient parameters for function
+/// 'character_length'`, the canonical spelling however the user spelled
+/// the alias), the too-many direction its own sentence below.
+const CHAR_LENGTH_INSUFFICIENT_PARAMETERS: &str =
+    "Insufficient parameters for function 'character_length'";
+
+/// `char_length()`'s too-many direction (probed 2026.10.2: `Too many
+/// parameters for function 'character_length'`).
+const CHAR_LENGTH_TOO_MANY_PARAMETERS: &str = "Too many parameters for function 'character_length'";
+
+/// `nullIf()`'s too-few arity sentence — the reference server's own (live
+/// 2026.10.2, probed 2026-12-05: `Insufficient parameters for function
+/// 'nullIf'`, the canonical CamelCase spelling however the user spelled
+/// the name), the too-many direction its own sentence below.
+const NULLIF_INSUFFICIENT_PARAMETERS: &str = "Insufficient parameters for function 'nullIf'";
+
+/// `nullIf()`'s too-many direction (probed 2026.10.2: `Too many
+/// parameters for function 'nullIf'`).
+const NULLIF_TOO_MANY_PARAMETERS: &str = "Too many parameters for function 'nullIf'";
+
+/// `tail()`'s too-few arity sentence — the reference server's own (live
+/// 2026.10.2, probed 2026-12-05), the too-many direction its own
+/// sentence below.
+const TAIL_INSUFFICIENT_PARAMETERS: &str = "Insufficient parameters for function 'tail'";
+
+/// `tail()`'s too-many direction (probed 2026.10.2: `Too many parameters
+/// for function 'tail'`).
+const TAIL_TOO_MANY_PARAMETERS: &str = "Too many parameters for function 'tail'";
+
+/// `size()`'s too-few arity sentence — the reference server's own (live
+/// 2026.10.2, probed 2026-12-05), the too-many direction its own
+/// sentence below.
+const SIZE_INSUFFICIENT_PARAMETERS: &str = "Insufficient parameters for function 'size'";
+
+/// `size()`'s too-many direction (probed 2026.10.2: `Too many parameters
+/// for function 'size'`).
+const SIZE_TOO_MANY_PARAMETERS: &str = "Too many parameters for function 'size'";
 
 /// The one spelling of `format()`'s one-or-two-argument arity requirement,
 /// shared by the front-end check and the executor's implementation.
 pub(crate) const FORMAT_REQUIRES_ONE_OR_TWO_ARGUMENTS: &str =
     "format() requires one or two arguments";
+
+/// The one spelling of `keys()`'s too-few arity sentence — the
+/// reference server's own (live 2026.10.2, probed 2026-12-04, the same
+/// answer in the default dialect and under `CYPHER 25`): a
+/// zero-argument call is the compile-time arity rejection, ahead of any
+/// boolean-position coercion the call's list return would raise. The
+/// first row to carry the reference's current direction-split sentence
+/// family (`Insufficient parameters for function '…'` / `Too many
+/// parameters for function '…'`); the older rows have since been
+/// re-aligned to it.
+const KEYS_INSUFFICIENT_PARAMETERS: &str = "Insufficient parameters for function 'keys'";
+
+/// `keys()`'s too-many direction — the reference's own split (probed
+/// 2026.10.2: `keys(1, 2)` is `Too many parameters for function 'keys'`).
+const KEYS_TOO_MANY_PARAMETERS: &str = "Too many parameters for function 'keys'";
 
 /// The one spelling of `vector()`'s three-argument arity requirement, shared
 /// by the front-end check and the executor's implementation.
@@ -40,21 +89,46 @@ pub struct ArityContract {
     min: usize,
     max: usize,
     detail: &'static str,
+    /// The too-many direction's own sentence; the single-sentence
+    /// contracts pass `detail` for both directions, so every reader
+    /// answers the too-many arm with this field alone.
+    too_many: &'static str,
 }
 
 impl ArityContract {
-    /// Exactly `count` arguments.
+    /// Exactly `count` arguments, one detail for either direction.
     pub const fn exact(count: usize, detail: &'static str) -> Self {
         Self {
             min: count,
             max: count,
             detail,
+            too_many: detail,
+        }
+    }
+
+    /// Exactly `count` arguments, the reference's direction-split pair:
+    /// the too-few sentence, then the too-many one.
+    pub const fn exact_directed(
+        count: usize,
+        too_few: &'static str,
+        too_many: &'static str,
+    ) -> Self {
+        Self {
+            min: count,
+            max: count,
+            detail: too_few,
+            too_many,
         }
     }
 
     /// Between `min` and `max` arguments, inclusive.
     pub(crate) const fn range(min: usize, max: usize, detail: &'static str) -> Self {
-        Self { min, max, detail }
+        Self {
+            min,
+            max,
+            detail,
+            too_many: detail,
+        }
     }
 
     /// The least accepted argument count — the executor's dispatch gate
@@ -71,26 +145,57 @@ impl ArityContract {
     /// The authored rejection detail a call supplying `count` arguments
     /// violates, or `None` when it satisfies the contract. The accept test
     /// and the rejection travel together, so no consumer can pair them
-    /// wrongly; each layer composes the class token once around the detail.
+    /// wrongly; each layer composes the class token once around the
+    /// detail — the too-few direction's own sentence, or the too-many
+    /// direction's.
     pub fn violation(self, count: usize) -> Option<&'static str> {
         if (self.min..=self.max).contains(&count) {
             None
-        } else {
+        } else if count < self.min {
             Some(self.detail)
+        } else {
+            Some(self.too_many)
         }
     }
 }
 
-/// `char_length()`/`character_length()`'s one-argument contract.
-pub const CHAR_LENGTH_ARITY: ArityContract =
-    ArityContract::exact(1, FUNCTION_REQUIRES_ONE_ARGUMENT);
+/// `char_length()`/`character_length()`'s one-argument contract, with the
+/// reference's direction-split sentences (the canonical spelling in
+/// both, however the alias was spelled).
+pub const CHAR_LENGTH_ARITY: ArityContract = ArityContract::exact_directed(
+    1,
+    CHAR_LENGTH_INSUFFICIENT_PARAMETERS,
+    CHAR_LENGTH_TOO_MANY_PARAMETERS,
+);
 
-/// `nullif()`'s two-argument contract.
-pub const NULLIF_ARITY: ArityContract = ArityContract::exact(2, NULLIF_REQUIRES_TWO_ARGUMENTS);
+/// `nullIf()`'s two-argument contract, with the reference's
+/// direction-split sentences.
+pub const NULLIF_ARITY: ArityContract = ArityContract::exact_directed(
+    2,
+    NULLIF_INSUFFICIENT_PARAMETERS,
+    NULLIF_TOO_MANY_PARAMETERS,
+);
+
+/// `tail()`'s one-argument contract, with the reference's direction-split
+/// sentences — the one fact the front-end check, the planner and the
+/// executor's list backstop all read.
+const TAIL_ARITY: ArityContract =
+    ArityContract::exact_directed(1, TAIL_INSUFFICIENT_PARAMETERS, TAIL_TOO_MANY_PARAMETERS);
+
+/// `size()`'s one-argument contract, with the reference's direction-split
+/// sentences — the one fact the front-end check, the planner and the
+/// executor's list backstop all read.
+const SIZE_ARITY: ArityContract =
+    ArityContract::exact_directed(1, SIZE_INSUFFICIENT_PARAMETERS, SIZE_TOO_MANY_PARAMETERS);
 
 /// `format()`'s one-or-two-argument contract.
 pub const FORMAT_ARITY: ArityContract =
     ArityContract::range(1, 2, FORMAT_REQUIRES_ONE_OR_TWO_ARGUMENTS);
+
+/// `keys()`'s one-argument contract, with the reference's
+/// direction-split sentences.
+pub const KEYS_ARITY: ArityContract =
+    ArityContract::exact_directed(1, KEYS_INSUFFICIENT_PARAMETERS, KEYS_TOO_MANY_PARAMETERS);
 
 /// `vector()`'s three-argument contract.
 pub const VECTOR_ARITY: ArityContract = ArityContract::exact(3, VECTOR_REQUIRES_THREE_ARGUMENTS);
@@ -104,6 +209,9 @@ pub fn builtin_arity(name: &str) -> Option<ArityContract> {
         "char_length" | "character_length" => CHAR_LENGTH_ARITY,
         "nullif" => NULLIF_ARITY,
         "format" => FORMAT_ARITY,
+        "keys" => KEYS_ARITY,
+        "size" => SIZE_ARITY,
+        "tail" => TAIL_ARITY,
         "vector" => VECTOR_ARITY,
         _ => return None,
     })

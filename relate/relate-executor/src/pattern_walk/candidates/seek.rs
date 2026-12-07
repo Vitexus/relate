@@ -136,6 +136,52 @@ impl Seek {
         }
     }
 
+    /// Count distinct visible nodes matching this range comparison seek across
+    /// static label-conjunction `arms`, declining (`Ok(None)`) when this seek
+    /// is not a range comparison, when every arm exceeds ADR-0493's crossover
+    /// threshold, or when the graph's range-count path declines (active write
+    /// overlay or missing index).
+    pub(crate) fn count_range_arms(
+        &self,
+        graph: &ExecGraph<'_>,
+        arms: &[Vec<String>],
+    ) -> relate_core::Result<Option<usize>> {
+        let Seek::Range(key, RangeSeek::Cmp { op, bound }) = self else {
+            return Ok(None);
+        };
+        if !arms.iter().any(|arm| self.servable(graph, arm, true)) {
+            return Ok(None);
+        }
+        graph.count_range_arms(arms, key, *op, bound)
+    }
+
+    /// Returns the arm's scan population (`Some(scan_rows)`) when ADR-0493's
+    /// crossover declines a range seek, or `None` when the seek is not
+    /// crossover-declined.
+    pub(super) fn crossover_declined_rows(
+        &self,
+        graph: &ExecGraph<'_>,
+        labels: &[String],
+    ) -> Option<u64> {
+        let Seek::Range(..) = self else {
+            return None;
+        };
+        let window = self.cardinality(graph, labels)?;
+        // The planner's one population fold and gate (every label is
+        // measured here — an absent label sizes 0).
+        let scan_rows = relate_planner::crossover_scan_rows(
+            // The planner's fold rides the name representation; the label
+            // rows probe reads through the free text bridge.
+            labels
+                .iter()
+                .map(|label| SmallName::from_name(label.as_str())),
+            |l| l.with_str(|text| Some(graph.base().pattern_label_rows(text))),
+        );
+        relate_planner::range_seek_gated(window as u64, scan_rows)
+            .then_some(scan_rows)
+            .flatten()
+    }
+
     /// ADR-0493's crossover, this seek's own arm: a range window at or
     /// above a quarter of the scan population it replaces — the
     /// smallest label the pattern names (the label conjunction the
@@ -148,23 +194,7 @@ impl Seek {
     /// label set, keeps the seek (no measurement, no gate). Every
     /// other seek kind never declines here.
     fn crossover_declines(&self, graph: &ExecGraph<'_>, labels: &[String]) -> bool {
-        let Seek::Range(..) = self else {
-            return false;
-        };
-        let Some(window) = self.cardinality(graph, labels) else {
-            return false;
-        };
-        // The planner's one population fold and gate (every label is
-        // measured here — an absent label sizes 0).
-        let scan_rows = relate_planner::crossover_scan_rows(
-            // The planner's fold rides the name representation; the label
-            // rows probe reads through the free text bridge.
-            labels
-                .iter()
-                .map(|label| SmallName::from_name(label.as_str())),
-            |l| l.with_str(|text| Some(graph.base().pattern_label_rows(text))),
-        );
-        relate_planner::range_seek_gated(window as u64, scan_rows)
+        self.crossover_declined_rows(graph, labels).is_some()
     }
 }
 
@@ -277,8 +307,8 @@ pub(crate) fn leaf_seek(
     if let Some((key, seek)) = string_seek_expr(var, expr, graph, row, params) {
         return Some(Seek::Text(key, seek));
     }
-    if let Some((key, seek)) = range_seek_expr(var, expr, graph, row, params) {
-        return Some(Seek::Range(key, seek));
+    if let Some(seek) = range_seek_expr(var, expr, graph, row, params) {
+        return Some(seek);
     }
     point_seek_expr(var, expr, graph, row, params).map(|(key, seek)| Seek::Spatial(key, seek))
 }
@@ -316,35 +346,36 @@ fn range_seek_expr(
     graph: &ExecGraph<'_>,
     row: &Row,
     params: &BTreeMap<String, Value>,
-) -> Option<(String, RangeSeek)> {
+) -> Option<Seek> {
     let Expr::Binary { op, left, right } = expr else {
         return None;
     };
     let (key, bound_expr, op) = orient(|e| prop_key(e, var), left, right, *op)?;
-    // The bound side is served only through the readiness proof
-    // (`crate::eval::bound_ready`) — this recognizer is where the
-    // LABS-328 regression was caught the first time (the
-    // entity-resolution report cell's `WHERE c.key = c.cluster` returned
-    // 0 rows once the constraint's backing index materialized) and the
-    // null check below caught only the null-evaluating subset of that
-    // class. Null never satisfies an equality or a comparison, so
-    // declining to the scan tail plus the residual re-applying the
-    // predicate per candidate row is the same answer, correctly reached.
-    let bound = eval_bound(bound_expr, graph, row, params)?;
-    // A null bound is never servable.
-    if bound.is_null() {
+    if !matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::In | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Lte | BinaryOp::Gte
+    ) {
         return None;
     }
+    // The bound side is served only through the readiness proof
+    // (`crate::eval::bound_ready`). Null never satisfies an equality, `IN`,
+    // or comparison predicate, so a null bound answers an exact empty id
+    // list — short-circuiting both standalone predicates and OR-union arms
+    // where one branch's row-bound variable evaluates to null.
+    let bound = eval_bound(bound_expr, graph, row, params)?;
+    if bound.is_null() {
+        return Some(Seek::Ids(Vec::new()));
+    }
     match op {
-        BinaryOp::Eq => Some((key, RangeSeek::Eq(bound))),
+        BinaryOp::Eq => Some(Seek::Range(key, RangeSeek::Eq(bound))),
         BinaryOp::In => {
             let Value::List(xs) = bound else {
                 return None;
             };
-            Some((key, RangeSeek::In(xs)))
+            Some(Seek::Range(key, RangeSeek::In(xs)))
         }
         BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Lte | BinaryOp::Gte => {
-            Some((key, RangeSeek::Cmp { op, bound }))
+            Some(Seek::Range(key, RangeSeek::Cmp { op, bound }))
         }
         _ => None,
     }

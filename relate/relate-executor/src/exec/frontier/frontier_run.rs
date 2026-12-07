@@ -32,13 +32,10 @@
 //! arms discard every row buffered so far and fall through with the
 //! ladder's ordinary decline, so no partial answer ever escapes.
 
-use std::collections::HashSet;
-
 use relate_core::{NodeId, Result, Value};
 use relate_ir::{Clause, Expr, MatchMode, PathPattern};
 
 use crate::ctx::ExecCtx;
-use crate::eval::{eval, expr_vars};
 use crate::frontier_decline::{FrontierDeclineReason, FrontierRunDecline};
 use crate::graph::Graph;
 use crate::metrics::{FrontierCounters, WalkStart};
@@ -53,9 +50,10 @@ use super::super::record_walk_start;
 use super::super::sink::SinkProjection;
 use super::frontier::{self, FrontierRun, RunOutcome, WalkBudget};
 use super::frontier_emit::{capped_rows, CappedRun};
+pub(super) use super::frontier_exists::target_statically_empty;
+pub(crate) use super::frontier_exists::try_frontier_exists;
 use super::frontier_match::{
-    boundary, compile_frontier, decode_consumer, names_boundary_only, BoundaryPair, Consumer,
-    FrontierContract,
+    compile_frontier, decode_consumer, BoundaryPair, Consumer, FrontierContract,
 };
 use super::frontier_tables::{Endpoint, FrontierTables};
 use super::nfa;
@@ -71,7 +69,19 @@ use crate::exec::kernels::program::NodePred;
 /// onto the enclosing clause's record.
 pub(crate) enum FrontierRows {
     Served(Vec<Row>),
-    Declined(Option<FrontierDeclineReason>),
+    Declined {
+        reason: Option<FrontierDeclineReason>,
+        /// True when the decline depends only on clause structure (not on
+        /// entering rows or test stand-down flags), so later batches of the
+        /// same streaming stage can skip re-probing.
+        structural: bool,
+    },
+}
+
+impl FrontierRows {
+    fn declined(reason: Option<FrontierDeclineReason>, structural: bool) -> Self {
+        FrontierRows::Declined { reason, structural }
+    }
 }
 
 #[cfg(test)]
@@ -81,7 +91,7 @@ impl FrontierRows {
     pub(crate) fn served(self) -> Option<Vec<Row>> {
         match self {
             FrontierRows::Served(rows) => Some(rows),
-            FrontierRows::Declined(_) => None,
+            FrontierRows::Declined { .. } => None,
         }
     }
 }
@@ -114,11 +124,15 @@ pub(crate) fn try_frontier_rows(
     // the trail-enumerating DFS; a row binding exactly the seed-side
     // variable is the one legal carry (`CarryingRow`, proved per row by
     // the compile below).
-    if optional || rows.is_empty() {
-        return Ok(FrontierRows::Declined(None));
+    if optional {
+        return Ok(FrontierRows::declined(None, true));
+    }
+    if rows.is_empty() {
+        return Ok(FrontierRows::declined(None, false));
     }
     let Some(pattern) = single_quantified(ctx.graph.base(), patterns) else {
-        return Ok(FrontierRows::Declined(None));
+        let structural = !super::frontier_stood_down(ctx.graph.base());
+        return Ok(FrontierRows::declined(None, structural));
     };
     let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
     // The answer-shape gate (ADR-0478 Decision 2): the suffix's consumer
@@ -126,12 +140,12 @@ pub(crate) fn try_frontier_rows(
     // exactly the two row-shaped consumers; the Exists and WalkCount
     // consumers are other entries' own constructions, never this rung's
     // (the consumer match below keeps the walker for either).
-    // The plan-time decline rides the return value (LABS-1437), past the
+    // The plan-time decline rides the return value, past the
     // single-quantified gate — a clause the frontier family never
     // considers (no quantified pattern, the stood-down switch) names
     // nothing.
     let consumer = match decode_consumer(suffix, pattern, ctx.graph, ctx.params) {
-        Err(reason) => return Ok(FrontierRows::Declined(Some(reason.into()))),
+        Err(reason) => return Ok(FrontierRows::declined(Some(reason.into()), true)),
         Ok(consumer) => consumer,
     };
     let stats = GraphStats::new(ctx.graph.base(), ctx.params);
@@ -150,7 +164,7 @@ pub(crate) fn try_frontier_rows(
         ctx.params,
     ) {
         Ok(contract) => contract,
-        Err(reason) => return Ok(FrontierRows::Declined(Some(reason.into()))),
+        Err(reason) => return Ok(FrontierRows::declined(Some(reason.into()), false)),
     };
     let reduce = (projection.is_some() || fold.is_some()).then_some(MatchReduce {
         sink: ReduceSink::select(projection, fold),
@@ -191,10 +205,12 @@ pub(crate) fn try_frontier_rows(
         Consumer::DistinctEndpoints { .. } => serve_distinct_endpoints(&mut serving, rows)?,
         // Not this rung's consumers (the decoder never yields them): the
         // clause was never the frontier family's, so it names no decline.
-        Consumer::Exists | Consumer::WalkCount => return Ok(FrontierRows::Declined(None)),
+        Consumer::Exists { .. } | Consumer::WalkCount => {
+            return Ok(FrontierRows::declined(None, true))
+        }
     };
     if let Some(reason) = declined {
-        return Ok(FrontierRows::Declined(Some(reason)));
+        return Ok(FrontierRows::declined(Some(reason), false));
     }
     // The test counter's engagement tick (the production rung is the
     // ladder's own return value now, LABS-1117; the exists entry's own
@@ -555,108 +571,115 @@ fn for_each_admitted_endpoint_until<'r>(
     // The consumer's boundary pair is a fact of the clause's contract,
     // not of a seed: read once here, never re-derived in the hot loop.
     let pair = run.contract.consumer.pair();
+    if super::ms_bfs::eligible(run.contract, run.ctx.graph) {
+        return run_ms_bfs_rows(run, rows, pred, &mut admitted, pair, &mut f);
+    }
     for entering in rows {
         for seed in run.row_seeds(entering)? {
-            let walked =
-                match seed_run(run.ctx, run.contract, seed, &mut run.tables, &mut run.bufs)? {
-                    Ok(walked) => walked,
-                    Err(reason) => return Ok(RunLoop::Declined(reason.into())),
-                };
-            let stopped = for_each_admitted(
-                run.ctx,
-                pred,
-                &mut admitted,
-                pair,
-                seed,
-                &walked.endpoints,
-                |ctx, endpoint| f(ctx, entering, seed, endpoint),
-            )?;
-            run.tables = walked.reclaim();
-            if stopped {
-                return Ok(RunLoop::Stopped);
+            if let Some(loop_end) =
+                run_one_seed(run, entering, seed, pred, &mut admitted, pair, &mut f)?
+            {
+                return Ok(loop_end);
             }
         }
     }
     Ok(RunLoop::Exhausted)
 }
 
-/// The EXISTS arm (ADR-0478 Decision 2's first shape): a witness
-/// existence answer — a pair reaching an accepting state is a witness,
-/// the target's admission and the counted expression deciding which.
-/// `Ok(None)` is the decline — the exists probe keeps its seek. The
-/// nested-evaluation budget tick is the caller's (`patterns_exist`):
-/// one tick per engaged evaluation, exactly like the chain/hub-star
-/// arm, never on decline.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn try_frontier_exists(
-    ctx: ExecCtx<'_>,
-    patterns: &[PathPattern],
-    row: &Row,
-    match_mode: MatchMode,
-    conjuncts: &[Expr],
-    counted: Option<&Expr>,
-    stats: &GraphStats<'_>,
-) -> Result<Option<bool>> {
-    let Some(pattern) = single_quantified(ctx.graph.base(), patterns) else {
-        return Ok(None);
+/// Run a single seed through `frontier::run` and stream its admitted endpoints.
+fn run_one_seed<'r, P: NodePred>(
+    run: &mut ClauseRun<'_, '_>,
+    entering: &'r Row,
+    seed: NodeId,
+    pred: P,
+    admitted: &mut Option<P::Prepared>,
+    pair: BoundaryPair,
+    f: &mut impl FnMut(ExecCtx<'_>, &'r Row, NodeId, NodeId) -> Result<bool>,
+) -> Result<Option<RunLoop>> {
+    let walked = match seed_run(run.ctx, run.contract, seed, &mut run.tables, &mut run.bufs)? {
+        Ok(walked) => walked,
+        Err(reason) => return Ok(Some(RunLoop::Declined(reason.into()))),
     };
-    // The counted expression must read only the boundary variables: the
-    // frontier binds the boundary pair (a full node value each), and a
-    // counted name beyond them reads a binding only a witness carries —
-    // the probe's row-shaped evaluation keeps that shape. A pattern
-    // without node boundaries is the compile's own `NfaShape` decline.
-    if let Some(counted) = counted {
-        let Some((start, target)) = boundary(pattern) else {
-            return Ok(None);
+    let stopped = for_each_admitted(
+        run.ctx,
+        pred,
+        admitted,
+        pair,
+        seed,
+        &walked.endpoints,
+        |ctx, endpoint| f(ctx, entering, seed, endpoint),
+    )?;
+    run.tables = walked.reclaim();
+    Ok(stopped.then_some(RunLoop::Stopped))
+}
+
+/// Stream `(entering, seed)` pairs in bounded 64-lane chunks through MS-BFS;
+/// falls back to `run_one_seed` if the entire clause produces fewer than 2 seeds.
+fn run_ms_bfs_rows<'r, P: NodePred>(
+    run: &mut ClauseRun<'_, '_>,
+    rows: &'r [Row],
+    pred: P,
+    admitted: &mut Option<P::Prepared>,
+    pair: BoundaryPair,
+    f: &mut impl FnMut(ExecCtx<'_>, &'r Row, NodeId, NodeId) -> Result<bool>,
+) -> Result<RunLoop> {
+    let mut ws: Option<super::ms_bfs::MsBfsWorkspace> = None;
+    let mut chunk_rows: Vec<&'r Row> = Vec::with_capacity(super::ms_bfs::LANES);
+    let mut chunk_seeds: Vec<NodeId> = Vec::with_capacity(super::ms_bfs::LANES);
+
+    let mut flush = |ws: &mut Option<super::ms_bfs::MsBfsWorkspace>,
+                     chunk_rows: &mut Vec<&'r Row>,
+                     chunk_seeds: &mut Vec<NodeId>|
+     -> Result<bool> {
+        let ws_ref = match ws.as_mut() {
+            Some(w) => w,
+            None => ws.insert(super::ms_bfs::MsBfsWorkspace::new(run.ctx.graph)?),
         };
-        let mut vars = HashSet::new();
-        expr_vars(counted, &mut vars);
-        if !names_boundary_only(&vars, start, target) {
-            return Ok(None);
+        let flow = super::ms_bfs::run_endpoints_batch(
+            run.ctx,
+            run.contract,
+            ws_ref,
+            chunk_seeds,
+            |seed_idx, endpoint| {
+                let s = chunk_seeds[seed_idx];
+                if !admit_endpoint(pred, admitted, pair, run.ctx, s, endpoint)? {
+                    return Ok(std::ops::ControlFlow::Continue(()));
+                }
+                if f(run.ctx, chunk_rows[seed_idx], s, endpoint)? {
+                    Ok(std::ops::ControlFlow::Break(()))
+                } else {
+                    Ok(std::ops::ControlFlow::Continue(()))
+                }
+            },
+        )?;
+        chunk_rows.clear();
+        chunk_seeds.clear();
+        Ok(flow.is_break())
+    };
+
+    for entering in rows {
+        for seed in run.row_seeds(entering)? {
+            chunk_rows.push(entering);
+            chunk_seeds.push(seed);
+            if chunk_seeds.len() == super::ms_bfs::LANES
+                && flush(&mut ws, &mut chunk_rows, &mut chunk_seeds)?
+            {
+                return Ok(RunLoop::Stopped);
+            }
         }
     }
-    // The exists arm is a nested evaluation of the enclosing clause: its
-    // plan-time decline names nothing on the PROFILE record (the clause's
-    // own rung is the record's subject). The compile runs the row's own
-    // proof first, then the clause's — the row entry's order, so the two
-    // entries name the same decline for the same clause.
-    let contract = match compile_frontier(
-        ctx.graph.base(),
-        patterns,
-        match_mode,
-        conjuncts,
-        std::slice::from_ref(row),
-        Consumer::Exists,
-        stats,
-        ctx.params,
-    ) {
-        Ok(contract) => contract,
-        Err(_) => return Ok(None),
-    };
-    let mut run = ClauseRun::new(ctx, &contract, conjuncts, None);
-    record_walk_start(WalkStart::seed_side_forward());
-    // The probe's own endpoint body: any admitted endpoint witnesses
-    // existence — the counted expression (when the fold carried one)
-    // non-null on the boundary pair's row, else the endpoint itself.
-    let outcome = for_each_admitted_endpoint_until(
-        &mut run,
-        std::slice::from_ref(row),
-        |ctx, _entering, seed, endpoint| {
-            let Some(counted) = counted else {
-                return Ok(true);
-            };
-            let mut row = Row::new();
-            bind_boundary(&mut row, ctx, &contract, seed, endpoint);
-            Ok(!eval(ctx.graph, &row, counted, ctx.params)?.is_null())
-        },
-    )?;
-    match outcome {
-        RunLoop::Stopped => Ok(Some(true)),
-        RunLoop::Exhausted => Ok(Some(false)),
-        // The exists arm is a nested evaluation: a run-time decline keeps
-        // the probe's seek and names nothing on the PROFILE record.
-        RunLoop::Declined(_) => Ok(None),
+    if ws.is_some() || chunk_seeds.len() >= 2 {
+        if !chunk_seeds.is_empty() && flush(&mut ws, &mut chunk_rows, &mut chunk_seeds)? {
+            return Ok(RunLoop::Stopped);
+        }
+        return Ok(RunLoop::Exhausted);
     }
+    for (entering, seed) in chunk_rows.into_iter().zip(chunk_seeds) {
+        if let Some(loop_end) = run_one_seed(run, entering, seed, pred, admitted, pair, f)? {
+            return Ok(loop_end);
+        }
+    }
+    Ok(RunLoop::Exhausted)
 }
 
 /// The cheapest structural gates both entries share, before any
@@ -666,7 +689,7 @@ pub(crate) fn try_frontier_exists(
 /// entries need the one pattern anyway), and exactly one top-level
 /// quantified element — the compile's own count fact
 /// (`nfa::exactly_one_quantified`), one shared spelling, O(len).
-pub(super) fn single_quantified<'p>(
+pub(crate) fn single_quantified<'p>(
     graph: &Graph,
     patterns: &'p [PathPattern],
 ) -> Option<&'p PathPattern> {
@@ -704,7 +727,9 @@ struct Serving<'a, 'g> {
 /// typed reason is the `Err` payload, which the row entry returns to the
 /// ladder for the PROFILE record — the fact, never a second behavior
 /// beside the fall-through.
-fn recorded_run(outcome: RunOutcome) -> std::result::Result<FrontierRun, FrontierRunDecline> {
+pub(super) fn recorded_run(
+    outcome: RunOutcome,
+) -> std::result::Result<FrontierRun, FrontierRunDecline> {
     record_run(outcome.facts());
     match outcome {
         RunOutcome::Served(run) => Ok(run),
@@ -735,13 +760,10 @@ pub(super) fn seeds(
             &contract.start,
             vec![node.id],
         )?),
-        // A null binding is the walker's unbound: the scan segment owns
-        // the seed. Any other value fails the walker's prebound
-        // reconciliation on every start (`gpm_bind_node`'s fallthrough
-        // arm) — zero rows, the walker's own answer for this clause.
-        Some(Value::Null) | None => {
-            crate::exec::kernels::scan_segment(ctx, &contract.start, residual)
-        }
+        // An unbound seed-side variable scans the start segment; any
+        // prebound non-node value (including `Value::Null`) fails prebound
+        // node reconciliation (`gpm_bind_node`) — zero seeds.
+        None => crate::exec::kernels::scan_segment(ctx, &contract.start, residual),
         Some(_) => Ok(Vec::new()),
     }
 }
@@ -755,6 +777,20 @@ pub(super) fn seeds(
 pub(super) fn record_run(facts: FrontierCounters) {
     super::super::count_neighbor_walks(facts.edge_visits);
     super::super::count_frontier(facts);
+}
+
+/// One canonical endpoint admission check: the target predicate paired with
+/// the clause's boundary-pair comparison (`for_each_admitted` and the MS-BFS
+/// batch path both consult it).
+pub(super) fn admit_endpoint<P: NodePred>(
+    pred: P,
+    prepared: &mut Option<P::Prepared>,
+    pair: BoundaryPair,
+    ctx: ExecCtx<'_>,
+    seed: NodeId,
+    node: NodeId,
+) -> Result<bool> {
+    Ok(pred.admits(prepared, ctx, node)? && pair.admits(seed, node))
 }
 
 /// The run's endpoints through the target's admission and the clause's
@@ -775,7 +811,7 @@ fn for_each_admitted<P: NodePred>(
 ) -> Result<bool> {
     for endpoint in endpoints {
         ctx.graph.cancel_tick()?;
-        if !pred.admits(prepared, ctx, endpoint.node)? || !pair.admits(seed, endpoint.node) {
+        if !admit_endpoint(pred, prepared, pair, ctx, seed, endpoint.node)? {
             continue;
         }
         if f(ctx, endpoint.node)? {
@@ -868,7 +904,7 @@ fn recorded_capped_run(
 /// Bind the boundary pair onto `row`: the seed-side and target-side
 /// variables' full node values — the values the projection's stub
 /// refresh produces, the emission's own binding (`frontier_emit`).
-fn bind_boundary(
+pub(super) fn bind_boundary(
     row: &mut Row,
     ctx: ExecCtx<'_>,
     contract: &FrontierContract<'_>,

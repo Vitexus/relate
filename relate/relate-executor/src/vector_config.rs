@@ -76,6 +76,20 @@ const KEY_HNSW_M: &str = "vector.hnsw.m";
 const KEY_HNSW_EF: &str = "vector.hnsw.ef_construction";
 const KEY_SEARCH_EXPANSION: &str = "vector.default_search_expansion_factor";
 
+/// The smallest rerank-width multiplier the binary companion uses (ADR-0424,
+/// ADR-0784): the stored default of 3.0 is lifted to a window wide enough to
+/// prune, and the width no longer sets recall — the closing pass rescored
+/// every row its bound admits, so the width is a stage-1 work knob.
+pub(crate) const COMPANION_MIN_EXPANSION: f64 = 6.0;
+
+/// The largest admitted `vector.default_search_expansion_factor` (ADR-0424).
+/// The width is `expansion x limit`, so an unbounded factor turns every search
+/// into a full exact rerank (the saturating `f64 as usize` cast reaches
+/// `usize::MAX`); the factor is a tuning knob, not an exactness switch — the
+/// `RELATE_VECTOR_COMPANION` escape hatch is. A larger value is rejected at the
+/// config boundary with the typed DDL error, never silently clamped.
+pub(crate) const COMPANION_MAX_EXPANSION: f64 = 1000.0;
+
 /// The quantization type a vector index carries — the closed vocabulary
 /// the one parse admits (Neo4j dev: `SCALAR`, `BINARY` and `NONE`,
 /// case-insensitive; `INT8` and every other spelling is the typed
@@ -134,44 +148,17 @@ impl QuantizationType {
     }
 }
 
-/// The leaf shape an admission-only option key's value must carry,
-/// mirroring the ontology validator's `validate_vector_option` contract
-/// (relate-ontology/src/validate/ext.rs): `vector.hnsw.m` /
-/// `vector.hnsw.ef_construction` are `opt_int` and
-/// `vector.default_search_expansion_factor` accepts a number. Every other
-/// value-carrying key's domain (the dimension range, the metric name set,
-/// the quantization vocabulary) is beyond a shape, so its row carries a
-/// [`KeyRule`] domain parse instead; there is deliberately no shape-less
-/// [`KeyShape`] sentinel variant that `admits` everything. The legacy
-/// `vector.quantization.enabled` Bool is not a shape row: its value is
-/// kept, not merely admitted, so it carries its own
-/// [`KeyRule::LegacyQuantization`] identity.
-#[derive(Clone, Copy, PartialEq)]
-enum KeyShape {
-    Int,
-    /// A number: an `INTEGER` or a `FLOAT` (the DDL spells the expansion
-    /// factor as a float, the ontology validator accepts either).
-    Number,
-}
-
-impl KeyShape {
-    /// Whether a present value of this shape is admitted. A present null
-    /// is rejected as wrong-kind, per the ontology validator's
-    /// `read_scalar`.
-    fn admits(self, value: &Value) -> bool {
-        matches!(
-            (self, value),
-            (Self::Int, Value::Int(_)) | (Self::Number, Value::Int(_) | Value::Float(_))
-        )
-    }
-}
-
 /// What one row of [`CONFIG_KEYS`] owns: a value-carrying key's domain
 /// parse — the dimension range ([`KeyRule::Dimension`]), the metric name
 /// set ([`KeyRule::Metric`]), the quantization vocabulary
 /// ([`KeyRule::Quantization`]) or the legacy quantization Bool
-/// ([`KeyRule::LegacyQuantization`]) — or an admission-only key's leaf
-/// shape ([`KeyRule::Shape`]). Every row is a validator.
+/// ([`KeyRule::LegacyQuantization`]) — or an admission-only key's integer
+/// leaf ([`KeyRule::Int`], the two HNSW tuning keys, mirroring the ontology
+/// validator's `opt_int`). Every other value-carrying key's domain is
+/// beyond a shape, so its row carries its own parse. The legacy
+/// `vector.quantization.enabled` Bool is not an admission row: its value is
+/// kept, not merely admitted, so it carries its own
+/// [`KeyRule::LegacyQuantization`] identity.
 #[derive(Clone, Copy)]
 enum KeyRule {
     Dimension,
@@ -182,7 +169,14 @@ enum KeyRule {
     /// value is kept, to map onto the type when the `.type` row is absent
     /// (true → SCALAR, false → NONE, REL8-1062).
     LegacyQuantization,
-    Shape(KeyShape),
+    /// `vector.default_search_expansion_factor`: an `INTEGER` or `FLOAT` in
+    /// the documented range, kept as the rerank-width multiplier of the
+    /// binary companion (ADR-0424).
+    Expansion,
+    /// An admission-only `INTEGER` (`vector.hnsw.m`,
+    /// `vector.hnsw.ef_construction`): a present null or wrong-kind value is
+    /// rejected, per the ontology validator's `read_scalar`.
+    Int,
 }
 
 /// The seven-key allowlist of a stored vector index's `indexConfig`, one
@@ -199,9 +193,9 @@ const CONFIG_KEYS: [(&str, KeyRule); 7] = [
     (KEY_SIMILARITY, KeyRule::Metric),
     (KEY_QUANTIZATION, KeyRule::LegacyQuantization),
     (KEY_QUANTIZATION_TYPE, KeyRule::Quantization),
-    (KEY_HNSW_M, KeyRule::Shape(KeyShape::Int)),
-    (KEY_HNSW_EF, KeyRule::Shape(KeyShape::Int)),
-    (KEY_SEARCH_EXPANSION, KeyRule::Shape(KeyShape::Number)),
+    (KEY_HNSW_M, KeyRule::Int),
+    (KEY_HNSW_EF, KeyRule::Int),
+    (KEY_SEARCH_EXPANSION, KeyRule::Expansion),
 ];
 
 /// The DDL bound on `vector.dimensions` and a `vector()` call's dimension,
@@ -252,6 +246,7 @@ pub(crate) fn parse_config(config: &BTreeMap<String, Value>) -> Result<StoredVec
     // the newer `.type` spelling wins when both are present (the
     // admission of both keys together is unchanged).
     let mut legacy: Option<QuantizationType> = None;
+    let mut expansion: Option<f64> = None;
     for (name, rule) in CONFIG_KEYS {
         let Some(value) = config.get(name) else {
             continue;
@@ -306,10 +301,27 @@ pub(crate) fn parse_config(config: &BTreeMap<String, Value>) -> Result<StoredVec
                 }
                 _ => return Err(Error::argument_error("InvalidInputValue")),
             },
-            KeyRule::Shape(shape) => {
-                if !shape.admits(value) {
+            KeyRule::Int => {
+                if !matches!(value, Value::Int(_)) {
                     return Err(Error::argument_error("InvalidInputValue"));
                 }
+            }
+            // The factor is a finite positive number within the documented
+            // ceiling (the DDL spells it as a float, the ontology validator
+            // accepts an integer too): one fallible match rejects a wrong
+            // shape, the domain guard rejects a non-finite, non-positive or
+            // outsized value with the typed `NumberOutOfRange` error — never
+            // a silent clamp or a saturating width (ADR-0424).
+            KeyRule::Expansion => {
+                let factor = match value {
+                    Value::Int(n) => *n as f64,
+                    Value::Float(x) => *x,
+                    _ => return Err(Error::argument_error("InvalidInputValue")),
+                };
+                if !factor.is_finite() || factor <= 0.0 || factor > COMPANION_MAX_EXPANSION {
+                    return Err(Error::argument_error("NumberOutOfRange"));
+                }
+                expansion = Some(factor);
             }
         }
     }
@@ -321,6 +333,7 @@ pub(crate) fn parse_config(config: &BTreeMap<String, Value>) -> Result<StoredVec
         dimension,
         metric,
         quantization,
+        expansion,
     })
 }
 
@@ -338,6 +351,9 @@ pub(crate) struct StoredVectorConfig {
     /// carried typed, the [`StorableMetric`] sibling, so no consumer can
     /// hold a value the vocabulary does not contain.
     pub quantization: QuantizationType,
+    /// The stored `vector.default_search_expansion_factor`, when present: the
+    /// rerank-width multiplier of the binary companion (ADR-0424).
+    pub expansion: Option<f64>,
 }
 
 /// The stored read's parse — the one vocabulary parse
@@ -625,4 +641,128 @@ mod default_tests {
         let parsed = parse_config(&both).expect("both keys are admitted together");
         assert_eq!(parsed.quantization, QuantizationType::Binary);
     }
+
+    /// The expansion factor is a finite positive number within the documented
+    /// ceiling: a zero, negative, non-finite or outsized value is the typed
+    /// `NumberOutOfRange` rejection at the parse boundary, never a silent
+    /// clamp or a saturating rerank width (ADR-0424).
+    #[test]
+    fn an_out_of_range_expansion_factor_is_rejected() {
+        for bad in [
+            Value::Float(0.0),
+            Value::Float(-1.0),
+            Value::Float(f64::NAN),
+            Value::Float(f64::INFINITY),
+            Value::Float(COMPANION_MAX_EXPANSION + 1.0),
+            Value::Float(1e308),
+            Value::Int(i64::MAX),
+        ] {
+            let error = parse_config(&map(&[(KEY_SEARCH_EXPANSION, bad.clone())]))
+                .expect_err("an out-of-domain expansion factor is rejected");
+            assert!(
+                format!("{error}").contains("NumberOutOfRange"),
+                "{bad:?} rejection is typed: {error}"
+            );
+        }
+        for (ok, expected) in [
+            (Value::Float(0.5), 0.5),
+            (
+                Value::Float(COMPANION_MIN_EXPANSION),
+                COMPANION_MIN_EXPANSION,
+            ),
+            (
+                Value::Float(COMPANION_MAX_EXPANSION),
+                COMPANION_MAX_EXPANSION,
+            ),
+            (Value::Int(6), 6.0),
+        ] {
+            let parsed = parse_config(&map(&[(KEY_SEARCH_EXPANSION, ok.clone())]))
+                .expect("an in-domain expansion factor is admitted");
+            assert_eq!(parsed.expansion, Some(expected), "{ok:?}");
+        }
+    }
+
+    /// The companion's switch (ADR-0424): on by default, and only an explicit
+    /// off spelling turns it off. Unset, empty and unrecognized values keep
+    /// the default — the escape hatch is a denial, never an opt-in.
+    #[test]
+    fn the_companion_is_on_by_default_and_only_an_off_spelling_disables_it() {
+        for value in [None, Some(""), Some("on"), Some("1"), Some("true")] {
+            assert!(companion_default(value), "{value:?} keeps the default on");
+        }
+        for value in ["off", "OFF", "0", "false", "False", "no", "no\n"] {
+            assert!(
+                !companion_default(Some(value)),
+                "{value:?} is an off spelling"
+            );
+        }
+        // An unrecognized spelling is not a silent opt-out: the default is on.
+        assert!(companion_default(Some("maybe")));
+    }
+}
+
+/// The production switch: whether the binary companion (ADR-0424) may serve
+/// vector SEARCH. The companion is **on by default** for a BINARY-quantized
+/// index (the Neo4j-compatible DDL default): the scan is approximate in
+/// recall but every returned score is exact, and the rerank width is floored
+/// at the measured recall bar. The diagnostic engine switch
+/// `RELATE_VECTOR_COMPANION` is the escape hatch: `off`, `0`, `false` or `no`
+/// (case-insensitive) sends every index back to the exact paths; unset, empty
+/// and every other value keep the default. Never Cypher syntax; read per
+/// search (a cheap environment read). [`companion_eligible`] is the
+/// caller-facing form that folds in the `test-hooks` label allow-list.
+pub(crate) fn companion_enabled() -> bool {
+    companion_default(std::env::var("RELATE_VECTOR_COMPANION").ok().as_deref())
+}
+
+/// Whether the companion may serve an index on `labels`: the production
+/// switch, with the `test-hooks` label allow-list overriding it — a listed
+/// label is served, every other label is pinned to the exact paths, and an
+/// empty list restores the switch. Production builds compile the one-argument
+/// form to a call to [`companion_enabled`]; no production signature carries
+/// the test seam.
+#[cfg(feature = "test-hooks")]
+pub(crate) fn companion_eligible(labels: &[String]) -> bool {
+    let allowed = COMPANION_TEST_LABELS
+        .lock()
+        .expect("companion test labels poisoned");
+    if allowed.is_empty() {
+        return companion_enabled();
+    }
+    labels.iter().any(|l| allowed.contains(l))
+}
+
+/// Production: the label allow-list does not exist, so the switch decides.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn companion_eligible(_labels: &[String]) -> bool {
+    companion_enabled()
+}
+
+/// The switch's decision for one `RELATE_VECTOR_COMPANION` value: an off
+/// spelling disables the companion; an absent, empty or unrecognized value
+/// keeps it on (the default). One helper so the vocabulary is testable
+/// without touching the process environment.
+fn companion_default(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no"
+        )
+    })
+}
+
+#[cfg(feature = "test-hooks")]
+static COMPANION_TEST_LABELS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Enable the companion for the vector indexes on `labels` only, replacing
+/// the environment switch (an empty list restores it): a test seam behind the
+/// off-by-default `test-hooks` feature. The facade answers queries on a
+/// spawned worker thread, so the list is process-wide.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_vector_companion_labels_for_tests(labels: &[&str]) {
+    *COMPANION_TEST_LABELS
+        .lock()
+        .expect("companion test labels poisoned") =
+        labels.iter().map(|l| (*l).to_string()).collect();
 }

@@ -364,6 +364,10 @@ impl PatternStats for StatsMemo<'_> {
         )
     }
 
+    fn bound_value(&self, bound: &Expr) -> Option<relate_core::Value> {
+        self.inner.bound_value(bound)
+    }
+
     fn degree_tail(&self, label: &NamedToken, rel_type: &NamedToken) -> Option<u64> {
         self.inner.degree_tail(label, rel_type)
     }
@@ -382,5 +386,29 @@ impl PatternStats for StatsMemo<'_> {
 
     fn in_degree_sum(&self, labels: &[NamedToken], rel_types: &[NamedToken]) -> Option<u128> {
         self.inner.in_degree_sum(labels, rel_types)
+    }
+
+    fn directional_degree_stats(
+        &self,
+        label: &NamedToken,
+        rel_type: &NamedToken,
+        dir: super::DegreeDir,
+    ) -> Option<super::DirectionalDegreeStats> {
+        self.inner.directional_degree_stats(label, rel_type, dir)
+    }
+
+    fn in_degree_tail(&self, label: &NamedToken, rel_type: &NamedToken) -> Option<u64> {
+        self.inner.in_degree_tail(label, rel_type)
+    }
+
+    fn two_hop_count(
+        &self,
+        shape: super::TwoHopShape,
+        mid_label: Option<&NamedToken>,
+        first_type: &NamedToken,
+        second_type: &NamedToken,
+    ) -> Option<u128> {
+        self.inner
+            .two_hop_count(shape, mid_label, first_type, second_type)
     }
 }

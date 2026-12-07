@@ -79,12 +79,17 @@ pub use store_config::carry as carry_committed_files;
 pub use store_config::{
     peek_directory_config, peek_vfs_config, StoreConfig, LOADED_STORE_CONFIG_FILE,
 };
+/// The typed marker a checkpoint dump reports — nameable at the crate
+/// root because the `checkpoint` family above hands it to every caller.
+pub use version::PublishedMarker;
 pub use vfs::{
     atomic_write, is_bundle_path, read_to_vec, MemoryVfs, Vfs, VfsEntryKind, VfsFile, VfsMeta,
     VfsOpen, BUNDLE_EXTENSION, LEGACY_BUNDLE_EXTENSION,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use vfs::{BundleVfs, NativeVfs};
+#[doc(hidden)]
+pub use wal::ONTOLOGY_MAGIC;
 #[doc(hidden)]
 pub use wal::{check_payload_cap, MAGIC, MAX_RECORD_PAYLOAD};
 pub use wal::{

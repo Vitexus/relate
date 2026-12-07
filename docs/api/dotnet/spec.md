@@ -48,6 +48,7 @@ resolution. No release download or custom extraction occurs at runtime.
 | Database `Dispose()`, `DisposeAsync()` | Idempotently close all owned connections, then the native database. |
 | `RelateConnection.Database`, `Namespace`, `CurrentTransaction`, `IsDisposed` | Owning database, session default, current transaction or null, and disposed state. |
 | `Query(cypher, parameters = null)`, `QueryAsync(cypher, parameters = null, cancellationToken)` | One Cypher statement; return a fully materialized `QueryResult`. |
+| `Classify(cypher, parameters = null)`, `ClassifyAsync(cypher, parameters = null, cancellationToken)` | Plan one Cypher statement **without executing it** (ADR-0773): the `EXPLAIN` run's `QueryResult` — `QueryType`, `PlanJson` and `Notifications` populated, no records. The statement is classified as sent, so a syntax error throws the same `RelateException` text `Query` reports for it; parameters bind as `Query`'s, so the plan is the run's. A caller-typed `PROFILE` classifies as the statement it wraps and never runs. |
 | `ChangeNamespace(namespace)` | Change the session default between transactions; unknown namespaces fail. |
 | `SetStatementTimeout(timeout)` | Bound each following statement on the connection (ADR-0692); a statement past it is cancelled and throws `RelateException` with code `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration`. `TimeSpan.Zero` clears the bound (the default: none); a negative value throws `ArgumentOutOfRangeException`. |
 | `BeginTransaction()`, `BeginTransactionAsync(token)` | Start one explicit transaction; a second active transaction fails. |
@@ -91,9 +92,10 @@ requires preserved properties; trimmed/NativeAOT applications are not validated.
 | `DateOnly`, `TimeOnly` | DATE, LOCAL TIME |
 | UTC `DateTime`, `DateTimeOffset` | DATETIME with offset |
 | Local/unspecified `DateTime` | LOCAL DATETIME |
-| `CypherZonedDateTime`, `CypherOffsetTime` | DATETIME with IANA zone, TIME with offset |
+| `CypherZonedDateTime`, `CypherOffsetTime` | DATETIME with a named zone id (IANA region or `UTC`), TIME with offset |
 | `TimeSpan`, `CypherDuration` | DURATION; TimeSpan uses seconds and nanoseconds |
 | `CypherPoint`, `CypherVector` | POINT, typed VECTOR |
+| `System.Guid` | UUID — result values hydrate as `Guid` (ADR-0747); a `Guid` parameter keeps its pre-existing binding as the hyphenated STRING |
 | IEnumerable / byte array, dictionary / object | LIST, MAP |
 
 Locations, Cypher text, namespaces, parameter/map keys and zone IDs are C strings
@@ -131,6 +133,7 @@ converted to a non-nullable value type; incompatible conversions throw.
 | DATETIME | `DateTimeOffset`, or `CypherZonedDateTime(DateTimeOffset, ZoneId)` with `ToDateTimeOffset` / implicit conversion |
 | DURATION | `CypherDuration(Months, Days, Seconds, Nanoseconds)`; `FromTimeSpan`, `ToTimeSpan` |
 | POINT | `CypherPoint(Srid, X, Y, Z?)`; `Dimension`, Cartesian/Wgs84 2D/3D factories and SRID constants |
+| UUID | `System.Guid` — the canonical hyphenated text parses into the BCL type (ADR-0747) |
 | VECTOR | `CypherVector`: element type/name, dimension, integer-family flag; factories from singles/doubles/int32s/int64s; array-copy conversions |
 | Future unknown kind | `UnsupportedValue(KindCode)` |
 
@@ -168,7 +171,13 @@ return their bookmark from commit. Null means no commit sequence was produced.
 
 `RelateException` extends Exception and has default, message, message+inner,
 and full-detail constructors. It carries `Code`, `GqlStatus`, `Stage`
-(Unknown/Compile/Runtime/Internal) and `IsRetryable`. Both query errors and
+(Unknown/Compile/Runtime/Internal), `IsRetryable` and `Kind` (the
+machine-readable binding kind, ADR-0745: `"StorageError"`,
+`"SyntaxError"`, `"WriteConflict"` — the failure class to branch on
+without parsing the message; the `Message` is the engine's own text for
+every engine error but the engine-internal variant, including the internal
+stage's storage, locked and IO
+messages, which name the store the caller supplied). Both query errors and
 native out-parameter errors preserve the structured engine details. Native
 strings/results/builders are released even if decoding throws. Invalid ABI
 collection lengths or missing handles/keys throw rather than fabricate values.

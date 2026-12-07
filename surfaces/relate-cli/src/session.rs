@@ -23,6 +23,7 @@ use relate_splitter::split_statements;
 
 use crate::eggs;
 use crate::exec_query::{self, RenderOpts};
+use crate::progress::{Position, TxnBook};
 use crate::VERSION;
 use crate::{errors, exit_flushed, print_error, repl, telemetry, zero_effect};
 
@@ -207,6 +208,9 @@ pub(crate) struct RunOpts<'a> {
     pub(crate) width: Option<usize>,
     /// ADR-0241 per-statement timeout; `None` is no bound.
     pub(crate) timeout: Option<std::time::Duration>,
+    /// `--classify` (ADR-0773): classify each statement through
+    /// `Connection::classify` instead of executing it.
+    pub(crate) classify: bool,
     /// The engine open configuration, bundled as the type
     /// `Database::open_with` takes rather than carried field-by-field.
     pub(crate) open: relate::OpenOptions,
@@ -242,12 +246,11 @@ struct Exec<'a> {
     db_path: &'a str,
     params: std::collections::BTreeMap<String, relate::Value>,
     formatter: Formatter,
-    /// The row cap for statement output (ADR-0196); `None` is unlimited.
-    max_rows: Option<usize>,
-    /// The per-statement timeout (ADR-0241); `None` is no bound.
-    timeout: Option<std::time::Duration>,
-    /// The `.timer` display state; default OFF (SQLite behavior).
-    timer: bool,
+    /// The per-run render knobs (row cap, timeout, classify, timer), set
+    /// once at construction and mutated by the `.timer`/`.timeout` verbs —
+    /// one bundle, handed to `run_query` per statement with only the batch
+    /// progress stamped.
+    render: exec_query::RenderOpts,
     telemetry: &'a mut telemetry::Telemetry,
     query_ctx: QueryContext,
     /// The engine effect of every successful statement run since the last
@@ -258,12 +261,44 @@ struct Exec<'a> {
     /// autocommit statement outside a transaction cannot reach a later
     /// summary.
     txn_ledger: StatementEffect,
+    /// The ADR-0199 progress bookkeeping — where the open transaction
+    /// began and what rolled-back blocks discarded — one typed value the
+    /// verbs drive and the failure site reads a snapshot from. Idle in
+    /// the shell, where no run reports progress.
+    txn_book: TxnBook,
 }
 
 impl Exec<'_> {
+    /// The one constructor for the shared shape: the engine handles, the
+    /// store path, telemetry and the query context, with the inert
+    /// defaults set once (no row cap, no timeout, no classify, timer off,
+    /// empty ledger and book). Callers override what their session carries
+    /// (struct-update), never re-spell the inert half.
+    fn new<'a>(
+        db: &'a relate::Database,
+        conn: relate::Connection,
+        db_path: &'a str,
+        telemetry: &'a mut telemetry::Telemetry,
+        query_ctx: QueryContext,
+    ) -> Exec<'a> {
+        Exec {
+            db,
+            conn,
+            db_path,
+            params: std::collections::BTreeMap::new(),
+            formatter: Formatter::new(Mode::Table),
+            render: exec_query::RenderOpts::default(),
+            telemetry,
+            query_ctx,
+            txn_ledger: StatementEffect::None,
+            txn_book: TxnBook::new(),
+        }
+    }
+
     /// Interactive-shell bootstrap for the import handoffs (ADR-0279,
     /// ADR-0430 §7): no parameters, table output, REPL telemetry source.
-    /// The plain shell builds its `Exec` inline instead.
+    /// The plain shell builds through [`Exec::new`]'s struct-update form;
+    /// this hands it the REPL query context.
     #[cfg(feature = "extensions")]
     fn interactive<'a>(
         db: &'a relate::Database,
@@ -272,17 +307,12 @@ impl Exec<'_> {
         storage: telemetry::StorageKind,
         telemetry: &'a mut telemetry::Telemetry,
     ) -> Exec<'a> {
-        Exec {
+        Exec::new(
             db,
             conn,
             db_path,
-            params: std::collections::BTreeMap::new(),
-            formatter: Formatter::new(Mode::Table),
-            max_rows: None,
-            timeout: None,
-            timer: false,
             telemetry,
-            query_ctx: QueryContext {
+            QueryContext {
                 source: telemetry::QuerySource::Repl,
                 storage,
                 // The extension host has no agent-mode flag of its own; the
@@ -291,8 +321,7 @@ impl Exec<'_> {
                 agent_mode: crate::agent_mode::effective_agent_mode_from_env(None, true)
                     .map_or(true, |m| m.is_on()),
             },
-            txn_ledger: StatementEffect::None,
-        }
+        )
     }
 
     /// Emit `RELATE-CLI_QUERY` for one executed statement. `&mut self`:
@@ -365,19 +394,15 @@ pub(crate) fn run_relate(opts: RunOpts<'_>) -> ! {
     // invocation-mode trichotomy `main` already classified as a
     // `telemetry::QuerySource`.
     let mut exec = Exec {
-        db: &db,
-        conn,
-        db_path: opts.db_path,
         params: mapped,
         formatter,
-        max_rows: opts.max_rows,
-        timeout: opts.timeout,
-        // `.timer` display state; default OFF (SQLite behavior, and the pre-merge
-        // shell's default in relate-repl/src/terminal.rs).
-        timer: false,
-        telemetry,
-        query_ctx: opts.query_ctx,
-        txn_ledger: StatementEffect::None,
+        render: exec_query::RenderOpts {
+            max_rows: opts.max_rows,
+            timeout: opts.timeout,
+            classify: opts.classify,
+            ..exec_query::RenderOpts::default()
+        },
+        ..Exec::new(&db, conn, opts.db_path, telemetry, opts.query_ctx)
     };
 
     // The session kind was classified once in `main`; dispatch on it
@@ -423,7 +448,7 @@ fn exec_relate_input(exec: &mut Exec<'_>, input: &str) -> i32 {
     statements.retain(|s| !s.trim().is_empty());
     let total = statements.len();
     for (i, stmt) in statements.iter().enumerate() {
-        let at = (fail_fast && total > 1).then(|| errors::Position::new(i + 1, total));
+        let at = (fail_fast && total > 1).then(|| Position::new(i + 1, total));
         let stmt_code = exec_relate_stmt(exec, stmt.trim(), at);
         if stmt_code != 0 {
             code = stmt_code;
@@ -435,7 +460,7 @@ fn exec_relate_input(exec: &mut Exec<'_>, input: &str) -> i32 {
     code
 }
 
-fn exec_relate_stmt(exec: &mut Exec<'_>, stmt: &str, at: Option<errors::Position>) -> i32 {
+fn exec_relate_stmt(exec: &mut Exec<'_>, stmt: &str, at: Option<Position>) -> i32 {
     let cmd = stmt.split_whitespace().next().unwrap_or("");
     match cmd {
         ".quit" | ".exit" | "EXIT" | "exit" => {
@@ -454,11 +479,11 @@ fn exec_relate_stmt(exec: &mut Exec<'_>, stmt: &str, at: Option<errors::Position
         ".timer" => {
             match stmt.split_whitespace().nth(1) {
                 Some("on") => {
-                    exec.timer = true;
+                    exec.render.timer = true;
                     println!("Timer: on");
                 }
                 Some("off") => {
-                    exec.timer = false;
+                    exec.render.timer = false;
                     println!("Timer: off");
                 }
                 _ => println!("Usage: .timer on|off"),
@@ -469,21 +494,21 @@ fn exec_relate_stmt(exec: &mut Exec<'_>, stmt: &str, at: Option<errors::Position
             // ADR-0692: show, set or clear the per-statement budget, with
             // the same value grammar as `--timeout`.
             match stmt.split_whitespace().nth(1) {
-                None => match exec.timeout.filter(|limit| !limit.is_zero()) {
+                None => match exec.render.timeout.filter(|limit| !limit.is_zero()) {
                     Some(limit) => println!("Timeout: {limit:?}"),
                     None => println!("Timeout: off"),
                 },
                 Some("off") => {
-                    exec.timeout = None;
+                    exec.render.timeout = None;
                     println!("Timeout: off");
                 }
                 Some(value) => match crate::timeout::parse_timeout(value) {
                     Ok(limit) if limit.is_zero() => {
-                        exec.timeout = None;
+                        exec.render.timeout = None;
                         println!("Timeout: off");
                     }
                     Ok(limit) => {
-                        exec.timeout = Some(limit);
+                        exec.render.timeout = Some(limit);
                         println!("Timeout: {limit:?}");
                     }
                     Err(message) => println!("Usage: .timeout [DURATION|off] ({message})"),
@@ -491,10 +516,10 @@ fn exec_relate_stmt(exec: &mut Exec<'_>, stmt: &str, at: Option<errors::Position
             }
             0
         }
-        ".begin" => exec.begin(),
+        ".begin" => exec.begin(at),
         ".commit" => exec.commit(),
-        ".rollback" => exec.rollback(),
-        ".checkpoint" => report(exec.db.checkpoint()),
+        ".rollback" => exec.rollback(at),
+        ".checkpoint" => report(&exec.db.checkpoint()),
         ".info" => exec.info(),
         other if other.starts_with('.') => {
             if let Some(code) = eggs::try_dispatch(
@@ -517,21 +542,28 @@ fn exec_relate_stmt(exec: &mut Exec<'_>, stmt: &str, at: Option<errors::Position
 }
 
 /// A `.`-command's `Result<()>` to exit-code policy, written once: 0 on
-/// success, the error on stderr and 1 on failure.
-fn report(result: relate::Result<()>) -> i32 {
-    result.map(|_| 0).unwrap_or_else(|e| {
-        print_error(e);
-        1
-    })
+/// success, the error on stderr and 1 on failure. Borrowed, so a caller
+/// can settle transaction state from the same result it reported.
+fn report(result: &relate::Result<()>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            print_error(e);
+            1
+        }
+    }
 }
 
 impl Exec<'_> {
     /// `.begin` (ADR-0028) with the ADR-0402 ledger opened with it: the
-    /// commit summary counts only statements this transaction ran. A failed
-    /// `begin` leaves the live transaction's ledger alone.
-    fn begin(&mut self) -> i32 {
-        let code = report(self.conn.begin());
-        self.reset_ledger(code);
+    /// commit summary counts only statements this transaction ran, and the
+    /// ADR-0199 bookkeeping records where in the batch the transaction
+    /// began, so a later failure can split the completed statements there.
+    /// A failed `begin` leaves both alone.
+    fn begin(&mut self, at: Option<Position>) -> i32 {
+        let result = self.conn.begin();
+        let code = report(&result);
+        self.settle_txn(&result, |book| book.begin(at));
         code
     }
 
@@ -542,7 +574,8 @@ impl Exec<'_> {
         // ADR-0502 §7: the engine commit returns the transaction's
         // bookmark; the shell's `.commit` reports success only — no
         // bookmark echo is printed.
-        let code = report(self.conn.commit().map(|_| ()));
+        let result = self.conn.commit().map(|_| ());
+        let code = report(&result);
         // A proceeding run's summary is an advisory, not a diagnostic: the
         // one emission, so it never spends the agent-feedback hint's
         // once-per-run latch.
@@ -551,27 +584,34 @@ impl Exec<'_> {
             self.query_ctx.source,
             self.txn_ledger,
         ));
-        self.reset_ledger(code);
+        self.settle_txn(&result, TxnBook::close);
         code
     }
 
     /// `.rollback` — the discard was asked for, so no summary (ADR-0402
-    /// Decision 4); only the ledger resets.
-    fn rollback(&mut self) -> i32 {
-        let code = report(self.conn.rollback());
-        self.reset_ledger(code);
+    /// Decision 4). The ADR-0199 bookkeeping drops the whole block with it:
+    /// from its `.begin` to this `.rollback`, delimiters included, none of
+    /// those statements is durable.
+    fn rollback(&mut self, at: Option<Position>) -> i32 {
+        let result = self.conn.rollback();
+        let code = report(&result);
+        self.settle_txn(&result, |book| book.discard_through(at));
         code
     }
 
-    /// The one ledger reset for the three transaction commands: a successful
-    /// `.begin`, `.commit` or `.rollback` starts a fresh ADR-0402 ledger, and
-    /// a failed one leaves the live transaction's ledger alone. Every
-    /// statement folds in as it runs, so this reset is the only place a
-    /// statement's effect leaves the ledger — no in-transaction guard
-    /// duplicates it.
-    fn reset_ledger(&mut self, code: i32) {
-        if code == 0 {
+    /// The one transition a transaction command's outcome drives, read
+    /// from the command's typed result: on success the ADR-0402 ledger
+    /// resets and `apply` drives the ADR-0199 bookkeeping — `.begin` opens
+    /// where the run saw it, `.commit` just closes, `.rollback` discards
+    /// the block it closed and closes. A failed command leaves both alone:
+    /// the transaction that is still open keeps its ledger and its
+    /// recorded origin. Every statement folds into the ledger as it runs,
+    /// so this reset is the only place a statement's effect leaves the
+    /// ledger — no in-transaction guard duplicates it.
+    fn settle_txn(&mut self, result: &relate::Result<()>, apply: impl FnOnce(&mut TxnBook)) {
+        if result.is_ok() {
             self.txn_ledger = StatementEffect::None;
+            apply(&mut self.txn_book);
         }
     }
 
@@ -579,21 +619,19 @@ impl Exec<'_> {
     /// timeout, `.timer`), forwarding the bundle's fields so the dispatcher
     /// arm does not re-thread them. `at` is the batch statement's position
     /// (ADR-0199), absent for a single statement and in the shell.
-    fn run_query(&mut self, query: &str, at: Option<errors::Position>) -> i32 {
-        let progress = at.map(|at| errors::Progress {
-            at,
-            in_transaction: self.conn.in_transaction(),
-        });
+    fn run_query(&mut self, query: &str, at: Option<Position>) -> i32 {
+        // The one boundary where engine truth meets the session's
+        // bookkeeping (ADR-0199): the book owns the partition arithmetic,
+        // the engine owns whether a transaction is open.
+        let progress = at.map(|at| self.txn_book.snapshot(at, self.conn.in_transaction()));
         let run = exec_query::exec_relate_query(
             &mut self.conn,
             query,
             &self.params,
             &self.formatter,
             RenderOpts {
-                max_rows: self.max_rows,
-                timeout: self.timeout,
                 progress,
-                timer: self.timer,
+                ..self.render
             },
         );
         let code = run.code;

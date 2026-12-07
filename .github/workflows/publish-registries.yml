@@ -594,8 +594,10 @@ jobs:
   # publish-registries.yml, environment `release`, glob Relate.Net) is
   # registered per docs/PUBLISHING.md; the environment field is what makes
   # a token minted outside `release` unusable. Direct dispatch only: a
-  # chained call's OIDC token names release.yml, which the policy does not
-  # name, so the exchange fails closed.
+  # chained call's OIDC token names release.yml, which this policy does not
+  # name, so the exchange fails closed. The release's own publish-nuget job
+  # (ADR-0785) publishes from a cut under a second policy naming release.yml;
+  # this job stays the direct-dispatch recovery and backfill arm.
   nuget:
     name: Publish Relate.Net to NuGet
     needs: registry-owner
@@ -694,10 +696,12 @@ jobs:
           shopt -s nullglob
           packages=(dist/*.nupkg)
           symbols=(dist/*.snupkg)
-          # The symbols package rides the same key; nuget.org links it to the
-          # package the push just published.
+          # `dotnet nuget push` of a .nupkg also pushes its sibling .snupkg
+          # unless told not to; --no-symbols keeps the two pushes explicit,
+          # so the symbols package goes up exactly once (a second push is a
+          # 409 while the first is pending validation, ADR-0785).
           dotnet nuget push "${packages[0]}" --api-key "$NUGET_API_KEY" \
-            --source https://api.nuget.org/v3/index.json
+            --no-symbols --source https://api.nuget.org/v3/index.json
           dotnet nuget push "${symbols[0]}" --api-key "$NUGET_API_KEY" \
             --source https://api.nuget.org/v3/index.json
 
@@ -842,6 +846,31 @@ jobs:
           else
             mvn -B -f clients/java/pom.xml deploy -Pcentral-publish \
               -Drelate.natives.dir="$PWD/natives"
+          fi
+
+      # ADR-0750: the Android archive publishes beside the jars, from the
+      # same release assets (the two Android FFI archives were downloaded
+      # and attestation-verified with the rest). The classes, sources and
+      # javadoc are the Java jars' own build output from the step above.
+      # Order matters on a re-run: the jars are already on Central by now,
+      # so recover an AAR-only failure with a dispatch that skips them.
+      - name: Assemble and publish the Android archive
+        env:
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
+        run: |
+          set -euo pipefail
+          for pair in "aarch64-linux-android:arm64-v8a" "x86_64-linux-android:x86_64"; do
+            triple="${pair%%:*}"; abi="${pair##*:}"
+            mkdir -p "android-natives/$abi"
+            tar xzf "ffi/relate-ffi-$triple.tar.gz" -C "android-natives/$abi"
+          done
+          bash scripts/android-aar.sh assemble --natives android-natives --out android-aar
+          if [ "${{ inputs.maven-dry-run }}" = "true" ]; then
+            bash scripts/android-aar.sh publish --out android-aar --dry-run
+          else
+            bash scripts/android-aar.sh publish --out android-aar
           fi
 
   # A rehearsal for the APT/RPM signing lanes before they exist as

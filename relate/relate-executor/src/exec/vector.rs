@@ -14,19 +14,29 @@ use relate_model::EntityKind;
 
 use crate::ctx::ExecCtx;
 use crate::exec::candidates::{
-    enumerated_node_prop, expect_enumerated_candidate, index_population, node_population_ids,
-    ranked_candidates, resolve_search_index, TopWindow,
+    enumerated_node_prop, index_population, node_population_ids, ranked_candidates,
+    resolve_search_index, TopWindow,
 };
 use crate::exec::count_vector_scan;
 use crate::exec::ddl_options::index_config;
 use crate::exec::search_filters::{
-    prepare_search_filters, search_filter_passes, PreparedSearchFilter,
+    entity_filters_pass, prepare_search_filters, search_filter_passes, PreparedSearchFilter,
 };
 use crate::metrics::VectorScanCounters;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
-use crate::vector_config::{StorableMetric, StoredVectorConfig};
-use crate::vector_similarity::{similarity_row, value_coords, PreparedQuery};
+use crate::vector_config::{
+    QuantizationType, StorableMetric, StoredVectorConfig, COMPANION_MIN_EXPANSION,
+};
+use crate::vector_rabitq::CompanionQuery;
+use crate::vector_similarity::{value_coords, PreparedQuery};
+
+// The exact-rerank policy (the rerank width, the rank bar and upper bound, the
+// separation rule, and the `Reranker`) lives in its own child module so the
+// scan orchestration here stays one concern.
+mod rerank;
+
+use rerank::{companion_width, finite_or_infinity, Reranker};
 
 pub(crate) fn vector_operand(value: &Value) -> Result<Option<Vec<f64>>> {
     // The query side converts once per search (ADR-0256) through the one
@@ -76,11 +86,10 @@ fn stored_config(
     // defaults), and every failure folds onto the drift contract —
     // through the stored read's parse, whose one legacy fold keeps
     // indexes older builds created queryable.
-    let empty = BTreeMap::new();
     let config = index_config(options)
         .map_err(|_| invalid_index_option(index_name))?
-        .unwrap_or(&empty);
-    crate::vector_config::parse_stored_config(config).map_err(|_| invalid_index_option(index_name))
+        .unwrap_or_default();
+    crate::vector_config::parse_stored_config(&config).map_err(|_| invalid_index_option(index_name))
 }
 
 /// The catalog-descriptor phase: fetch the index detail and options,
@@ -110,16 +119,31 @@ pub(crate) fn resolve_vector_index(
     // invariant) — no fabricated empty property name, and a drifted
     // multi-property detail fails loudly instead of first() quietly
     // picking a winner (stellar round 1, std-5).
-    if detail.properties.len() != 1 {
+    let [property] = detail.properties.as_slice() else {
         return Err(Error::execution(format!(
             "InvalidIndexDefinition: vector index {index_name} must index exactly one property"
         )));
-    }
-    let property = detail.properties[0].clone();
+    };
+    let property = property.clone();
+    // The companion serves a BINARY-quantized index unless the engine switch
+    // disables it (the default is on, ADR-0424); its rerank width is the
+    // stored expansion factor, floored at [`COMPANION_MIN_EXPANSION`] and
+    // ceilinged by the parse's `COMPANION_MAX_EXPANSION` admission (the
+    // stored read already rejected an out-of-domain value as catalog drift,
+    // so this trusts it). [`companion_eligible`] folds in the test-hooks label
+    // allow-list behind its own signature.
+    let companion_expansion = (config.quantization == QuantizationType::Binary
+        && crate::vector_config::companion_eligible(&detail.labels))
+    .then(|| {
+        config
+            .expansion
+            .map_or(COMPANION_MIN_EXPANSION, |f| f.max(COMPANION_MIN_EXPANSION))
+    });
     Ok(VectorScan {
         detail,
         property,
         metric,
+        companion_expansion,
     })
 }
 
@@ -133,6 +157,11 @@ pub(crate) struct VectorScan {
     pub(crate) detail: crate::redo::IndexDetailSpec,
     pub(crate) property: String,
     pub(crate) metric: StorableMetric,
+    /// The binary companion's rerank-width multiplier, when this search may
+    /// use the companion: the index is BINARY-quantized and the engine switch
+    /// did not disable it (the default is on, ADR-0424). `None` keeps the
+    /// exact paths.
+    pub(crate) companion_expansion: Option<f64>,
 }
 
 /// The SEARCH clause's vector candidate generation — the fulltext
@@ -153,62 +182,62 @@ pub(crate) fn index_candidates(
     let scan = resolve_vector_index(graph, &index.index_name, query)?;
     let (kind, prepared) =
         prepare_search_filters(&index.filters, &scan.detail, graph, input, params)?;
-    let candidates = scan_candidates(ctx, &scan, query, window, kind, &prepared)?;
+    let candidates = scan_candidates(ctx, &scan, query, window, &prepared)?;
     Ok((kind, candidates))
 }
 
 /// The bare similarity scan over resolved facts: every live entity the
 /// index's population covers, scored per candidate and gated by the
 /// prepared filters, the best `limit` survivors materialized through the
-/// one ranked composition. The kind is the caller's — the SEARCH
-/// orchestration passes the preparation's returned value, a procedure
-/// caller the detail's own.
+/// one ranked composition. The entity kind is the resolved index's own —
+/// one derivation every caller already holds.
 pub(crate) fn scan_candidates(
     ctx: ExecCtx<'_>,
     scan: &VectorScan,
     query: &[f64],
     limit: usize,
-    kind: EntityKind,
     filters: &[PreparedSearchFilter<'_>],
 ) -> Result<Vec<(Value, f64)>> {
     let ExecCtx { graph, .. } = ctx;
+    let kind = scan.detail.entity_kind();
     // The per-search query facts (ADR-0256 hoist, stellar round 2 bundle):
     // norm and zero-guard are shared by every candidate's cosine.
     let prepared = PreparedQuery::prepare(query);
-    // ADR-0705: the packed matrix answers when it can serve this view
-    // exactly; otherwise the `Value` sweep runs unchanged.
-    // The serving path is recorded against the clause (PROFILE's vector-scan
-    // counters), so the matrix's decline is observable, not inferred.
-    let (top, served) = match matrix_window(graph, scan, &prepared, limit, filters).transpose()? {
+    // ADR-0424: the binary companion answers when it can serve this view
+    // exactly; otherwise the exact `Value` sweep runs unchanged. The serving
+    // path is recorded against the clause (PROFILE's vector-scan counters),
+    // so the companion's decline is observable, not inferred.
+    let companion = companion_window(graph, scan, &prepared, limit, filters)?;
+    let (top, served) = match companion {
         Some(top) => (
             top,
             VectorScanCounters {
-                matrix: 1,
-                value_scan: 0,
+                companion: 1,
+                ..VectorScanCounters::default()
             },
         ),
         None => (
             value_window(graph, scan, &prepared, limit, filters)?,
             VectorScanCounters {
-                matrix: 0,
                 value_scan: 1,
+                ..VectorScanCounters::default()
             },
         ),
     };
     count_vector_scan(served);
     // The survivors materialize through the one ranked composition
-    // (exec::candidates), with the kind the caller passed.
+    // (exec::candidates), with the index's own kind.
     Ok(ranked_candidates(graph, kind, top.into_sorted_rows()))
 }
 
-/// The `Value` sweep (ADR-0256): the top-k window filled from the index's
-/// population — every live entity the index covers, already gated by the
-/// population's own per-kind label/type policies — scored per candidate and
-/// filter-gated, [`matrix_window`]'s twin over `Value` coordinate lists.
-/// Node indexes read one property per id (ADR-0706 decision 3) and only the
-/// ≤ limit survivors become entities in `scan_candidates`'s tail; a `WITH`
-/// filter reads a node's other properties only for a row the window would
-/// keep. Relationship indexes sweep the population's records.
+/// The exact `Value` sweep (ADR-0256): the top-k window filled from the
+/// index's population — every live entity the index covers, already gated by
+/// the population's own per-kind label/type policies — scored per candidate
+/// and filter-gated. It is the companion's fallback. Node indexes read one
+/// property per id (ADR-0706 decision 3) and only the ≤ limit survivors
+/// become entities in `scan_candidates`'s tail; a `WITH` filter reads a
+/// node's other properties only for a row the window would keep.
+/// Relationship indexes sweep the population's records.
 fn value_window(
     graph: &ExecGraph<'_>,
     scan: &VectorScan,
@@ -220,6 +249,7 @@ fn value_window(
         detail,
         property,
         metric,
+        ..
     } = scan;
     // The one per-candidate scan body: coordinate parse and score of the
     // indexed property the arm fetched; the arms differ only in how they
@@ -252,67 +282,142 @@ fn value_window(
     Ok(top)
 }
 
-/// The filter gate of an enumerated node: `true` with no filters (no read),
-/// otherwise the node's record read once for `search_filter_passes`. The
-/// node scan and the matrix scan share it.
+/// The filter gate of an enumerated node: `true` with no filters (no
+/// read), otherwise the node's record read once for
+/// `search_filter_passes` — the shared kind-aware gate
+/// (`entity_filters_pass`) named for this scan's own call sites, its
+/// node arm. The `Value` sweep and the companion scan share it.
 fn node_filters_pass(
     graph: &ExecGraph<'_>,
     id: i64,
     filters: &[PreparedSearchFilter<'_>],
 ) -> Result<bool> {
-    if filters.is_empty() {
-        return Ok(true);
-    }
-    let node = expect_enumerated_candidate(graph.node(id), id);
-    search_filter_passes(graph, id, &node.properties, filters)
+    entity_filters_pass(graph, EntityKind::Node, id, filters)
 }
 
-/// The packed-matrix scan (ADR-0705): the same top-k window the `Value`
-/// scan fills, from the node index's packed `f32` rows. `None` when the
-/// matrix cannot serve this search exactly — a relationship or
-/// multi-label index, or a view with uncommitted writes of its own — or
-/// declines it ([`crate::graph::Graph::with_vector_matrix`]); the caller
-/// then scans `Value`s.
-///
-/// Filters keep their pre-ranking semantics: a row is scored first, and
-/// only a row the window would retain has its properties read and its
-/// filters checked, so a row that fails never enters the window and the
-/// next-best passing rows fill it — the `Value` scan's answer, without
-/// reading the properties of rows that could not place.
-fn matrix_window(
+/// The exact-view gate the companion's serve path uses (ADR-0424): exactly
+/// one label on a node index, and a view with no uncommitted writes of the
+/// reader's own. Returns the label whose population the companion serves.
+fn single_label_exact_view<'a>(
+    graph: &ExecGraph<'_>,
+    detail: &'a crate::redo::IndexDetailSpec,
+) -> Option<&'a str> {
+    let [label] = detail.labels.as_slice() else {
+        return None;
+    };
+    (!detail.relationship && graph.has_no_pending_writes()).then_some(label.as_str())
+}
+
+/// The binary-companion scan (ADR-0424): stage 1 estimates every coded row's
+/// score by AND-and-popcount and keeps the best `expansion x limit` by estimate
+/// (filters keep their pre-ranking semantics: a row's filters are read only
+/// when the window would retain it); stage 2 rescores those survivors, and
+/// every carrier the companion could not code, with the exact kernel from
+/// the stored coordinates; a closing pass rescores any row whose estimate's
+/// upper bound still reaches the exact window's worst score. No returned
+/// score is an estimate. `None` when the companion cannot serve this search
+/// exactly (it is off for the index, a relationship or multi-label index, a
+/// view with uncommitted writes, a zero cosine query, a query it cannot
+/// code, or a declined build); the caller then takes the exact `Value` scan.
+fn companion_window(
     graph: &ExecGraph<'_>,
     scan: &VectorScan,
     prepared: &PreparedQuery<'_>,
     limit: usize,
     filters: &[PreparedSearchFilter<'_>],
-) -> Option<Result<TopWindow>> {
+) -> Result<Option<TopWindow>> {
     let VectorScan {
         detail,
         property,
         metric,
+        companion_expansion,
     } = scan;
-    let [label] = detail.labels.as_slice() else {
-        return None;
+    let Some(expansion) = *companion_expansion else {
+        return Ok(None);
     };
-    if detail.relationship || !graph.has_no_pending_writes() {
-        return None;
+    let Some(label) = single_label_exact_view(graph, detail) else {
+        return Ok(None);
+    };
+    if *metric == StorableMetric::Cosine && prepared.is_zero() {
+        return Ok(None);
     }
     let dim = prepared.dimension();
-    graph
-        .base()
-        .with_vector_matrix(label, property, graph.snapshot_ts(), dim, |matrix| {
-            let mut top = TopWindow::vector_window(limit);
-            for (id, row) in matrix.rows() {
-                let Some(score) = similarity_row(*metric, prepared, row) else {
-                    continue;
-                };
-                // The matrix serves this snapshot, so the row's node is
-                // visible in it.
-                top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))?;
-            }
-            Ok(top)
-        })
+    // A cancelled build returns the typed cancellation error instead of the
+    // exact answer: the statement stops at the build's chunk boundary
+    // (ADR-0111), never after a multi-second build other searches wait
+    // behind.
+    let served: Result<Option<Result<TopWindow>>> = graph.base().with_vector_companion(
+        label,
+        property,
+        graph.snapshot_ts(),
+        dim,
+        graph.cancel_token(),
+        |c| {
+            let query =
+                CompanionQuery::new(c.rotation(), c.centroid(), prepared.coords(), c.seed())?;
+            Some(companion_scan(
+                graph, c, &query, scan, prepared, limit, expansion, filters,
+            ))
+        },
+    );
+    // The outer error is the statement's cancellation, the inner the scan's:
+    // `transpose` merges them into one propagation.
+    served?.transpose()
 }
+
+/// The two stages over one served companion; see [`companion_window`].
+#[allow(clippy::too_many_arguments)]
+fn companion_scan(
+    graph: &ExecGraph<'_>,
+    companion: &crate::graph::VectorCompanion,
+    query: &CompanionQuery,
+    scan: &VectorScan,
+    prepared: &PreparedQuery<'_>,
+    limit: usize,
+    expansion: f64,
+    filters: &[PreparedSearchFilter<'_>],
+) -> Result<TopWindow> {
+    let VectorScan {
+        property, metric, ..
+    } = scan;
+    let mut reranker = Reranker::new(graph, property, *metric, query, prepared, filters, limit);
+    // Stage 1: the estimated window — the best `width` by estimate rank, and
+    // the largest estimate error seen (the closing pass's separation test).
+    let width = companion_width(expansion, limit, companion.len());
+    let mut survivors = TopWindow::vector_window(width);
+    let mut max_err = 0.0f64;
+    for (row, (id, bits, scalars)) in companion.rows().enumerate() {
+        if row % rerank::CANCEL_POLL_ROWS == 0 {
+            graph.check_cancelled()?;
+        }
+        let e = reranker.estimate(bits, scalars);
+        // A non-finite error disables the separation skip below; it never
+        // narrows it (the range guards make it unreachable).
+        max_err = max_err.max(finite_or_infinity(e.err));
+        survivors.push_if_passes(e.rank, id, || node_filters_pass(graph, id, filters))?;
+    }
+    // The window's worst retained estimate rank before the window is
+    // consumed; `None` means the window never filled, so every coded row is
+    // a survivor and the closing pass has nothing to add.
+    let window_rank = survivors.worst_score();
+    // Stage 2: the exact scores of the survivors and of the uncodable
+    // carriers. The carriers are rescored without being retained — the
+    // companion's own `exact` set is their membership test in stage 3, so the
+    // per-search survivor set never carries the population.
+    reranker.rerank_window(survivors)?;
+    for id in companion.exact_ids() {
+        reranker.rescore(id)?;
+    }
+    // Stage 3: the rerank guarantee.
+    reranker.closing_pass(companion, window_rank, max_err)?;
+    Ok(reranker.into_top())
+}
+
+// The companion's ignored measurement sweep (recall/latency over synthetic
+// and real corpora): test-only, a child of this module so it sees the private
+// closing-policy helpers, never part of a shipped build or CI.
+#[cfg(test)]
+mod vector_rabitq_sweep_tests;
 
 #[cfg(test)]
 mod tests {
@@ -402,5 +507,64 @@ mod tests {
             let nan_rows: Vec<(i64, f64)> = (0..n as i64).map(|id| (id, f64::NAN)).collect();
             sweep(&nan_rows, "all-NaN");
         }
+    }
+
+    /// The companion's O(population) loops poll the statement's cancellation
+    /// token (ADR-0111, the resource-consumption guard): a cancelled search
+    /// served from a built companion stops at the chunk boundary instead of
+    /// scanning the population. The companion is built first on an
+    /// uncancelled view, so the cancelled run exercises the serve path and
+    /// the scan's own poll — not the build's poll.
+    #[test]
+    fn a_cancelled_companion_search_stops_before_scoring_the_population() {
+        use std::collections::BTreeMap;
+
+        use relate_core::CancelToken;
+
+        use crate::exec::test_support::exec_autocommit;
+        use crate::graph::Graph;
+
+        let g = Graph::default();
+        exec_autocommit(&g, "CREATE VECTOR INDEX vidx FOR (n:Doc) ON (n.emb)").unwrap();
+        g.begin_write().unwrap();
+        for i in 0..2_048usize {
+            g.create_node(
+                vec!["Doc".into()],
+                BTreeMap::from([(
+                    "emb".into(),
+                    Value::List(vec![Value::Float(1.0), Value::Float(i as f64)].into()),
+                )]),
+            )
+            .unwrap();
+        }
+        g.commit_write();
+        let query = vec![1.0, 0.0];
+
+        // Build the companion with no cancellation.
+        {
+            let view = ExecGraph::read(&g);
+            let params = BTreeMap::new();
+            let ctx = ExecCtx::new(&view, &params);
+            let scan = resolve_vector_index(&view, "vidx", &query).unwrap();
+            assert!(
+                scan.companion_expansion.is_some(),
+                "the BINARY index engages the companion"
+            );
+            assert_eq!(
+                scan_candidates(ctx, &scan, &query, 10, &[]).unwrap().len(),
+                10
+            );
+        }
+
+        // Serve the cached companion under a cancelled token: the scan polls
+        // and stops before scoring the population.
+        let token = CancelToken::new();
+        token.cancel();
+        let view = ExecGraph::read(&g).with_cancel(Some(&token));
+        let params = BTreeMap::new();
+        let ctx = ExecCtx::new(&view, &params);
+        let scan = resolve_vector_index(&view, "vidx", &query).unwrap();
+        let error = scan_candidates(ctx, &scan, &query, 10, &[]).unwrap_err();
+        assert_eq!(error, relate_core::Error::cancelled());
     }
 }

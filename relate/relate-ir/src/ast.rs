@@ -1,10 +1,11 @@
 //! OpenCypher AST (ADR-0007): the statement and clause model, with the pure
 //! `Expr`-shape recognizers beside it. The expression model itself
 //! ([`Expr`] and its two carried types) lives in [`expr`], the pattern
-//! model ([`PathPattern`] and its element, label and type vocabularies) in
-//! [`pattern`], the shared body-descent classification fold
+//! model ([`PathPattern`] and its element vocabulary) in [`pattern`],
+//! the label and type expression vocabulary ([`LabelExpr`] and kin) in
+//! [`label_expr`], the shared body-descent classification fold
 //! ([`ConcludingVerdict`] and its two entries) in [`body_descent`], and
-//! all three are re-exported here, so the public path stays `ast::*`.
+//! all four are re-exported here, so the public path stays `ast::*`.
 
 use relate_names::SmallName;
 
@@ -18,10 +19,12 @@ pub mod body_descent_fixtures;
 mod body_descent_tests;
 mod call;
 mod expr;
+mod label_expr;
 mod pattern;
 pub use body_descent::*;
 pub use call::*;
 pub use expr::*;
+pub use label_expr::*;
 pub use pattern::*;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -323,6 +326,7 @@ pub enum Clause {
         optional: bool,
         scope: CallScope,
         in_transactions: Option<InTransactions>,
+        origin: CallOrigin,
     },
     /// CIP-135 top-level WHEN/THEN/ELSE.
     Conditional {
@@ -386,6 +390,24 @@ impl Clause {
             } => Some(query),
             _ => None,
         }
+    }
+
+    /// Whether this clause is a void procedure call by its written tail —
+    /// a `CALL` with no `YIELD`. The compile-time 42N25 check rejects a
+    /// non-void call without `YIELD` anywhere inside a query — top-level
+    /// parts and every nested body alike — so a written tail without
+    /// `YIELD` always denotes the void call and no reader of this fact
+    /// needs a registry lookup. The one spelling of the void-tail fact:
+    /// the executor's concluding-clause decision (its `Call` arm's
+    /// seeding answer), the expression-subquery row fold
+    /// (`subquery_eval`), and the planner's conditional arm
+    /// classification all derive it here rather than re-reading
+    /// `YieldItems::has_yield`.
+    pub fn is_void_call(&self) -> bool {
+        matches!(
+            self,
+            Clause::Call { yield_items, .. } if !yield_items.has_yield()
+        )
     }
 }
 
@@ -484,14 +506,21 @@ pub fn var_prop(expr: &Expr) -> Option<(&SmallName, &SmallName)> {
     Some((v, key))
 }
 
+/// [`var_prop`] with the key's plan-resolved token beside the borrowed
+/// names: the one recognizer of a token-carrying `<var>.<key>`; the owned
+/// [`var_prop_named`] and the planner's order module derive from it.
+pub fn var_prop_token(expr: &Expr) -> Option<(&SmallName, &SmallName, relate_names::Token)> {
+    let Expr::Property { key_id, .. } = expr else {
+        return None;
+    };
+    var_prop(expr).map(|(var, key)| (var, key, *key_id))
+}
+
 /// [`var_prop`] with the key as the shared [`relate_names::NamedToken`]:
 /// the written name beside its plan-resolved token, for the executor reads
 /// that skip the by-name interner lookup.
 pub fn var_prop_named(expr: &Expr) -> Option<(&SmallName, relate_names::NamedToken)> {
-    let Expr::Property { key_id, .. } = expr else {
-        return None;
-    };
-    var_prop(expr).map(|(var, key)| (var, (key.clone(), *key_id)))
+    var_prop_token(expr).map(|(var, key, token)| (var, (key.clone(), token)))
 }
 
 /// The owned spelling of the `<var>.<key>` pair (filters and plan
@@ -681,6 +710,7 @@ mod tests {
         PathPattern {
             variable: variable.map(SmallName::from_name),
             subpath_variable: subpath_variable.map(SmallName::from_name),
+            length_variable: None,
             elements: vec![],
             nodes: vec![],
             rels: vec![],

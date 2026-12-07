@@ -3,17 +3,18 @@
 //! [`crate::vector_values`].
 //!
 //! `Value` and `CypherValue` cross only through `relate::value_to_cypher`
-//! and `relate::cypher_to_value`. UUIDs stay strings on this surface
-//! (CIP-246). This module does not convert `Value` itself.
+//! and `relate::cypher_to_value`. A UUID crosses as the stdlib
+//! `uuid.UUID` in both directions (ADR-0747) — the string crossing it
+//! replaces. This module does not convert `Value` itself.
 
 use crate::graph_values::{Node, Path, Point, Relationship};
 use crate::temporal_values::{
-    date_to_py, datetime_to_py, localdatetime_to_py, stdlib_lossless, time_to_py, Duration,
-    Temporal, TemporalParts,
+    date_to_py, datetime_to_py, localdatetime_to_py, stdlib_lossless, stdlib_year, time_to_py,
+    Duration, Temporal, TemporalParts,
 };
 use crate::vector_values::Vector;
 use crate::walk::Walk;
-use chrono::{FixedOffset, NaiveDate, NaiveTime, TimeZone, Timelike};
+use chrono::{Datelike, FixedOffset, NaiveDate, NaiveTime, TimeZone, Timelike};
 use indexmap::IndexMap;
 use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
@@ -147,6 +148,13 @@ fn temporal_render(val: &CypherValue) -> PyResult<(String, &'static str)> {
     }
 }
 
+/// The engine's canonical ISO text of `val` as a Python `str`: the crossing
+/// for a year the stdlib cannot hold.
+fn iso_str_to_py(py: Python<'_>, val: &CypherValue) -> PyResult<Py<PyAny>> {
+    let (text, _) = temporal_render(val)?;
+    Ok(text.into_pyobject(py)?.into_any().unbind())
+}
+
 /// Build the rich [`Temporal`] that carries the full fidelity of `val`.
 fn rich_temporal(py: Python<'_>, parts: TemporalParts, val: &CypherValue) -> PyResult<Py<PyAny>> {
     let (text, kind) = temporal_render(val)?;
@@ -154,9 +162,15 @@ fn rich_temporal(py: Python<'_>, parts: TemporalParts, val: &CypherValue) -> PyR
 }
 
 /// Convert a temporal [`CypherValue`]: its stdlib counterpart when that is
-/// lossless, [`Temporal`] when it is not.
+/// lossless, [`Temporal`] when it is not. A year outside the stdlib's
+/// `1..=9999` (`datetime.MINYEAR..=MAXYEAR`) crosses as the engine's ISO
+/// string — the same spelling the engine bridge uses for a year past
+/// chrono's range, so every far year crosses one way.
 fn temporal_to_py(py: Python<'_>, val: &CypherValue) -> PyResult<Py<PyAny>> {
     match val {
+        CypherValue::Date(d) if !stdlib_year(d.year()) => iso_str_to_py(py, val),
+        CypherValue::DateTime(dt, _) if !stdlib_year(dt.year()) => iso_str_to_py(py, val),
+        CypherValue::LocalDateTime(ndt) if !stdlib_year(ndt.year()) => iso_str_to_py(py, val),
         CypherValue::Date(d) => date_to_py(py, d),
         CypherValue::Time(t, off) => {
             if stdlib_lossless(t.nanosecond()) {
@@ -173,12 +187,14 @@ fn temporal_to_py(py: Python<'_>, val: &CypherValue) -> PyResult<Py<PyAny>> {
             }
         }
         // A stdlib `datetime.datetime` has a fixed offset but no place for
-        // an IANA zone name — the engine's own classifier decides: `zone_region`
-        // answers `Some` only for an IANA region, so the offset-only spellings
-        // the engine also stores (`Z`, `UTC`, `+01:00`, and nothing at all)
-        // stay lossless, exactly as the engine's renderer treats them. The
-        // decision is read off the value's own fields, never off its rendered
-        // text.
+        // a named-zone id — the engine's own classifier decides:
+        // `zone_region` answers `Some` for a named zone (an IANA region
+        // or a `UTC`/`GMT`-prefixed zone), so the value keeps its id and
+        // crosses as the rich `Temporal`; the offset-only spellings the
+        // engine also stores (`Z`, `+01:00`, and nothing at all) stay
+        // lossless stdlib values, exactly as the engine's renderer treats
+        // them. The decision is read off the value's own fields, never off
+        // its rendered text.
         CypherValue::DateTime(dt, zone) => {
             if stdlib_lossless(dt.nanosecond()) && zone_region(zone.as_deref()).is_none() {
                 datetime_to_py(py, dt)
@@ -205,6 +221,23 @@ fn temporal_to_py(py: Python<'_>, val: &CypherValue) -> PyResult<Py<PyAny>> {
             "temporal conversion reached a non-temporal value",
         )),
     }
+}
+
+/// The stdlib `uuid.UUID` class, resolved once — both directions of the
+/// UUID crossing go through this one lookup (ADR-0747).
+fn uuid_class(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    py.import("uuid")?.getattr("UUID")
+}
+
+/// The stdlib `uuid.UUID` for one engine UUID (ADR-0747): the identity
+/// crosses as bits — `uuid.UUID(int=…)` from the u128 — so a returned
+/// value binds back as a parameter unchanged, with no text round-trip
+/// and no parse branch.
+fn uuid_to_py(py: Python<'_>, u: u128) -> PyResult<Py<PyAny>> {
+    let kwargs = pyo3::types::PyDict::new(py);
+    kwargs.set_item("int", u)?;
+    let uuid = uuid_class(py)?.call((), Some(&kwargs))?;
+    Ok(uuid.into_any().unbind())
 }
 
 /// A duration result: always the lossless [`Duration`] (ADR-0502 §1) —
@@ -281,6 +314,10 @@ pub(super) fn cypher_value_to_py(
         CypherValue::Int(i) => Ok(i.into_pyobject(py).unwrap().into_any().unbind()),
         CypherValue::Float(f) => Ok(f.into_pyobject(py).unwrap().into_any().unbind()),
         CypherValue::Str(s) => Ok(s.into_pyobject(py).unwrap().into_any().unbind()),
+        // A UUID crosses as the stdlib `uuid.UUID` object (ADR-0747) —
+        // the parameter side's mirror image, so a returned value binds
+        // back as a parameter unchanged.
+        CypherValue::Uuid(u) => uuid_to_py(py, *u),
         CypherValue::List(items) => {
             let mut py_items = Vec::with_capacity(items.len());
             for v in items {
@@ -517,14 +554,16 @@ pub(super) fn optional_params_to_cypher(
 }
 
 /// Recognize a `uuid.UUID` (by `isinstance` against the stdlib `uuid`
-/// module) and render it as its canonical lowercase hyphenated string
-/// (CIP-246: UUIDs stay strings on this surface; ADR-0219). Returns
+/// module) and bind it as the UUID kind, read as bits — `uuid.UUID.int`,
+/// the u128 — so no text rendering or parse sits on the way in
+/// (ADR-0747; ADR-0219's earlier string crossing is retired). Returns
 /// `Ok(None)` for anything else.
 pub(super) fn try_uuid(obj: &Bound<'_, PyAny>) -> PyResult<Option<CypherValue>> {
-    let uuid_cls = obj.py().import("uuid")?.getattr("UUID")?;
-    if obj.is_instance(&uuid_cls)? {
-        let s: String = obj.str()?.extract()?;
-        return Ok(Some(CypherValue::Str(s)));
+    if obj.is_instance(&uuid_class(obj.py())?)? {
+        // The identity crosses as bits (ADR-0747): `uuid.UUID.int` is the
+        // u128 — no text round-trip, no parse branch.
+        let u: u128 = obj.getattr("int")?.extract()?;
+        return Ok(Some(CypherValue::Uuid(u)));
     }
     Ok(None)
 }

@@ -403,9 +403,9 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
         args,
         has_metrics,
         plan_keys::VECTOR_SCAN_GROUP_KEYS,
-        |[matrix, value_scan]| PlanVectorScanWire {
-            matrix: metric_u64(matrix),
+        |[value_scan, companion]| PlanVectorScanWire {
             value_scan: metric_u64(value_scan),
+            companion: metric_u64(companion),
         },
     );
     // The frontier family's run counters (ADR-0478) with the NFA rung's
@@ -744,17 +744,17 @@ mod tests {
         let _ = plan_node_wire(&node);
     }
 
-    /// ADR-0705: the vector-scan group decodes to the typed pair on a
-    /// PROFILE node, the group's two keys in the vocabulary's wire order.
+    /// ADR-0424: the vector-scan group decodes to the typed pair on a PROFILE
+    /// node, the group's two keys in the vocabulary's wire order.
     #[test]
     fn the_vector_scan_group_decodes_to_the_typed_pair() {
         let mut node = plan_wire_node("Match", 0, Some(1), vec![]);
-        for (key, count) in plan_keys::VECTOR_SCAN_GROUP_KEYS.into_iter().zip([2, 0]) {
+        for (key, count) in plan_keys::VECTOR_SCAN_GROUP_KEYS.into_iter().zip([0, 5]) {
             args_mut(&mut node).insert(key.to_string(), CypherValue::Int(count));
         }
         let wire = plan_node_wire(&node);
         let scans = wire.metrics.expect("a PROFILE node").vector_scan;
-        assert_eq!((scans.matrix, scans.value_scan), (2, 0));
+        assert_eq!((scans.value_scan, scans.companion), (0, 5));
     }
 
     /// A node with no vector scan decodes to the default pair, and the
@@ -766,19 +766,19 @@ mod tests {
             .metrics
             .expect("a PROFILE node")
             .vector_scan;
-        assert_eq!((scans.matrix, scans.value_scan), (0, 0));
-        let [matrix, value] = plan_keys::VECTOR_SCAN_GROUP_KEYS;
-        assert_ne!(matrix, value);
+        assert_eq!((scans.value_scan, scans.companion), (0, 0));
+        let [value, companion] = plan_keys::VECTOR_SCAN_GROUP_KEYS;
+        assert_ne!(value, companion);
     }
 
     /// Half the group is the wire-contract break every other group keeps
-    /// loud: the producer emits the pair together.
+    /// loud: the producer emits the group together.
     #[test]
     #[should_panic(expected = "are an all-or-none group")]
     fn half_a_vector_scan_group_fails_the_parse() {
         let mut node = plan_wire_node("Match", 0, Some(1), vec![]);
         args_mut(&mut node).insert(
-            plan_keys::VECTOR_SCAN_MATRIX.to_string(),
+            plan_keys::VECTOR_SCAN_VALUE.to_string(),
             CypherValue::Int(1),
         );
         let _ = plan_node_wire(&node);

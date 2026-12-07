@@ -229,6 +229,24 @@ fn slice_of_null_or_a_non_sequence() {
     );
 }
 
+/// The map-indexed-by-non-string rejection composes its token through the
+/// one `MapElementAccessByNonString` kind (the named constructor), never a
+/// hand-spelled prefix — the display stays byte-identical to the stringly
+/// arm it replaced.
+#[test]
+fn a_map_indexed_by_a_non_string_key_composes_its_token_from_the_kind() {
+    let g = crate::graph::Graph::default();
+    let graph = ExecGraph::read(&g);
+    let map = Value::map(std::collections::BTreeMap::from([(
+        "a".to_string(),
+        int(1),
+    )]));
+    assert_eq!(
+        subscript(&graph, &map, int(0)).unwrap_err().to_string(),
+        ty_err("MapElementAccessByNonString: map index must be a string")
+    );
+}
+
 /// A non-null non-string regex operand is a type error (22NB1), and an
 /// invalid pattern is an argument error (22N11) — neither is a null
 /// result.
@@ -246,6 +264,40 @@ fn regex_rejections_carry_the_neo4j_classes() {
     );
     // Null still propagates.
     assert_eq!(run(Value::Null, int(42)).unwrap(), Value::Null);
+}
+
+/// ADR-0763: every `=~` entry funnels through the binary dispatcher's
+/// one cancellation poll — the general evaluator's view carries the
+/// handle, the comparison-only entries are handed the bare token — so
+/// a cancelled statement refuses the match before any bounded
+/// backtracking attempt runs, whichever entry the predicate reached.
+#[test]
+fn a_cancelled_statement_refuses_the_regex_before_the_match() {
+    let token = relate_core::CancelToken::new();
+    token.cancel();
+    // The comparison-only entry: the bare handle.
+    let error = binary_pure(
+        Some(&token),
+        BinaryOp::Regex,
+        s("aaaa"),
+        s(r"(?:(a+)(?=\1))+"),
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::Cancelled), "{error}");
+    // The general entry: the view carries the same handle.
+    let g = crate::graph::Graph::default();
+    let graph = crate::overlay::ExecGraph::read(&g).with_cancel(Some(&token));
+    let error = binary(&graph, BinaryOp::Regex, s("aaaa"), s(r"(?:(a+)(?=\1))+")).unwrap_err();
+    assert!(matches!(error, Error::Cancelled), "{error}");
+    // The controls: the same entries on a live statement answer the
+    // match — the poll is the only thing that differs — and a
+    // handle-less comparison (a test view, or the zone bounds) answers
+    // too: no token, no refusal.
+    let live = crate::overlay::ExecGraph::read(&g);
+    let matched = binary(&live, BinaryOp::Regex, s("a"), s(r"(?=a)a")).unwrap();
+    assert_eq!(matched, Value::Bool(true));
+    let matched = binary_pure(None, BinaryOp::Regex, s("a"), s(r"(?=a)a")).unwrap();
+    assert_eq!(matched, Value::Bool(true));
 }
 
 // `=~` is a whole-string match, not a substring search.
@@ -388,6 +440,54 @@ fn subtracting_two_temporals_is_a_type_mismatch() {
     assert_eq!(
         sub(date, duration(0, 1)).unwrap(),
         Value::Temporal(temporal::parse_iso("date", "2019-12-31").unwrap())
+    );
+}
+
+/// Unary `-` reads a number: every other kind is the one typed mismatch
+/// naming its own kind — the runtime half of the compile-time duration
+/// gate, answering the dynamically typed shapes (a variable, a
+/// parameter, a subscript) and every other non-numeric kind with the
+/// one shared sentence — never a negated duration. Binary
+/// `duration - duration` keeps its arithmetic answer beside it, and
+/// unary `+` on a duration keeps its identity answer.
+#[test]
+fn unary_minus_over_a_duration_is_the_typed_mismatch() {
+    let error = unary(UnaryOp::Minus, duration(0, 1)).unwrap_err();
+    // Hand-spelled, never composed from `negate_mismatch_detail`: a pin
+    // must fail when the production sentence it pins moves.
+    assert!(
+        error.to_string().contains(
+            "InvalidArgumentType: Type mismatch: expected Float or Integer but was Duration"
+        ),
+        "the duration operand must carry the numeric mismatch, got {error}"
+    );
+    // The one policy covers every non-numeric kind: a string operand
+    // names its own type through the same sentence.
+    let error = unary(UnaryOp::Minus, s("x")).unwrap_err();
+    assert!(
+        error.to_string().contains(
+            "InvalidArgumentType: Type mismatch: expected Float or Integer but was String"
+        ),
+        "the string operand must carry the same mismatch, got {error}"
+    );
+    // The answers the refusal must not touch: binary minus over two
+    // durations is arithmetic, unary plus is the identity, null
+    // propagates, and the number kinds negate.
+    let g = crate::graph::Graph::default();
+    let graph = ExecGraph::read(&g);
+    assert_eq!(
+        binary(&graph, BinaryOp::Sub, duration(0, 1), duration(0, 1)).unwrap(),
+        duration(0, 0)
+    );
+    assert_eq!(
+        unary(UnaryOp::Plus, duration(0, 1)).unwrap(),
+        duration(0, 1)
+    );
+    assert_eq!(unary(UnaryOp::Minus, Value::Null).unwrap(), Value::Null);
+    assert_eq!(unary(UnaryOp::Minus, int(-2)).unwrap(), int(2));
+    assert_eq!(
+        unary(UnaryOp::Minus, Value::Float(-1.5)).unwrap(),
+        Value::Float(1.5)
     );
 }
 

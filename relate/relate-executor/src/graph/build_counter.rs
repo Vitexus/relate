@@ -23,7 +23,14 @@ impl BuildCounter {
 
     /// Count one event.
     pub(crate) fn bump(&self) {
-        self.0.set(self.0.get() + 1);
+        self.bump_by(1);
+    }
+
+    /// Count `by` events at once — the batched count a seam whose one
+    /// event covers many counted things keeps (a scan's scored
+    /// documents).
+    pub(crate) fn bump_by(&self, by: u64) {
+        self.0.set(self.0.get() + by);
     }
 
     /// The count so far, resetting it to zero.
@@ -35,7 +42,7 @@ impl BuildCounter {
 /// A process-wide, name-keyed event counter for seams whose events fire
 /// on a thread the reading test does not run on — the facade runs queries
 /// on a spawned `QueryWorker` thread, so a `thread_local!` count cannot
-/// cross that boundary (ADR-0705's vector-matrix serve count). One static
+/// cross that boundary (ADR-0424's vector-companion serve count). One static
 /// per seam; the name keeps concurrently running tests' counts separate.
 /// Read-and-reset by [`SharedCounter::take`], like [`BuildCounter`].
 #[allow(dead_code)]

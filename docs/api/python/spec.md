@@ -61,7 +61,7 @@ with string keys, referenced as `$name` in the query. Value conversion:
 | `datetime.datetime` / `date` / `time` / `timedelta` | the matching temporal value (`timedelta` normalizes hours into days itself: `timedelta(hours=36)` binds as `P1DT12H`) |
 | `relate.Duration` | `DURATION`, losslessly — months, days, seconds and nanoseconds as given (ADR-0502 §1) |
 | `relate.Vector` (as returned by a query) | `VECTOR`, unchanged |
-| `uuid.UUID` | `STRING`, canonical lowercase hyphenated form (CIP-246: UUIDs stay strings on this surface) |
+| `uuid.UUID` | the `UUID` kind, parsed from its canonical text (ADR-0747) — and results return `uuid.UUID` |
 | `bytes`, `bytearray` (incl. the PEP 249 `Binary` constructor) | `LIST<INTEGER>` of byte values 0–255 — the lossless form on this surface (the engine's statement-scoped byte array, ADR-0327, is reached only through Bolt) |
 | `list`, `tuple` | `LIST` (nested values convert recursively) |
 | `dict` | `MAP` — always; see points below |
@@ -126,15 +126,16 @@ type whenever that type carries it losslessly:
 | `DURATION` | `relate.Duration`, always (see above) |
 
 Otherwise — sub-microsecond nanoseconds (stdlib temporals hold whole
-microseconds), or an IANA zone name (stdlib `datetime` holds a fixed offset
-only) — the value arrives as `relate.Temporal`:
+microseconds), or a named zone id, an IANA region or a `UTC`/`GMT`-prefixed
+zone such as `UTC` (stdlib `datetime` holds a fixed offset only) — the
+value arrives as `relate.Temporal`:
 
 | Member | Meaning |
 | --- | --- |
 | `.text` | the engine's canonical ISO-8601 rendering, verbatim; also what `str()` returns |
 | `.kind` | the engine's kind name: `"datetime"`, `"localdatetime"` or `"time"` |
 | `.nanosecond` | sub-second nanoseconds, 0–999 999 999 |
-| `.zone_name` | the IANA zone name (e.g. `"Europe/Stockholm"`), or `None` |
+| `.zone_name` | the named-zone id (e.g. `"Europe/Stockholm"`, `"UTC"`), or `None` |
 | `.offset_seconds` | the UTC offset in seconds, or `None` for an offset-free value |
 | `.to_native()` | the stdlib value, floored to microseconds and (for a named zone) reduced to its offset — the lossy projection this type exists to avoid |
 
@@ -143,6 +144,12 @@ canonical text, which is the engine's own equality for these kinds (a named
 zone never equals the offset it denotes, while `Z` equals `+00:00` — both
 render `Z`). `Temporal` is a result type: to pass a temporal as a parameter,
 use the stdlib types above.
+
+A `DATE`, `LOCAL_DATETIME` or `DATETIME` whose year lies outside the stdlib's
+`1..=9999` (year 0, negative years, and far years such as `+10000-01-01`, up
+to the engine's ±999999999) arrives as a `str`: the engine's canonical
+ISO-8601 rendering, signed beyond four digits (`"+10000-01-01"`). One rule
+covers every such year, whether or not the engine's date library holds it.
 
 ```python
 import relate
@@ -191,6 +198,29 @@ opt-in, connecting to it or switching to it fails with the same
   transactions. With a transaction open it fails with
   `Cannot change the namespace while a transaction is open.`
   (`OperationalError`).
+
+## Memory charge (ADR-0042)
+
+- `Connection.memory_usage() -> MemoryUsage` — the engine's logical memory
+  charge, a `(used, limit)` named tuple of `int` bytes and `Optional[int]`.
+  `used` is the live graph plus index logical size across every namespace
+  (ADR-0042: a string or vector payload is a 16-byte header plus its
+  bytes, so a FLOAT32 vector of `d` coordinates is `16 + 4·d`, FLOAT16 is
+  `16 + 2·d`); it is the meter `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` is enforced
+  on, not process RSS — it leaves out allocator slack, the transient load
+  peak and scan accelerators. `limit` is that configured cap, `None` when
+  unlimited.
+- A closed connection raises `ProgrammingError`; a poisoned or fenced store
+  raises `OperationalError`. The value is the same number as the Rust
+  `Database::memory_usage`.
+
+```python
+conn = relate.connect(":memory:")
+before = conn.memory_usage().used
+conn.execute("CREATE (:Doc {e: vector([1.0, 2.0, 3.0, 4.0], 4, FLOAT32)})")
+used, limit = conn.memory_usage()
+assert used > before and limit is None
+```
 
 ## Statement timeout (ADR-0692)
 
@@ -287,7 +317,14 @@ are stamped at the end of execution):
   `CALL { … } IN TRANSACTIONS` whose arm ran batches (REL8-2047:
   `{batches, committed, rolled_back, peak_input_rows_bytes,
   peak_output_rows_bytes, peak_scratch_bytes, peak_wal_bytes}` — the batch
-  counters and per-batch peaks)
+  counters and per-batch peaks), and the operator-specific counter groups,
+  each only when its operator ran on the node: `vector_scan`
+  (`{value_scan, companion}`: the vector scans by the path that served each —
+  the binary companion of ADR-0424, or the exact value sweep it declines to,
+  so `{value_scan: 1, companion: 0}` says the companion declined; the packed
+  matrix was deleted, ADR-0786), `expand_into`
+  (`{probes, reversed}`) and `hash_join`
+  (`{build_rows, probe_rows, semi_mask_rejected}`)
   (`batched` says whether the operator ran the ADR-0468 batch
   scan/filter/project chain — `False` on every operator the chain
   declined; `zone_skips` counts that chain's filter's zone skips —
@@ -459,6 +496,27 @@ a positional list; `consume()` is the usual source of a summary. The DB-API
 surface the native `QueryResult` itself; the summary carries its
 statement metadata.
 
+## Statement classification (ADR-0773)
+
+`Connection.classify(statement, parameters=None)` plans a statement
+**without executing it** and returns the `EXPLAIN` run's result shape as
+a `ResultSummary` — the plan-derived `query_type`, the structured `plan`
+and the plan-time `notifications`, no rows. The statement is classified
+**as sent**: no `EXPLAIN` keyword is wrapped around the caller's text, so
+a syntax error raises the same mapped exception `execute` reports for it
+(the caller's own statement, caret at the caller's own column).
+`parameters` binds exactly as `execute`'s, so the plan is the run's.
+Nothing executes under any preamble: `classify("PROFILE CREATE (n)")`
+answers query type `"w"` and leaves the graph untouched, and a
+caller-typed `EXPLAIN` classifies its inner statement. Classification
+never opens a transaction (with `autocommit` off, no transaction begins).
+
+The native `Database.classify(query, params=None)` mirrors
+`Database.execute` and returns the native `QueryResult` (its `columns`
+and `data` empty, `query_type` / `plan` / `notifications` populated).
+
+See [`examples/classify.py`](examples/classify.py).
+
 ## Threading
 
 `relate.threadsafety` is 1: the module may be shared between threads, a
@@ -475,9 +533,14 @@ foreign thread with the same typed error, and the deferred cleanup — the nativ
 then runs from that thread; no unraisable exception is
 emitted.
 
-The GIL is released around the engine call (`execute` / `execute_arrow`), so
-other Python threads make progress while a query runs; the constraint is
-affinity, not serialization. One connection per thread works for `:memory:`; a
+The GIL is released around the engine calls that move a whole store (GH
+#1017): the query call (`execute` / `execute_arrow`), the store open behind
+`connect()` / `reset()`, the checkpoint behind `flush()` / `close()`, and
+the in-memory-graph teardown at `close()` — so other Python threads make
+progress while any of them runs. Transaction control and the introspection
+calls still hold it (`commit()` fsyncs the WAL under the GIL); the
+constraint elsewhere is affinity, not serialization. One connection per
+thread works for `:memory:`; a
 second writable open of a file-backed store is refused by the writer lease
 (ADR-0136), so a shared file store means one owning connection per process (or
 a read-only handle beside a writer).
@@ -579,6 +642,7 @@ typed cross-thread refusal, per-thread connections, foreign-thread drop),
 [`result_metadata.py`](examples/result_metadata.py) (QueryResult `namespace` /
 `query_type` and the query `notifications` list),
 [`result_graph.py`](examples/result_graph.py) (`cursor.graph()` extraction),
+[`memory_usage.py`](examples/memory_usage.py) (the logical memory charge),
 [`engine_facts.py`](examples/engine_facts.py) (error classification,
 bookmarks, lossless `Duration`, typed `Vector`, `elementId()` element ids),
 [`temporal_fidelity.py`](examples/temporal_fidelity.py) (nanoseconds and

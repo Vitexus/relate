@@ -5,6 +5,57 @@ use crate::error_kinds::{
 };
 use thiserror::Error;
 
+mod capacity;
+use capacity::capacity_detail;
+pub use capacity::CapacityKind;
+
+mod detail;
+use detail::{
+    arithmetic_detail, database_not_found_detail, graph_not_found_text,
+    invalid_argument_type_display, kind_prefixed, requires_boolean_detail, token_prefixed,
+    truncation_unit_display, type_error_display, type_error_variant_display, uniqueness_detail,
+    CONSTRAINT_VALIDATION_FAILED,
+};
+pub use detail::{
+    expected_type_detail, invalid_argument_text, map_entity_mismatch_detail,
+    negate_mismatch_detail, negative_page_bound_text, number_out_of_range_text,
+    uniqueness_violation_detail, NEGATIVE_PAGE_BOUND_DETAIL, SUBSCRIPT_LIST_OR_MAP_DETAIL,
+};
+
+/// The typed condition of a temporal truncation unit-vs-kind rejection
+/// ([`Error::TruncationUnit`]): which side of the kind's reach the unit
+/// fell on — the [`ArgumentFault`] shape, one table row per condition
+/// ([`Self::kind`] selects the pinned detail token, the engine's one
+/// classification maps the live GQLSTATUS). Live Neo4j Enterprise
+/// 2026.10.1 (probed 2026-12-04) reports the too-small family (its
+/// `UnsupportedTemporalUnitException`) under GQLSTATUS `22G05` and the
+/// too-large one under `22000`, both the `TypeError` class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TruncationCondition {
+    /// A truncation unit finer than the truncated kind carries: a
+    /// time-granularity unit on the date kind, and on a date-only value
+    /// under a datetime kind — live's `Unit too small for truncation:
+    /// <Unit>` and `Cannot truncate <value> to date time with a time
+    /// based unit.`
+    TooSmall,
+    /// A truncation unit coarser than a time-of-day kind carries: a
+    /// date-granularity unit other than `day` on `time`/`localtime` —
+    /// live's `Unit is too large to be used for truncation`.
+    TooLarge,
+}
+
+impl TruncationCondition {
+    /// The condition's pinned detail token — the [`ErrorKind`] row whose
+    /// spelling the Display renders ahead of the detail, as
+    /// [`ArgumentFault::kind`] does for the argument faults.
+    pub fn kind(self) -> ErrorKind {
+        match self {
+            TruncationCondition::TooSmall => ErrorKind::TruncationUnitTooSmall,
+            TruncationCondition::TooLarge => ErrorKind::TruncationUnitTooLarge,
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// The per-site fault of a run-time argument rejection
@@ -29,6 +80,10 @@ pub enum ArgumentFault {
     /// A wrong-typed argument (22N27, classified under the type family's
     /// 22G03).
     WrongType,
+    /// A value past a stored range: a duration whose lanes cannot be
+    /// stored, or a combined or scaled lane past `long` (22N28 under the
+    /// `NumberOutOfRange` token).
+    Overflow,
     /// A site with no GQLSTATUS of its own: the detail token names `kind`
     /// and the classifier keeps the general status.
     General(ErrorKind),
@@ -43,126 +98,9 @@ impl ArgumentFault {
             | Self::UnknownCrs
             | Self::InvalidLatitude
             | Self::NonFiniteCoordinate => ErrorKind::InvalidArgumentValue,
+            Self::Overflow => ErrorKind::NumberOutOfRange,
             Self::General(kind) => kind,
         }
-    }
-}
-
-/// Which capacity contract a [`Error::Capacity`] refusal belongs to
-/// (ADR-0042/ADR-0307 vs ADR-0463 vs ADR-0494). Public so a consumer can
-/// render the class without parsing the message; the Display already
-/// differs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CapacityKind {
-    /// The live graph + index cap (`--logical-graph-size-limit`, ADR-0042).
-    Graph,
-    /// One expression-built allocation over the per-value cap (ADR-0463).
-    Expression,
-    /// The per-record WAL payload cap (ADR-0650, ADR-0494): one commit
-    /// record whose serialized payload crosses the store's resolved cap
-    /// (`OpenOptions::wal_payload_limit`, defaulting to
-    /// [`Error::WAL_PAYLOAD_CAP_BYTES`]), refused mid-serialization before
-    /// any frame is written. `used` is the counted byte total at which
-    /// the bounded serializer stopped — a lower bound of the record the
-    /// statement tried to commit, never its final size.
-    WalPayload,
-    /// A shortest-path endpoint pattern matched more nodes than the route
-    /// will list to pick its search side (ADR-0556, ADR-0567). `used` is
-    /// the match count at which the bounded scan stopped — a lower bound,
-    /// never the full match count — and `limit` the cap it consulted.
-    SeekCandidates,
-    /// The sealed adjacency tier's per-node type cap (ADR-0599): one node
-    /// holds at most `u16::MAX` distinct relationship types in one
-    /// direction — the span-length field's structural bound, refused at
-    /// admission before the redo is logged. `used` is the distinct-type
-    /// count the node would reach, `limit` the bound.
-    AdjacencyTypes,
-    /// The sealed adjacency tier's stream cap (ADR-0599): one direction's
-    /// arena holds at most `u32::MAX` bytes of encoded hop streams — the
-    /// entry-offset field's structural bound, refused at admission.
-    /// `used` is the arena-plus-live-charge bound at which the batch was
-    /// refused, `limit` the bound.
-    SealedArena,
-    /// The plan-wire budget (ADR-0628, the rust round's refinement): an
-    /// EXPLAIN/PROFILE plan tree nested past
-    /// [`crate::MAX_PLAN_WIRE_DEPTH`](crate::convert::MAX_PLAN_WIRE_DEPTH)
-    /// container levels, refused at the plan-wire crossing before any
-    /// consumer walk recurses. `used` is the level the crossing stopped at
-    /// — a lower bound of the plan's true depth — and `limit` the budget.
-    PlanWire,
-}
-
-/// The one rendering of the three capacity contracts: the graph line is
-/// the historical byte contract (ADR-0042/ADR-0307, byte-identical); the
-/// expression and WAL payload lines are the plain-language user messages
-/// naming what hit the limit, the bound, and the one action.
-fn capacity_detail(kind: CapacityKind, used: u64, limit: u64) -> String {
-    match kind {
-        CapacityKind::Graph => format!("capacity exceeded: used={used} limit={limit}"),
-        CapacityKind::Expression => format!(
-            "This statement tried to build a single value of {}. This is a \
-             safety limit protecting against memory exhaustion (not a \
-             database limit) — build the value in smaller pieces, or raise \
-             it with --expression-memory-limit.",
-            human_bytes(used)
-        ),
-        // The cap is named in the binary unit ADR-0650 states it in, as
-        // rendered from the `limit` the check consulted (the resolved cap,
-        // not a re-spelled constant), so the message and the spec agree;
-        // the remedy names the batching forms that stay under it.
-        CapacityKind::WalPayload => format!(
-            "This statement tried to commit a single WAL record of at \
-             least {}. This is a safety limit protecting against memory \
-             exhaustion — the per-commit WAL payload cap is {} (ADR-0650); \
-             commit the data in smaller transactions (CALL {{ … }} IN \
-             TRANSACTIONS OF n ROWS, or client-side batches).",
-            human_bytes(used),
-            human_bytes(limit)
-        ),
-        CapacityKind::SeekCandidates => format!(
-            "A shortest-path endpoint pattern matches at least {used} nodes; \
-             the search lists at most {limit} to choose its side. This is a \
-             safety limit protecting against memory exhaustion — bind the \
-             endpoint or narrow it with an indexed property."
-        ),
-        CapacityKind::AdjacencyTypes => format!(
-            "One node would hold {used} distinct relationship types in a \
-             single direction; the in-memory adjacency arena addresses at \
-             most {limit}. This is a structural bound of the store, not a \
-             tunable limit — reduce the distinct relationship types on the \
-             node."
-        ),
-        CapacityKind::SealedArena => format!(
-            "One direction's in-memory adjacency arena holds at most {} of \
-             encoded relationship streams; this write would take it to {}. \
-             This embedded store is not built for that scale — keep the \
-             graph's adjacency under the bound.",
-            human_bytes(limit),
-            human_bytes(used)
-        ),
-        CapacityKind::PlanWire => format!(
-            "This statement's query plan nests at least {used} container \
-             levels; the plan-wire budget is {limit}. This is a safety limit \
-             protecting against stack exhaustion — the statement itself \
-             executed; only its plan document is refused. Split the \
-             statement into shorter clause chains to see the plan."
-        ),
-    }
-}
-
-/// A user-facing byte size: MB/GB at whole units, never the raw byte count.
-fn human_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * 1024;
-    const GB: u64 = 1024 * 1024 * 1024;
-    if bytes >= GB {
-        format!("{:.0} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.0} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.0} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{bytes} bytes")
     }
 }
 
@@ -253,6 +191,23 @@ pub enum Error {
     /// rendering.
     #[error("{}", type_error_variant_display(.0))]
     TypeError(String),
+    /// A temporal truncation unit the kind cannot truncate to — the
+    /// reference engine's per-condition rejections: the typed
+    /// [`TruncationCondition`] (the [`Error::ArgumentValue`]/
+    /// [`ArgumentFault`] shape) selects the pinned detail token
+    /// ([`TruncationCondition::kind`]) and the live GQLSTATUS the
+    /// engine's one classification maps (`22G05`/`22000`, live's
+    /// `UnsupportedTemporalUnitException` family, probed 2026-12-04 on
+    /// 2026.10.1), the detail carrying the reference message. The
+    /// condition travels as data so the classification reads it by
+    /// variant, never a token recovered from the rendered text; Display
+    /// keeps the `type error: <Token>: <detail>` rendering, the class,
+    /// the code and the stage staying the type family's.
+    #[error("{}", truncation_unit_display(*condition, detail))]
+    TruncationUnit {
+        condition: TruncationCondition,
+        detail: String,
+    },
     /// A reference to a query parameter that was not supplied, carrying the
     /// detail text typed. The Display text is byte-identical to the
     /// historical `Semantic("ParameterMissing: <detail>")` rendering.
@@ -403,6 +358,14 @@ impl Error {
         }
     }
 
+    /// A run-time overflow rejection in the `ArgumentError` class
+    /// ([`ArgumentFault::Overflow`]): the reference reports a duration
+    /// that cannot be stored, and an add/subtract/scale past `long`, as
+    /// one `ArgumentError` under 22N28.
+    pub fn argument_overflow(detail: impl Into<String>) -> Self {
+        Self::argument_value_fault(ArgumentFault::Overflow, detail)
+    }
+
     /// A uniqueness violation naming the violated constraint — the typed
     /// counterpart of the pinned `ConstraintValidationFailed` message text.
     pub fn uniqueness_violation(name: impl Into<String>) -> Self {
@@ -451,11 +414,38 @@ impl Error {
         Self::InvalidArgumentType(detail.into())
     }
 
+    /// A runtime reference to an entity an earlier clause of the same
+    /// statement already deleted — live's `EntityNotFound` class
+    /// (`ErrorKind::DeletedEntityAccess`, `error_kinds.rs`), composing the
+    /// pinned `DeletedEntityAccess:` token once so every deleted-entity
+    /// rejection site (a deleted property read, a label SET/REMOVE on a
+    /// deleted node) answers the same token instead of hand-formatting it.
+    pub fn deleted_entity_access(detail: impl Into<String>) -> Self {
+        Self::execution(kind_prefixed(ErrorKind::DeletedEntityAccess, detail))
+    }
+
     /// A wrong-typed argument whose detail is the shared 22N01 sentence
     /// ([`expected_type_detail`]) — the one constructor of that family, so
     /// callers stop hand-spelling it.
     pub fn invalid_argument_type_expected(expected: &str, actual: &str) -> Self {
         Self::invalid_argument_type(expected_type_detail(expected, actual))
+    }
+
+    /// A map-entity operand of another type — the shared
+    /// [`map_entity_mismatch_detail`] sentence under the
+    /// `InvalidArgumentType:` token, the one constructor of that runtime
+    /// rejection (`keys()`, the map projection's target).
+    pub fn map_entity_mismatch(actual: &str) -> Self {
+        Self::invalid_argument_type(map_entity_mismatch_detail(actual))
+    }
+
+    /// A duration operand of unary minus — the shared
+    /// [`negate_mismatch_detail`] sentence under the `InvalidArgumentType:`
+    /// token, the one constructor of that runtime rejection (the
+    /// executor's negation arm). Binary `duration - duration` keeps its
+    /// arithmetic answer; this constructor names only the unary operator.
+    pub fn negate_mismatch(actual: &str) -> Self {
+        Self::invalid_argument_type(negate_mismatch_detail(actual))
     }
 
     /// A value outside an argument's domain, with the detail text after the
@@ -576,8 +566,44 @@ impl Error {
         ))
     }
 
+    /// Indexing a map with a non-string key — the runtime twin the
+    /// `MapElementAccessByNonString` kind classifies as `TypeError` (the
+    /// status-code reference's Map2). Renders `type error:
+    /// MapElementAccessByNonString: map index must be a string` from the
+    /// one detail helper the kind's token composes, so the token cannot
+    /// drift from the kind table.
+    pub fn map_element_access_by_non_string() -> Self {
+        Self::ty(kind_prefixed(
+            ErrorKind::MapElementAccessByNonString,
+            "map index must be a string",
+        ))
+    }
+
     pub fn ty(msg: impl Into<String>) -> Self {
         Self::Type(msg.into())
+    }
+
+    /// A temporal truncation unit finer than the truncated kind carries
+    /// ([`Self::TruncationUnit`] under [`TruncationCondition::TooSmall`]):
+    /// the detail is the reference too-small message (live's `Unit too
+    /// small for truncation: <Unit>` or `Cannot truncate <value> to date
+    /// time with a time based unit.`).
+    pub fn truncation_unit_too_small(detail: impl Into<String>) -> Self {
+        Self::TruncationUnit {
+            condition: TruncationCondition::TooSmall,
+            detail: detail.into(),
+        }
+    }
+
+    /// A temporal truncation unit coarser than a time-of-day kind carries
+    /// ([`Self::TruncationUnit`] under [`TruncationCondition::TooLarge`]):
+    /// the detail is live's `Unit is too large to be used for
+    /// truncation`.
+    pub fn truncation_unit_too_large(detail: impl Into<String>) -> Self {
+        Self::TruncationUnit {
+            condition: TruncationCondition::TooLarge,
+            detail: detail.into(),
+        }
     }
 
     pub fn arithmetic(failure: ArithmeticFailure) -> Self {
@@ -734,19 +760,22 @@ impl Error {
         Self::Internal(msg.into())
     }
 
-    /// The pinned class token and detail payload of the seven typed detail
-    /// variants ([`Error::UniquenessViolation`],
+    /// The pinned class token and detail payload of the eight typed
+    /// detail variants ([`Error::UniquenessViolation`],
     /// [`Error::ProcedureNotFound`], [`Error::InvalidArgumentType`],
     /// [`Error::TypeError`], [`Error::ParameterMissing`],
-    /// [`Error::DatabaseNotFound`], [`Error::ArgumentValue`]), single-sourced
+    /// [`Error::DatabaseNotFound`], [`Error::ArgumentValue`],
+    /// [`Error::TruncationUnit`]), single-sourced
     /// beside the Display attributes that own the same tokens so consumers
     /// classify and re-render the legacy bare text without re-spelling
     /// them. The detail borrows where the variant stores it verbatim and is
     /// owned where Display composes it (the uniqueness violation's
     /// `` `<name>` uniqueness ``, the CE `Graph not found: <name>`).
-    /// [`Error::ArgumentValue`] is the one exception to the first element
-    /// being a class: its token is the argument-fault *kind* the variant
-    /// carries, so a consumer that wants that variant's class reads the
+    /// [`Error::ArgumentValue`] and [`Error::TruncationUnit`] are the two
+    /// exceptions to the first element being a class: their token is the
+    /// *kind* the variant's typed condition carries (the argument
+    /// fault's, the truncation condition's), so a consumer that wants
+    /// those variants' class reads the
     /// engine's error classification instead.
     /// `None` for every other class.
     pub fn typed_detail(&self) -> Option<(&'static str, Cow<'_, str>)> {
@@ -757,6 +786,11 @@ impl Error {
             )),
             Error::ArgumentValue { fault, detail } => {
                 Some((fault.kind().as_str(), Cow::Borrowed(detail.as_str())))
+            }
+            // The truncation condition's kind row is the token — the same
+            // condition-carrying answer as [`Error::ArgumentValue`].
+            Error::TruncationUnit { condition, detail } => {
+                Some((condition.kind().as_str(), Cow::Borrowed(detail.as_str())))
             }
             Error::DatabaseNotFound { name } => Some((
                 ErrorKind::DatabaseNotFound.as_str(),
@@ -778,11 +812,11 @@ impl Error {
 
     /// The legacy bare detail text — `<Token>: <detail>` — of the typed
     /// detail variants, exactly as the stringly `Type`/`Semantic` payloads
-    /// spelled it. Built on [`Error::typed_detail`]; `None` for every
-    /// other class.
+    /// spelled it, composed through the one `token_prefixed` join.
+    /// Built on [`Error::typed_detail`]; `None` for every other class.
     pub fn typed_detail_text(&self) -> Option<String> {
         let (token, detail) = self.typed_detail()?;
-        Some(format!("{token}: {detail}"))
+        Some(token_prefixed(token, detail))
     }
 }
 
@@ -801,140 +835,6 @@ impl<T> From<std::sync::PoisonError<T>> for Error {
     fn from(err: std::sync::PoisonError<T>) -> Self {
         Self::internal(err.to_string())
     }
-}
-
-/// The pinned class token of a uniqueness-constraint violation, shared by
-/// [`Error::UniquenessViolation`]'s Display composition and
-/// [`Error::typed_detail`] so both spell it from one place.
-const CONSTRAINT_VALIDATION_FAILED: &str = "ConstraintValidationFailed";
-
-/// The Type-class Display prefix, shared by [`Error::Type`]'s attribute and
-/// the other Type-class details composed beside it (ADR-0338), so none of
-/// them can spell the class differently.
-const TYPE_ERROR_PREFIX: &str = "type error";
-
-/// The one negative-`SKIP`/`LIMIT` detail, shared by the front end's
-/// compile-time rule, the planner's rule and the executor's runtime guard:
-/// the layer that fires decides the class, never the wording.
-pub const NEGATIVE_PAGE_BOUND_DETAIL: &str = "SKIP/LIMIT must be non-negative";
-
-/// [`NEGATIVE_PAGE_BOUND_DETAIL`] under its pinned `NegativeIntegerArgument`
-/// token — the one composition both stringly layers use: the planner wraps
-/// it in the compile-time `Syntax` class, the executor's runtime guard in its
-/// `Execution` class.
-pub fn negative_page_bound_text() -> String {
-    kind_prefixed(
-        ErrorKind::NegativeIntegerArgument,
-        NEGATIVE_PAGE_BOUND_DETAIL,
-    )
-}
-
-/// A `CALL { … } IN TRANSACTIONS` modifier's positive-integer sentence
-/// ([`crate::integer_args`]) under the pinned `InvalidArgument` token —
-/// the one composition the planner's non-positive literal arms call (the
-/// SKIP/LIMIT shape: the token's single home is here, the layer that
-/// fires decides only the class).
-pub fn invalid_argument_text(detail: impl Into<String>) -> String {
-    format!("InvalidArgument: {}", detail.into())
-}
-
-/// A modifier's range sentence under the pinned `NumberOutOfRange` token —
-/// the sibling of [`invalid_argument_text`] for the sites whose plan-time
-/// rejection carries that token (the retry duration); the layer that fires
-/// decides only the class.
-pub fn number_out_of_range_text(detail: impl Into<String>) -> String {
-    kind_prefixed(ErrorKind::NumberOutOfRange, detail)
-}
-
-/// The one spelling of the wrong-type sentence the 22N01 argument errors
-/// and the SEARCH validators share. The expected set is the caller's own
-/// signature; the actual type name is the caller's vocabulary
-/// ([`crate::value_type_name`], or a SEARCH source-kind display name).
-pub fn expected_type_detail(expected: &str, actual: &str) -> String {
-    format!("Expected the value to be of type {expected}, but was of type {actual}")
-}
-
-/// [`Error::Type`]'s Display: the shared Type-class prefix and the detail.
-fn type_error_display(detail: &str) -> String {
-    format!("{TYPE_ERROR_PREFIX}: {detail}")
-}
-
-/// [`Error::InvalidArgumentType`]'s Display: [`type_error_display`] with the
-/// variant's pinned detail token, so the class prefix comes from the one
-/// [`TYPE_ERROR_PREFIX`].
-fn invalid_argument_type_display(detail: &str) -> String {
-    format!(
-        "{}: {detail}",
-        type_error_display(ErrorKind::InvalidArgumentType.as_str())
-    )
-}
-
-/// [`Error::TypeError`]'s Display: [`type_error_display`] with the
-/// variant's pinned detail token, on the same one [`TYPE_ERROR_PREFIX`].
-fn type_error_variant_display(detail: &str) -> String {
-    format!(
-        "{}: {detail}",
-        type_error_display(ErrorKind::TypeError.as_str())
-    )
-}
-
-/// [`Error::Arithmetic`]'s Display: the historical rendering of each
-/// [`ArithmeticFailure`] — [`type_error_display`] for the two division
-/// failures, the bare `ArithmeticError: …` payload for rounding (ADR-0307,
-/// ADR-0338).
-fn arithmetic_detail(failure: &ArithmeticFailure) -> String {
-    match failure {
-        ArithmeticFailure::DivisionByZero | ArithmeticFailure::ModuloByZero => {
-            type_error_display(failure.detail())
-        }
-        ArithmeticFailure::RoundingNecessary => failure.detail().to_string(),
-    }
-}
-
-/// The pinned `` `<name>` uniqueness `` detail of a uniqueness violation,
-/// shared by the Display composition and [`Error::typed_detail`].
-fn uniqueness_detail(name: &str) -> String {
-    format!("`{name}` uniqueness")
-}
-
-/// The bare `ConstraintValidationFailed` detail of a uniqueness violation —
-/// [`Error::UniquenessViolation`]'s Display without the `semantic error: `
-/// prefix, for error composition that embeds the violation's message.
-pub fn uniqueness_violation_detail(name: &str) -> String {
-    format!(
-        "{CONSTRAINT_VALIDATION_FAILED}: {}",
-        uniqueness_detail(name)
-    )
-}
-
-/// The CE text of an unknown graph, `Graph not found: <name>` — the one
-/// place it lives; [`Error::DatabaseNotFound`]'s Display and typed detail
-/// compose it (moved here from `ce_messages` so the dependency stays
-/// one-way `ce_messages -> error.rs`).
-fn graph_not_found_text(name: &str) -> String {
-    format!("Graph not found: {name}")
-}
-
-/// [`Error::DatabaseNotFound`]'s Display without the `semantic error: `
-/// prefix — its [`Error::typed_detail_text`], composed from the typed
-/// kind token and the CE text (ADR-0149).
-fn database_not_found_detail(name: &str) -> String {
-    kind_prefixed(ErrorKind::DatabaseNotFound, graph_not_found_text(name))
-}
-
-/// The one composition of a kind token and its detail —
-/// `"<Kind>: <detail>"` — used by every kind-carrying constructor in this
-/// module.
-fn kind_prefixed(kind: ErrorKind, detail: impl Into<String>) -> String {
-    format!("{}: {}", kind.as_str(), detail.into())
-}
-
-/// The one `<ctx> requires a boolean` detail, shared by the runtime
-/// ([`Error::requires_boolean`]) and compile-time
-/// ([`Error::static_requires_boolean`]) constructors so the wording cannot
-/// drift between the planner's and the executor's requiring sites.
-fn requires_boolean_detail(ctx: &str) -> String {
-    format!("{ctx} requires a boolean")
 }
 
 /// The arithmetic failures the executor raises (ADR-0307), typed so a

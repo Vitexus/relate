@@ -95,3 +95,31 @@ is the right one.
 - The runtime list-to-boolean conversion keeps its deprecation
   notification and its passing behavior; this decision adds no
   runtime change at all.
+
+## Later references
+
+The per-element pattern-`WHERE` exclusion above rested on its own
+factual basis ("no reference rejection pins it"), and that basis has
+changed: the reference server (2026.10.2, probed 2026-12-04) types a
+pattern element's `WHERE` during semantic analysis like every other
+predicate (`MATCH (n WHERE size('a'))` is `Type mismatch: expected
+Boolean but was Integer`), so the boolean-position policy now polices
+that position with every rule it carries — the list rule included —
+over non-literal spellings (a literal spelling keeps the planner's own
+pinned rejection, as the clause `WHERE` roots do). The same round
+carried the policy to the expression-local predicate slots no prior
+record had scoped (a comprehension's or quantifier's inner `WHERE`, a
+`CASE WHEN` condition, a standalone conditional's `WHEN`). This ADR's
+decision — a builtin's list result in a boolean position is a
+compile-time coercion error — is unchanged; the reference's sentence
+for the builtin-call arm has since moved (2026.10.2 answers it with the
+comprehension arm's `SyntaxError` sentence), a re-pin the follow-up
+round owns.
+
+The follow-up round landed the re-pin (2026.10.2, probed 2026-12-05):
+every boolean position answers the one coercion sentence for every list
+arm — the builtin calls and the `COLLECT { … }`/pattern comprehensions
+that carried the `TypeError` sentence through 2026.09 included — and
+the `collect` aggregate's kind-decided list return joined the rule's
+call arm, so the same sentence answers however the list arrived: a
+construction, a call, or a binding.

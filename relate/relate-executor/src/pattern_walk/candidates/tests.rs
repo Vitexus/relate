@@ -575,12 +575,11 @@ fn an_unservable_disjunct_arm_declines_to_the_scan_tail() {
         &or_node(Some("p"), &["Model", "Source"]),
         &[comparison("p", "age", BinaryOp::Gt, Expr::Int(6))],
     );
-    // The scan tail's answer: every node id, the per-candidate check
-    // filters from here.
-    let mut expected = ExecGraph::read(&g).all_node_ids();
+    // The scan tail streams the deduplicated union of the disjunct label
+    // scans (`:Model` and `:Source`), skipping unrelated labels (`:Other`).
+    let mut expected = vec![model, source];
     expected.sort_unstable();
     assert_eq!(ids, expected);
-    assert!(ids.contains(&model) && ids.contains(&source));
 }
 
 /// LABS-1083 review (the folded-map repro shape): a seek-const equality
@@ -661,20 +660,22 @@ fn an_unserved_disjunction_scans_the_conjunction_base() {
     );
 }
 
-/// The bare-`Or` shape without equalities keeps the all-nodes scan its
-/// pre-fold form took: no conjunction base to scan, no map to key — the
-/// per-candidate check filters the arms from the full population.
+/// A bare `Or` without equalities streams the deduplicated per-label union
+/// (`CandidateStream::LabelUnion`) instead of falling back to an all-nodes
+/// scan: only nodes carrying `:Model` or `:Source` are emitted, dual-labeled
+/// nodes appear once, and unrelated labels (`:Other`) are skipped.
 #[test]
-fn a_bare_disjunction_without_equalities_keeps_the_all_nodes_scan() {
+fn a_bare_disjunction_without_equalities_streams_deduplicated_label_union() {
     let g = Graph::default();
     g.begin_write().unwrap();
-    let _model = labeled_node(&g, &["Model"], "m", 7);
-    let _source = labeled_node(&g, &["Source"], "s", 7);
+    let model = labeled_node(&g, &["Model"], "m", 7);
+    let source = labeled_node(&g, &["Source"], "s", 7);
+    let both = labeled_node(&g, &["Model", "Source"], "b", 7);
     let _other = labeled_node(&g, &["Other"], "o", 7);
     g.commit_write();
 
     let ids = candidates(&g, &or_node(Some("p"), &["Model", "Source"]));
-    let mut expected = ExecGraph::read(&g).all_node_ids();
+    let mut expected = vec![model, source, both];
     expected.sort_unstable();
     assert_eq!(ids, expected);
 }
@@ -748,4 +749,199 @@ fn only_exact_scan_shapes_answer_a_capped_probe() {
     let mut not = pattern("p", &[], Some(&name));
     not.label_expr = Some(LabelExpr::Not(Box::new(LabelExpr::Label("A".into()))));
     assert!(!super::scan_answers_exactly(&not));
+}
+
+/// Mixed-crossover disjunction: when one arm (`Person`) exceeds ADR-0493's
+/// crossover threshold while a sibling arm (`Post`) stays index-served,
+/// `seek_union` serves `Post` from its range index and falls back to a label
+/// scan for `Person`, returning the deduplicated union rather than declining
+/// to an all-nodes scan.
+#[test]
+fn mixed_crossover_disjunction_seeks_indexed_arm_and_scans_declined_arm() {
+    let fixture = test_support::mixed_crossover_store();
+    let g = &fixture.graph;
+    g.begin_write().unwrap();
+    let dual = g
+        .create_node(
+            vec!["Person".into(), "Post".into()],
+            BTreeMap::from([("id".into(), Value::Int(42))]),
+        )
+        .unwrap();
+    g.commit_write();
+
+    let ids = candidates_with(
+        g,
+        &or_node(Some("n"), &["Person", "Post"]),
+        &[comparison("n", "id", BinaryOp::Lt, Expr::Int(300))],
+    );
+    // Only a label scan on the crossover-declined `Person` arm can admit a
+    // `Person` node past the `< 300` window.
+    assert!(
+        ids.contains(&fixture.far_person),
+        "declined Person arm should fall back to label scan"
+    );
+    // Only a range seek on the `Post` arm excludes a `Post` node past `< 300`.
+    assert!(
+        !ids.contains(&fixture.far_post),
+        "indexed Post arm should stay range-seeked"
+    );
+    // Dual-labeled node inside the window appears once in the deduplicated union.
+    assert_eq!(ids.iter().filter(|&&id| id == dual).count(), 1);
+}
+
+/// When an earlier disjunction seek is only partially index-served (one arm
+/// crossover-declined) and a later conjunct is fully index-served across every
+/// arm, `Prepared::first_answered` prefers the fully-served seek instead of
+/// preempting it with a label-scanned union.
+#[test]
+fn partially_scanned_disjunction_defers_to_later_fully_indexed_seek() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let other = [("name", Value::String("other".into()))];
+    test_support::seed_id_nodes(&g, &["Person"], 0..500, &other);
+    test_support::seed_id_nodes(&g, &["Post"], 0..1300, &other);
+    let target = g
+        .create_node(
+            vec!["Person".into()],
+            BTreeMap::from([
+                ("id".into(), Value::Int(42)),
+                ("name".into(), Value::String("target".into())),
+            ]),
+        )
+        .unwrap();
+    g.commit_write();
+    test_support::range_index(&g, "Person", "id");
+    test_support::range_index(&g, "Post", "id");
+    test_support::range_index(&g, "Person", "name");
+    test_support::range_index(&g, "Post", "name");
+
+    let ids = candidates_with(
+        &g,
+        &or_node(Some("n"), &["Person", "Post"]),
+        &[
+            comparison("n", "id", BinaryOp::Lt, Expr::Int(300)),
+            comparison("n", "name", BinaryOp::Eq, Expr::String("target".into())),
+        ],
+    );
+    assert_eq!(
+        ids,
+        vec![target],
+        "fully-indexed `name = 'target'` union must preempt partially-scanned `id < 300`"
+    );
+}
+
+/// OR-union admits row-derived bounds (entering-row variables and
+/// properties) when every non-target variable in each leaf is bound in the
+/// entering row, keeping `node_reads` O(hits) instead of O(|L|). A null
+/// row-bound arm yields empty hits without declining the union; an unbound
+/// peer variable still declines to the scan tail.
+#[test]
+fn or_union_with_row_bound_variables_uses_index_seek() {
+    use crate::exec::test_support::exec_autocommit;
+
+    let g = Graph::default();
+    exec_autocommit(&g, "CREATE INDEX item_id FOR (n:Item) ON (n.id)").unwrap();
+    exec_autocommit(&g, "UNWIND range(0, 199) AS i CREATE (:Item {id: i})").unwrap();
+    exec_autocommit(&g, "CREATE (:Anchor {ref1: 10, ref2: 150})").unwrap();
+
+    let eg = ExecGraph::read(&g);
+    let np = pattern("n", &["Item"], None);
+    let params = BTreeMap::new();
+
+    // 1. Two row-bound scalar variables: `n.id = x OR n.id = y`.
+    let mut row = Row::new();
+    row.insert("x".into(), Value::Int(10));
+    row.insert("y".into(), Value::Int(150));
+    let or_scalars = Expr::Binary {
+        op: BinaryOp::Or,
+        left: Box::new(comparison(
+            "n",
+            "id",
+            BinaryOp::Eq,
+            Expr::Variable(SmallName::from_name("x")),
+        )),
+        right: Box::new(comparison(
+            "n",
+            "id",
+            BinaryOp::Eq,
+            Expr::Variable(SmallName::from_name("y")),
+        )),
+    };
+    let _ = crate::ctx::take_node_reads();
+    let ids = node_candidates(&eg, &np, &row, &params, std::slice::from_ref(&or_scalars)).unwrap();
+    let reads = crate::ctx::take_node_reads();
+    assert_eq!(ids.len(), 2);
+    assert!(
+        reads <= 4,
+        "OR-union with row-bound scalars must seek, not scan (reads={reads})"
+    );
+
+    // 2. Null in one arm (`x = null, y = 150`): empty hits for null arm,
+    //    indexed hit for the other arm, still O(hits).
+    let mut null_row = Row::new();
+    null_row.insert("x".into(), Value::Null);
+    null_row.insert("y".into(), Value::Int(150));
+    let _ = crate::ctx::take_node_reads();
+    let ids = node_candidates(&eg, &np, &null_row, &params, &[or_scalars]).unwrap();
+    let reads = crate::ctx::take_node_reads();
+    assert_eq!(ids.len(), 1);
+    assert!(
+        reads <= 2,
+        "OR-union with one null arm must still seek the non-null arm (reads={reads})"
+    );
+
+    // 3. Property accesses on an outer-bound node: `n.id = a.ref1 OR n.id = a.ref2`.
+    let anchor_ids = candidates(&g, &pattern("a", &["Anchor"], None));
+    assert_eq!(anchor_ids.len(), 1);
+    let anchor_node = eg.node_value(anchor_ids[0]);
+    let mut prop_row = Row::new();
+    prop_row.insert("a".into(), anchor_node);
+    let or_props = Expr::Binary {
+        op: BinaryOp::Or,
+        left: Box::new(comparison(
+            "n",
+            "id",
+            BinaryOp::Eq,
+            Expr::property(
+                Expr::Variable(SmallName::from_name("a")),
+                SmallName::from_name("ref1"),
+            ),
+        )),
+        right: Box::new(comparison(
+            "n",
+            "id",
+            BinaryOp::Eq,
+            Expr::property(
+                Expr::Variable(SmallName::from_name("a")),
+                SmallName::from_name("ref2"),
+            ),
+        )),
+    };
+    let _ = crate::ctx::take_node_reads();
+    let ids = node_candidates(&eg, &np, &prop_row, &params, &[or_props]).unwrap();
+    let reads = crate::ctx::take_node_reads();
+    assert_eq!(ids.len(), 2);
+    assert!(
+        reads <= 4,
+        "OR-union with outer-node property bounds must seek, not scan (reads={reads})"
+    );
+
+    // 4. Unbound peer variable declines the OR-union and falls back to scan.
+    let or_unbound = Expr::Binary {
+        op: BinaryOp::Or,
+        left: Box::new(comparison(
+            "n",
+            "id",
+            BinaryOp::Eq,
+            Expr::Variable(SmallName::from_name("x")),
+        )),
+        right: Box::new(comparison(
+            "n",
+            "id",
+            BinaryOp::Eq,
+            Expr::Variable(SmallName::from_name("unbound")),
+        )),
+    };
+    let ids = node_candidates(&eg, &np, &row, &params, &[or_unbound]).unwrap();
+    assert_eq!(ids.len(), 200);
 }

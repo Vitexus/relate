@@ -8,7 +8,8 @@ use relate_core::{Error, Result, Value};
 use relate_ir::{expr_row_vars, Clause, Projection};
 
 use crate::ctx::ExecCtx;
-use crate::eval::{eval, expr_vars};
+use crate::eval::expr_vars;
+use crate::metrics::ParkedRecord;
 use crate::overlay::{ExecGraph, MaterializeCache};
 use crate::row::Row;
 
@@ -21,6 +22,7 @@ use super::post_merge::{adopt_rows, land_feed, Landed, LandedTail};
 use super::scope::{return_columns, star_scope_names, visible_keys, ProjectionFields};
 use super::{materialize_rows_strict, QueryResult, RowFeed};
 use crate::consumer::{BatchFlow, StreamSink};
+use crate::csv::carry_position_keys;
 
 /// The statement's result columns for a `RETURN`/`WITH`: the shared
 /// [`return_columns`] item set, with a `RETURN *`/`WITH *` item expanded
@@ -67,6 +69,51 @@ pub(crate) fn return_result(
     Ok(QueryResult::intermediate(columns, data, graph.stats()))
 }
 
+/// Whether a `WITH` runs as [`stream_with`]: it only maps rows
+/// ([`maps_each_row`]), its input is a produced stream (a held input is
+/// already in memory, and keeps its PROFILE probe), the rows are plain
+/// bindings (no pre-projected sink input, no folded `MATCH` aggregation),
+/// and no importing-subquery scope needs its bindings re-attached on held
+/// rows. The one predicate the dispatcher reads.
+pub(crate) fn streams_mapping_with(
+    rows_from: RowSource,
+    folded: bool,
+    in_scope: bool,
+    stream: &RowStream<'_>,
+    fields: &ProjectionFields<'_>,
+) -> bool {
+    matches!(rows_from, RowSource::Bindings)
+        && !folded
+        && !in_scope
+        && !stream.is_held()
+        && maps_each_row(fields)
+}
+
+/// A row-mapping `WITH` over a produced stream, as a stream (ADR-0555,
+/// ADR-0660): the clause's items evaluate one bounded batch at a time as
+/// its consumer pulls, so a pass-through or constant-adding `WITH` after a
+/// generator never lands its whole output in one container. Only the
+/// [`maps_each_row`] shapes reach here (the dispatcher's gate), so each
+/// batch projects independently of every other, exactly as the streaming
+/// terminal `RETURN` does.
+pub(crate) fn stream_with<'a>(
+    ctx: ExecCtx<'a>,
+    stream: RowStream<'a>,
+    fields: &ProjectionFields<'a>,
+    record: Option<ParkedRecord<'a>>,
+) -> Result<RowStream<'a>> {
+    // The clause's one classification for the whole stream: its closed
+    // items evaluate once per run, not once per batch (ADR-0768).
+    let class = ProjectionClass::new(ctx.graph, fields, ProjectionShape::decide(fields)?);
+    Ok(stream.map_batches(
+        move |batch| {
+            let input = ProjectionInput::Feed(RowFeed::Held(RowStream::held(batch)));
+            project_classed(ctx, &class, input, false, None)
+        },
+        record,
+    ))
+}
+
 /// The terminal `RETURN`'s streaming form (ADR-0682): pull the input one
 /// bounded batch at a time, project it, and hand the result cells to the
 /// consumer instead of landing them in the part's `Vec<Row>`. The pull is
@@ -98,6 +145,9 @@ pub(crate) fn stream_terminal_return(
         sink.columns(&announced)?;
         Ok(announced)
     };
+    // The clause's one classification for the whole stream: its closed
+    // items evaluate once per run, not once per batch (ADR-0768).
+    let class = ProjectionClass::new(graph, fields, ProjectionShape::decide(fields)?);
     let mut columns: Option<Vec<String>> = None;
     while let Some(batch) = stream.next_batch()? {
         let batch = batch.into_vec();
@@ -112,7 +162,7 @@ pub(crate) fn stream_terminal_return(
                 ))
             }
         };
-        let mut rows = project_rows(ctx, input, fields, true, None)?;
+        let mut rows = project_classed(ctx, &class, input, true, None)?;
         let announced = match columns.take() {
             Some(announced) => announced,
             None => announce(sink, &rows)?,
@@ -208,9 +258,9 @@ fn open_fold<'a>(
 }
 
 /// The fold an uncapped `MATCH` streams into when the clause after it
-/// aggregates (`next`), `None` when it does not stream or a fold already
-/// parked its classification in `class_slot` (the slot keeps the plan
-/// alive for the fold's borrow).
+/// aggregates (`next`), `None` when it does not stream. `class_slot` belongs
+/// exclusively to `next` (indexed by its clause position in the query part)
+/// and keeps the classification alive for the fold's borrow.
 pub(crate) fn open_match_fold<'a>(
     graph: &ExecGraph<'_>,
     next: Option<&'a Clause>,
@@ -218,15 +268,9 @@ pub(crate) fn open_match_fold<'a>(
     params: &'a BTreeMap<String, Value>,
     scope: Option<&'a Row>,
 ) -> Result<Option<MatchFold<'a>>> {
-    if class_slot.get().is_some() {
-        return Ok(None);
-    }
     let Some((fields, shape)) = folding_shape(next) else {
         return Ok(None);
     };
-    // The slot owns the clause's one classification: the parked-key plan
-    // is built exactly once, here, and kept alive for the fold's borrow
-    // (a fold that already claimed the slot was declined above).
     let class = class_slot.get_or_init(|| ProjectionClass::new(graph, &fields, shape));
     open_fold(graph, class, params, scope).map(|aggregation| Some(MatchFold::new(aggregation)))
 }
@@ -500,12 +544,14 @@ fn merge_rows(
 /// The input as the merge paths consume it — the pipeline's
 /// materialization stage: a collected row vector, or — when the projection
 /// folds a generated feed ([`ProjectionClass::folds_feed`]: the
-/// aggregation, the ordered window over its once-resolved bounds, a
-/// pass-through, a DISTINCT first-seen pass) — the rows still flowing. A
-/// parked feed that resolves to no window is collected here under the one
-/// retaining charge, and the eager pre-projection page applies at this
-/// stage, so a `LIMIT 1` must not evaluate a later row whose projection
-/// raises an error (CIP-27). The charge is the container's own reservation
+/// aggregation, any non-aggregating projection including unlimited
+/// `ORDER BY` streamed through `land_feed`, the ordered window over its
+/// once-resolved bounds, a pass-through, or a DISTINCT first-seen pass) —
+/// the rows still flowing. Any feed that cannot fold (an `Aggregate {
+/// star: true }` projection) is collected here under the one retaining
+/// charge, and the eager pre-projection page applies at this stage, so a
+/// `LIMIT 1` must not evaluate a later row whose projection raises an
+/// error. The charge is the container's own reservation
 /// ([`crate::workspace::charge_row_buffer`]): the rows it holds for as long
 /// as it holds them — a streamed feed's rows belong to its producer and are
 /// priced there, so that probe is empty and the reservation is a no-op.
@@ -537,9 +583,7 @@ fn prepare_input<'a>(
             let charge = input.reservation(class)?;
             return Ok((input, charge));
         }
-        ProjectionInput::Feed(RowFeed::Held(stream))
-            if class.folds_feed(bounds) && !stream.is_held() =>
-        {
+        ProjectionInput::Feed(RowFeed::Held(stream)) if class.folds_feed() && !stream.is_held() => {
             // A streamed feed stays a stream — the guard already excluded
             // the held container (the one source whose probe is
             // non-empty) — and the reservation policy states where its
@@ -609,8 +653,9 @@ fn star_output_row(
             n.insert(k.clone(), refresh.apply(graph, v.clone()));
         }
     }
-    for (projection, name) in &class.value_items {
-        let value = eval(graph, &r, &projection.expr, params)?;
+    carry_position_keys(&r, &mut n);
+    for (name, slot) in &class.value_items {
+        let value = slot.eval(graph, &r, params)?;
         n.insert(name.clone(), refresh.apply(graph, value));
     }
     drop(r);
@@ -725,15 +770,16 @@ fn plain_output_row(
     refresh: &mut Refresh<'_>,
     mut row: Row,
 ) -> Result<Row> {
-    let projected: Vec<(String, Value)> = class
-        .value_items
-        .iter()
-        .map(|(projection, name)| {
-            let val = eval(graph, &row, &projection.expr, params)?;
-            Ok((name.clone(), refresh.apply(graph, val)))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    // Reserved to the item count: `collect::<Result<Vec<_>>>()` reports a
+    // size hint of 0, and the first push would allocate spare slots the
+    // ledger does not charge.
+    let mut projected: Vec<(String, Value)> = Vec::with_capacity(class.value_items.len());
+    for (name, slot) in &class.value_items {
+        let val = slot.eval(graph, &row, params)?;
+        projected.push((name.clone(), refresh.apply(graph, val)));
+    }
     let mut row2 = Row::new();
+    carry_position_keys(&row, &mut row2);
     for (name, value) in row.iter_mut() {
         if keep.contains(name.as_str()) {
             row2.insert(name.clone(), std::mem::replace(value, Value::Null));

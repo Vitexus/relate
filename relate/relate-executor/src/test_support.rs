@@ -24,7 +24,12 @@ pub(crate) fn map(entries: &[(&str, Value)]) -> BTreeMap<String, Value> {
 /// A `Value::Map` from `&str` pairs — [`map`]'s value form, so no test
 /// tree re-spells the wrap.
 pub(crate) fn value_map(entries: &[(&str, Value)]) -> Value {
-    Value::Map(map(entries).into())
+    Value::map(
+        entries
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect::<relate_core::ValueMap>(),
+    )
 }
 
 /// A `Value::Int` -- the scalar shorthand the test modules share.
@@ -73,6 +78,23 @@ pub(crate) fn refusing_ledger() -> TokenLedger {
 /// refuses, and vice versa.
 pub(crate) fn capped_ledger(cap: u64) -> TokenLedger {
     TokenLedger::new(cap, 0, Arc::new(PeakPoolDouble::new(cap)))
+}
+
+/// The one typed refusal assertion the capped-pool pins share: the
+/// charge that crossed the pool is the workspace limit, by variant and
+/// name, never a message scan. The feed's barrier pins and the eager
+/// boundary's drain pins read it alike. Forest-neutral like
+/// [`capped_ledger`] — it imports only `relate_core`'s error type — so a
+/// test tree outside `exec` reads it here.
+pub(crate) fn assert_pool_refusal(error: relate_core::Error) {
+    assert!(
+        matches!(
+            error,
+            relate_core::Error::ResourceLimit { name, .. }
+                if name == relate_core::Error::CONCURRENT_LOGICAL_WORKSPACE_LIMIT
+        ),
+        "the answer's charge must be the pool's: {error}"
+    );
 }
 
 /// The layering guard of the charge-owning set modules: `source` (a module's

@@ -5,7 +5,10 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use relate_core::{integer_args, temporal, Error, Result, Value};
+use relate_core::{
+    camel_value_name, integer_args, temporal, CancelToken, Error, Result, Value,
+    SUBSCRIPT_LIST_OR_MAP_DETAIL,
+};
 use relate_ir::{BinaryOp, Expr, UnaryOp};
 use relate_names::{NamedToken, SmallName};
 
@@ -13,18 +16,18 @@ use crate::overlay::ExecGraph;
 use crate::row::Row;
 
 use super::arithmetic::{add, concat, div, mod_op, mul, pow, sub};
-use super::function::entity::virtual_own_prop;
+use super::map_source::virtual_own_prop;
 use super::regex_cache::regex_is_match;
 use super::string::char_range;
 use super::{bool_operand, eval, predicate_value_holds};
 
 pub(crate) fn reject_deleted_access(graph: &ExecGraph<'_>, v: &Value) -> Result<()> {
     match v {
-        Value::Node(n) if graph.is_deleted_node(n.id) => Err(Error::execution(
-            "DeletedEntityAccess: cannot access properties of a deleted node",
+        Value::Node(n) if graph.is_deleted_node(n.id) => Err(Error::deleted_entity_access(
+            "cannot access properties of a deleted node",
         )),
-        Value::Relationship(r) if graph.is_deleted_rel(r.id) => Err(Error::execution(
-            "DeletedEntityAccess: cannot access properties of a deleted relationship",
+        Value::Relationship(r) if graph.is_deleted_rel(r.id) => Err(Error::deleted_entity_access(
+            "cannot access properties of a deleted relationship",
         )),
         _ => Ok(()),
     }
@@ -84,18 +87,23 @@ pub(crate) fn unary(op: UnaryOp, v: Value) -> Result<Value> {
             _ => return Err(Error::ty("unary + needs a number")),
         },
         UnaryOp::Minus => match v {
-            // i64::MIN is reachable (e.g. duration.between(...).months on
-            // far-apart civil dates); negate honestly instead of panicking.
-            Value::Int(i) => Value::Int(
-                i.checked_neg()
-                    .ok_or_else(|| Error::ty("integer out of range"))?,
-            ),
-            Value::Float(f) => Value::Float(-f),
-            Value::Temporal(t @ temporal::Temporal::Duration { .. }) => {
-                Value::Temporal(temporal::negate_duration(&t)?)
+            // A number's only failure is i64::MIN's overflow, reachable
+            // (e.g. duration.between(...).months on far-apart civil
+            // dates); negate honestly instead of panicking.
+            Value::Int(_) | Value::Float(_) => {
+                relate_core::negate_number(&v).ok_or_else(|| Error::ty("integer out of range"))?
             }
             Value::Null => Value::Null,
-            _ => return Err(Error::ty("unary - needs a number")),
+            // One operand policy and one sentence: every other kind is
+            // the typed mismatch naming its own type (`Type mismatch:
+            // expected Float or Integer but was <Type>`, the shared
+            // `negate_mismatch_detail` binding the compile-time duration
+            // gate also carries) — the runtime half answers the
+            // dynamically typed shapes (a variable, a parameter, a
+            // subscript) and every other non-numeric kind alike, never a
+            // negated duration. Binary `duration - duration` keeps its
+            // arithmetic answer (`sub_duration`).
+            _ => return Err(Error::negate_mismatch(camel_value_name(&v))),
         },
         UnaryOp::IsNull => Value::Bool(v.is_null()),
         UnaryOp::IsNotNull => Value::Bool(!v.is_null()),
@@ -103,19 +111,33 @@ pub(crate) fn unary(op: UnaryOp, v: Value) -> Result<Value> {
 }
 
 pub(crate) fn binary(graph: &ExecGraph<'_>, op: BinaryOp, l: Value, r: Value) -> Result<Value> {
-    binary_inner(Some(graph), op, l, r)
+    binary_inner(Some(graph), graph.cancel_token(), op, l, r)
 }
 
 /// The comparison-only entry: the batch/kernel/predicate-spec sites compare
-/// already-evaluated values and have no graph in scope, so they cannot charge
-/// an allocating `+`/`||`. Those operators are refused here rather than
-/// silently bypassing the ADR-0463 seam; every comparison op dispatches
-/// exactly as [`binary`] does.
-pub(crate) fn binary_pure(op: BinaryOp, l: Value, r: Value) -> Result<Value> {
-    binary_inner(None, op, l, r)
+/// already-evaluated values and hold no view, so they cannot charge an
+/// allocating `+`/`||` (refused here rather than silently bypassing the
+/// ADR-0463 seam) — but they carry the statement's bare cancel handle,
+/// because a `=~` comparison can run a bounded backtracking match
+/// (ADR-0763) whose one attempt costs long-loop time, and the poll
+/// cannot wait for the driving loop's own row cadence. Every comparison
+/// op dispatches exactly as [`binary`] does.
+pub(crate) fn binary_pure(
+    cancel: Option<&CancelToken>,
+    op: BinaryOp,
+    l: Value,
+    r: Value,
+) -> Result<Value> {
+    binary_inner(None, cancel, op, l, r)
 }
 
-fn binary_inner(charge: Option<&ExecGraph<'_>>, op: BinaryOp, l: Value, r: Value) -> Result<Value> {
+fn binary_inner(
+    charge: Option<&ExecGraph<'_>>,
+    cancel: Option<&CancelToken>,
+    op: BinaryOp,
+    l: Value,
+    r: Value,
+) -> Result<Value> {
     Ok(match op {
         BinaryOp::Eq => l.cypher_eq(&r),
         BinaryOp::Neq => match l.cypher_eq(&r) {
@@ -182,19 +204,19 @@ fn binary_inner(charge: Option<&ExecGraph<'_>>, op: BinaryOp, l: Value, r: Value
         BinaryOp::StartsWith => str_pred(l, r, |a, b| a.starts_with(b)),
         BinaryOp::EndsWith => str_pred(l, r, |a, b| a.ends_with(b)),
         BinaryOp::Contains => str_pred(l, r, |a, b| a.contains(b)),
-        BinaryOp::Regex => match (&l, &r) {
-            (Value::Null, _) | (_, Value::Null) => Value::Null,
-            // 22N11 is an invalid-argument (data exception) rejection,
-            // mapped where the cache module's seam ends.
-            (Value::String(a), Value::String(b)) => Value::Bool(regex_is_match(a, b)?),
-            // A non-null non-string operand is 22NB1, a type mismatch
-            // (Neo4j), not a null result.
-            _ => {
-                return Err(Error::invalid_argument_type(
-                    "the regex operator requires string operands",
-                ))
+        BinaryOp::Regex => {
+            // The one cancellation poll for every `=~` entry: the handle
+            // is the same token whichever side brought it — the general
+            // evaluator's view carries it, the comparison-only entries
+            // are handed it — because one backtracking attempt can cost
+            // long-loop time (ADR-0763's budget bounds an attempt, not
+            // the row batch around it) and the poll cannot wait for the
+            // driving loop's own cadence.
+            if let Some(token) = cancel {
+                token.check()?;
             }
-        },
+            regex_pred(&l, &r)?
+        }
     })
 }
 
@@ -380,6 +402,24 @@ pub(crate) fn str_pred(l: Value, r: Value, f: impl Fn(&str, &str) -> bool) -> Va
     }
 }
 
+/// The `=~` predicate's three policies in one place: null propagates,
+/// non-string operands are the 22NB1 type mismatch, and a string match
+/// runs whole-string against the Java dialect (the cache seam's
+/// invalid-pattern mapping, 22N11). The cancellation poll is the
+/// caller's (the binary dispatcher's Regex arm) — the one site every
+/// entry funnels through, so the match policies here stay pure.
+pub(crate) fn regex_pred(l: &Value, r: &Value) -> Result<Value> {
+    Ok(match (l, r) {
+        (Value::Null, _) | (_, Value::Null) => Value::Null,
+        (Value::String(a), Value::String(b)) => Value::Bool(regex_is_match(a, b)?),
+        _ => {
+            return Err(Error::invalid_argument_type(
+                "the regex operator requires string operands",
+            ))
+        }
+    })
+}
+
 pub(crate) fn subscript(graph: &ExecGraph<'_>, v: &Value, index: Value) -> Result<Value> {
     Ok(match (v, index) {
         (Value::Null, _) | (_, Value::Null) => Value::Null,
@@ -416,15 +456,9 @@ pub(crate) fn subscript(graph: &ExecGraph<'_>, v: &Value, index: Value) -> Resul
             ))
         }
         (Value::Map(_), _) | (Value::Node(_), _) | (Value::Relationship(_), _) => {
-            return Err(Error::ty(
-                "MapElementAccessByNonString: map index must be a string",
-            ))
+            return Err(Error::map_element_access_by_non_string())
         }
-        _ => {
-            return Err(Error::invalid_argument_type(
-                "subscript requires a list or map",
-            ))
-        }
+        _ => return Err(Error::invalid_argument_type(SUBSCRIPT_LIST_OR_MAP_DETAIL)),
     })
 }
 

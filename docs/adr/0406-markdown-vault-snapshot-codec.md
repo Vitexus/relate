@@ -585,3 +585,21 @@ those numbers.
 - [ADR-0623](./0623-engine-sidecar-dir-rename.md) renames the sidecar directory this ADR placed at
   `.cypherlite/` to `.relate/`, adopting existing stores by one
   directory rename at their first writable open.
+- [ADR-0746](./0746-vault-open-refuses-unparseable-frontmatter.md) replaces §6's raw-file tolerance: a present-but-unparseable
+  frontmatter block now fails the open naming the file and the parse
+  error with its line, the same fail-closed shape as the key-mismatch
+  refusal — the tolerance's body-only load silently dropped every
+  property and outgoing edge of the file (the per-file warning §6
+  promised never shipped). The `raw_files` sidecar record and the
+  checkpoint's raw-passthrough machinery are gone; the env-gated
+  public-vault corpus only opens vaults whose frontmatter parses.
+- [ADR-0806](./0806-vault-label-keys.md) extends §2's identity rule to
+  every label a file carries: a `labels:` entry that folds to a walked
+  label directory — or to a label a wikilink stub carries, which the
+  stub's checkpoint turns into a walked directory — claims that
+  label's key like a directory file does — the key property mirrors
+  the claiming file's name segment (a missing one takes it), the
+  identity is unique across every carrier, and a full-form wikilink
+  onto a claimed identity refuses instead of stubbing a second
+  carrier. The checkpoint plan enforces the same shapes over the
+  graph.

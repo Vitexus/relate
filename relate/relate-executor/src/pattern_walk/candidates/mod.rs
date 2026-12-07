@@ -17,9 +17,10 @@
 //! label-disjunction union arm (LABS-1083), and the scan tail.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ops::ControlFlow;
 
 use relate_core::{NodeId, Result, Value};
-use relate_ir::{BinaryOp, DisjunctionArms, Expr, NodePattern};
+use relate_ir::{BinaryOp, DisjunctionArms, Expr, LabelScanShape, NodePattern};
 use relate_names::SmallName;
 
 use crate::eval::expr_vars;
@@ -27,13 +28,18 @@ use crate::overlay::{intersect_ids, union_ids, ExecGraph};
 use crate::pattern_walk::PatternMapRole;
 use crate::pattern_walk::{binding, pattern_props, Binding, NodeBinding};
 use crate::row::Row;
-use crate::tiered_set::{TieredWordSet, WordHash};
 
 mod seek;
 #[cfg(test)]
 mod tests;
+mod union;
+#[cfg(test)]
+mod union_tests;
 
 pub(crate) use seek::{id_fn_conversion, leaf_seek, IdConversion, Seek, ServedIds};
+use union::{
+    arm_labels, lookup_arm, materialize_union, seek_union, union_dedup, ArmSource, UnionAttempt,
+};
 
 /// Whether the funnel's scan answers `node` with its exact matches: a
 /// static label conjunction or a disjunction fold both key the label
@@ -42,72 +48,7 @@ pub(crate) use seek::{id_fn_conversion, leaf_seek, IdConversion, Seek, ServedIds
 /// check filters later — its length says nothing about how many nodes
 /// match, so a capped caller must not read it as a match count.
 fn scan_answers_exactly(node: &NodePattern) -> bool {
-    node.has_static_labels() || node.static_disjunction_arms().is_some()
-}
-
-/// The disjunction fold's union serve (LABS-1083): every arm's label set
-/// is a static conjunction, so the seek answers as the union of the
-/// per-arm keyed postings — consult each disjunct arm's index in turn,
-/// accumulate into one id set deduplicated by `NodeId` through
-/// [`union_dedup`] (a node carrying two disjunct labels yields ONE
-/// candidate; the `Or` predicate yields each node once). Every arm must
-/// pass the seek eligibility and be served by its index — one declined
-/// arm (a missing index, ADR-0493's crossover-declined window) declines
-/// the whole union, the OR-union pass's every-arm-served rule, and the
-/// funnel falls to the next seek or the scan tail. The union is a
-/// superset exactly as each arm's serve is (an indexed serve can
-/// over-answer); the per-candidate check — the label expression and every
-/// predicate re-applied — stays the exactness net, so the union arm
-/// bypasses [`ServedIds::narrowed`] whose label/property narrowing would
-/// key against the pattern's own (empty) label list and scan every node.
-fn seek_union(
-    graph: &ExecGraph<'_>,
-    seek: &Seek,
-    arms: &DisjunctionArms<'_>,
-) -> Result<Option<Vec<NodeId>>> {
-    let mut per_arm: Vec<Vec<NodeId>> = Vec::with_capacity(arms.len());
-    for arm in arms.arms() {
-        // Map-bridge: the graph's label lookups stay String-keyed; one
-        // arm's labels render once per candidate selection, at the graph
-        // call itself — the arms stay the classifier's borrowed views.
-        let labels: Vec<String> = arm.map(|label| label.to_string()).collect();
-        // Each arm IS a static conjunction by construction of the arm
-        // classifier, so the arm's own label criterion passes; the
-        // crossover prices the arm's own scan population. The union is
-        // all-or-nothing: one unserved arm declines the whole conjunct.
-        let Some(ids) = served(seek, graph, &labels, true, None) else {
-            return Ok(None);
-        };
-        per_arm.push(ids.into_ids());
-    }
-    union_dedup(per_arm.into_iter()).map(Some)
-}
-
-/// A node id as the raw word the tiered set holds: `NodeId` is `i64` and
-/// the bit-pattern cast is injective over its whole range, so distinct ids
-/// stay distinct words whatever their sign.
-fn id_word(id: NodeId) -> u64 {
-    id as u64
-}
-
-/// The union of the per-arm served answers, deduplicated by node id and
-/// ascending — the one per-arm union spelling every disjunction serve
-/// reads (the keyed seek union and the scan tail's per-arm property
-/// lookup alike). The dedup set is the tiered word set (ADR-0522): its
-/// inline tier holds the common keyed case's handful of ids
-/// allocation-free; ids enter it as [`id_word`]s.
-fn union_dedup(served: impl Iterator<Item = Vec<NodeId>>) -> Result<Vec<NodeId>> {
-    let mut seen = TieredWordSet::new(WordHash::Id);
-    let mut ids = Vec::new();
-    for arm_ids in served {
-        for id in arm_ids {
-            if seen.insert(id_word(id), "union")? {
-                ids.push(id);
-            }
-        }
-    }
-    ids.sort_unstable();
-    Ok(ids)
+    !matches!(node.label_scan(), LabelScanShape::All)
 }
 
 /// Outcome of trying to answer one boolean node with indexes.
@@ -219,9 +160,16 @@ fn served(
 fn index_leaf(var: &SmallName, expr: &Expr, ctx: &OrCtx<'_>) -> IndexArm {
     let mut vars = HashSet::new();
     expr_vars(expr, &mut vars);
-    // The expr_vars walk's String sink is probed through the free
-    // text bridge.
-    if vars.len() != 1 || !var.with_str(|text| vars.contains(text)) {
+    // Admit the target variable together with any variables already bound in
+    // the entering row (e.g. UNWIND scalars or outer-MATCH properties); an
+    // unbound peer variable still declines the union.
+    let eligible = var.with_str(|text| {
+        vars.contains(text)
+            && vars
+                .iter()
+                .all(|v| v.as_str() == text || ctx.row.contains_key(v))
+    });
+    if !eligible {
         return IndexArm::Decline;
     }
     // ENDS WITH has no reverse-key index. `string_seek_expr` maps it to
@@ -255,7 +203,7 @@ fn ranked_seeks(
 /// The pattern's labels in the graph lookups' String key space — rendered
 /// once per candidate selection, never per row.
 fn pattern_labels(np: &NodePattern) -> Vec<String> {
-    np.label_names().map(|label| label.to_string()).collect()
+    arm_labels(np.label_names())
 }
 
 /// One node pattern's seek-side preparation — the single derivation both
@@ -289,7 +237,7 @@ fn prepared<'a>(
     Some(Prepared {
         seeks: ranked_seeks(v, conjuncts, graph, row, params),
         labels: pattern_labels(np),
-        label_seekable: np.has_static_labels(),
+        label_seekable: np.labels_serve_by_name(),
         arms: np.static_disjunction_arms(),
     })
 }
@@ -313,20 +261,33 @@ impl Prepared<'_> {
     }
 
     /// The funnel's "which seek answers" walk over the prepared seeks, in
-    /// rank order: the first seek an index serves. A union-only seek
-    /// answers as the union of the per-arm postings; every other seek
-    /// answers through [`served`].
-    fn first_answered(&self, graph: &ExecGraph<'_>) -> Result<Option<Answered>> {
+    /// rank order: the first seek an index serves in full. A union-only seek
+    /// answers as the union of the per-arm postings; a partially label-scanned
+    /// union is held as a fallback so a later fully-served seek wins without
+    /// paying the deferred label scan.
+    fn first_answered(
+        &self,
+        graph: &ExecGraph<'_>,
+        plain_want: Option<usize>,
+    ) -> Result<Option<Answered>> {
+        let mut partial_fallback: Option<Vec<ArmSource>> = None;
         for seek in &self.seeks {
             if let Some(arms) = self.union_step(seek) {
-                if let Some(ids) = seek_union(graph, seek, arms)? {
-                    return Ok(Some(Answered::Union(ids)));
+                match seek_union(graph, seek, arms, plain_want)? {
+                    Some(UnionAttempt::Full(ids)) => return Ok(Some(Answered::Union(ids))),
+                    Some(UnionAttempt::Partial(plan)) => {
+                        partial_fallback.get_or_insert(plan);
+                    }
+                    None => {}
                 }
                 continue;
             }
             if let Some(ids) = self.served_plain(seek, graph, None) {
                 return Ok(Some(Answered::Serve { ids }));
             }
+        }
+        if let Some(plan) = partial_fallback {
+            return Ok(Some(Answered::Union(materialize_union(graph, plan)?)));
         }
         Ok(None)
     }
@@ -367,12 +328,140 @@ impl Prepared<'_> {
     }
 }
 
+/// Candidate source returned by [`node_candidate_stream`]: a streaming
+/// full-store scan (`AllNodes`, avoiding an `O(|V|)` id vector), a streaming
+/// `O(1)`-memory deduplicated union of per-label scans (`LabelUnion`), or a
+/// concrete id list served by an index, label scan, or bound variable.
+pub(crate) enum CandidateStream {
+    AllNodes,
+    LabelUnion(Vec<String>),
+    Ids(Vec<NodeId>),
+}
+
+impl CandidateStream {
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Ids(ids) => ids.is_empty(),
+            Self::LabelUnion(labels) => labels.is_empty(),
+            Self::AllNodes => false,
+        }
+    }
+
+    /// Visit candidates in bounded slices of at most `chunk_size`, stopping
+    /// early on `ControlFlow::Break(())`. For `AllNodes` and `LabelUnion`,
+    /// bumps `count_node_reads` per emitted chunk so PROFILE Db Hits stays
+    /// exact and reflects early `LIMIT` termination.
+    pub(crate) fn for_each_batch(
+        &self,
+        graph: &ExecGraph<'_>,
+        chunk_size: usize,
+        mut f: impl FnMut(&[NodeId]) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        let step = chunk_size.max(1);
+        match self {
+            Self::AllNodes => graph.for_each_node_chunk(step, |chunk| {
+                crate::ctx::count_node_reads(chunk.len() as u64);
+                f(chunk)
+            }),
+            Self::LabelUnion(labels) => stream_label_union(graph, labels, step, f),
+            Self::Ids(ids) => {
+                for batch in ids.chunks(step) {
+                    if let ControlFlow::Break(()) = f(batch)? {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Stream the deduplicated union of `labels` in bounded batches of `step` ids
+/// with `O(1)` auxiliary deduplication memory (ADR-0555): label `i` skips any
+/// node already carrying any prior non-empty label `j < i` via an `O(1)`
+/// `has_label` check rather than building a hash set.
+fn stream_label_union(
+    graph: &ExecGraph<'_>,
+    labels: &[String],
+    step: usize,
+    mut f: impl FnMut(&[NodeId]) -> Result<ControlFlow<()>>,
+) -> Result<()> {
+    let mut prior: Vec<(&str, Option<u32>)> = Vec::with_capacity(labels.len());
+    let mut buf = Vec::with_capacity(step);
+    for label in labels {
+        let ids = graph.live_node_ids_with_label(label);
+        if ids.is_empty() {
+            continue;
+        }
+        let _retained = graph.retain_bytes(
+            u64::try_from(std::mem::size_of_val(ids.as_slice()))
+                .expect("label ids bytes fit in u64"),
+        )?;
+        if prior.is_empty() {
+            for batch in ids.chunks(step) {
+                graph.cancel_tick()?;
+                crate::ctx::count_node_reads(batch.len() as u64);
+                if let ControlFlow::Break(()) = f(batch)? {
+                    return Ok(());
+                }
+            }
+        } else {
+            for &id in &ids {
+                graph.cancel_tick()?;
+                let seen_earlier = prior
+                    .iter()
+                    .any(|&(prior_name, prior_lid)| match prior_lid {
+                        Some(lid) => graph.node_has_label_id(id, lid, prior_name) == Some(true),
+                        None => graph.node_has_uninterned_label(id, prior_name) == Some(true),
+                    });
+                if seen_earlier {
+                    continue;
+                }
+                buf.push(id);
+                if buf.len() == step {
+                    crate::ctx::count_node_reads(buf.len() as u64);
+                    let flow = f(&buf)?;
+                    buf.clear();
+                    if let ControlFlow::Break(()) = flow {
+                        return Ok(());
+                    }
+                }
+            }
+            if !buf.is_empty() {
+                crate::ctx::count_node_reads(buf.len() as u64);
+                let flow = f(&buf)?;
+                buf.clear();
+                if let ControlFlow::Break(()) = flow {
+                    return Ok(());
+                }
+            }
+        }
+        let lid = graph.base().interned_label_id(label);
+        prior.push((label.as_str(), lid));
+    }
+    Ok(())
+}
+
 pub(crate) fn node_candidates(
     graph: &ExecGraph<'_>,
     np: &NodePattern,
     row: &Row,
     params: &BTreeMap<String, Value>,
     conjuncts: &[Expr],
+) -> Result<Vec<NodeId>> {
+    node_candidates_for_want(graph, np, row, params, conjuncts, None)
+}
+
+/// [`node_candidates`] carrying a plain `SKIP+LIMIT` row bound (`plain_want`,
+/// no `ORDER BY` / `DISTINCT`) for 0-hop start-node scans so mixed-crossover
+/// disjunction unions can decline upfront when the walker will halt early.
+pub(crate) fn node_candidates_for_want(
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+    conjuncts: &[Expr],
+    plain_want: Option<usize>,
 ) -> Result<Vec<NodeId>> {
     funnel(
         graph,
@@ -381,20 +470,78 @@ pub(crate) fn node_candidates(
         params,
         Ask {
             conjuncts,
-            cap: None,
+            stop: plain_want.map_or(Stop::Unbounded, Stop::PlainWant),
         },
     )
 }
 
+/// [`node_candidates`] returning [`CandidateStream::AllNodes`] instead of
+/// materializing `graph.all_node_ids()` when the scan tail falls through to a
+/// full-store scan. Consumers that stream `AllNodes` chunks are responsible
+/// for bumping [`crate::ctx::count_node_reads`] per emitted chunk so PROFILE
+/// Db Hits stays exact and reflects early `LIMIT` termination.
+pub(crate) fn node_candidate_stream(
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+    conjuncts: &[Expr],
+) -> Result<CandidateStream> {
+    counted(
+        || {
+            binding_arm_stream(
+                binding(np, row),
+                np,
+                Ask {
+                    conjuncts,
+                    stop: Stop::Unbounded,
+                },
+                graph,
+                row,
+                params,
+            )
+        },
+        |stream| match stream {
+            CandidateStream::AllNodes | CandidateStream::LabelUnion(_) => 0,
+            CandidateStream::Ids(ids) => ids.len(),
+        },
+    )
+}
+
+/// Mutually exclusive candidate-stopping policy carried by [`Ask`]:
+/// - `Unbounded`: collect all matching candidates.
+/// - `Capped(n)`: exact-scan stop at `n + 1` matches ([`node_candidates_capped`]).
+/// - `PlainWant(n)`: plain `SKIP+LIMIT` row bound for 0-hop scans
+///   ([`node_candidates_for_want`]).
+#[derive(Clone, Copy)]
+enum Stop {
+    Unbounded,
+    Capped(usize),
+    PlainWant(usize),
+}
+
+impl Stop {
+    fn exact_cap(self) -> Option<usize> {
+        match self {
+            Stop::Capped(n) => Some(n),
+            Stop::Unbounded | Stop::PlainWant(_) => None,
+        }
+    }
+
+    fn plain_want(self) -> Option<usize> {
+        match self {
+            Stop::PlainWant(n) => Some(n),
+            Stop::Unbounded | Stop::Capped(_) => None,
+        }
+    }
+}
+
 /// What one funnel call asks of its seek strategy: the residual's bare
-/// conjuncts and the most candidates the caller will use (`None`: all).
-/// Whether the ask is point-only is not a knob — it is the other entry
-/// ([`point_candidates_capped`]'s [`point_arm`]): the plain funnel has no
-/// point mode, and no arm of it declines.
+/// conjuncts and its single [`Stop`] policy.
 #[derive(Clone, Copy)]
 struct Ask<'a> {
     conjuncts: &'a [Expr],
-    cap: Option<usize>,
+    stop: Stop,
 }
 
 /// A capped funnel answer: the complete candidate list when at most
@@ -436,7 +583,7 @@ pub(crate) fn node_candidates_capped(
             params,
             Ask {
                 conjuncts,
-                cap: Some(cap),
+                stop: Stop::Capped(cap),
             },
         )?,
         cap,
@@ -504,7 +651,28 @@ fn funnel(
     ask: Ask<'_>,
 ) -> Result<Vec<NodeId>> {
     counted(
-        || binding_arm(binding(np, row), np, ask, graph, row, params),
+        || match binding_arm_stream(binding(np, row), np, ask, graph, row, params)? {
+            CandidateStream::Ids(ids) => Ok(ids),
+            CandidateStream::AllNodes => Ok(graph.all_node_ids()),
+            CandidateStream::LabelUnion(labels) => {
+                let mut out = Vec::new();
+                let limit = ask.stop.exact_cap().map(|c| c.saturating_add(1));
+                stream_label_union(graph, &labels, 1024, |batch| {
+                    if let Some(max_len) = limit {
+                        let need = max_len.saturating_sub(out.len());
+                        out.extend_from_slice(&batch[..batch.len().min(need)]);
+                        if out.len() >= max_len {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                    } else {
+                        out.extend_from_slice(batch);
+                    }
+                    Ok(ControlFlow::Continue(()))
+                })?;
+                out.sort_unstable();
+                Ok(out)
+            }
+        },
         |candidates: &Vec<NodeId>| candidates.len(),
     )
 }
@@ -586,24 +754,26 @@ pub(crate) fn admitted<'a>(class: NodeBinding<'a>) -> Admitted<'a> {
 /// pattern-only facts (the label seekability, the lazy property map
 /// via [`pattern_props`]) are derived inside from `np` — only the
 /// classification is received, never re-derived.
-fn binding_arm(
+fn binding_arm_stream(
     class: NodeBinding<'_>,
     np: &NodePattern,
     ask: Ask<'_>,
     graph: &ExecGraph<'_>,
     row: &Row,
     params: &BTreeMap<String, Value>,
-) -> Result<Vec<NodeId>> {
-    let Ask { conjuncts, cap } = ask;
+) -> Result<CandidateStream> {
+    let Ask { conjuncts, stop } = ask;
+    let cap = stop.exact_cap();
+    let plain_want = stop.plain_want();
     // The pattern's property map, lazily and exactly once per arm that
     // needs it (binding the thunk itself derives nothing).
     let props = map_thunk(graph, row, np, params);
     let v = match admitted(class) {
-        Admitted::One(id) => return Ok(vec![id]),
-        Admitted::Empty => return Ok(Vec::new()),
+        Admitted::One(id) => return Ok(CandidateStream::Ids(vec![id])),
+        Admitted::Empty => return Ok(CandidateStream::Ids(Vec::new())),
         // A nameless element has no variable a seek targets: only a scan
         // answers it.
-        Admitted::Scan => return scan_ids(graph, np, props, cap),
+        Admitted::Scan => return scan_stream(graph, np, props, cap),
         Admitted::Seek(v) => v,
     };
     // Every conjunct that is a seek on this variable, cheapest first.
@@ -612,16 +782,18 @@ fn binding_arm(
     // residual still applies every predicate.
     let Some(p) = prepared(v, np, conjuncts, graph, row, params) else {
         // `USING SCAN`: no seek may answer this variable. The scan policy
-        // ([`scan_ids`]) with no property map IS the scan; `node_ok` and
+        // ([`scan_stream`]) with no property map IS the scan; `node_ok` and
         // the residual conjuncts then apply `=` to every candidate — for a
         // zoned-datetime DST overlap that matches both halves, which an
         // index seek (instant plus zone) does not.
-        return scan_ids(graph, np, || Ok(BTreeMap::new()), cap);
+        return scan_stream(graph, np, || Ok(BTreeMap::new()), cap);
     };
-    match p.first_answered(graph)? {
-        Some(Answered::Union(ids)) => return Ok(ids),
+    match p.first_answered(graph, plain_want)? {
+        Some(Answered::Union(ids)) => return Ok(CandidateStream::Ids(ids)),
         Some(Answered::Serve { ids }) => {
-            return ids.narrowed(graph, &p.labels, props);
+            return ids
+                .narrowed(graph, &p.labels, props)
+                .map(CandidateStream::Ids);
         }
         None => {}
     }
@@ -643,10 +815,12 @@ fn binding_arm(
         label_seekable: p.label_seekable,
     };
     if let Some(served) = or_union_candidates(v, conjuncts, &ctx) {
-        return served.narrowed(graph, &p.labels, props);
+        return served
+            .narrowed(graph, &p.labels, props)
+            .map(CandidateStream::Ids);
     }
     // No seek served the variable: the scan policy answers it.
-    scan_ids(graph, np, props, cap)
+    scan_stream(graph, np, props, cap)
 }
 
 /// The point ask's arm ([`point_candidates_capped`]): the classification
@@ -723,31 +897,43 @@ fn map_thunk<'a>(
 /// `cap + 1` matches. The disjunction fold's shapes (LABS-1083) answer
 /// through their own helper ([`scan_disjunction_arms`]), never a
 /// whole-store scan of their own spelling.
-fn scan_ids(
+fn scan_stream(
     graph: &ExecGraph<'_>,
     np: &NodePattern,
     props: impl FnOnce() -> Result<BTreeMap<String, Value>>,
     cap: Option<usize>,
-) -> Result<Vec<NodeId>> {
-    // The two label shapes are exclusive — a static conjunction never
-    // carries the `Or` the disjunction arms read, and a disjunction is
-    // not a static conjunction — so the `FnOnce` map evaluates at most
+) -> Result<CandidateStream> {
+    // One classification of the label-scan shape, the same
+    // [`NodePattern::label_scan`] the exactness predicate reads — the
+    // two shapes are exclusive, so the `FnOnce` map evaluates at most
     // once, on the path its pattern's shape takes.
-    if np.has_static_labels() {
-        // Same render-once bridge as the seek loop above.
-        let labels = pattern_labels(np);
-        if let Some(ids) = graph.lookup_nodes_upto(&labels, &props()?, cap) {
-            return Ok(ids);
+    match np.label_scan() {
+        LabelScanShape::Conjunction => {
+            // Same render-once bridge as the seek loop above.
+            let labels = pattern_labels(np);
+            if let Some(ids) = graph.lookup_nodes_upto(&labels, &props()?, cap) {
+                return Ok(CandidateStream::Ids(ids));
+            }
+            // The lookup's one decline is the both-empty shape (no labels, no
+            // equalities) — a pattern that carries no disjunction arms either,
+            // so the all-nodes scan below answers it.
         }
-        // The lookup's one decline is the both-empty shape (no labels, no
-        // equalities) — a pattern that carries no disjunction arms either,
-        // so the all-nodes scan below answers it.
-    } else if let Some(arms) = np.static_disjunction_arms() {
-        if let Some(ids) = scan_disjunction_arms(graph, &arms, &props()?, cap)? {
-            return Ok(ids);
+        LabelScanShape::Disjunction(arms) => {
+            if let Some(ids) = scan_disjunction_arms(graph, &arms, &props()?, cap)? {
+                return Ok(CandidateStream::Ids(ids));
+            }
+            let mut labels = Vec::with_capacity(arms.disjuncts().len());
+            for label in arms.disjuncts() {
+                let name = label.to_string();
+                if !labels.contains(&name) {
+                    labels.push(name);
+                }
+            }
+            return Ok(CandidateStream::LabelUnion(labels));
         }
+        LabelScanShape::All => {}
     }
-    Ok(graph.all_node_ids())
+    Ok(CandidateStream::AllNodes)
 }
 
 /// The disjunction fold's scan answer (LABS-1083) — the one spelling of
@@ -774,28 +960,19 @@ fn scan_disjunction_arms(
     cap: Option<usize>,
 ) -> Result<Option<Vec<NodeId>>> {
     if !props.is_empty() {
-        // The per-arm serve of the map's equalities: one arm's labels
-        // render once per arm (the map-bridge), each arm's lookup
-        // always serving — an arm's labels are non-empty, and a
-        // non-empty seek is the lookup's one `Some` shape.
-        return union_dedup(arms.arms().map(|arm| {
-            let labels: Vec<String> = arm.map(|label| label.to_string()).collect();
-            graph
-                .lookup_nodes_upto(&labels, props, cap)
-                .expect("an arm's labels are non-empty: lookup_nodes always serves")
-        }))
+        return union_dedup(
+            arms.arms()
+                .map(|arm| lookup_arm(graph, &arm_labels(arm), props, cap)),
+        )
         .map(Some);
     }
     // No equalities to key on: the fold's And-with-arms shape scans
     // its conjunction base (the pre-fold label scan), the `Or` arms
     // filtering per candidate — the base labels are non-empty, so
-    // the lookup's one decline (the both-empty shape) cannot fire:
-    // the same always-served expect the per-arm serve above states.
+    // the lookup's one decline (the both-empty shape) cannot fire.
     if !arms.base().is_empty() {
-        let labels: Vec<String> = arms.base().iter().map(|label| label.to_string()).collect();
-        return Ok(Some(graph.lookup_nodes_upto(&labels, props, cap).expect(
-            "the base labels are non-empty: lookup_nodes always serves",
-        )));
+        let labels = arm_labels(arms.base().iter().copied());
+        return Ok(Some(lookup_arm(graph, &labels, props, cap)));
     }
     Ok(None)
 }

@@ -9,7 +9,7 @@ status: proposed
 tags:
   - dialect
   - search
-title: Fulltext: UAX #29 CJK tokenization, real cjk bigrams, and a strict query syntax
+title: "Fulltext: UAX #29 CJK tokenization, real cjk bigrams, and a strict query syntax"
 REFERENCES:
   - "[[adr/0578-fulltext-fuzzy-and-boost]]"
   - "[[adr/0583-fulltext-accent-folding-and-wildcards]]"
@@ -116,3 +116,13 @@ plausible wrong result.
   naming `WITH ANALYZER`.
 - `SHOW PROCEDURES` lists the third argument as `options = {} :: MAP` for
   both procedures.
+
+## Later references
+
+- [ADR-0805](./0805-fulltext-phrase-terms-and-query-escaping.md) lifts the
+  multi-token phrase refusal for quoted exact adjacent phrases
+  (`"alpha beta"`) and unquoted backslash-escaped multi-token words (emitting
+  ordinary OR terms like Lucene/Neo4j) while keeping phrase slop
+  (`"alpha beta"~N`) rejected, rejects a second unescaped `:` inside a term,
+  documents the full escape vocabulary, and names the offending character in
+  syntax errors.

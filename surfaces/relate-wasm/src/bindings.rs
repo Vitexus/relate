@@ -6,12 +6,14 @@
 use std::sync::Arc;
 
 use relate::{
-    execute_wire, run_script_wire, Connection, Database, OpenMode, OpenOptions, PreviewFeatures,
+    classify_wire, execute_wire, run_script_wire, Connection, Database, OpenMode, OpenOptions,
+    PreviewFeatures,
 };
 use relate_formatter::recording;
 use relate_storage::Vfs;
 use wasm_bindgen::prelude::*;
 
+use crate::open_options::JsOpenOptions;
 use crate::opfs::OpfsVfs;
 
 #[wasm_bindgen(start)]
@@ -62,9 +64,18 @@ impl RelateDb {
     /// feature-name list, the same grammar as the CLI's `--preview`; the
     /// only opt-in source a wasm host has, unioned at the open with the
     /// store's own `relate.yaml`. A bad name fails the construction.
+    /// `options` is a plain object of the engine knobs that are environment
+    /// variables elsewhere (`maxTraversalDepth`, `expressionMemoryLimit`,
+    /// `expressionMemoBudget`, `logicalGraphSizeLimit`,
+    /// `concurrentLogicalWorkspaceLimit`, `safeMode`); an unknown key or a
+    /// value the engine refuses fails the construction.
     #[wasm_bindgen(constructor)]
-    pub fn new(read_only: Option<bool>, preview: Option<String>) -> Result<RelateDb, JsError> {
-        let options = open_options(read_only, preview)?;
+    pub fn new(
+        read_only: Option<bool>,
+        preview: Option<String>,
+        options: Option<JsValue>,
+    ) -> Result<RelateDb, JsError> {
+        let options = open_options(read_only, preview, options)?;
         let (conn, db) = memory_db(options.clone())?;
         Ok(RelateDb {
             conn,
@@ -81,13 +92,15 @@ impl RelateDb {
     /// loads once and refuses writes (ADR-0136); omit it to stay writable.
     /// `preview` is the typed preview opt-in (ADR-0719) — the same grammar
     /// as the constructor's, the only opt-in source a wasm host has,
-    /// unioned at the open with the store's own `relate.yaml`.
+    /// unioned at the open with the store's own `relate.yaml`. `options` is
+    /// the constructor's engine-knob object.
     pub async fn open(
         uri: &str,
         read_only: Option<bool>,
         preview: Option<String>,
+        options: Option<JsValue>,
     ) -> Result<RelateDb, JsError> {
-        let options = open_options(read_only, preview)?;
+        let options = open_options(read_only, preview, options)?;
         let name = opfs_name(uri)?;
         let vfs = OpfsVfs::prepare(&name).await.map_err(to_js_err)?;
         let (conn, db) = opfs_db(&vfs, options.clone()).map_err(to_js_err)?;
@@ -104,6 +117,18 @@ impl RelateDb {
         execute_wire(&mut self.conn, query, params_json.as_deref()).to_string()
     }
 
+    /// Classify one statement without executing it (`relate::classify_wire`,
+    /// ADR-0773): the wire envelope of the statement **as sent** — no
+    /// columns or rows, the structured plan and the plan-time
+    /// notifications, plus `queryType`, the plan-derived classification
+    /// the envelope carries only here. A caller-typed `PROFILE`
+    /// classifies as the statement it wraps and never runs; a syntax
+    /// error echoes the caller's own statement, caret included, exactly
+    /// as `execute` reports it.
+    pub fn classify(&mut self, query: &str, params_json: Option<String>) -> String {
+        classify_wire(&mut self.conn, query, params_json.as_deref()).to_string()
+    }
+
     /// Run a script of one or more statements (`relate::run_script_wire`,
     /// ADR-0131): one envelope per statement run, stopping after the first
     /// error; none for a blank or comment-only script.
@@ -113,6 +138,36 @@ impl RelateDb {
             .iter()
             .map(|envelope| envelope.to_string())
             .collect()
+    }
+
+    /// Start an explicit transaction (ADR-0028, ADR-0775). Every
+    /// `execute` / `executeScript` statement until the end runs inside
+    /// it on the handle's one connection: reads see the pinned snapshot
+    /// plus the transaction's own writes, per-statement stats are
+    /// unchanged, and nothing is durable until [`Self::commit`]. Nested
+    /// `begin` throws `already in a transaction`. `BEGIN` as Cypher is
+    /// a parse error (ADR-0028 §8) — this method is the surface.
+    pub fn begin(&mut self) -> Result<(), JsError> {
+        self.conn.begin().map_err(to_js_err)
+    }
+
+    /// Durably commit the explicit transaction and return its bookmark
+    /// (ADR-0502 §7): the engine's commit sequence spelled `relate:<n>`
+    /// (ADR-0310), monotonic per store — or `undefined` when the
+    /// transaction committed nothing (it wrote nothing): no bookmark is
+    /// fabricated for a commit that crossed no WAL boundary. Throws `no
+    /// transaction` when none is open, and `transaction failed; rollback
+    /// required` when a statement error failed it.
+    pub fn commit(&mut self) -> Result<Option<String>, JsError> {
+        self.conn.commit().map_err(to_js_err)
+    }
+
+    /// Discard the explicit transaction's writes (ADR-0028): nothing is
+    /// appended. Throws `no transaction` when none is open. Connection
+    /// drop — including [`Self::reset`] — is the implicit rollback, so
+    /// an open transaction is never checkpointed.
+    pub fn rollback(&mut self) -> Result<(), JsError> {
+        self.conn.rollback().map_err(to_js_err)
     }
 
     /// Reset to a fresh, empty store of the same backing, keeping the
@@ -191,12 +246,31 @@ fn open_mode(read_only: bool) -> OpenMode {
 /// absent or false stays writable, and the preview parameter resolves
 /// with the one grammar (ADR-0719) — a bad name throws here, naming the
 /// known features; absent opts into nothing.
-fn open_options(read_only: Option<bool>, preview: Option<String>) -> Result<OpenOptions, JsError> {
-    Ok(OpenOptions {
-        preview: PreviewFeatures::parse_optional("preview", preview.as_deref())
-            .map_err(to_js_err)?,
-        ..OpenOptions::with_mode(open_mode(read_only.unwrap_or(false)))
-    })
+fn open_options(
+    read_only: Option<bool>,
+    preview: Option<String>,
+    knobs: Option<JsValue>,
+) -> Result<OpenOptions, JsError> {
+    let preview =
+        PreviewFeatures::parse_optional("preview", preview.as_deref()).map_err(to_js_err)?;
+    // `undefined` and `null` both mean no options, decided here once.
+    let knobs = match knobs.filter(|v| !v.is_undefined() && !v.is_null()) {
+        None => None,
+        Some(object) => {
+            let text = js_sys::JSON::stringify(&object).map_err(|e| {
+                // The rejection is a JS TypeError — the raw seam's
+                // helper, whose one downcast it is.
+                JsError::new(&format!(
+                    "RelateDb options must be JSON-serializable: {}",
+                    js_value_message(e)
+                ))
+            })?;
+            Some(serde_json::from_str(&String::from(text)).map_err(to_js_err)?)
+        }
+    };
+    Ok(JsOpenOptions::parse(knobs)
+        .map_err(to_js_err)?
+        .into_options(open_mode(read_only.unwrap_or(false)), preview))
 }
 
 /// Open a store and connect its one session — the pair every handle
@@ -253,21 +327,75 @@ fn to_js_err(err: impl std::fmt::Display) -> JsError {
     JsError::new(&err.to_string())
 }
 
+/// The one downcast-and-read at the raw seam: a `JsValue` its caller
+/// knows by provenance to be a JS `Error` (a thrown error's carried
+/// value, or `JSON::stringify`'s TypeError rejection) read as its
+/// message text. The unchecked `js_sys::Error::from` crossing lives
+/// here and nowhere else — callers holding the typed `JsError` go
+/// through [`js_error_message`] instead.
+fn js_value_message(value: JsValue) -> String {
+    String::from(js_sys::Error::from(value).message())
+}
+
+/// The one extraction of a thrown JS error's message text: `JsError`
+/// and `js_sys::Error` carry no `Display` on wasm32, so the text
+/// crosses through the `JsValue` and back. `pub` for the smoke tests,
+/// the policy's second consumer — a non-`#[wasm_bindgen]` item crosses
+/// into no shipped npm artifact.
+pub fn js_error_message(err: JsError) -> String {
+    js_value_message(JsValue::from(err))
+}
+
 #[cfg(test)]
 mod tests {
     //! The exported surface's own pins (Node runner): the failed-reset
-    //! parking contract. The handle is assembled on a fake-slot OPFS
-    //! pool — the real JS prepare is stubbed out of unit tests.
+    //! parking contract, the classify export's ADR-0773 invariants, and
+    //! the explicit-transaction methods' ADR-0775 invariants. The reset
+    //! handle is assembled on a fake-slot OPFS pool — the real JS prepare
+    //! is stubbed out of unit tests.
 
     use std::sync::Arc;
 
-    use relate::{Connection, Database, OpenOptions};
+    use relate::{Database, OpenOptions};
     use relate_storage::Vfs;
+    use wasm_bindgen::JsError;
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    use super::{Backing, RelateDb};
+    use super::{js_error_message, Backing, RelateDb};
     use crate::opfs::tests::Pool;
     use crate::opfs::OpfsVfs;
+
+    /// An in-memory handle with `options` — the one assembly every
+    /// memory-backed test shares, so the handle's `options` field is the
+    /// open's own value, spelled once.
+    fn memory_handle(options: OpenOptions) -> RelateDb {
+        let (conn, db) = super::memory_db(options.clone()).unwrap();
+        RelateDb {
+            conn,
+            db,
+            backing: Backing::Memory,
+            options,
+        }
+    }
+
+    /// Parse an envelope the surface returned — the FFI classify test's
+    /// shape-naming convention, so a regression reports the shape failure,
+    /// not serde's generic one.
+    fn envelope_of(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).expect("the surface's envelope is JSON")
+    }
+
+    /// One refusal pin, stated once for the transaction lifecycle's
+    /// authored refusals (ADR-0028 §2/§4/§5): the call refuses, crossing
+    /// as a thrown JS error whose message names the engine's text — the
+    /// `semantic error: …` rendering the page sees on `err.message`.
+    fn refusal_names<T>(result: Result<T, JsError>, needle: &str) {
+        let refusal = result.err().expect("the refusal crosses as a thrown error");
+        assert!(
+            js_error_message(refusal).contains(needle),
+            "the refusal names the authored text"
+        );
+    }
 
     #[wasm_bindgen_test]
     fn a_failed_reset_parks_the_handle_where_writes_fail_closed() {
@@ -305,13 +433,7 @@ mod tests {
         // The Memory arm of the same branch: a reset on an in-memory
         // handle replaces it with a fresh writable one, opened before
         // the old one drops.
-        let (conn, db) = super::memory_db(OpenOptions::default()).unwrap();
-        let mut handle = RelateDb {
-            conn,
-            db,
-            backing: Backing::Memory,
-            options: OpenOptions::default(),
-        };
+        let mut handle = memory_handle(OpenOptions::default());
         handle.reset().unwrap();
         let envelope = handle.execute("CREATE (:Landed)", None);
         assert!(
@@ -320,5 +442,147 @@ mod tests {
         );
         let found = handle.execute("MATCH (n:Landed) RETURN count(n) AS c", None);
         assert!(found.contains("\"c\""), "the write landed: {found}");
+    }
+
+    #[wasm_bindgen_test]
+    fn classify_answers_the_type_as_sent_and_executes_nothing() {
+        // ADR-0773's first invariant on the wasm surface: a PROFILE-wrapped
+        // write classifies `w` and leaves the graph untouched.
+        let mut handle = memory_handle(OpenOptions::default());
+        let envelope = envelope_of(&handle.classify("PROFILE CREATE (n:Person)", None));
+        assert_eq!(envelope["queryType"], "w");
+        assert!(envelope["plan"].is_object(), "the plan rides: {envelope}");
+        assert!(envelope["rows"]
+            .as_array()
+            .expect("rows is an array")
+            .is_empty());
+        let count = handle.execute("MATCH (n:Person) RETURN count(n) AS c", None);
+        assert!(count.contains("\"c\":0"), "nothing executed: {count}");
+    }
+
+    #[wasm_bindgen_test]
+    fn classify_echoes_a_syntax_error_as_sent_and_binds_parameters() {
+        // ADR-0773's second and third invariants: the caller's own echo
+        // (no injected EXPLAIN prefix, byte-identical to the run's
+        // report), and parameters bound so the plan is the run's.
+        let mut handle = memory_handle(OpenOptions::default());
+        let classified = envelope_of(&handle.classify("MATCH (n RETURN n", None));
+        let ran = envelope_of(&handle.execute("MATCH (n RETURN n", None));
+        let classified = classified["error"]
+            .as_str()
+            .expect("the error envelope carries a message");
+        let ran = ran["error"]
+            .as_str()
+            .expect("the error envelope carries a message");
+        assert_eq!(classified, ran, "the caller's own echo");
+        assert!(!classified.contains("EXPLAIN"), "no injected prefix");
+
+        let envelope = envelope_of(&handle.classify(
+            "MATCH (n:Person {name: $name}) RETURN n",
+            Some(r#"{"name": "Ada"}"#.to_string()),
+        ));
+        assert_eq!(envelope["queryType"], "r");
+        assert!(envelope["error"].is_null(), "parameters bound: {envelope}");
+    }
+
+    #[wasm_bindgen_test]
+    fn a_rollback_discards_the_writes_the_page_read_in_between() {
+        // The what-if ADR-0775 exists for: set a value, read it back,
+        // put it back — one transaction, no compensating write
+        // (ADR-0028 §3: the connection sees its own uncommitted writes).
+        let mut handle = memory_handle(OpenOptions::default());
+        handle.execute("CREATE (:I {id: 1, closed: false})", None);
+        handle.begin().unwrap();
+        handle.execute("MATCH (i:I) SET i.closed = true", None);
+        let seen = envelope_of(&handle.execute("MATCH (i:I) RETURN i.closed AS closed", None));
+        assert_eq!(
+            seen["rows"][0]["closed"], true,
+            "the set is visible inside the transaction"
+        );
+        handle.rollback().unwrap();
+        let after = envelope_of(&handle.execute("MATCH (i:I) RETURN i.closed AS closed", None));
+        assert_eq!(
+            after["rows"][0]["closed"], false,
+            "the rollback discarded the write"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn a_commit_returns_the_bookmark_and_keeps_the_writes() {
+        // ADR-0502 §7: the committed transaction's bookmark is the
+        // `relate:<n>` commit sequence, and an empty transaction
+        // fabricates none.
+        let mut handle = memory_handle(OpenOptions::default());
+        handle.begin().unwrap();
+        handle.execute("CREATE (:Kept)", None);
+        let bookmark = handle.commit().unwrap().expect("the transaction wrote");
+        assert!(
+            bookmark.starts_with("relate:"),
+            "the bookmark is the commit sequence: {bookmark}"
+        );
+        let kept = envelope_of(&handle.execute("MATCH (n:Kept) RETURN count(n) AS c", None));
+        assert_eq!(kept["rows"][0]["c"], 1, "the commit kept the write");
+
+        handle.begin().unwrap();
+        assert!(
+            handle.commit().unwrap().is_none(),
+            "an empty transaction commits nothing: no bookmark"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn the_transaction_refusals_cross_as_thrown_errors() {
+        // ADR-0028 §2/§4/§5: nested begin, and commit/rollback without a
+        // transaction, refuse with the engine's authored text. The
+        // surface's non-envelope failure channel is the thrown JS
+        // error, so each pin reads the message the page would see on
+        // `err.message` — the engine's `semantic error: …` rendering.
+        let mut handle = memory_handle(OpenOptions::default());
+        refusal_names(handle.commit(), "no transaction");
+        refusal_names(handle.rollback(), "no transaction");
+        handle.begin().unwrap();
+        refusal_names(handle.begin(), "already in a transaction");
+    }
+
+    #[wasm_bindgen_test]
+    fn a_reset_discards_an_open_transaction() {
+        // Connection drop is the implicit rollback (ADR-0028 §5), and
+        // reset() drops the connection: the open transaction's writes
+        // never reach the fresh store.
+        let mut handle = memory_handle(OpenOptions::default());
+        handle.begin().unwrap();
+        handle.execute("CREATE (:Gone)", None);
+        handle.reset().unwrap();
+        let count = envelope_of(&handle.execute("MATCH (n:Gone) RETURN count(n) AS c", None));
+        assert_eq!(
+            count["rows"][0]["c"], 0,
+            "the transaction died with the connection"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn an_execute_script_runs_inside_the_open_transaction() {
+        // A script between begin and the end is that transaction's
+        // statements (ADR-0775) — its per-statement auto-commit is the
+        // no-transaction path, not a second commit channel. The
+        // envelopes are asserted first, so the pin cannot pass by the
+        // script never having run.
+        let mut handle = memory_handle(OpenOptions::default());
+        handle.begin().unwrap();
+        let envelopes = handle.execute_script("CREATE (:A); CREATE (:B)", None);
+        assert_eq!(envelopes.len(), 2, "both statements ran");
+        for (n, envelope) in envelopes.iter().enumerate() {
+            let envelope = envelope_of(envelope);
+            assert!(
+                envelope["error"].is_null(),
+                "statement {n} ran clean: {envelope}"
+            );
+        }
+        handle.rollback().unwrap();
+        let count = envelope_of(&handle.execute("MATCH (n) RETURN count(n) AS c", None));
+        assert_eq!(
+            count["rows"][0]["c"], 0,
+            "the script's statements joined the transaction"
+        );
     }
 }

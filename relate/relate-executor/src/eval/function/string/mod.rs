@@ -17,7 +17,7 @@ use super::super::string::{
     trim_spec_function, TrimMode,
 };
 use super::render_scalar;
-use crate::eval::regex_cache::{with_regex, Mode};
+use crate::eval::regex_cache::{with_program, Mode, UseError};
 
 mod regex_replace;
 
@@ -284,8 +284,10 @@ fn split_per_code_point(graph: &ExecGraph<'_>, source: &str) -> Result<Vec<Value
 /// - otherwise the input is cut at the earliest occurrence of any
 ///   delimiter, keeping empty parts.
 ///
-/// Empty input never takes the whole-input rule: `split('', [''])` and
-/// `split('', '')` both yield `[]`.
+/// The input is never empty here: `bi_split` answers an empty input with
+/// one empty part before a mode is selected, so the whole-input rule above
+/// cannot fire on it (Neo4j answers the empty input in its Cypher layer,
+/// above `StringValue.split`, for the same reason).
 enum SplitMode<'a> {
     /// The whole input equals one delimiter.
     WholeInput,
@@ -309,7 +311,7 @@ fn split_mode<'a>(source: &str, delimiters: Vec<&'a str>) -> SplitMode<'a> {
             distinct.push(delimiter);
         }
     }
-    if !source.is_empty() && distinct.contains(&source) {
+    if distinct.contains(&source) {
         SplitMode::WholeInput
     } else if distinct.iter().any(|delimiter| delimiter.is_empty()) {
         SplitMode::PerCodePoint {
@@ -368,10 +370,29 @@ pub(super) fn bi_split(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Res
     let Value::String(source) = source else {
         return Err(Error::invalid_argument_type("split input must be STRING"));
     };
+    // A null separator is null before anything else, empty input included
+    // (`split('', null)` is null); a null inside a separator list is only
+    // checked when the list is decoded, after the empty-input answer below.
+    if vals[1].is_null() {
+        return Ok(Value::Null);
+    }
+    // An empty input is one empty part, whatever the separator shape:
+    // Neo4j's split answers it before the separators are decoded, so
+    // `split('', '')` and `split('', [''])` are both `['']` — not `[]` —
+    // and the separator is never examined: even a wrongly typed one is
+    // accepted, as in the reference runtime, whose compile-time signature
+    // check is the only rejection and whose runtime path answers the
+    // empty input first. The one-part bound is charged (ADR-0463)
+    // through the same helper: an empty source scans no delimiter bytes.
+    if source.is_empty() {
+        charge_split_bound(graph, source, 0)?;
+        return Ok(Value::List(
+            vec![Value::String(String::new().into())].into(),
+        ));
+    }
     // Decode and validate the delimiter shape before charging, so a bad
     // shape never pays for the split bound.
     let delimiters: Vec<&str> = match &vals[1] {
-        Value::Null => return Ok(Value::Null),
         Value::String(delimiter) => vec![&**delimiter],
         Value::List(delimiters) => {
             if delimiters.iter().any(Value::is_null) {
@@ -465,31 +486,44 @@ pub(super) fn bi_string_regexreplace(
             Some(Value::String(pattern)),
             Some(Value::String(replacement)),
         ) => {
-            // ADR-0463: the replacement allocation happens inside the
-            // regex crate and has no interception point, so charge a
-            // conservative pre-bound before the call. `(input.len() + 1)`
-            // covers an empty-matching pattern (`""`, `a*`), which can
-            // match at the end of every input position (n + 1 matches);
-            // `(replacement.len() + 1)` covers the inserted text and a
-            // separator. The product is saturating, so an extreme pair
-            // saturates to the refusal instead of wrapping. This is an
-            // upper bound, not an exact size: a pattern that matches
-            // nothing still pays it (documented imprecision, ADR-0463).
-            graph.charge_expression(
-                (input.len() as u64)
-                    .saturating_add(1)
-                    .saturating_mul((replacement.len() as u64).saturating_add(1)),
-            )?;
+            charge_replace_bound(graph, input, replacement)?;
             // The compiled program comes from the per-thread pattern cache
-            // (REL8-618): a constant pattern over many rows compiles once.
-            let replaced = with_regex(pattern, Mode::Search, |re| {
-                replace_all_java(re, input, replacement)
+            // (REL8-618), on whichever engine the pattern's constructs
+            // need (ADR-0763): a constant pattern over many rows compiles
+            // once.
+            let replaced = with_program(pattern, Mode::Search, |program| {
+                replace_all_java(graph, program, input, replacement)
             })
-            .map_err(|error| Error::execution(format!("InvalidRegex: {error}")))??;
+            .map_err(|failure| match failure {
+                UseError::Invalid(error) => Error::execution(format!("InvalidRegex: {error}")),
+                UseError::Use(error) => error,
+            })?;
             Value::String(replaced.into())
         }
         _ => return Err(Error::invalid_argument_type("string.regexReplace")),
     })
+}
+/// The replace call's pre-allocation charge (ADR-0463): the common
+/// amplification up front — `(input.len() + 1)` covers an empty-matching
+/// pattern (`""`, `a*`), which can match at the end of every input
+/// position (n + 1 matches), and `(replacement.len() + 1)` covers the
+/// inserted text and a separator. The product is saturating, so an
+/// extreme pair saturates to the refusal instead of wrapping. This is
+/// an upper bound for match-contained captures, not an exact size: the
+/// loop in `regex_replace` charges each match's actual emission — a
+/// lookaround capture can hold text its match does not span
+/// (ADR-0763) — and a pattern that matches nothing still pays this
+/// pre-bound (documented imprecision, ADR-0463).
+fn charge_replace_bound(graph: &ExecGraph<'_>, input: &str, replacement: &str) -> Result<()> {
+    // The header term is `str_logical_bytes("")` for the one result
+    // string; the payload composition mirrors `charge_split_bound`.
+    graph.charge_expression(
+        relate_core::str_logical_bytes("").saturating_add(
+            (input.len() as u64)
+                .saturating_add(1)
+                .saturating_mul((replacement.len() as u64).saturating_add(1)),
+        ),
+    )
 }
 /// ADR-0175: a `substring()` / `left()` / `right()` start/length argument
 /// (Neo4j's `asIntExact(allowFloats=true)`, CypherFunctions.java L1748):

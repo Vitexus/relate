@@ -314,3 +314,249 @@ fn match_mode_phrase_after_a_path_variable_is_rejected() {
         "MATCH p = shortestPath((x:SL)-[:R]->(y)) RETURN y.p1",
     );
 }
+
+// ---- juxtaposition: adjacent node patterns need a quantified path pattern ----
+
+#[test]
+fn juxtaposed_node_patterns_are_rejected_beside_a_quantified_relationship() {
+    // The reference engine's one juxtaposition rule: two adjacent node
+    // patterns are legal only where a parenthesized quantified path
+    // pattern is one of the juxtaposed elements. A quantified
+    // *relationship* — the postfix quantifier (`-[:R]-{0,1}`) or the
+    // legacy hop bounds (`[:R*1..2]`) — is a relationship spelling, not
+    // a quantified path pattern, so the node pair after one is still
+    // juxtaposition. The pair hides equally beside a genuine group, and
+    // under a selector or path mode — the rule is the pattern grammar's,
+    // indifferent to the decorations around it.
+    let mut conn = connection();
+    for query in [
+        "MATCH (a:Genre)-[:IN_GENRE]-{0,1}(n4:Person) (n5:Movie) RETURN count(*) AS c",
+        "MATCH (a:Genre)-[:IN_GENRE]-{0,1}(n4:Person) (n5:Movie)-[:IN_GENRE]-(g:Genre) \
+         RETURN count(*) AS c",
+        "MATCH (a:Person) (b:Movie) RETURN count(*) AS c",
+        // A shared boundary variable between the juxtaposed segments is
+        // still the juxtaposed pair — the reference engine's message
+        // names no same-variable exception.
+        "MATCH (a)-[:R]->(b) (b)-[:S]->(c) RETURN count(*) AS c",
+        "MATCH (a)-[:R*1..2]-(b) (c) RETURN count(*) AS c",
+        "MATCH (a)-[:R]->{1,2}(b) (c) RETURN count(*) AS c",
+        "MATCH (a) ((b)-[r:R]->(c))+ (d) (e) RETURN count(*) AS c",
+        "MATCH ANY SHORTEST (a:Person) (b:Movie) RETURN count(*) AS c",
+        "MATCH TRAIL (a:Person) (b:Movie) RETURN count(*) AS c",
+        // A parenthesized group adopting juxtaposed nodes as the whole
+        // body carries the same pair at the path's top level.
+        "MATCH p = ((a) (b)) RETURN p",
+        // A quantified group's own body is a path pattern body under the
+        // same grammar — a juxtaposed pair inside one is the same
+        // rejection, at the group's head or tail, and with the pair's
+        // segments joined at a shared boundary variable too: the
+        // reference engine rejects every interior spelling with the one
+        // message (live-verified, 2026.10), the same-variable join
+        // included.
+        "MATCH ((a) (b)-[r:R]->(c))+ RETURN count(*) AS c",
+        "MATCH ((a)-[r:R]->(b) (c))+ RETURN count(*) AS c",
+        "MATCH ((a)-[:R]->(b) (b)-[:S]->(c))+ RETURN count(*) AS c",
+    ] {
+        assert_rejected(
+            &mut conn,
+            query,
+            "Juxtaposition is currently only supported for quantified path patterns",
+        );
+    }
+    // The allowed neighbouring forms: a comma separates patterns; the
+    // quantified relationship alone is an ordinary chain; and node↔group
+    // and group↔group juxtaposition — beside the quantified path pattern
+    // the message names — keep parsing.
+    run(
+        &mut conn,
+        "MATCH (a:Genre)-[:IN_GENRE]-{0,1}(n4:Person), (n5:Movie) RETURN count(*) AS c",
+    );
+    run(
+        &mut conn,
+        "MATCH (a:Genre)-[:IN_GENRE]-{0,1}(n4:Person) RETURN count(*) AS c",
+    );
+    run(
+        &mut conn,
+        "MATCH (x)((a)-[:R]->(b))+ (y) RETURN count(*) AS c",
+    );
+    run(
+        &mut conn,
+        "MATCH ((a)-[:R]->(b))+ ((c)-[:S]->(d)){2,3} RETURN count(*) AS c",
+    );
+}
+
+// ---- juxtaposition: write clauses run the same gate ----
+
+#[test]
+fn write_clauses_reject_juxtaposed_node_patterns() {
+    // The gate the section above pins on MATCH paths is the pattern
+    // grammar's rule, not the read engine's: the reference engine
+    // rejects the juxtaposed pair in CREATE and MERGE with the same
+    // message (live-verified, 2026.10). Every juxtaposition a write
+    // clause could spell is an adjacent node pair — the legal
+    // juxtapositions all involve a parenthesized quantified path
+    // pattern, a shape write clauses reject outright — so the pair
+    // scan is the whole rule here too.
+    // Before the gate ran on these positions, Relate accepted and
+    // executed every spelling below, creating nothing and binding no
+    // name (`MERGE (a) (b) RETURN a` answered UndefinedVariable).
+    // The pair at the pattern's head, tail or middle, anonymous,
+    // with a shared boundary variable between the segments, the
+    // named-path spelling, a parenthesized unquantified group's body
+    // as the whole pattern, and beside a comma-separated neighbour
+    // all reject alike. (Spellings that also carry a write-only
+    // fault — a var-length relationship, a quantified group, a bound
+    // endpoint — keep the write-clause rejections the front end
+    // already answers them with; those never reached execution
+    // before either.)
+    let mut conn = connection();
+    for query in [
+        "CREATE (a) (b)",
+        "MERGE (a) (b)",
+        "CREATE () ()",
+        "MERGE () ()",
+        "CREATE (a) (b)-[:R]->(c)",
+        "CREATE (a)-[:R]->(b) (c)",
+        "MERGE (a)-[:R]->(b) (c)-[:S]->(d)",
+        "CREATE (a)-[:R]->(b) (b)-[:S]->(c)",
+        "MERGE (a)-[:R]->(b) (b)-[:S]->(c)",
+        "CREATE p = (a) (b)",
+        "MERGE p = (a) (b)",
+        "CREATE ((a) (b))",
+        "MERGE ((a) (b))",
+        // A juxtaposed sibling beside a comma-separated neighbour: the
+        // pair sits in one of the clause's patterns, and the clause
+        // rejects through that pattern.
+        "CREATE (a), (b) (c)",
+    ] {
+        assert_rejected(
+            &mut conn,
+            query,
+            "Juxtaposition is currently only supported for quantified path patterns",
+        );
+    }
+    // The comma-separated controls: the form the reference engine
+    // accepts on both write clauses, with labels, property maps and
+    // relationship chains — each statement still executes, and the
+    // nodes it creates are the comma form's own.
+    run(&mut conn, "CREATE (a), (b)");
+    run(
+        &mut conn,
+        "CREATE (a:Person {name: 'x'}), (b:Movie {title: 'y'})",
+    );
+    run(
+        &mut conn,
+        "CREATE (a:Person {name: 'x'})-[r:KNOWS {since: 1}]->(b:Movie), (c:Genre)",
+    );
+    run(&mut conn, "MERGE (a:Person {name: 'x'})");
+    run(
+        &mut conn,
+        "MERGE (a:Person {name: 'x'})-[r:KNOWS]->(b:Movie) ON CREATE SET a.seen = true",
+    );
+    assert_eq!(
+        scalar_one(&mut conn, "MATCH (n) RETURN count(n)"),
+        Value::Int(7)
+    );
+    // The rejected statements wrote no node of their own: the count is
+    // the comma forms' seven (2 + 2 + 3 created; both MERGE patterns
+    // matched an existing path and created nothing).
+}
+
+// ---- juxtaposition: a pattern comprehension body is not a pattern position ----
+
+#[test]
+fn pattern_comprehension_bodies_reject_juxtaposed_node_patterns() {
+    // The reference engine rejects a juxtaposed path pattern inside a
+    // pattern comprehension as a syntax error at the `(` of the second
+    // element — `Invalid input '('` — never with the juxtaposition
+    // message pattern positions answer: the comprehension body's own
+    // grammar does not admit the adjacent node pair, so Relate rejects it
+    // in the parser, at that same `(`, instead of parsing it and letting
+    // the lowered nested query's MATCH run the planner's juxtaposition
+    // gate (the pre-fix behavior: the same queries failed with
+    // `Juxtaposition is currently only supported for quantified path
+    // patterns`, no position). Every juxtaposed spelling answers alike —
+    // the pair at the body's head, a longer run of bare nodes (rejected
+    // at the *second* element's `(`), anonymous nodes, a pair mid-body
+    // after a relationship chain, the segments joined at a shared
+    // boundary variable, and a `WHERE`-committed body.
+    let mut conn = connection();
+    for query in [
+        "RETURN [p = (a)(b) | p] AS r",
+        "RETURN [p = (a)(b)(c) | p] AS r",
+        "RETURN [p = ()() | p] AS r",
+        "RETURN [p = (a)-[:R]->(b) (c) | p] AS r",
+        "RETURN [p = (a)-[:R]->(b) (b)-[:S]->(c) | p] AS r",
+        "RETURN [p = (a)(b) WHERE a.x = 1 | p] AS r",
+        "MATCH (n) RETURN [p = (n)(m) | p] AS r",
+    ] {
+        assert_rejected(
+            &mut conn,
+            query,
+            "JuxtaposedNodePatterns: a pattern comprehension body cannot juxtapose node \
+             patterns",
+        );
+    }
+    // The error points at the pair's own `(` (the ticket's repro row),
+    // not at a later token: the rendered parse error's caret sits under
+    // the second `(` of the juxtaposed pair.
+    let rendered = err_text(conn.query("RETURN [p = (a)(b) | p] AS r"));
+    let mut lines = rendered.lines();
+    let caret = lines.next_back().expect("caret line");
+    let excerpt = lines.next_back().expect("source line");
+    let caret_at = caret.find('^').expect("a caret");
+    let second_paren = excerpt
+        .match_indices('(')
+        .nth(1)
+        .map(|(i, _)| i)
+        .expect("the pair's second `(`");
+    assert_eq!(caret_at, second_paren, "{rendered}");
+    // The legal comprehension bodies keep executing: a single bare node,
+    // a relationship chain, a parenthesized group, the `shortestPath()`
+    // wrapper — and the legal juxtapositions, a node beside a
+    // parenthesized quantified path pattern and group beside group, the
+    // forms the pattern grammar admits beside a quantified path pattern.
+    run(&mut conn, "RETURN [p = (n) | p] AS r");
+    run(&mut conn, "RETURN [p = (n)-->(m) | p] AS r");
+    run(&mut conn, "RETURN [p = ((a)-->(b)) | p] AS r");
+    run(&mut conn, "RETURN [p = shortestPath((n)-->(m)) | p] AS r");
+    run(&mut conn, "RETURN [p = (n)((a)-->(b))+ | p] AS r");
+    run(
+        &mut conn,
+        "RETURN [p = ((a)-->(b))+ ((c)-->(d)){2,3} | p] AS r",
+    );
+}
+
+// ---- NonLocalGroupVariableReference: CALL imports are outer values ----
+
+#[test]
+fn a_call_import_is_an_outer_value_in_a_quantified_predicate() {
+    let mut conn = connection();
+    // `pre` is a group variable out here but an imported plain value inside
+    // the body, so a quantified-path predicate may read it.
+    run(
+        &mut conn,
+        "MATCH (:A)-[pre*]->(:B) \
+         CALL (pre) { MATCH ((a)-->(b) WHERE size(pre) > 0)+ RETURN count(*) AS c } \
+         RETURN c",
+    );
+    run(
+        &mut conn,
+        "MATCH ((x)-->(y))+ \
+         CALL (x) { MATCH ((a)-->(b) WHERE size(x) > 0)+ RETURN count(*) AS c } \
+         RETURN c",
+    );
+    // The importing-WITH form of a naked CALL crosses the same boundary.
+    run(
+        &mut conn,
+        "MATCH ((x)-->(y))+ \
+         CALL { WITH x MATCH ((a)-->(b) WHERE size(x) > 0)+ RETURN count(*) AS c } \
+         RETURN c",
+    );
+    // Still rejected where the group is bound in the same scope.
+    assert_rejected(
+        &mut conn,
+        "MATCH ((x)-->(y))+ ((a)-->(b) WHERE size(x) > 0)+ RETURN 1",
+        "NonLocalGroupVariableReference",
+    );
+}

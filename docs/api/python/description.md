@@ -41,7 +41,12 @@ resolved namespace, query type, `elapsed_ms` — engine-reported
 wall-clock milliseconds for the statement (ADR-0221) — its
 `parse_ms`/`plan_ms`/`execute_ms` phase split (ADR-0491), which answers
 *where* a slow statement spends its time, and
-`notifications` (ADR-0363). `cursor.graph()` (ADR-0214) extracts the result's graph entities — every
+`notifications` (ADR-0363). `Connection.classify(statement, parameters)`
+(ADR-0773) returns that same summary for a statement planned **as sent**
+and never executed — an access gate's classifier: a caller-typed
+`PROFILE` classifies as the statement it wraps and leaves the graph
+untouched, and a syntax error echoes the caller's own statement, caret
+included. `cursor.graph()` (ADR-0214) extracts the result's graph entities — every
 `Node`, `Relationship` and `Path` the rows carry, de-duplicated by id — as
 a `relate.ResultGraph` (`nodes` / `relationships`, id-ordered). `Node`
 and `Relationship` expose the driver-parity `element_id` and `items()`
@@ -66,12 +71,14 @@ every depth, both binding back as parameters without loss.
 Temporal results keep the engine's precision. Values that a stdlib type carries
 losslessly still arrive as one (`datetime.date`, naive/aware `datetime`); a
 value with sub-microsecond
-nanoseconds or an IANA zone name arrives as `relate.Temporal`, which
+nanoseconds or a named zone id (an IANA region or `UTC`) arrives as
+`relate.Temporal`, which
 carries the engine's canonical rendering (`.text`, also `str()`), the
 `.nanosecond`, `.zone_name` and `.offset_seconds` the stdlib type drops, and a
 `.to_native()` escape hatch that returns the lossy stdlib equivalent. So a
 command-line user and a Python user see the same instant, to the nanosecond and
-with the same zone.
+with the same zone. A date or datetime with a year outside `1..=9999` (which
+`datetime` cannot hold) arrives as its canonical ISO string.
 
 For quick visual exploration, the optional `relate.viz` module builds a
 `neo4j_viz.VisualizationGraph` directly from a query result's graph elements —
@@ -80,7 +87,7 @@ stays an optional dependency, with a helpful `ImportError` when it is absent.
 
 Query parameters (ADR-0219) cover the Python types an application actually
 holds: beyond the scalars, temporals, lists and nested dicts, `uuid.UUID`
-crosses as its canonical string, `bytes`/`bytearray` (the PEP 249 `Binary`
+binds the UUID kind and queries return `uuid.UUID` back (ADR-0747), `bytes`/`bytearray` (the PEP 249 `Binary`
 constructor) cross as a list of byte values, tuples convert like lists, and
 returned maps keep their key order. Points are explicit-only — a plain dict
 with `srid` and coordinate keys is an ordinary map, never silently

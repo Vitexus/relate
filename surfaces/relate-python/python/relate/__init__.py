@@ -49,7 +49,7 @@ from relate._native import (
     Temporal,
     Vector,
 )
-from relate.connection import Connection
+from relate.connection import Connection, MemoryUsage
 from relate.cursor import Cursor
 from relate.record import Record
 from relate.result_graph import ResultGraph
@@ -107,9 +107,9 @@ def _resolve_version() -> str:
         try:
             return version("relate")
         except PackageNotFoundError:
-            return "1.4.1"
+            return "1.6.0"
     except Exception:
-        return "1.4.1"
+        return "1.6.0"
 
 
 __version__ = _resolve_version()
@@ -118,6 +118,7 @@ __all__ = [
     # Module API
     "connect",
     "Connection",
+    "MemoryUsage",
     "Cursor",
     "Database",
     "QueryResult",

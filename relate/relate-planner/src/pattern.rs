@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use relate_core::{Error, Result};
+use relate_front::validate::WriteClause;
 use relate_ir::{any_pattern_payload, expr_vars, PathPattern, PatternElement, PatternPayload};
 use relate_names::SmallName;
 
@@ -99,7 +100,7 @@ fn check_gpm_element_exprs(
                     // bridge.
                     !local_names.contains(&SmallName::from_name(name.as_str()))
                         && env.get_name(&SmallName::from_name(name.as_str()))
-                            == Some(&Binding::List)
+                            == Some(&Binding::Group)
                 }) {
                     return Err(Error::syntax(
                         "NonLocalGroupVariableReference: quantified predicates cannot reference another group variable",
@@ -194,7 +195,7 @@ pub(crate) fn check_pattern_pred_vars(
     Ok(())
 }
 
-pub(crate) fn check_write_rels(p: &PathPattern, create: bool) -> Result<()> {
+pub(crate) fn check_write_rels(p: &PathPattern, clause: WriteClause) -> Result<()> {
     if p.where_clause.is_some()
         || p.elements.iter().any(|element| match element {
             PatternElement::Node(node) => node.where_clause.is_some(),
@@ -212,9 +213,9 @@ pub(crate) fn check_write_rels(p: &PathPattern, create: bool) -> Result<()> {
                 "CreatingVarLength: variable-length relationships cannot be created",
             ));
         }
-        if create && r.direction == relate_ir::Direction::Both {
+        if clause == WriteClause::Create && r.direction == relate_ir::Direction::Both {
             return Err(Error::syntax(
-                "RequiresDirectedRelationship: CREATE/MERGE requires a directed relationship",
+                "RequiresDirectedRelationship: CREATE requires a directed relationship",
             ));
         }
         if r.types.len() != 1
@@ -266,25 +267,6 @@ pub(crate) fn pattern_contains_dynamic_operands(pattern: &PathPattern) -> bool {
     })
 }
 
-pub(crate) fn element_has_qpp(element: &PatternElement) -> bool {
-    match element {
-        PatternElement::Quantified(_) => true,
-        PatternElement::Relationship(rel) => rel.quantified,
-        PatternElement::Node(_) => false,
-    }
-}
-
-/// Whether the element is a parenthesized quantified path pattern —
-/// the one spelling that legitimizes adjacent node patterns
-/// (juxtaposition, the InvalidNodePatternJuxtaposition gate).
-/// Deliberately NARROWER than [`element_has_qpp`]: a postfix
-/// quantified rel (`-[r*1..2]->`, `rel.quantified`) is var-length
-/// traversal, not a quantified path group, and does not make
-/// node-node juxtaposition legal.
-fn element_is_quantified_path(element: &PatternElement) -> bool {
-    matches!(element, PatternElement::Quantified(_))
-}
-
 /// 42N66: a `shortestPath()`/`allShortestPaths()` pattern may not traverse a
 /// relationship variable the enclosing scope already binds ("Bound
 /// relationships are not allowed in calls to the shortestPath() function").
@@ -312,26 +294,53 @@ pub(crate) fn check_shortest_path_bound_relationships(
     Ok(())
 }
 
-/// The InvalidNodePatternJuxtaposition gate, as one named check: a bare
-/// path pattern — no mode, no selector, no WHERE — with no parenthesized
-/// quantified path and two adjacent node elements is the juxtaposition
-/// spelling that requires a quantified connector. Pure PathPattern-shape
-/// policy, owned here beside the other pattern-shape predicates; the
-/// validate layer calls it per pattern.
+/// The juxtaposition gate, as one named check: two adjacent node
+/// elements anywhere in one path pattern — the path's top level or a
+/// quantified group's nested body, the same grammar rule at every
+/// nesting level — is the juxtaposition spelling the reference engine
+/// rejects with `Juxtaposition is currently only supported for
+/// quantified path patterns`. Juxtaposition is legal only where a
+/// parenthesized quantified path pattern is one of the juxtaposed
+/// elements — node↔group (`(x)((a)-->(b))*(y)`), group↔node,
+/// group↔group — and every one of those element lists carries no
+/// adjacent node pair, so the pair scan is the whole rule. No
+/// whole-path suppressions: the gate this replaces stood down for any
+/// path holding a quantified element (or a mode, selector, or pattern
+/// WHERE), and a postfix-quantified relationship (`-[:R]-{0,1}`, the
+/// legacy `[:R*1..2]`) lowers to the same `Quantified` element a real
+/// group does, so juxtaposed nodes after one — and pairs beside a
+/// genuine group — escaped the gate. No spelling whitelist answers:
+/// the reference engine rejects the juxtaposed pair inside a genuine
+/// group's body with the same message — whatever the pair's variable
+/// names, a shared boundary variable included (live-verified against
+/// the reference engine, 2026.10) — so the pair is always illegal.
+/// Pure PathPattern-shape policy, owned here beside the other pattern-shape
+/// predicates; the validate layer calls it per pattern.
 pub(crate) fn check_juxtaposition(p: &PathPattern) -> Result<()> {
-    if p.mode.is_none()
-        && p.selector.is_none()
-        && p.where_clause.is_none()
-        && !p.elements.iter().any(element_is_quantified_path)
-        && p.elements
-            .windows(2)
-            .any(|pair| matches!(pair, [PatternElement::Node(_), PatternElement::Node(_)]))
-    {
+    if juxtaposed_node_pair(&p.elements) {
         return Err(Error::syntax(
-            "InvalidNodePatternJuxtaposition: adjacent node patterns require a quantified connector",
+            "Juxtaposition is currently only supported for quantified path patterns",
         ));
     }
     Ok(())
+}
+
+/// The one element-level recursion of [`check_juxtaposition`]: whether
+/// `elements` holds two adjacent node elements, at this level or inside
+/// any quantified group's nested body — `collect_element_bindings`'s
+/// descent shape, the crate's one spelling of "walk a group's
+/// elements". A group's own body is a path pattern body under the same
+/// grammar, so its juxtaposed pairs are the path's pairs; the
+/// implicit-boundary nodes a lowered var-length relationship wraps
+/// (`(_)-[:R]->(_)`) alternate with their relationship and never pair.
+fn juxtaposed_node_pair(elements: &[PatternElement]) -> bool {
+    elements
+        .windows(2)
+        .any(|pair| matches!(pair, [PatternElement::Node(_), PatternElement::Node(_)]))
+        || elements.iter().any(|element| match element {
+            PatternElement::Quantified(qpp) => juxtaposed_node_pair(&qpp.elements),
+            _ => false,
+        })
 }
 
 /// How a quantified element introduces a name: a parenthesized group
@@ -344,6 +353,25 @@ pub(crate) fn check_juxtaposition(p: &PathPattern) -> Result<()> {
 pub(crate) enum GroupOrigin {
     Group,
     VarLengthRel,
+}
+
+impl GroupOrigin {
+    /// Whether the origin records the name in the group-owned set: only a
+    /// group does; a var-length relationship never owns its name.
+    fn claims_name(self) -> bool {
+        matches!(self, GroupOrigin::Group)
+    }
+
+    /// Whether the outer pre-binding of a name admits this origin: a group
+    /// needs a fresh name (nothing pre-binds it outside); a var-length rel
+    /// reuses the legacy rule — absent or a list (a pinned UNWIND/FOR list
+    /// element included, it IS a list).
+    fn admits_outer(self, outer: Option<&Binding>) -> bool {
+        match self {
+            GroupOrigin::Group => outer.is_none(),
+            GroupOrigin::VarLengthRel => outer.is_none_or(|b| b.is_list_like()),
+        }
+    }
 }
 
 /// Whether `name`, introduced with `origin`, may be bound by this MATCH:
@@ -363,25 +391,15 @@ fn name_is_legal(
     outer: &Env,
     seen: &mut HashSet<SmallName>,
 ) -> Result<()> {
-    match origin {
-        // fresh for a group: no group owns it and nothing pre-binds it
-        // outside — the claim is recorded and the name is legal
-        GroupOrigin::Group if !seen.contains(name) && !outer.contains_name(name) => {
-            seen.insert(name.clone());
-            Ok(())
-        }
-        // legacy reuse for a var-length rel: no group owns it, and any
-        // outer pre-binding is absent or a list
-        GroupOrigin::VarLengthRel
-            if !seen.contains(name)
-                && matches!(outer.get_name(name), None | Some(Binding::List)) =>
-        {
-            Ok(())
-        }
-        _ => Err(Error::syntax(format!(
+    if seen.contains(name) || !origin.admits_outer(outer.get_name(name)) {
+        return Err(Error::syntax(format!(
             "GroupVariableReuse: `{name}` is already bound"
-        ))),
+        )));
     }
+    if origin.claims_name() {
+        seen.insert(name.clone());
+    }
+    Ok(())
 }
 
 pub(crate) fn collect_qpp_group_names(

@@ -6,12 +6,17 @@
 //! ([`check_modifier_literal`]), run under two policy rows: the positive
 //! integer gate (batch size, concurrency hint) and the non-negative
 //! duration gate (retry duration) — whose texts and class mapping live in
-//! the `relate_core::integer_args` rows, REL8-2179. A crate-level module,
+//! the `relate_core::integer_args` rows, REL8-2179. Beside the value
+//! vocabulary, the crate's one statement-constant notion
+//! ([`is_statement_constant`]): which whole expressions fix a value for
+//! the statement. A crate-level module,
 //! below both the expression checker and the binding classifier that read it, so
 //! neither imports back up into the other.
 
 use relate_core::integer_args::{self, range_text, IntegerArgSite};
-use relate_core::{invalid_argument_text, number_out_of_range_text, Error, Result, Value};
+use relate_core::{
+    invalid_argument_text, is_statement_volatile, number_out_of_range_text, Error, Result, Value,
+};
 use relate_ir::{Expr, UnaryOp};
 
 /// The literal an expression spells, bucketed by the kind each caller
@@ -28,6 +33,36 @@ pub(crate) enum LiteralKind {
     Map,
     /// Every other value: string, temporal, entity, …
     Other,
+}
+
+/// A value fixed before the statement runs: a literal or parameter
+/// ([`Expr::is_seek_const`]'s set) or a folded eager value, or a list,
+/// function call, or unary of such values — every function except the
+/// statement-volatile ones ([`is_statement_volatile`], core's one
+/// answer: the entropy trio and the realtime clock spellings), whose
+/// value changes between calls. The crate's one statement-constant
+/// notion, hoisted from the order planner's fixed-value filters (its
+/// consumer): the propagation pass in `const_with` reads its own
+/// pure-constant subset (`const_expr_size` — a `WITH` it can elide
+/// must carry no parameter), and the aggregation walks state their
+/// policy directly over row variables instead — whether a property's
+/// target mentions any row variable (`agg::mentions_row_var`) — so they
+/// consume nothing from here: neither client parameters nor volatile
+/// call sites are row/grouping inputs there.
+pub(crate) fn is_statement_constant(expr: &Expr) -> bool {
+    match expr {
+        leaf if leaf.is_seek_const() || matches!(leaf, Expr::RuntimeValue(_)) => true,
+        Expr::List(items) => items.iter().all(is_statement_constant),
+        // a statement-volatile call varies per call, so it never fixes
+        // a value; every other function of constants is a fixed value
+        // for the statement
+        Expr::Function { name, args, .. } => {
+            !name.with_str(is_statement_volatile) && args.iter().all(is_statement_constant)
+        }
+        // every unary operator distributes over a constant operand
+        Expr::Unary { expr, .. } => is_statement_constant(expr),
+        _ => false,
+    }
 }
 
 /// The statically-known literal an expression spells, as the value itself: a
@@ -69,11 +104,7 @@ pub(crate) fn static_arg_value(expr: &Expr) -> Option<Value> {
         Expr::Unary {
             op: UnaryOp::Minus,
             expr,
-        } => match static_arg_value(expr)? {
-            Value::Int(value) => value.checked_neg().map(Value::Int),
-            Value::Float(value) => Some(Value::Float(-value)),
-            _ => None,
-        },
+        } => relate_core::negate_number(&static_arg_value(expr)?),
         _ => None,
     }
 }
@@ -96,7 +127,7 @@ pub(crate) fn static_literal(expr: &Expr) -> Option<LiteralKind> {
     }
 }
 
-fn literal_kind(value: &Value) -> LiteralKind {
+pub(crate) fn literal_kind(value: &Value) -> LiteralKind {
     match value {
         Value::Null => LiteralKind::Null,
         Value::Bool(_) => LiteralKind::Bool,
@@ -239,15 +270,7 @@ impl ModifierGate {
     /// sign-unwrapping walk, so a resolved plan-cache placeholder reads
     /// like the literal it replaced.
     fn out_of_range(&self, expr: &Expr) -> bool {
-        if self.any_minus_out_of_range
-            && matches!(
-                expr,
-                Expr::Unary {
-                    op: UnaryOp::Minus,
-                    ..
-                }
-            )
-        {
+        if self.any_minus_out_of_range && is_minus_spelled(expr) {
             return true;
         }
         let (number, kind) = match static_arg_value(expr) {
@@ -260,6 +283,19 @@ impl ModifierGate {
 
     fn rejects_type(&self, expr: &Expr) -> bool {
         static_literal(expr).is_some_and(|kind| !self.accepts.contains(&kind))
+    }
+}
+
+/// Whether a number is written with a minus: a unary minus, or the
+/// negative-zero literal the front end lowers `-0.0` to (relate-front's
+/// `unary_expr` — the one negative literal not kept as a unary minus).
+fn is_minus_spelled(expr: &Expr) -> bool {
+    match expr {
+        Expr::Unary {
+            op: UnaryOp::Minus, ..
+        } => true,
+        Expr::Float(value) => *value == 0.0 && value.is_sign_negative(),
+        _ => false,
     }
 }
 
@@ -334,6 +370,7 @@ mod tests {
             neg(Expr::Int(1)),
             neg(Expr::Float(0.5)),
             Expr::Int(-2),
+            Expr::Float(-0.0),
         ] {
             let text = rejection(check_modifier_literal(
                 &expr,
@@ -402,5 +439,53 @@ mod tests {
         // A caller's own parameter is runtime-typed: never rejected here.
         check_modifier_literal(&placeholder("n"), &TX_BATCH_SIZE, ModifierGate::POSITIVE)
             .expect("a caller parameter passes");
+    }
+
+    /// The hoisted statement-constant notion: literals, parameters and
+    /// folded values; lists, unaries and non-volatile calls of such. The
+    /// volatile exclusion is core's one answer (`is_statement_volatile`),
+    /// pinned here with its clock-mode split — the realtime spellings are
+    /// volatile, the transaction/statement spellings are fixed within the
+    /// statement — and one local constructor builds every call case.
+    #[test]
+    fn statement_constant_pin() {
+        fn call(name: &str, args: &[Expr]) -> Expr {
+            Expr::Function {
+                name: name.into(),
+                distinct: false,
+                args: args.to_vec(),
+            }
+        }
+        for expr in [
+            Expr::Int(1),
+            Expr::Parameter("p".into()),
+            Expr::RuntimeValue(relate_core::Value::Int(1)),
+            Expr::List(vec![Expr::Parameter("p".into())]),
+            Expr::Unary {
+                op: UnaryOp::Minus,
+                expr: Box::new(Expr::Int(1)),
+            },
+            // The transaction/statement clock spellings are pinned once
+            // per transaction/statement — fixed within the statement.
+            call("date.transaction", &[]),
+            call("datetime.statement", &[]),
+            call("size", &[Expr::List(vec![Expr::Int(1)])]),
+        ] {
+            assert!(is_statement_constant(&expr), "{expr:?} is fixed");
+        }
+        for expr in [
+            call("rand", &[]),
+            call("timestamp", &[]),
+            call("randomUUID", &[]),
+            call("uuid", &[]),
+            // The realtime clock spellings sample per call.
+            call("date.realtime", &[]),
+            call("datetime.realtime", &[]),
+            // A volatile call inside a constructor poisons the whole value.
+            Expr::List(vec![call("timestamp", &[])]),
+            Expr::Variable("n".into()),
+        ] {
+            assert!(!is_statement_constant(&expr), "{expr:?} is not fixed");
+        }
     }
 }

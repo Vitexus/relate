@@ -24,6 +24,7 @@ mod frontier_emit_tests;
 #[cfg(test)]
 mod frontier_charge_tests;
 
+mod frontier_exists;
 #[cfg(test)]
 pub(crate) mod frontier_rider_tests;
 pub(crate) mod frontier_run;
@@ -45,6 +46,12 @@ mod frontier_short_cap_tests;
 mod frontier_decline_tests;
 
 pub(crate) mod guard_memo;
+
+pub(crate) mod ms_bfs;
+#[cfg(test)]
+mod ms_bfs_distinct_tests;
+#[cfg(test)]
+mod ms_bfs_tests;
 
 pub(crate) mod nfa;
 #[cfg(test)]
@@ -79,6 +86,12 @@ pub(crate) fn frontier_stood_down(graph: &crate::graph::Graph) -> bool {
     return crate::exec::kernels::kernels_stood_down(graph) || frontier_disabled();
     #[cfg(not(test))]
     crate::exec::kernels::kernels_stood_down(graph)
+}
+
+/// Whether the frontier family or its MS-BFS sub-rung is stood down
+/// (production kernel stand-down or test hook).
+pub(crate) fn frontier_family_stood_down(graph: &crate::graph::Graph) -> bool {
+    frontier_stood_down(graph) || ms_bfs::ms_bfs_stood_down()
 }
 
 #[cfg(test)]

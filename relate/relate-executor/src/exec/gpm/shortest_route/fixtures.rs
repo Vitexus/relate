@@ -5,15 +5,64 @@
 use std::collections::BTreeMap;
 
 use relate_core::Value;
-use relate_ir::Direction;
+use relate_front::parse_and_lower;
+use relate_ir::{Clause, Direction, MatchMode, PathPattern};
 
 use crate::exec::test_support::{build, exec_autocommit, try_exec_cypher_params, Builder};
 use crate::graph::Graph;
+use crate::row::Row;
 use crate::shortest::test_support::counting_expands;
+use crate::UsedSet;
 
 use super::anchor::{take_anchor_arms, AnchorArm};
 pub(super) use super::guard::InnerPlanKind;
-use super::{take_qpp_plans, take_route_runs, with_forced_gpm};
+use super::guard::{route_shape, Spelling};
+use super::{take_qpp_plans, take_route_runs, with_forced_gpm, GpmFilters};
+
+/// The match mode and first pattern of the statement's last `MATCH` clause.
+pub(super) fn last_match(cypher: &str) -> (MatchMode, PathPattern) {
+    let query = parse_and_lower(cypher).unwrap();
+    query.parts[0]
+        .clauses
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Clause::Match {
+                match_mode,
+                patterns,
+                ..
+            } => Some((*match_mode, patterns.first()?.clone())),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// Whether the guard routes `cypher`'s last `MATCH` pattern for an empty
+/// input row and used set, with no statement parameters — the routing
+/// half the rejection and ADR-0776 tests pin beside their row
+/// assertions.
+pub(super) fn guard_accepts(cypher: &str) -> bool {
+    guard_accepts_with(cypher, &UsedSet::default(), &Row::new())
+}
+
+/// [`guard_accepts`] for one input row and used set, with no statement
+/// parameters.
+pub(super) fn guard_accepts_with(cypher: &str, used: &UsedSet, row: &Row) -> bool {
+    let (mode, path) = last_match(cypher);
+    let g = Graph::default();
+    let view = crate::overlay::ExecGraph::read(&g);
+    let filters = GpmFilters::resolve(&view, &path);
+    route_shape(
+        &path,
+        &filters,
+        mode,
+        used,
+        row,
+        &BTreeMap::new(),
+        Spelling::of(&path),
+    )
+    .is_some()
+}
 
 /// Relationships shortest-path searches followed, (pattern, input row)
 /// evaluations the shortest-path route accepted, and the anchor arms those
@@ -204,6 +253,56 @@ pub(super) const SELECTORS: [Selector; 4] = [
     Selector { open: "SHORTEST 1 GROUP ", close: "", all: true },
     Selector { open: "ALL SHORTEST ", close: "", all: true },
 ];
+
+/// Endpoint pair for a parity matrix sweep, carrying closed-path status
+/// explicitly rather than sniffing endpoint text.
+#[derive(Clone, Copy)]
+pub(super) struct EndpointCase {
+    pub(super) lhs: &'static str,
+    pub(super) rhs: &'static str,
+    pub(super) closed: bool,
+}
+
+impl EndpointCase {
+    pub(super) fn projection(self, exact_nodes: bool) -> &'static str {
+        match (self.closed, exact_nodes) {
+            (true, true) => "a.id, [n IN nodes(p) | n.id]",
+            (true, false) => "a.id, length(p)",
+            (false, true) => "a.id, b.id, [n IN nodes(p) | n.id]",
+            (false, false) => "a.id, b.id, length(p)",
+        }
+    }
+}
+
+/// Rich mixed graph with self-loops, 2-cycles, 3-cycles, parallel edges,
+/// multiple relationship types (`:A`, `:B`), labels (`:X`, `:Y`), and nullable
+/// properties, shared across the unified selector and QPP parity sweeps.
+pub(super) fn rich_mixed_graph() -> Graph {
+    let g = Graph::default();
+    exec_autocommit(
+        &g,
+        "CREATE (n0:X {id: 0, age: 10, active: true}),
+                (n1:X:Y {id: 1, age: 25, active: false}),
+                (n2:Y {id: 2, age: 30, active: true}),
+                (n3:X:Y {id: 3, active: true}),
+                (n4:X {id: 4, age: 15, active: false}),
+                (n5:Y {id: 5, age: 40, active: true}),
+                (n0)-[:A {w: 5}]->(n0),
+                (n0)-[:B {w: 1}]->(n1),
+                (n0)-[:A {w: 8}]->(n1),
+                (n1)-[:A {w: 6}]->(n0),
+                (n1)-[:B {w: 9}]->(n2),
+                (n2)-[:A {w: 4}]->(n3),
+                (n3)-[:B {w: 7}]->(n0),
+                (n0)-[:A {w: 2}]->(n4),
+                (n4)-[:A {w: 10}]->(n5),
+                (n2)-[:A {w: 11}]->(n5),
+                (n5)-[:B {w: 3}]->(n2),
+                (n3)-[:A {w: 6}]->(n5)",
+    )
+    .unwrap();
+    g
+}
 
 /// The three directions the matrix runs.
 pub(super) const DIRS: [Direction; 3] = [Direction::Outgoing, Direction::Incoming, Direction::Both];

@@ -9,10 +9,11 @@ fn var(name: &str) -> Expr {
 }
 
 #[test]
-fn scope_bearing_variants_match_children_skip_set() {
+fn scope_bearing_variants_read_the_graph_and_match_children_skip_set() {
     let path = crate::PathPattern {
         variable: None,
         subpath_variable: None,
+        length_variable: None,
         elements: vec![],
         nodes: vec![],
         rels: vec![],
@@ -39,9 +40,15 @@ fn scope_bearing_variants_match_children_skip_set() {
     for expr in &bearing {
         assert!(expr.is_scope_bearing(), "{expr:?} must be scope-bearing");
         assert!(expr.children().is_empty(), "{expr:?} has no children");
+        // [`Expr::reads_graph`] delegates to the scope-bearing
+        // classification — this pins today's agreement, so a future
+        // scope-bearing variant that does not read the graph diverges
+        // here loudly.
+        assert!(expr.reads_graph(), "{expr:?} reads the graph");
     }
     for expr in [var("n"), Expr::CountStar, Expr::Int(1)] {
         assert!(!expr.is_scope_bearing(), "{expr:?} is scope-transparent");
+        assert!(!expr.reads_graph(), "{expr:?} reads no graph state");
     }
 }
 
@@ -165,6 +172,7 @@ fn children_do_not_descend_into_patterns_or_subqueries() {
     let path = PathPattern {
         variable: None,
         subpath_variable: None,
+        length_variable: None,
         elements: vec![
             PatternElement::Node(node("a", Some(var("p")))),
             PatternElement::Relationship(rel()),
@@ -275,6 +283,7 @@ fn needs_gpm_is_the_single_shared_predicate() {
     let compact = PathPattern {
         variable: None,
         subpath_variable: None,
+        length_variable: None,
         elements: vec![
             PatternElement::Node(node()),
             PatternElement::Relationship(rel()),
@@ -419,8 +428,9 @@ fn references_any_treats_a_subquery_body_as_opaque() {
 // The keeping-test linking `binds_identifiers` to `walk_scope_children`'s
 // arms: every binding variant opens an Element-scoped body, so a new
 // binding variant must grow both the predicate and the walk (the same
-// role `scope_bearing_variants_match_children_skip_set` plays for
-// `is_scope_bearing`). The exact per-variant child/scope expectations
+// role `scope_bearing_variants_read_the_graph_and_match_children_skip_set`
+// plays for `is_scope_bearing` and `reads_graph`). The exact per-variant
+// child/scope expectations
 // live in `walk_scope_children_classifies_every_binding_variant` below.
 #[test]
 fn every_identifier_binding_variant_opens_an_element_scope() {
@@ -613,26 +623,7 @@ fn deeply_nested_subquery_bodies_contain_in_one_pass() {
     // cancel token is polled. 40 levels deep, driven through
     // `Expr::contains_deep` itself: the recursive form would still be
     // expanding long after these asserts.
-    let count_subquery = |body: Expr| Expr::CountSubquery {
-        query: crate::Query {
-            parts: vec![crate::SingleQuery {
-                clauses: vec![crate::Clause::Return {
-                    distinct: false,
-                    group_by: None,
-                    items: vec![crate::Projection {
-                        expr: body,
-                        alias: Some("xs".into()),
-                        source_text: None,
-                    }],
-                    order: vec![],
-                    skip: None,
-                    limit: None,
-                }],
-            }],
-            union_all: vec![],
-            next: None,
-        },
-    };
+    use crate::body_descent_fixtures::count_subquery;
     let mut body = var("x");
     for _ in 0..40 {
         body = count_subquery(body);

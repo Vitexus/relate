@@ -18,8 +18,8 @@ fn the_enum_stays_at_the_datetime_variant_footprint() {
     assert_eq!(std::mem::size_of::<Temporal>(), 48);
 }
 
-use super::parse::parse_iso;
-use super::Temporal;
+use super::parse::{parse_iso, parse_stored_iso};
+use super::{Temporal, TemporalKind};
 
 fn zoned(query: &str) -> Temporal {
     parse_iso("datetime", query).unwrap_or_else(|e| panic!("`{query}` should parse: {e}"))
@@ -87,10 +87,12 @@ fn a_malformed_time_at_a_far_year_declines_not_midnight() {
     // midnight substitution.
     let err = parse_iso("datetime", "-999999999-01-01T99:99+18:00")
         .expect_err("a malformed time is never a far-year value");
-    // The chrono parse's own rejection for this shape — the same text it
-    // raised before the far-year fallback existed.
+    // The chrono parse's own rejection for this shape — now the datetime
+    // kind's own unparseable-text spelling, the same rejection it raised
+    // before the far-year fallback existed (re-worded from the
+    // localdatetime spelling it shared with the local kind's ladder).
     assert!(
-        err.to_string().contains("cannot parse localdatetime"),
+        err.to_string() == "type error: Text cannot be parsed to a DateTime",
         "{err}"
     );
 }
@@ -147,9 +149,14 @@ fn named_zone_at_a_far_year_is_rejected() {
 #[test]
 fn contradicting_offset_at_a_far_year_is_rejected() {
     // The bracket's fixed offset must match the one written beside the
-    // body — the same rejection the chrono path raises.
-    let err = parse_iso("datetime", "-999999999-01-01T05:00+18:00[+02:00]")
-        .expect_err("a contradicting offset is never silently replaced");
+    // body — the same rejection the chrono path raises. The bracketed
+    // numeric offset reaches it only through the value-decode entry; the
+    // literal entry rejects the bracket as no region.
+    let err = parse_stored_iso(
+        TemporalKind::DateTime,
+        "-999999999-01-01T05:00+18:00[+02:00]",
+    )
+    .expect_err("a contradicting offset is never silently replaced");
     assert!(err.to_string().contains("do not match"), "{err}");
 }
 

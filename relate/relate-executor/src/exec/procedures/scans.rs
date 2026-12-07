@@ -74,10 +74,11 @@ fn scan_call_source<'a>(
     let CallSpec { name, source, .. } = call;
     // The scan's declared return columns are the default yields — the
     // signature table is the one source every path consults (the generic
-    // path reads its metadata's yield names from the same table), and the
+    // path reads its metadata's yield names from the same table, the
+    // signature's own `return_columns` the one accessor), and the
     // produced cells are keyed by the same columns, so the declared and
     // produced spellings cannot drift.
-    let columns: Vec<&'static str> = signature.returns.iter().map(|ret| ret.name).collect();
+    let columns: Vec<&'static str> = signature.return_columns().collect();
     // The defaults handed to the composition's YIELD resolution; the same
     // declared columns, cloned into the producer for the produced cells'
     // keys (two 'static slices — pointer copies, never per-row work).
@@ -257,7 +258,7 @@ pub(crate) fn fulltext_call_source<'a>(
             ranked_candidates(
                 s.ctx.graph,
                 s.kind,
-                fulltext::search(&corpora, s.ctx.graph, scan, query, window.0, window.1, &[])?,
+                fulltext::search(&corpora, s.ctx.graph, &scan, query, window.0, window.1, &[])?,
             ),
         )
     })
@@ -293,9 +294,7 @@ pub(crate) fn vector_call_source<'a>(
         // counterpart's exact shape.
         let scan = resolve_vector_index(s.ctx.graph, &s.index_name, &query)?;
         entity_kind_mismatch(s.kind, scan.detail.entity_kind(), "vector")?;
-        // `s.kind` equals the resolved index's kind: the mismatch check
-        // above rejected the other case.
-        let candidates = scan_candidates(s.ctx, &scan, &query, limit, s.kind, &[])?;
+        let candidates = scan_candidates(s.ctx, &scan, &query, limit, &[])?;
         Ok(candidates)
     })
 }

@@ -98,6 +98,55 @@ public class DatabaseTest {
     }
 
     @Test
+    void classifyAnswersTheTypeAsSentAndExecutesNothing() {
+        // ADR-0773's first invariant: a PROFILE-wrapped write classifies
+        // `w` and leaves the graph untouched — the bare write too.
+        Database db = Database.open(":memory:");
+        Database.Connection conn = db.connect();
+        for (String src : List.of("CREATE (n:Person)", "PROFILE CREATE (n:Person)")) {
+            Database.Result classified = conn.classify(src);
+            assertEquals(QueryType.WRITE, classified.getQueryType(), src);
+            assertNotNull(classified.getPlan(), "the plan rides the result");
+            assertTrue(classified.rows().isEmpty(), "classification returns no rows");
+        }
+        assertEquals(0, ((Number) conn.query("MATCH (n:Person) RETURN count(n) AS c")
+                .rows().get(0).get(0)).intValue());
+    }
+
+    @Test
+    void classifySyntaxErrorEchoesTheStatementAsSent() {
+        // ADR-0773's second invariant: the caller's own echo,
+        // byte-identical to the plain run's report, no injected prefix.
+        Database db = Database.open(":memory:");
+        Database.Connection conn = db.connect();
+        RelateException classified =
+                assertThrows(RelateException.class, () -> conn.classify("MATCH (n RETURN n"));
+        RelateException ran =
+                assertThrows(RelateException.class, () -> conn.query("MATCH (n RETURN n"));
+        assertEquals(ran.getMessage(), classified.getMessage());
+        assertFalse(classified.getMessage().contains("EXPLAIN"), "no injected prefix");
+    }
+
+    @Test
+    void classifyBindsParameters() {
+        // ADR-0773's third invariant: parameters bound, so the
+        // classification's plan is exactly the run's.
+        Database db = Database.open(":memory:");
+        Database.Connection conn = db.connect();
+        Map<String, Object> params = Map.of("name", "Ada");
+        Database.Result classified =
+                conn.classify("MATCH (n:Person {name: $name}) RETURN n", params);
+        assertEquals(QueryType.READ, classified.getQueryType());
+        Database.Result ran =
+                conn.query("EXPLAIN MATCH (n:Person {name: $name}) RETURN n", params);
+        // The plan family is a public-field struct with no equals: the
+        // strict mapper's tree form is the one whole-document comparison.
+        assertEquals(Json.STRICT.valueToTree(ran.getPlan()),
+                Json.STRICT.valueToTree(classified.getPlan()),
+                "the classification's plan is the run's plan");
+    }
+
+    @Test
     void useRoutedStatementReportsResolvedNamespace() {
         Database db = Database.open(":memory:");
         Database.Connection conn = db.connect();
@@ -225,6 +274,10 @@ public class DatabaseTest {
                 + "\"budget_fraction\":0.5},\"frontier_decline\":\"table-budget\",\"start\":null,"
                 + "\"memo\":{\"probes\":20,\"hits\":18,\"inserts\":2,\"refused\":1,"
                 + "\"bytes\":4096,\"disabled_count\":1,\"kinds\":[\"datetime\"]},"
+                + "\"vector_scan\":{\"value_scan\":22,\"companion\":28},"
+                + "\"expand_into\":{\"probes\":23,\"reversed\":24},"
+                + "\"hash_join\":{\"build_rows\":25,\"probe_rows\":26,"
+                + "\"semi_mask_rejected\":27},"
                 + "\"kernel\":{\"rung\":\"nfa\",\"hops\":2}}", PlanActual.class);
         assertEquals(2.5, a.totalTimeMs);
         assertEquals(0.25, a.walkMs);
@@ -242,12 +295,22 @@ public class DatabaseTest {
         assertEquals(4096, a.memo.bytes);
         assertEquals(1, a.memo.disabledCount);
         assertEquals(java.util.List.of("datetime"), a.memo.kinds);
+        assertEquals(22, a.vectorScan.valueScan);
+        assertEquals(28, a.vectorScan.companion);
+        assertEquals(23, a.expandInto.probes);
+        assertEquals(24, a.expandInto.reversed);
+        assertEquals(25, a.hashJoin.buildRows);
+        assertEquals(26, a.hashJoin.probeRows);
+        assertEquals(27, a.hashJoin.semiMaskRejected);
     }
 
     @Test
     void planActualMemoIsAbsentWhenNoMemoWasUsed() throws Exception {
         PlanActual a = Json.PLAN.readValue("{\"rows\":1}", PlanActual.class);
         assertNull(a.memo);
+        assertNull(a.vectorScan, "the operator counter groups are presence-only too");
+        assertNull(a.expandInto);
+        assertNull(a.hashJoin);
     }
 
     @Test

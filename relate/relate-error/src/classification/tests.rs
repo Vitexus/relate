@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::nested_class::{
-    GQLSTATUS_UNSUPPORTED_ADMINISTRATION_COMMAND, GQLSTATUS_WRITE_ON_READ_ONLY,
+    ENTITY_NOT_FOUND_CODE, GQLSTATUS_EXECUTION_FAILED, GQLSTATUS_TRUNCATION_UNIT_TOO_LARGE,
+    GQLSTATUS_TRUNCATION_UNIT_TOO_SMALL, GQLSTATUS_UNSUPPORTED_ADMINISTRATION_COMMAND,
+    GQLSTATUS_WRITE_ON_READ_ONLY,
 };
 use relate_core::ErrorKind;
 use ErrorStage::{Compile, Internal, Runtime};
@@ -53,6 +55,13 @@ fn every_engine_variant_carries_its_adr_0307_code_and_stage() {
         ),
         (
             Error::argument_value_kind(ErrorKind::NumberOutOfRange, "range() step"),
+            ARGUMENT_VALUE_ERROR_CODE,
+            Runtime,
+        ),
+        // A duration overflow is the reference's `ArgumentError`, not a
+        // type failure.
+        (
+            Error::argument_overflow("Invalid value for duration, will cause overflow."),
             ARGUMENT_VALUE_ERROR_CODE,
             Runtime,
         ),
@@ -205,9 +214,22 @@ fn gql_status_is_the_code_the_surfaces_emit_today() {
             Error::argument_value_kind(ErrorKind::NumberOutOfRange, "range() step"),
             GQLSTATUS_GENERAL,
         ),
+        (Error::argument_overflow("x"), "22N28"),
         (Error::ty("x"), GQLSTATUS_TYPE),
         (Error::type_error("x"), GQLSTATUS_TYPE),
         (Error::invalid_argument_type("x"), GQLSTATUS_TYPE),
+        // The temporal truncation unit-vs-kind rejection is one typed
+        // condition: the condition selects live's per-condition
+        // GQLSTATUS (REL8-2829, probed 2026-12-04 on 2026.10.1) while
+        // the class stays the type family's.
+        (
+            Error::truncation_unit_too_small("Unit too small for truncation: Hours"),
+            GQLSTATUS_TRUNCATION_UNIT_TOO_SMALL,
+        ),
+        (
+            Error::truncation_unit_too_large("Unit is too large to be used for truncation"),
+            GQLSTATUS_TRUNCATION_UNIT_TOO_LARGE,
+        ),
         (
             Error::arithmetic(ArithmeticFailure::DivisionByZero),
             GQLSTATUS_TYPE,
@@ -261,6 +283,12 @@ fn a_nested_class_token_carries_its_own_gql_status() {
         (
             Error::execution("ConstraintVerificationFailed: duplicate"),
             GQLSTATUS_GENERAL,
+        ),
+        // A temporal truncation unit outside the reference vocabulary is
+        // live's statement execution failure.
+        (
+            Error::execution("UnsupportedTemporalUnit: Unsupported unit: nanosecond"),
+            GQLSTATUS_EXECUTION_FAILED,
         ),
         // A recognized class without a class-specific code carries the
         // general code, never the variant's own.
@@ -333,7 +361,7 @@ fn schema_condition_tokens_carry_their_documented_gql_status() {
         ),
         (
             Error::execution("ElementIdUnexpectedFormat: Element ID has an unexpected format"),
-            "50N00",
+            GQLSTATUS_EXECUTION_FAILED,
         ),
         (
             Error::execution("EntityNotFound: Database corresponding to element id not found: x"),

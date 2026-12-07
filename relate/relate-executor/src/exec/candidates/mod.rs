@@ -16,7 +16,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 
-use relate_core::{Error, Node, NodeId, PropertyMap, RelId, Result, Value};
+use relate_core::{Error, Node, NodeId, PropertyMap, RelId, Relationship, Result, Value};
 use relate_ir::{BinaryOp, Direction, Expr, NodePattern, RelPattern};
 use relate_model::EntityKind;
 use relate_names::{NamedToken, SmallName, Token};
@@ -190,6 +190,26 @@ pub(crate) fn resolve_search_index(
     Ok((detail, options))
 }
 
+/// The enumerated candidate's one kind→record fork, stated once: the
+/// node and relationship projectors both run through it, so the
+/// dispatch and its vanished-candidate invariant exist in one place for
+/// every reader — the materialization and the properties read below
+/// build on it, never each restating the branch.
+fn map_candidate<T>(
+    graph: &ExecGraph<'_>,
+    kind: EntityKind,
+    id: i64,
+    node: impl FnOnce(Node) -> T,
+    rel: impl FnOnce(Relationship) -> T,
+) -> T {
+    let candidate = if kind.is_relationship() {
+        graph.rel(id).map(rel)
+    } else {
+        graph.node(id).map(node)
+    };
+    expect_enumerated_candidate(candidate, id)
+}
+
 /// Materialize one scored survivor (stellar round 2, std-6): the id was
 /// just read from this same read-only graph, so a failed re-fetch is an
 /// invariant violation — a panic, not a silently short result set. The
@@ -197,12 +217,25 @@ pub(crate) fn resolve_search_index(
 /// std-6): both SEARCH paths (vector, fulltext) read it from here, not
 /// from the vector feature module.
 pub(crate) fn materialize_candidate(graph: &ExecGraph<'_>, kind: EntityKind, id: i64) -> Value {
-    let candidate = if kind.is_relationship() {
-        graph.rel(id).map(Value::from_relationship)
-    } else {
-        graph.node(id).map(Value::from_node)
-    };
-    expect_enumerated_candidate(candidate, id)
+    map_candidate(graph, kind, id, Value::from_node, Value::from_relationship)
+}
+
+/// The enumerated candidate's own properties — the read half of the
+/// shared scan contract beside [`materialize_candidate`]'s write half,
+/// so a scan gating its candidates by the inner WHERE reads the record
+/// through one home, the vector node scan and the fulltext scan alike.
+pub(crate) fn candidate_properties(
+    graph: &ExecGraph<'_>,
+    kind: EntityKind,
+    id: i64,
+) -> Arc<PropertyMap> {
+    map_candidate(
+        graph,
+        kind,
+        id,
+        |node| node.properties,
+        |rel| rel.properties,
+    )
 }
 
 /// The survivor materialization every ranked scan ends with: windowed
@@ -419,7 +452,7 @@ impl TopWindow {
     /// The one gated collector: push `(score, id)` only when the window
     /// would keep it AND `passes` (the filter gate, evaluated lazily — a
     /// row that cannot place never reads its properties) accepts it.
-    /// Every windowed scan (matrix, node, relationship) offers its
+    /// Every windowed scan (companion, node, relationship) offers its
     /// candidates through this, so the pre-ranking filter semantics have
     /// one spelling.
     pub(crate) fn push_if_passes(
@@ -463,6 +496,15 @@ impl TopWindow {
         }
     }
 
+    /// The worst retained score once the window is full (`None` while it has
+    /// room): the bar a candidate must beat to place.
+    pub(crate) fn worst_score(&self) -> Option<f64> {
+        if self.window == 0 || self.worst_first.len() < self.window {
+            return None;
+        }
+        self.worst_first.peek().map(|r| r.0.score)
+    }
+
     /// The retained candidates best-first, windowed by the constructor's
     /// `offset`/`limit` — the heap emits best-first already
     /// (`Reverse<Ranked>` ascending is `Ranked` best-first).
@@ -484,31 +526,11 @@ pub(crate) fn node_ok(
     row: &Row,
     params: &BTreeMap<String, Value>,
 ) -> Result<bool> {
-    // Cypher keeps a deleted-but-bound entity addressable for the rest of
-    // the query: when the row already binds this candidate's variable to
-    // the node a DELETE removed, the checks below read that binding's
-    // tombstone (`refresh_rows` writes it: the same id, no labels, no
-    // properties) instead of the store, which no longer has the node. So
-    // `MATCH (u) DELETE u WITH u MATCH (u)` still matches, while a labelled
-    // re-match fails like it does against the tombstone's empty label set.
-    // Nothing else may see a deleted node — a pattern over an unbound
-    // variable still matches nothing.
-    let snapshot: Option<Arc<Node>> =
-        np.variable
-            .as_ref()
-            .and_then(|v| row.get_name(v))
-            .and_then(|value| match value {
-                Value::Node(n) if n.id == id && graph.is_deleted_node(id) => Some(Arc::clone(n)),
-                _ => None,
-            });
     // The tombstone-vs-store fork, decided once per candidate (F-1-8):
     // every read below — label, label list, bare visibility, property —
-    // goes through the view's one spelling of it, never four inline
-    // matches each deciding visibility differently.
-    let view = match snapshot.as_deref() {
-        Some(node) => ReadView::Tombstone(node),
-        None => ReadView::Store,
-    };
+    // goes through the view's own construction and reads, never four
+    // inline matches each deciding visibility differently.
+    let view = ReadView::of(graph, np, row, id);
     // One visibility read per path, and label checks without
     // materializing the label list (LABS-347, stellar F-1-17/F-1-36).
     match &np.label_expr {
@@ -516,12 +538,11 @@ pub(crate) fn node_ok(
         // synthesized static conjunction. Checking each label by name
         // pays one interner lookup per (candidate, label) — no
         // `Vec<String>` materialization, the q19 hot-path cost.
-        // A static conjunction implies a non-empty label list at every
-        // construction site (the planner's `add_labels` rebuilds
-        // `label_expr` as `And(...)` over exactly `n.labels`; nothing
-        // builds `And([])`), so the guard needs no labels cross-check —
-        // the same single criterion `NodePattern::has_static_labels` uses.
-        Some(expr) if expr.is_static_conjunction() => {
+        // `labels_serve_by_name` is the one by-name/evaluate decision
+        // (the same predicate the kernel gates read): an expression the
+        // retained list cannot serve by name keeps the evaluation arm
+        // below, never a vacuous by-name match.
+        Some(_) if np.labels_serve_by_name() => {
             if !np
                 .labels
                 .iter()
@@ -552,18 +573,62 @@ pub(crate) fn node_ok(
     Ok(props_all_match(&want, |key| view.prop(graph, id, key)))
 }
 
+/// The part of [`node_ok`] that is decidable before a stop's own bindings
+/// write anything — the clone-free early reject's half of the accept,
+/// spelled here beside `node_ok` so the decidable subset has one
+/// definition instead of each stop site re-deriving which checks are
+/// pre-bind-sound. `Some(verdict)` when the pattern's shape makes the
+/// full check's answer pre-bind-decidable (no inline properties, a label
+/// expression the retained list serves by name — reads that touch
+/// nothing a stop binds); `None` when the pattern can read a name the
+/// stop's own bindings write (inline properties, a dynamic label
+/// expression) — the full accept, on the bound state, is the only sound
+/// check there.
+pub(crate) fn node_ok_before_bind(
+    graph: &ExecGraph<'_>,
+    id: NodeId,
+    np: &NodePattern,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+) -> Result<Option<bool>> {
+    if np.properties.is_some() || !np.labels_serve_by_name() {
+        return Ok(None);
+    }
+    Ok(Some(node_ok(graph, id, np, row, params)?))
+}
+
 /// The candidate's one read view (F-1-8): the row's tombstone for a
 /// deleted-but-bound node, or the store for every live candidate. The
 /// fork `node_ok` once re-decided at four reads — label, label list,
 /// bare visibility, property — each spelling visibility differently; it
-/// is spelled once here, as this type's reads.
+/// is spelled once here, as this type's construction and reads.
 #[derive(Clone, Copy)]
 enum ReadView<'a> {
     Tombstone(&'a Node),
     Store,
 }
 
-impl ReadView<'_> {
+impl<'a> ReadView<'a> {
+    /// The view of one candidate — the tombstone-vs-store decision
+    /// living with the reads it decides. Cypher keeps a
+    /// deleted-but-bound entity addressable for the rest of the query:
+    /// when the row already binds this candidate's variable to the
+    /// node a DELETE removed, the view's reads serve that binding's
+    /// tombstone (`refresh_rows` writes it: the same id, no labels, no
+    /// properties) instead of the store, which no longer has the node.
+    /// So `MATCH (u) DELETE u WITH u MATCH (u)` still matches, while a
+    /// labelled re-match fails like it does against the tombstone's
+    /// empty label set. Nothing else may see a deleted node — a
+    /// pattern over an unbound variable still matches nothing.
+    fn of(graph: &ExecGraph<'_>, np: &NodePattern, row: &'a Row, id: NodeId) -> Self {
+        // One match over the row read: the deleted binding's tombstone,
+        // or the store.
+        match np.variable.as_ref().and_then(|v| row.get_name(v)) {
+            Some(Value::Node(n)) if n.id == id && graph.is_deleted_node(id) => Self::Tombstone(n),
+            _ => Self::Store,
+        }
+    }
+
     /// One label check: the tombstone's own string list, or the
     /// interning check — whose `None` (an invisible node) fails the
     /// check exactly like an absent label.

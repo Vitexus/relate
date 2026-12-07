@@ -4,21 +4,12 @@
 //! virtual graph-type nodes lives behind the graph layer
 //! (`ExecGraph::node_value`).
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use relate_core::{is_virtual_id, temporal, ElementIdRef, Error, PropertyMap, Result, Value};
+use relate_core::{temporal, ElementIdRef, Error, Result, Value};
 
 use crate::overlay::ExecGraph;
 
 use super::super::expr::reject_deleted_access;
-
-/// A property map as the value `properties()` returns: the canonical
-/// [`PropertyMap`] → map conversion, shared by the node and relationship
-/// arms.
-fn properties_value(properties: &PropertyMap) -> Value {
-    Value::Map(BTreeMap::from(properties.clone()).into())
-}
+use super::super::map_source::MapOperand;
 
 /// A `Value::List` of property keys, in map order, shared by the node,
 /// relationship and map arms of [`bi_keys`].
@@ -29,29 +20,6 @@ fn key_list(keys: impl IntoIterator<Item = String>) -> Value {
             .collect::<Vec<_>>()
             .into(),
     )
-}
-
-/// CIP-257: the property map that backs an entity's reads. A virtual entity
-/// — a synthesized value with a negative id and no store entry — carries its
-/// own map; every other entity reads the store entry `stored` returns.
-/// `None` means the value names an entry the store does not have.
-///
-/// The one policy behind `properties()` and `keys()`: `keys()` reads the
-/// keys of the very map `properties()` returns, so a virtual entity can
-/// never report one map's values under another map's keys.
-pub(crate) fn backing_properties(
-    id: i64,
-    own: &Arc<PropertyMap>,
-    stored: Option<Arc<PropertyMap>>,
-) -> Option<Arc<PropertyMap>> {
-    stored.or_else(|| is_virtual_id(id).then(|| Arc::clone(own)))
-}
-
-/// [`backing_properties`]' single-key sibling for a property read, which
-/// must not materialize the whole map: the own-map fallback applies only to
-/// a virtual entity, so a real id reads the store alone.
-pub(crate) fn virtual_own_prop(id: i64, own: &PropertyMap, key: &str) -> Option<Value> {
-    is_virtual_id(id).then(|| own.get(key).cloned()).flatten()
 }
 
 pub(super) fn bi_uuid(_graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
@@ -204,63 +172,31 @@ pub(super) fn bi_endnode(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> R
         _ => return Err(Error::ty("endNode() needs a relationship")),
     })
 }
-/// The entity half `properties()` and `keys()` share: reject the
-/// deleted binding, then resolve the backing map through the one policy
-/// ([`backing_properties`]) over the store read the variant itself
-/// selects — the `Value`'s kind decides the table and the error's noun,
-/// so no kind string dispatches and a typo'd caller cannot read the
-/// wrong table. `properties()`, `keys()` and the `{.*}` map projection
-/// all ride it; the builtins differ only in what they do with the map.
-pub(in crate::eval) fn entity_backing_map(
-    graph: &ExecGraph<'_>,
-    v: &Value,
-    builtin: &'static str,
-) -> Result<Arc<PropertyMap>> {
-    reject_deleted_access(graph, v)?;
-    let (id, own, stored, entity) = match v {
-        Value::Node(n) => (
-            n.id,
-            &n.properties,
-            graph.node(n.id).map(|fresh| fresh.properties),
-            "node",
-        ),
-        Value::Relationship(r) => (
-            r.id,
-            &r.properties,
-            graph.rel(r.id).map(|fresh| fresh.properties),
-            "relationship",
-        ),
-        _ => return Err(Error::ty("needs a node or relationship")),
-    };
-    backing_properties(id, own, stored)
-        .ok_or_else(|| Error::execution(format!("internal: {builtin} {entity} has no store entry")))
-}
-
 pub(super) fn bi_properties(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
-    Ok(match vals.first() {
-        Some(v @ (Value::Node(_) | Value::Relationship(_))) => {
-            properties_value(entity_backing_map(graph, v, "properties()")?.as_ref())
-        }
-        Some(Value::Map(m)) => Value::Map(m.clone()),
-        Some(Value::Null) | None => Value::Null,
-        _ => {
-            return Err(Error::invalid_argument_type(
-                "properties() needs a node, relationship, or map",
-            ))
-        }
+    let Some(operand) = vals.first() else {
+        return Ok(Value::Null);
+    };
+    let admitted = MapOperand::classify(operand, |_| {
+        Error::invalid_argument_type("properties() needs a node, relationship, or map")
+    })?;
+    Ok(match admitted {
+        None => Value::Null,
+        Some(operand) => operand.read(graph, "properties()")?.into_value(),
     })
 }
 pub(super) fn bi_keys(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
-    Ok(match vals.first() {
-        // `keys()` reads the keys of the very map `properties()` returns —
-        // the one resolver, never a second spelling of the entity read.
-        Some(v @ (Value::Node(_) | Value::Relationship(_))) => {
-            key_list(entity_backing_map(graph, v, "keys()")?.keys().cloned())
+    let Some(operand) = vals.first() else {
+        return Ok(Value::Null);
+    };
+    // NULL propagates: live's `keys(null)` is null. `keys()` reads the
+    // keys of the very map `properties()` returns — the one resolver,
+    // never a second spelling of the entity read.
+    Ok(match MapOperand::admit(operand)? {
+        None => Value::Null,
+        Some(operand) => {
+            let map = operand.read(graph, "keys()")?;
+            key_list(map.entries().map(|(key, _)| key.clone()))
         }
-        Some(Value::Map(m)) => key_list(m.keys().cloned()),
-        // NULL (and any other non-entity argument) answers NULL: the
-        // historical `keys()` contract, kept as the one wildcard.
-        _ => Value::Null,
     })
 }
 
@@ -336,6 +272,7 @@ mod tests {
     use relate_core::Namespace;
     use relate_ir::Expr;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     #[test]
     fn uuid_v7_carries_the_statement_clock_reading() {
@@ -421,6 +358,88 @@ mod tests {
                 "entropy leaked the old fixed xorshift64* step"
             );
         }
+    }
+
+    /// One value per `Value` variant outside the map/entity/null family:
+    /// `keys()` refuses each with the same sentence the compile-time
+    /// literal gate carries, naming the value's own type — the runtime
+    /// half of `keys()`'s operand rule. The enumeration is the guard:
+    /// `bi_keys`'s match has no wildcard, so a new variant fails
+    /// compilation until it joins an arm, and this table then pins the
+    /// name that variant renders.
+    #[test]
+    fn keys_refuses_every_non_map_kind_naming_its_type() {
+        use relate_core::{PointValue, VectorCoordKind};
+        use relate_model::VectorCoords;
+
+        let g = Graph::default();
+        let graph = ExecGraph::read(&g);
+        let temporal = |name: &str, text: &str| {
+            temporal::construct_named(name, &[Value::String(text.into())])
+                .expect("the fixture text parses")
+        };
+        for (value, kind) in [
+            (Value::Bool(true), "Boolean"),
+            (Value::Int(1), "Integer"),
+            (Value::Float(1.5), "Float"),
+            (Value::String("s".into()), "String"),
+            (Value::List(vec![Value::Int(1)].into()), "List"),
+            // A byte array is typed as a list of integers (ADR-0327), so
+            // the sentence names the list kind.
+            (Value::Bytes(vec![1u8].into()), "List"),
+            (
+                Value::Path(std::sync::Arc::new(relate_core::Path {
+                    nodes: vec![],
+                    rels: vec![],
+                })),
+                "Path",
+            ),
+            (temporal("date", "2024-02-29"), "Date"),
+            (temporal("localtime", "10:00:00"), "LocalTime"),
+            (temporal("time", "10:00:00"), "Time"),
+            (
+                temporal("localdatetime", "2024-02-29T10:00:00"),
+                "LocalDateTime",
+            ),
+            (temporal("datetime", "2024-02-29T10:00:00"), "DateTime"),
+            (temporal("duration", "P14DT16H12M"), "Duration"),
+            (Value::Point(PointValue::cartesian_2d(1.0, 2.0)), "Point"),
+            (Value::Uuid(1), "UUID"),
+            (
+                Value::vector(VectorCoordKind::Float64, VectorCoords::from_f64(vec![1.0])),
+                "Vector",
+            ),
+        ] {
+            let err = bi_keys(&graph, "keys", vec![value]).unwrap_err();
+            // Hand-spelled, never composed from
+            // `map_entity_mismatch_detail`: a pin must fail when the
+            // production sentence it pins moves.
+            let want = format!(
+                "InvalidArgumentType: Type mismatch: expected Map, Node or Relationship but was {kind}"
+            );
+            assert!(
+                err.to_string().contains(&want),
+                "keys() of a {kind} must carry `{want}`, got {err}"
+            );
+        }
+    }
+
+    /// The answers the refusal must not touch: NULL propagates, and a map
+    /// lists its own keys (the entity arms' backing maps are pinned
+    /// end-to-end by the query-semantics and integration suites).
+    #[test]
+    fn keys_null_and_map_keep_their_answers() {
+        let g = Graph::default();
+        let graph = ExecGraph::read(&g);
+        assert_eq!(
+            bi_keys(&graph, "keys", vec![Value::Null]).unwrap(),
+            Value::Null
+        );
+        let map = Value::map(BTreeMap::from([("a".to_string(), Value::Int(1))]));
+        assert_eq!(
+            bi_keys(&graph, "keys", vec![map]).unwrap(),
+            key_list(["a".to_string()])
+        );
     }
 
     /// The row shared by the elementId tests — node 7 and relationship 9

@@ -249,15 +249,24 @@ fn the_counting_rule_ticks_each_event_once() {
         ),
         // A conditional's taken branch body is one nested pass.
         ("WHEN true THEN { RETURN 1 AS x } ELSE { RETURN 2 AS x }", 1),
-        // A nested body plus its NEXT-stage recursion: two passes.
+        // A body whose `RETURN … NEXT` boundary fuses into a `WITH`
+        // (REL8-2651) is one pass, not a pass per stage.
         (
             "CALL { RETURN 1 AS a NEXT RETURN a + 1 AS b } RETURN b",
-            2,
+            1,
         ),
-        // The COLLECT expression-subquery engine plus its NEXT stage.
+        // The COLLECT expression-subquery engine plus its NEXT stage: a
+        // subquery-expression body keeps its stage boundary (ADR-0766),
+        // so two passes.
         (
             "RETURN COLLECT { RETURN 1 AS a NEXT RETURN a + 1 AS b } AS c",
             2,
+        ),
+        // A stage that cannot fuse (a UNION arm) keeps its NEXT-stage
+        // recursion: one pass per UNION part plus the NEXT stage.
+        (
+            "CALL { RETURN 1 AS a UNION ALL RETURN 2 AS a NEXT RETURN a + 1 AS b } RETURN b",
+            3,
         ),
         // The EXISTS clause-engine path compounds across nesting levels:
         // 1 + 4 + 16 + 64 = 85 passes at depth 3 (four candidates per
@@ -282,11 +291,11 @@ fn the_counting_rule_ticks_each_event_once() {
     let wview = ExecGraph::write(&g, &scratch);
     try_exec_cypher_on(&wview, "FOREACH (i IN range(1, 5) | CREATE ())").unwrap();
     assert_eq!(wview.nested_evals().count(), 5);
-    // `CALL { … } IN TRANSACTIONS` (ADR-0669): an admissible body —
-    // reads included, the body runs in pipeline order over the batch —
-    // costs one pass per batch, 10 rows at OF 3 ROWS being four batches;
-    // a `WITH`-carrying body keeps the per-row path's one pass per row
-    // (10 here).
+    // `CALL { … } IN TRANSACTIONS` (ADR-0669, narrowed by ADR-0748): a
+    // write-only body costs one pass per batch — 10 rows at OF 3 ROWS
+    // being four batches; a body mixing graph reads with graph writes
+    // runs per row for Neo4j parity (10 here), as a `WITH`-carrying
+    // body always has.
     try_exec_cypher_on(
         &wview,
         "UNWIND range(1, 10) AS id CALL (id) { CREATE (:P {i: id}) } \
@@ -301,7 +310,7 @@ fn the_counting_rule_ticks_each_event_once() {
          IN TRANSACTIONS OF 3 ROWS",
     )
     .unwrap();
-    assert_eq!(wview.nested_evals().count(), 4);
+    assert_eq!(wview.nested_evals().count(), 10);
     try_exec_cypher_on(
         &wview,
         "UNWIND range(1, 10) AS id \

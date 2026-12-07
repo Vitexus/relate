@@ -1,0 +1,462 @@
+//! The payload-generic scope-ordered clause walk: which names are in
+//! scope at each clause of a statement body — the bindings each clause
+//! shape makes and the UNION arm, NEXT stage, `CALL { }` body, `FOREACH`
+//! body and conditional-arm seeds — as one walk a payload-carrying
+//! consumer consults through [`ScopeOrderedVisit`]. `ExprScope`'s
+//! `classify_body` (the sibling carrier module) stays the kind-only
+//! consumers' simpler fold; this walk is its progression, generalized
+//! over the payload and extended to the shapes those consumers never
+//! needed (the UNWIND/FOR alias, the subquery export, the page tails).
+//! Beside the carrier so the scope concept keeps one home, and re-exported
+//! through [`super`](super) beside `ExprScope`.
+
+use crate::ident_hash::IdentHashMap;
+use relate_names::SmallName;
+
+use relate_error::EngineError;
+use relate_parser::{Clause, Expr, LoadCSVClause, ReturnItem, Statement};
+
+use crate::ast::collect::{for_each_pattern_where, project_with};
+use crate::ast::naming::effective_name;
+use crate::ast::tree::walk_clause_expr_roots;
+
+/// The payload-derivation visitor the one scope-ordered clause walk
+/// ([`walk_scope_ordered`]) consults: how each binding shape's payload
+/// is decided — a WITH/RETURN item's expression, an UNWIND/FOR source —
+/// and the check one expression runs against the bindings the walk
+/// holds there. `V` is the payload every binding carries; the walk
+/// owns which names are in scope, the projection's star/pacing rule and
+/// every nested-body seed, so a consumer states its payload policy and
+/// its checks and nothing else.
+pub(crate) trait ScopeOrderedVisit<V: Clone + PartialEq> {
+    /// The payload a projection item's expression carries against the
+    /// clause's input bindings; `None` leaves the item's alias
+    /// undecided.
+    fn item_payload(&self, item: &ReturnItem, incoming: &IdentHashMap<SmallName, V>) -> Option<V>;
+
+    /// The payload an UNWIND/FOR alias binds from its source expression,
+    /// resolved against the clause's input bindings — the source
+    /// evaluates against the clause's input, the alias's own incoming
+    /// binding included (`UNWIND x AS x`, which the declaration rules
+    /// refuse as a re-binding before any type question, reads the
+    /// incoming `x`); `None` leaves the alias undecided.
+    fn unwind_payload(&self, source: &Expr, bindings: &IdentHashMap<SmallName, V>) -> Option<V>;
+
+    /// The payload a `LOAD CSV` row alias binds — decided by the clause's
+    /// own shape (`WITH HEADERS` makes the row a map, otherwise a list),
+    /// never by an expression; `None` (the default) leaves the alias
+    /// undecided, which every payload that never types rows keeps.
+    fn load_csv_payload(&self, _load: &LoadCSVClause) -> Option<V> {
+        None
+    }
+
+    /// The payloads a pattern-bearing clause (MATCH/CREATE/MERGE) binds,
+    /// in binding order — the walk inserts them before the clause's own
+    /// expressions are checked, so a `WHERE` reads its pattern's names.
+    /// The fold's one failure is the nested-quantified-path structural
+    /// rejection a hand-built AST can carry (the parser refuses the
+    /// shape): it propagates as the canonical walk's own typed error —
+    /// the same rejection the scope pass raises for the shape — never a
+    /// panic.
+    fn pattern_payloads(&self, clause: &Clause) -> Result<Vec<(SmallName, V)>, EngineError>;
+
+    /// The check one expression runs, against the bindings its position
+    /// evaluates in — a projection's items the clause input, its tail
+    /// slots the projection, every other clause's roots the scope after
+    /// the clause's own bindings.
+    fn check_expr(
+        &self,
+        expr: &Expr,
+        bindings: &IdentHashMap<SmallName, V>,
+    ) -> Result<(), EngineError>;
+
+    /// The check a *projection item's* expression runs, against the
+    /// clause's input bindings — the one position whose expressions the
+    /// walk can name as a projection's, so a payload whose verdicts
+    /// differ between a projection item and every other expression
+    /// (the boolean-position typing of an aggregating call's return,
+    /// live 2026.10.2) overrides this; the default is the ordinary
+    /// expression check, which every existing payload keeps.
+    fn check_projection_item(
+        &self,
+        expr: &Expr,
+        bindings: &IdentHashMap<SmallName, V>,
+    ) -> Result<(), EngineError> {
+        self.check_expr(expr, bindings)
+    }
+
+    /// The check a *predicate* slot runs: the `WHERE` of a `MATCH`, a
+    /// `WITH`'s tail or a `CALL … YIELD`, a pattern element's or group's
+    /// own `WHERE`, a conditional branch's `WHEN`. The slot's expression
+    /// is a boolean position, so a payload whose verdicts differ between
+    /// a predicate and a value overrides this; the default is the
+    /// ordinary expression check, which every existing payload keeps.
+    fn check_predicate(
+        &self,
+        expr: &Expr,
+        bindings: &IdentHashMap<SmallName, V>,
+    ) -> Result<(), EngineError> {
+        self.check_expr(expr, bindings)
+    }
+}
+
+/// The one scope-ordered clause walk: which names are in scope at each
+/// clause of a statement body — the bindings each clause shape makes
+/// (a pattern's before its own `WHERE` reads them, a projection's after
+/// its items and before its tail slots, an UNWIND/FOR alias after its
+/// source) — and the UNION arm, NEXT stage, `CALL { }` body, `FOREACH`
+/// body and conditional-arm seeds, each its own scope cloned from the
+/// enclosing one (a subquery's exports bind back into it, typed only
+/// when the body is one plain linear projection; a name an unimported
+/// body reads is the scope rules' error, which run earlier). The walk
+/// owns the ladder; the visitor ([`ScopeOrderedVisit`]) owns the
+/// payload. The bindings map is the payload-carrying consumer's scope —
+/// the same model `ExprScope` carries for the kind-only rules.
+pub(crate) fn walk_scope_ordered<V: Clone + PartialEq>(
+    stmt: &Statement,
+    bindings: &mut IdentHashMap<SmallName, V>,
+    visit: &dyn ScopeOrderedVisit<V>,
+) -> Result<(), EngineError> {
+    walk_clauses_scope_ordered(&stmt.clauses, bindings, visit)?;
+    // Each UNION arm is its own statement scope seeing the head's
+    // bindings; the arm's own union chain recurses here.
+    if let Some(union) = stmt.union.as_deref() {
+        let mut arm = bindings.clone();
+        walk_scope_ordered(&union.statement, &mut arm, visit)?;
+    }
+    // A NEXT stage sees the previous stage's bindings.
+    if let Some(next) = &stmt.next {
+        let mut stage = bindings.clone();
+        walk_scope_ordered(next, &mut stage, visit)?;
+    }
+    Ok(())
+}
+
+/// The clause-ordered half of [`walk_scope_ordered`]: one body's clauses
+/// in order, each clause's expressions checked against the bindings
+/// visible at that point, then the clause's own bindings applied.
+fn walk_clauses_scope_ordered<V: Clone + PartialEq>(
+    clauses: &[Clause],
+    bindings: &mut IdentHashMap<SmallName, V>,
+    visit: &dyn ScopeOrderedVisit<V>,
+) -> Result<(), EngineError> {
+    for clause in clauses {
+        match clause {
+            Clause::Match(_) | Clause::Create(_) | Clause::Merge(_) => {
+                for (name, payload) in visit.pattern_payloads(clause)? {
+                    bindings.insert(name, payload);
+                }
+                // A MATCH's predicate slots read the scope after its own
+                // pattern bindings, so its element WHEREs and its clause
+                // WHERE answer against them (a nested-body payload's
+                // `check_predicate` default keeps the plain expression
+                // check, unchanged).
+                if let Clause::Match(mc) = clause {
+                    for_each_pattern_where(&mc.pattern, &mut |expr| {
+                        visit.check_predicate(expr, bindings)
+                    })?;
+                }
+                if let Some(expr) = clause.predicate_where() {
+                    visit.check_predicate(expr, bindings)?;
+                }
+                check_roots(clause, bindings, visit)?;
+            }
+            Clause::With(with) => {
+                check_projection(bindings, &ProjectionClause::of_with(with), visit)?
+            }
+            Clause::Return(return_) => {
+                check_projection(bindings, &ProjectionClause::of_return(return_), visit)?
+            }
+            Clause::Unwind(unwind) => {
+                check_roots(clause, bindings, visit)?;
+                // The source's payload is resolved against the clause's
+                // input — the one rule the FOREACH arm shares — then the
+                // alias re-binds to it in the enclosing scope.
+                let payload = visit.unwind_payload(&unwind.expr, bindings);
+                rebind_alias(bindings, &unwind.alias, payload);
+            }
+            Clause::Foreach(foreach) => {
+                visit.check_expr(&foreach.list_expr, bindings)?;
+                // The loop variable is scoped to the body: its payload
+                // resolves against the clause's input (the same rule the
+                // UNWIND arm reads), then the body's clone re-binds it.
+                let payload = visit.unwind_payload(&foreach.list_expr, bindings);
+                let mut body = bindings.clone();
+                rebind_alias(&mut body, &foreach.variable, payload);
+                walk_clauses_scope_ordered(&foreach.clauses, &mut body, visit)?;
+            }
+            Clause::CallSubquery(call) => {
+                let mut body = bindings.clone();
+                walk_scope_ordered(&call.statement, &mut body, visit)?;
+                // The body's exports bind in the enclosing scope, typed
+                // only when the canonical derivation names them and the
+                // body is one plain linear projection (a UNION's arms
+                // would need per-arm agreement) — each export re-binds
+                // its name through the one re-binding rule (an undecided
+                // payload clears the stale entry, never keeps it).
+                if call.statement.union.is_none() && call.statement.next.is_none() {
+                    if let Some(exports) =
+                        crate::output_vars::compute_subquery_output_vars(&call.statement)
+                    {
+                        for name in exports {
+                            let payload = body.get(&name).cloned();
+                            rebind_alias(bindings, &name, payload);
+                        }
+                    }
+                }
+            }
+            Clause::LoadCSV(load) => {
+                check_roots(clause, bindings, visit)?;
+                // The source evaluates against the clause's input; the
+                // alias then binds to the row shape the clause decides.
+                rebind_alias(bindings, &load.alias, visit.load_csv_payload(load));
+            }
+            Clause::CallProcedure(procedure) => {
+                check_roots(clause, bindings, visit)?;
+                if let Some(expr) = clause.predicate_where() {
+                    visit.check_predicate(expr, bindings)?;
+                }
+                for name in procedure.yields.effective_names() {
+                    bindings.remove(&name);
+                }
+            }
+            Clause::Conditional(conditional) => {
+                // The canonical root enumeration checks the clause's own
+                // expressions — the WHEN predicates — against the
+                // clause's input, exactly as every other arm's roots;
+                // the predicate-slot form answers for each branch's
+                // boolean position, and the bodies are nested statements
+                // the arm walks below.
+                for branch in &conditional.branches {
+                    visit.check_predicate(&branch.predicate, bindings)?;
+                }
+                check_roots(clause, bindings, visit)?;
+                // The arms' terminal projections' names are the
+                // conditional's output columns — a following NEXT stage
+                // reads them exactly like a CALL subquery's exports, so
+                // each arm walks its own scope and a column every arm
+                // names and decides to the same payload re-binds the
+                // enclosing one (any other column stays undecided — the
+                // one re-binding rule clears its stale pin). Every arm
+                // walks unconditionally — the sibling dynamic pass's
+                // shape — a scoped rejection inside a write-only or
+                // omitted arm still fires; the export agreement is the
+                // separate `agreed` flag: an arm with no derivable
+                // columns ends it, and a later tabular arm cannot
+                // resurrect a dead agreement.
+                let mut exports: Option<Vec<(SmallName, Option<V>)>> = None;
+                let mut agreed = true;
+                let bodies = conditional
+                    .branches
+                    .iter()
+                    .map(|branch| &branch.body)
+                    .chain(conditional.else_body.as_ref());
+                for body in bodies {
+                    let mut arm = bindings.clone();
+                    walk_scope_ordered(body, &mut arm, visit)?;
+                    let Some(columns) = conditional_output_columns(body) else {
+                        agreed = false;
+                        continue;
+                    };
+                    if !agreed {
+                        continue;
+                    }
+                    if exports.is_none() {
+                        exports = Some(
+                            columns
+                                .into_iter()
+                                .map(|name| {
+                                    let payload = arm.get(&name).cloned();
+                                    (name, payload)
+                                })
+                                .collect(),
+                        );
+                    } else if let Some(agreed_columns) = &mut exports {
+                        for (name, payload) in agreed_columns.iter_mut() {
+                            match arm.get(name) {
+                                Some(decided) if payload.as_ref() == Some(decided) => {}
+                                _ => *payload = None,
+                            }
+                        }
+                    }
+                }
+                if agreed {
+                    if let Some(exports) = exports {
+                        for (name, payload) in exports {
+                            rebind_alias(bindings, &name, payload);
+                        }
+                    }
+                }
+            }
+            // No bindings of their own: the canonical root enumeration
+            // still checks their expressions (a `SET` value, a `USE`
+            // graph expression, a SHOW `WHERE`, an index key).
+            Clause::Delete(_)
+            | Clause::Set(_)
+            | Clause::Remove(_)
+            | Clause::Use(_)
+            | Clause::Finish
+            | Clause::StandaloneOrderBy(_)
+            | Clause::CreateIndex(_)
+            | Clause::DropIndex(_)
+            | Clause::CreateConstraint(_)
+            | Clause::DropConstraint(_)
+            | Clause::AlterCurrentGraphType(_)
+            | Clause::CreateGraphType(_)
+            | Clause::ShowGraphType(_)
+            | Clause::ShowCurrentGraphType(_)
+            | Clause::AlterDatabase(_)
+            | Clause::ShowFunctions(_)
+            | Clause::ShowConstraints(_)
+            | Clause::ShowIndexes(_)
+            | Clause::ShowDatabases(_)
+            | Clause::ShowRoles(_)
+            | Clause::ShowServers(_)
+            | Clause::ShowUsers(_)
+            | Clause::ShowProcedures(_)
+            | Clause::ShowSettings(_)
+            | Clause::ShowTransactions(_)
+            | Clause::TerminateTransactions(_) => check_roots(clause, bindings, visit)?,
+        }
+    }
+    Ok(())
+}
+
+/// One WHEN/ELSE body's output columns — its terminal projection's
+/// effective names, `Some` only for a plain linear body (no UNION, no
+/// NEXT of its own) whose last clause is a `RETURN` or `WITH`; every
+/// other shape exports nothing (conservative: a column a following NEXT
+/// stage reads is then the runtime's to type).
+fn conditional_output_columns(body: &Statement) -> Option<Vec<SmallName>> {
+    if body.union.is_some() || body.next.is_some() {
+        return None;
+    }
+    match body.clauses.last()? {
+        Clause::Return(return_) => Some(
+            return_
+                .items
+                .iter()
+                .filter(|item| !item.all)
+                .filter_map(effective_name)
+                .collect(),
+        ),
+        Clause::With(with) => Some(
+            with.items
+                .iter()
+                .filter(|item| !item.all)
+                .filter_map(effective_name)
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// One UNWIND/FOR re-binding step, stated once for both arms: the
+/// source's payload has been resolved against the clause's input, and
+/// the alias re-binds to it in `scope` — an undecided payload clears
+/// any stale pin of the name, never keeps it (the clause rebinds the
+/// name, so the earlier binding no longer describes it).
+fn rebind_alias<V: Clone>(
+    scope: &mut IdentHashMap<SmallName, V>,
+    alias: &SmallName,
+    payload: Option<V>,
+) {
+    scope.remove(alias);
+    if let Some(payload) = payload {
+        scope.insert(alias.clone(), payload);
+    }
+}
+
+/// One projection clause's slot shapes — the WITH/RETURN fields the
+/// scope-ordered walk's projection step reads, bundled so the step stays
+/// under the argument-count bound (the `DispatchCtx` convention); a
+/// `RETURN` carries no `WHERE`, which its constructor states.
+struct ProjectionClause<'a> {
+    items: &'a [ReturnItem],
+    group_by: Option<&'a relate_parser::GroupBySpec>,
+    order_by: &'a [relate_parser::OrderByItem],
+    skip: Option<&'a Expr>,
+    limit: Option<&'a Expr>,
+    where_expr: Option<&'a Expr>,
+}
+
+impl<'a> ProjectionClause<'a> {
+    fn of_with(with: &'a relate_parser::WithClause) -> Self {
+        Self {
+            items: &with.items,
+            group_by: with.group_by.as_ref(),
+            order_by: &with.order_by,
+            skip: with.skip.as_ref(),
+            limit: with.limit.as_ref(),
+            where_expr: with.where_expr.as_ref(),
+        }
+    }
+
+    fn of_return(return_: &'a relate_parser::ReturnClause) -> Self {
+        Self {
+            items: &return_.items,
+            group_by: return_.group_by.as_ref(),
+            order_by: &return_.order_by,
+            skip: return_.skip.as_ref(),
+            limit: return_.limit.as_ref(),
+            where_expr: None,
+        }
+    }
+}
+
+/// A `WITH`/`RETURN` projection: the items are checked against the
+/// clause's input (a same-clause alias is not visible to a sibling
+/// item), the tail slots — group keys, `ORDER BY`, `SKIP`, `LIMIT`, a
+/// `WITH`'s `WHERE` — against the projection, and the projection then
+/// replaces the scope through the one star/pacing skeleton
+/// ([`project_with`], the same skeleton every other payload fold uses).
+/// The slot enumeration is the canonical one
+/// ([`walk_projection_expr_positions`], the positional form of
+/// [`for_each_projection_slot`](crate::ast::tree) — star-filtered items,
+/// group keys, ORDER BY, SKIP/LIMIT), each slot checked against the
+/// scope its position reads; the `WHERE` is the one WITH-only tail
+/// slot.
+fn check_projection<V: Clone + PartialEq>(
+    bindings: &mut IdentHashMap<SmallName, V>,
+    projection: &ProjectionClause<'_>,
+    visit: &dyn ScopeOrderedVisit<V>,
+) -> Result<(), EngineError> {
+    let &ProjectionClause {
+        items,
+        group_by,
+        order_by,
+        skip,
+        limit,
+        where_expr,
+    } = projection;
+    let projected = project_with(items, bindings, |item| {
+        let alias = effective_name(item)?;
+        let payload = visit.item_payload(item, bindings)?;
+        Some((alias, payload))
+    });
+    crate::ast::tree::walk_projection_expr_positions(
+        items,
+        group_by,
+        order_by,
+        skip,
+        limit,
+        &mut |expr| visit.check_projection_item(expr, bindings),
+        &mut |expr| visit.check_expr(expr, &projected),
+    )?;
+    if let Some(where_expr) = where_expr {
+        visit.check_predicate(where_expr, &projected)?;
+    }
+    *bindings = projected;
+    Ok(())
+}
+
+/// One non-projection clause's root expressions, each handed to the
+/// visitor's check — the canonical root enumeration
+/// ([`walk_clause_expr_roots`]), the same one the battery's walk rides.
+fn check_roots<V: Clone + PartialEq>(
+    clause: &Clause,
+    bindings: &IdentHashMap<SmallName, V>,
+    visit: &dyn ScopeOrderedVisit<V>,
+) -> Result<(), EngineError> {
+    walk_clause_expr_roots(clause, &mut |root| visit.check_expr(root, bindings))
+}

@@ -96,7 +96,7 @@ fn validate_statement(
     //    a rule violation cannot hide inside nesting. The traversal-depth
     //    admission limit (LABS-610) and the safe-mode shape rules (LABS-680)
     //    ride the same battery.
-    crate::validate::validate_statement_tree_with_policy(stmt, policy)
+    crate::validate::validate_statement_tree_with_policy(stmt, policy, options)
         .map_err(front_validation_error)?;
     // 2. The scope-sensitive validators -- they track bindings across the
     //    clauses of one linear statement body, which a nested body cannot do
@@ -126,6 +126,18 @@ fn validate_statement(
         // on a zero-row `MATCH` too. Runs last, after the historical
         // statement battery, so first-error precedence is unchanged.
         crate::validate::validate_scoped_dynamic_operands(stmt, params),
+        // The statically-typed builtin arguments over the same
+        // admission-time constants: a pattern-bound entity, a variable
+        // projected from a statically-known expression, a call's declared
+        // return, a bound parameter. Appended after the dynamic-operand
+        // rule, so every earlier validator keeps its first error.
+        crate::validate::validate_static_argument_types(stmt, params),
+        // The boolean positions over the same admission-time bindings: a
+        // variable projected from a statically-known expression, an
+        // UNWIND element, a pattern binding — the reference engine types
+        // them during semantic analysis whatever the row count. Appended
+        // last, so every earlier validator keeps its first error.
+        crate::validate::validate_scoped_boolean_positions(stmt, options.preview),
     ] {
         if let Err(error) = validation {
             return Err(front_validation_error(error));
@@ -148,7 +160,18 @@ pub(crate) fn validate_statement_for_test(stmt: &cl::Statement) -> Result<()> {
     )
 }
 
+/// A statement lowered with its `RETURN … NEXT` boundaries fused into
+/// `WITH`s (ADR-0766): what every statement, `CALL` body and `WHEN` branch
+/// runs.
 fn lower_statement_impl(stmt: &cl::Statement) -> Result<mdb::Query> {
+    lower_statement_stages(stmt).map(next_fuse::fuse_next_returns)
+}
+
+/// A statement lowered with every `NEXT` stage kept as its own stage. A
+/// subquery-expression body (`EXISTS`/`COUNT`/`COLLECT`) reads this form:
+/// the planner's mid-chain shadowing rule (42N07) inspects each stage's
+/// export, which a fused boundary would no longer show.
+fn lower_statement_stages(stmt: &cl::Statement) -> Result<mdb::Query> {
     // The `EXPLAIN`/`PROFILE` preamble (`stmt.preamble`) is not lowered:
     // it rides out of band on `LoweredStatement`
     // (`crate::parse_and_lower_statement`) and is honored by the connection
@@ -168,7 +191,7 @@ fn lower_statement_impl(stmt: &cl::Statement) -> Result<mdb::Query> {
     Ok(mdb::Query {
         parts,
         union_all,
-        next: lower_boxed(stmt.next.as_deref(), lower_statement_impl)?,
+        next: lower_boxed(stmt.next.as_deref(), lower_statement_stages)?,
     })
 }
 
@@ -295,6 +318,8 @@ fn lower_group_by(
 mod clause;
 mod existence;
 mod expr;
+mod literal_chain;
+mod next_fuse;
 mod pattern;
 mod search_filter;
 

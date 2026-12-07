@@ -208,29 +208,6 @@ fn imported_names(
     }
 }
 
-/// Whether a `CALL { … }` body writes — any store-mutating clause
-/// anywhere in it, through the one canonical per-clause classification
-/// ([`super::mutates_store`]: the planner's table, with this layer's
-/// `LOAD CSV`-reads and procedure-registry rulings). The `walk_query`
-/// traversal descends into nested bodies, so one flat fold sees every
-/// clause.
-///
-/// The parked form runs the body lazily, one outer row at a time, so a
-/// writing body's writes would interleave with the consuming projection's
-/// per-row graph reads (a `COUNT { MATCH … }` item would see the writes
-/// of the rows pulled so far, not all of them); the materializing form
-/// runs every body before any projection row is evaluated. A writing body
-/// therefore never parks, whatever its consumer.
-pub(crate) fn query_writes(query: &Query) -> bool {
-    let mut writes = false;
-    relate_ir::walk_query(
-        query,
-        &mut |clause| writes |= super::mutates_store(clause),
-        &mut |_| {},
-    );
-    writes
-}
-
 pub(crate) fn call_subquery_row(
     graph: &ExecGraph<'_>,
     outer: &Row,
@@ -412,7 +389,38 @@ pub(crate) fn execute_query_seeded(
     seeds: Vec<Row>,
     qctx: QueryCtx<'_>,
 ) -> Result<QueryResult> {
-    execute_query_seeded_in_scope(graph, query, params, seeds, qctx, BodyScope::Unscoped)
+    execute_query_seeded_in_scope(
+        graph,
+        query,
+        params,
+        seeds,
+        qctx,
+        BodyScope::Unscoped,
+        ArmColumns::AsProduced,
+    )
+}
+
+/// Run a `COUNT`/`COLLECT`/`EXISTS` expression body over its driving `seed`
+/// row: the unscoped core, with UNION arms comparing over their declared
+/// names ([`ArmColumns::DeclaredOnly`]) so a `RETURN *` arm does not widen
+/// by the outer bindings the body implicitly imports.
+pub(crate) fn execute_expression_body(
+    graph: &ExecGraph<'_>,
+    query: &Query,
+    params: &BTreeMap<String, Value>,
+    seed: Row,
+    qctx: QueryCtx<'_>,
+) -> Result<QueryResult> {
+    let arms = ArmColumns::DeclaredOnly(&seed);
+    execute_query_seeded_in_scope(
+        graph,
+        query,
+        params,
+        vec![seed.clone()],
+        qctx,
+        BodyScope::Unscoped,
+        arms,
+    )
 }
 
 /// Execute `query` with `seed` as both its only input row and its
@@ -436,7 +444,15 @@ fn execute_query_scoped(
 ) -> Result<QueryResult> {
     // The seed is both the input row and the importing scope.
     let scope = BodyScope::for_call(&seed, body);
-    execute_query_seeded_in_scope(graph, query, params, vec![seed.clone()], qctx, scope)
+    execute_query_seeded_in_scope(
+        graph,
+        query,
+        params,
+        vec![seed.clone()],
+        qctx,
+        scope,
+        ArmColumns::AsProduced,
+    )
 }
 
 /// How one scope-clause body's UNION arms join the fold — decided once per
@@ -451,24 +467,48 @@ enum UnionArmPolicy<'a> {
     /// A scope-clause body that exports rows: drop the star-excluded
     /// imports, then compare — the caller's merge is over exported names only.
     StripImports(&'a HashSet<String>),
+    /// A body driven by an enclosing row (a `WHEN` branch, a `COUNT`/`COLLECT`
+    /// expression body) whose arms are a UNION: each arm keeps the driving
+    /// row's bindings only when it declares them itself, so the arms compare
+    /// over the plan's declared shape
+    /// ([`relate_planner::branch_arm_declared_columns`]) — a `RETURN *` arm
+    /// carries the whole row at runtime but declares only its own names.
+    DeclaredOnly(&'a Row),
     /// A scope-clause body whose result never reaches a caller: its arms
     /// are neither stripped nor compared, because their shape is arbitrary.
     Uncompared,
+}
+
+/// Whether a body's UNION arms export only the names they declare, or what
+/// the row-derived result carries ([`UnionArmPolicy::DeclaredOnly`]).
+#[derive(Clone, Copy)]
+pub(super) enum ArmColumns<'a> {
+    AsProduced,
+    /// The enclosing driving row whose undeclared bindings an arm drops.
+    DeclaredOnly(&'a Row),
 }
 
 impl UnionArmPolicy<'_> {
     /// The one arm transform: strip when the policy says so, and hand the
     /// compare-vs-no-compare choice to the fold's merge (which aligns
     /// against its own accumulator).
-    fn apply(self, result: QueryResult) -> (QueryResult, super::union::Align) {
-        match self {
+    fn apply(
+        self,
+        result: QueryResult,
+        clauses: &[Clause],
+    ) -> Result<(QueryResult, super::union::Align)> {
+        Ok(match self {
+            Self::DeclaredOnly(row) => (
+                strip_undeclared_scope_columns(result, row, clauses)?,
+                super::union::Align::Compare,
+            ),
             Self::StripImports(imports) => (
                 strip_import_columns(result, imports),
                 super::union::Align::Compare,
             ),
             Self::AsIs => (result, super::union::Align::Compare),
             Self::Uncompared => (result, super::union::Align::Uncompared),
-        }
+        })
     }
 }
 
@@ -485,13 +525,18 @@ impl UnionArmPolicy<'_> {
 /// fold) — the LABS-712 unit-body case decided in its own arm, not
 /// inline in the seeded core. The naked `CALL { … }` and conditional
 /// callers keep their historical comparison.
-fn union_arm_policy(
-    imports: Option<&HashSet<String>>,
+fn union_arm_policy<'a>(
+    imports: Option<&'a HashSet<String>>,
     projects_rows: bool,
     next_stage: bool,
-) -> UnionArmPolicy<'_> {
+    arms: ArmColumns<'a>,
+    multi_part: bool,
+) -> UnionArmPolicy<'a> {
     match imports {
-        None => UnionArmPolicy::AsIs,
+        None => match arms {
+            ArmColumns::DeclaredOnly(row) if multi_part => UnionArmPolicy::DeclaredOnly(row),
+            ArmColumns::DeclaredOnly(_) | ArmColumns::AsProduced => UnionArmPolicy::AsIs,
+        },
         Some(imported) if projects_rows => UnionArmPolicy::StripImports(imported),
         Some(_) if next_stage => UnionArmPolicy::AsIs,
         Some(_) => UnionArmPolicy::Uncompared,
@@ -509,6 +554,7 @@ fn execute_query_seeded_in_scope(
     seeds: Vec<Row>,
     qctx: QueryCtx<'_>,
     scope: BodyScope<'_>,
+    arms: ArmColumns<'_>,
 ) -> Result<QueryResult> {
     let mut fold = super::union::UnionFold::new(super::union::union_mode(&query.union_all)?);
     let mut seeds = seeds;
@@ -517,7 +563,13 @@ fn execute_query_seeded_in_scope(
     // NEXT stage's must be rectangular — is [`union_arm_policy`]'s own
     // record, one derivation for the whole stage.
     let projects_rows = stage_projects_rows(&query.parts);
-    let arm_policy = union_arm_policy(scope.imports(), projects_rows, query.next.is_some());
+    let arm_policy = union_arm_policy(
+        scope.imports(),
+        projects_rows,
+        query.next.is_some(),
+        arms,
+        part_count > 1,
+    );
     for (part_index, part) in query.parts.iter().enumerate() {
         // A naked body's imports are per arm (issue 50): the stage seed is
         // the arms' union, so each arm keeps only the names its own leading
@@ -567,7 +619,7 @@ fn execute_query_seeded_in_scope(
         // The stage's one arm policy (computed above): strip the
         // star-excluded imports where the caller's merge is over exported names, compare
         // against the fold, or leave a discarded body's arms alone.
-        let (result, align) = arm_policy.apply(result);
+        let (result, align) = arm_policy.apply(result, &part.clauses)?;
         fold.merge(result, align)?;
     }
     // A `Query` invariantly carries at least one part, so the fold always
@@ -591,7 +643,7 @@ fn execute_query_seeded_in_scope(
             BodyScope::NakedCall(seed) => BodyScope::RowScope(seed),
             other => other,
         };
-        execute_query_seeded_in_scope(graph, next, params, seeds, qctx, next_scope)
+        execute_query_seeded_in_scope(graph, next, params, seeds, qctx, next_scope, arms)
     } else {
         Ok(result)
     }
@@ -625,6 +677,24 @@ fn strip_import_columns(mut result: QueryResult, imported: &HashSet<String>) -> 
         .map(|row| keep.iter().map(|&index| row[index].clone()).collect())
         .collect();
     result
+}
+
+/// Drop one `WHEN` branch UNION arm's columns that are bindings of the
+/// driving row but not names the arm declares: the runtime half of the
+/// planner's empty-seed arm shape, so `CALL (*) { … } RETURN *` beside
+/// `RETURN 6 AS x` compares as `x` against `x`.
+fn strip_undeclared_scope_columns(
+    result: QueryResult,
+    scope: &Row,
+    clauses: &[relate_ir::Clause],
+) -> Result<QueryResult> {
+    let declared = relate_planner::branch_arm_declared_columns(clauses)?;
+    let inherited: HashSet<String> = scope
+        .keys()
+        .filter(|name| !declared.contains(name))
+        .cloned()
+        .collect();
+    Ok(strip_import_columns(result, &inherited))
 }
 
 /// The names a `CALL { … }` body exports into the enclosing row's scope: the
@@ -706,42 +776,68 @@ fn null_pad_call_row(
 }
 
 /// Result columns for a part that concludes with a CALL instead of a
-/// RETURN (ADR-0210): a concluding `CALL proc()` projects the rows'
-/// visible keys (historical behavior); a concluding `CALL { … }`
-/// subquery projects exactly the body's exported columns — its terminal
-/// RETURN's output names. A unit/write-only body exports nothing and
-/// the result is empty. Returns `None` when the part does not conclude
-/// with a CALL (or a RETURN already produced the result). A `REPORT
-/// STATUS AS <var>` column never appears here: the planner rejects
-/// REPORT STATUS without a following RETURN, so the status column only
-/// surfaces through that trailing RETURN.
+/// RETURN (ADR-0210): a concluding `CALL proc()` with an explicit `YIELD`
+/// list projects the list's effective (post-alias) names; the
+/// no-`YIELD`/`YIELD *` standalone form projects its own output rows'
+/// visible keys (historical behavior) — the rows a lone concluding call
+/// leaves are the call's output rows, so their keys are the declared
+/// default columns. A concluding `CALL { … }` subquery projects exactly
+/// the body's exported columns — its terminal RETURN's output names. A
+/// unit/write-only body exports nothing and the result is empty. Returns
+/// `None` when the part does not conclude with a CALL (or a RETURN
+/// already produced the result). A `REPORT STATUS AS <var>` column never
+/// appears here: the planner rejects REPORT STATUS without a following
+/// RETURN, so the status column only surfaces through that trailing
+/// RETURN.
 fn concluding_call_columns(
     graph: &ExecGraph<'_>,
     clauses: &[Clause],
     rows: &[Row],
 ) -> Option<Vec<String>> {
-    if clauses.iter().any(|c| matches!(c, Clause::Return { .. })) {
-        return None;
+    // One dispatch on the part's concluding clause — a `RETURN` ends its
+    // part by construction, so the last clause is the only position the
+    // conclusion rule ever reads.
+    match clauses.last() {
+        // A `RETURN` already produced the result.
+        Some(Clause::Return { .. }) => None,
+        Some(Clause::CallSubquery { query, scope, .. }) => {
+            let columns = call_export_columns(graph, query, scope, rows.first());
+            // A unit/write-only body exports nothing: the statement result
+            // is empty (no columns, no rows), matching the pre-ADR-0210
+            // behavior for concluding subqueries — pass-through outer rows
+            // must not leak as column-less result rows. (A concluding
+            // `REPORT STATUS` column never reaches here: the planner
+            // rejects REPORT STATUS without a following RETURN.)
+            (!columns.is_empty()).then_some(columns)
+        }
+        Some(Clause::Call { yield_items, .. }) => {
+            // The procedure call must CONCLUDE the part: a call an update
+            // follows (`CALL db.ping() YIELD success CREATE (:Z)`) has no
+            // statement result — its yielded columns never leak out
+            // through the update's surviving rows.
+            //
+            // The columns are the call's DECLARED shape, never a row
+            // accident: an explicit `YIELD` list's effective (post-alias)
+            // names are the columns, in source order; the no-`YIELD` /
+            // `YIELD *` standalone form's rows are the call's own output
+            // rows, so their visible keys are the declared defaults
+            // (historical order: the row's own visible key order,
+            // unsorted). Both concluding arms decline with `None` on no
+            // columns — the one encoding, shared with the subquery arm.
+            let columns = match yield_items {
+                relate_ir::YieldItems::Named(_) => yield_items
+                    .effective_names()
+                    .map(SmallName::to_string)
+                    .collect(),
+                relate_ir::YieldItems::Default | relate_ir::YieldItems::Star => rows
+                    .first()
+                    .map(|row| visible_keys(graph, row))
+                    .unwrap_or_default(),
+            };
+            (!columns.is_empty()).then_some(columns)
+        }
+        _ => None,
     }
-    if let Some(Clause::CallSubquery { query, scope, .. }) = clauses.last() {
-        let columns = call_export_columns(graph, query, scope, rows.first());
-        // A unit/write-only body exports nothing: the statement result is
-        // empty (no columns, no rows), matching the pre-ADR-0210 behavior
-        // for concluding subqueries — pass-through outer rows must not
-        // leak as column-less result rows. (A concluding `REPORT STATUS`
-        // column never reaches here: the planner rejects REPORT STATUS
-        // without a following RETURN.)
-        return (!columns.is_empty()).then_some(columns);
-    }
-    if clauses.iter().any(|c| matches!(c, Clause::Call { .. })) {
-        // Historical order: the row's own visible key order, unsorted.
-        return Some(
-            rows.first()
-                .map(|row| visible_keys(graph, row))
-                .unwrap_or_default(),
-        );
-    }
-    None
 }
 
 /// The one concluding-CALL finisher (ADR-0210): when no clause produced a

@@ -6,20 +6,49 @@
 
 use std::fmt;
 
-use crate::value::CypherValue;
+use crate::value::{CypherValue, VectorCoordKind};
+use crate::vector::family::VectorFamily;
+use crate::vector::float16::{bf16_to_f64, f16_to_f64, f32_to_bf16_bits, f32_to_f16_bits};
 use std::sync::Arc;
+
+/// The coordinate kind a vector is stored under when its producer declares
+/// none (ADR-0736 §1; the flip recorded in ADR-0772). It is FLOAT16: an
+/// undeclared vector costs two bytes per coordinate
+/// resident and durable, one half-width family in the codec, and a coordinate
+/// the FLOAT16 kind holds round-trips exactly. A declared kind is never
+/// replaced by it: an explicit FLOAT32 (or FLOAT64, or an `Int` family) stays
+/// that kind and reads back the values written. A coordinate outside the
+/// FLOAT16 range, or non-finite, is the existing typed inexact-coordinate
+/// error — never a saturation or a silent widening (ADR-0736 §3).
+///
+/// No producer in the tree today omits a kind (`vector()` requires its third
+/// argument, the importer's `vector<kind,dim>` header requires the kind, a
+/// driver's typed vector and an Arrow vector marker carry it, and a list
+/// column with no vector header is a list), so the constant is the contract
+/// the first undeclared producer reads; flipping the stored default back is
+/// this one line.
+///
+/// ```
+/// use relate_model::{VectorCoordKind, DEFAULT_STORED_VECTOR_KIND};
+///
+/// assert_eq!(DEFAULT_STORED_VECTOR_KIND, VectorCoordKind::Float16);
+/// ```
+pub const DEFAULT_STORED_VECTOR_KIND: VectorCoordKind = VectorCoordKind::Float16;
 
 /// A vector's coordinates, packed per coordinate family (ADR-0706):
 ///
-/// - `Float16`/`BFloat16`/`Float32` → `F32`: every value of those kinds is
-///   exactly representable in `f32` (10/7/23 mantissa bits, all ⊂ `f32`),
-///   so the packing is lossless and the kernel's `f32 → f64` widen reads
-///   the same number the per-`Value` walk read.
+/// - `Float32` → `F32`: the kernel's `f32 → f64` widen reads the same number
+///   the per-`Value` walk read.
+/// - `Float16` → `F16` and `BFloat16` → `Bf16` (ADR-0736): the 16-bit
+///   pattern itself, two bytes per coordinate. Every value of those kinds
+///   is exactly an `f32` (10/7 mantissa bits ⊂ 23), so widening on read is
+///   lossless and the kernel's one coordinate read ([`VectorCoords::coord_f64`])
+///   converts in place — nothing keeps a four-byte copy.
 /// - `Float64` → `F64`.
 /// - `Int8`/`Int16`/`Int32`/`Int64` → `Int`: lossless as `i64`; the kind's
 ///   width was validated when the coordinates were coerced.
 ///
-/// Replaces `Vec<CypherValue>` (48 bytes per coordinate) at 4/8/8 bytes
+/// Replaces `Vec<CypherValue>` (48 bytes per coordinate) at 2/4/8/8 bytes
 /// per coordinate — the value *is* the packed form, so nothing scan-side
 /// copies or invalidates it: a rewrite swaps the `Arc`, and the MVCC
 /// version chain hands every reader the exact buffer its snapshot should
@@ -29,6 +58,10 @@ pub enum VectorCoords {
     F32(Arc<[f32]>),
     F64(Arc<[f64]>),
     Int(Arc<[i64]>),
+    /// IEEE binary16 bit patterns (`FLOAT16`), ADR-0736.
+    F16(Arc<[u16]>),
+    /// bfloat16 bit patterns (`BFLOAT16`), ADR-0736.
+    Bf16(Arc<[u16]>),
 }
 
 /// One coordinate of a packed vector, for display and encoding: the
@@ -57,6 +90,15 @@ impl PartialEq for Coord {
 }
 
 impl Coord {
+    /// Whether this coordinate may be held under `kind` — the ONE
+    /// per-coordinate rule (ADR-0706): the `Int` family at full `i64` range
+    /// under a float kind, the kind's width under an integer kind, and a
+    /// finite, exactly-representable float. Every decoder and constructor
+    /// asks here, so the rule cannot drift between them.
+    pub fn conforms_to(self, kind: crate::value::VectorCoordKind) -> Result<(), String> {
+        coord_conforms(kind, self)
+    }
+
     /// The coordinate's scalar text — the rendering the per-`Value` walk
     /// produced (`Value::Float`'s `float_text`, `Value::Int`'s
     /// `to_string`), identical for the literal and display walks.
@@ -91,6 +133,30 @@ impl Coord {
         }
     }
 }
+
+/// Why a coordinate sequence did not pack into a vector of its kind
+/// ([`VectorCoords::try_from_coords`]): a typed cause, so a caller attaches
+/// its own context without matching text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackError {
+    /// The coordinate at `index` cannot be held by the kind; `reason` is the
+    /// canonical per-coordinate message (non-finite, loses precision, out of
+    /// range) of [`Coord::conforms_to`].
+    Coordinate { index: usize, reason: String },
+    /// Integer and float coordinates in one vector.
+    MixedFamilies,
+}
+
+impl fmt::Display for PackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PackError::Coordinate { index, reason } => write!(f, "{reason} (coordinate {index})"),
+            PackError::MixedFamilies => f.write_str("coordinates mix integer and float families"),
+        }
+    }
+}
+
+impl std::error::Error for PackError {}
 
 /// The one equality: [`VectorCoords::numeric_eq`] — the elementwise
 /// numeric rule every value type's vector comparison already applies, so
@@ -145,28 +211,28 @@ fn coord_conforms(kind: crate::value::VectorCoordKind, c: Coord) -> Result<(), S
     }
 }
 
-/// The buffer's family, the one pairing fact the invariant checks
-/// (ADR-0706): `F32` for the reduced float kinds, `F64` for FLOAT,
-/// `Int` for the integer kinds.
-fn family_of(coords: &VectorCoords) -> &'static str {
-    match coords {
-        VectorCoords::F32(_) => "F32",
-        VectorCoords::F64(_) => "F64",
-        VectorCoords::Int(_) => "Int",
-    }
-}
-
-fn kind_family(kind: crate::value::VectorCoordKind) -> &'static str {
+/// The family a kind's coordinates are packed into, the pairing fact the
+/// invariant checks (ADR-0706, ADR-0736): the half-width kinds each hold
+/// their own 16-bit family, FLOAT32 `F32`, FLOAT `F64`, the integer kinds
+/// `I64`.
+fn kind_family(kind: crate::value::VectorCoordKind) -> VectorFamily {
     use crate::value::VectorCoordKind;
     match kind {
-        k if k.is_f32_family() => "F32",
-        VectorCoordKind::Float64 => "F64",
-        _ => "Int",
+        VectorCoordKind::Float16 => VectorFamily::F16,
+        VectorCoordKind::BFloat16 => VectorFamily::Bf16,
+        VectorCoordKind::Float32 => VectorFamily::F32,
+        VectorCoordKind::Float64 => VectorFamily::F64,
+        VectorCoordKind::Int8
+        | VectorCoordKind::Int16
+        | VectorCoordKind::Int32
+        | VectorCoordKind::Int64 => VectorFamily::I64,
     }
 }
 
 impl VectorCoords {
-    /// The `f32` family: `Float16`, `BFloat16`, `Float32`.
+    /// The `f32` family: `Float32`. (`Float16` and `BFloat16` hold their own
+    /// 16-bit families, [`VectorCoords::from_f16_bits`] and
+    /// [`VectorCoords::from_bf16_bits`].)
     pub fn from_f32(coords: impl Into<Arc<[f32]>>) -> Self {
         VectorCoords::F32(coords.into())
     }
@@ -181,11 +247,51 @@ impl VectorCoords {
         VectorCoords::Int(coords.into())
     }
 
+    /// The `Float16` family from its binary16 bit patterns (ADR-0736). The
+    /// bits are the value: every 16-bit pattern is a legal binary16, and
+    /// the caller (decoder or [`VectorCoords::from_coords`]) has checked the
+    /// finiteness rule through the one conformance check.
+    ///
+    /// ```
+    /// use relate_model::VectorCoords;
+    ///
+    /// // 1.0 and -2.0 as binary16: two bytes per coordinate.
+    /// let coords = VectorCoords::from_f16_bits(vec![0x3c00u16, 0xc000]);
+    /// assert_eq!(coords.byte_len(), 4);
+    /// assert_eq!(coords.to_f64_vec(), vec![1.0, -2.0]);
+    /// assert!(coords.is_half_width());
+    /// ```
+    pub fn from_f16_bits(bits: impl Into<Arc<[u16]>>) -> Self {
+        VectorCoords::F16(bits.into())
+    }
+
+    /// The `BFloat16` family from its bfloat16 bit patterns (ADR-0736).
+    ///
+    /// ```
+    /// use relate_model::VectorCoords;
+    ///
+    /// // 1.0 as bfloat16 is the top half of binary32 1.0 (0x3f80_0000).
+    /// let coords = VectorCoords::from_bf16_bits(vec![0x3f80u16]);
+    /// assert_eq!(coords.byte_len(), 2);
+    /// assert_eq!(coords.to_f64_vec(), vec![1.0]);
+    /// ```
+    pub fn from_bf16_bits(bits: impl Into<Arc<[u16]>>) -> Self {
+        VectorCoords::Bf16(bits.into())
+    }
+
+    /// Whether this buffer is a half-width (2-byte) family — the one
+    /// predicate a consumer that would otherwise copy rows to four bytes
+    /// asks before cancelling the saving.
+    pub fn is_half_width(&self) -> bool {
+        matches!(self, VectorCoords::F16(_) | VectorCoords::Bf16(_))
+    }
+
     pub fn len(&self) -> usize {
         match self {
             VectorCoords::F32(xs) => xs.len(),
             VectorCoords::F64(xs) => xs.len(),
             VectorCoords::Int(xs) => xs.len(),
+            VectorCoords::F16(xs) | VectorCoords::Bf16(xs) => xs.len(),
         }
     }
 
@@ -193,13 +299,45 @@ impl VectorCoords {
         self.len() == 0
     }
 
-    /// The family's element width in bytes — the one width table the
-    /// memory charges read, never re-spelled 4/8/8 at a use site.
-    pub fn element_bytes(&self) -> u64 {
+    /// The packed buffer when the family is `f32` (FLOAT32), else `None`: the
+    /// one slice a scan kernel can run over without widening per coordinate.
+    /// The two-byte families (ADR-0736) and the `f64` and integer families
+    /// widen each coordinate through the reader.
+    pub fn as_f32(&self) -> Option<&[f32]> {
         match self {
-            VectorCoords::F32(_) => 4,
-            VectorCoords::F64(_) | VectorCoords::Int(_) => 8,
+            VectorCoords::F32(xs) => Some(xs),
+            VectorCoords::F64(_)
+            | VectorCoords::Int(_)
+            | VectorCoords::F16(_)
+            | VectorCoords::Bf16(_) => None,
         }
+    }
+
+    /// The family of this buffer — the one mapping from the buffer's
+    /// variant to the crate's family type.
+    pub(crate) fn family(&self) -> VectorFamily {
+        match self {
+            VectorCoords::F32(_) => VectorFamily::F32,
+            VectorCoords::F64(_) => VectorFamily::F64,
+            VectorCoords::Int(_) => VectorFamily::I64,
+            VectorCoords::F16(_) => VectorFamily::F16,
+            VectorCoords::Bf16(_) => VectorFamily::Bf16,
+        }
+    }
+
+    /// Whether this buffer's family may be held under `kind`: the kind's own
+    /// family, or the `Int` family, which is legal under every kind (its
+    /// equality with the float spelling is the exact numeric rule). The one
+    /// pairing predicate, read by the invariant check and the durable
+    /// decoder alike.
+    pub(crate) fn family_pairs_with(&self, kind: crate::value::VectorCoordKind) -> bool {
+        self.family() == kind_family(kind) || self.family() == VectorFamily::I64
+    }
+
+    /// The family's element width in bytes — read from the family's one
+    /// width table, never re-spelled 4/8/8 at a use site.
+    pub fn element_bytes(&self) -> u64 {
+        self.family().width() as u64
     }
 
     /// The family's slice bytes — `len × element_bytes()`.
@@ -208,12 +346,13 @@ impl VectorCoords {
     }
 
     /// The family buffer's address — the dedup meters' identity key,
-    /// family-agnostic so no meter enumerates the three arms.
+    /// family-agnostic so no meter enumerates the arms.
     pub fn arc_id(&self) -> *const u8 {
         match self {
             VectorCoords::F32(xs) => xs.as_ptr() as *const u8,
             VectorCoords::F64(xs) => xs.as_ptr() as *const u8,
             VectorCoords::Int(xs) => xs.as_ptr() as *const u8,
+            VectorCoords::F16(xs) | VectorCoords::Bf16(xs) => xs.as_ptr() as *const u8,
         }
     }
 
@@ -224,6 +363,7 @@ impl VectorCoords {
             VectorCoords::F32(xs) => Arc::strong_count(xs),
             VectorCoords::F64(xs) => Arc::strong_count(xs),
             VectorCoords::Int(xs) => Arc::strong_count(xs),
+            VectorCoords::F16(xs) | VectorCoords::Bf16(xs) => Arc::strong_count(xs),
         }
     }
 
@@ -240,6 +380,8 @@ impl VectorCoords {
             VectorCoords::F32(xs) => xs.iter().map(|&x| f64::from(x)).collect(),
             VectorCoords::F64(xs) => xs.to_vec(),
             VectorCoords::Int(xs) => xs.iter().map(|&x| x as f64).collect(),
+            VectorCoords::F16(xs) => xs.iter().map(|&x| f16_to_f64(x)).collect(),
+            VectorCoords::Bf16(xs) => xs.iter().map(|&x| bf16_to_f64(x)).collect(),
         }
     }
 
@@ -262,6 +404,8 @@ impl VectorCoords {
             VectorCoords::F32(xs) => Coord::F(xs[i] as f64),
             VectorCoords::F64(xs) => Coord::F(xs[i]),
             VectorCoords::Int(xs) => Coord::I(xs[i]),
+            VectorCoords::F16(xs) => Coord::F(f16_to_f64(xs[i])),
+            VectorCoords::Bf16(xs) => Coord::F(bf16_to_f64(xs[i])),
         }
     }
 
@@ -275,6 +419,10 @@ impl VectorCoords {
             VectorCoords::F32(xs) => xs[i] as f64,
             VectorCoords::F64(xs) => xs[i],
             VectorCoords::Int(xs) => xs[i] as f64,
+            // The scan's converting read (ADR-0736): the 16-bit pattern
+            // widens exactly to the `f32` the kind holds, then to `f64`.
+            VectorCoords::F16(xs) => f16_to_f64(xs[i]),
+            VectorCoords::Bf16(xs) => bf16_to_f64(xs[i]),
         }
     }
 
@@ -282,6 +430,53 @@ impl VectorCoords {
     pub fn iter(&self) -> impl Iterator<Item = Coord> + '_ {
         let len = self.len();
         (0..len).map(move |i| self.coord_at(i))
+    }
+
+    /// Map every coordinate in order to a `Vec<R>`, dispatching **once** on
+    /// the family and then running a tight typed loop — the collecting form of
+    /// the coordinate walk the open path's hot property-index key
+    /// (`group_key::norm`) uses instead of [`VectorCoords::iter`], whose
+    /// per-coordinate [`VectorCoords::coord_at`] dispatch stopped hoisting out
+    /// of the loop once the half-width variants landed (ADR-0736), roughly
+    /// doubling a 100k-vector open's coordinate-walk cost. One allocation,
+    /// `O(len)`, exactly one [`Coord`] per coordinate.
+    ///
+    /// ```
+    /// use relate_model::VectorCoords;
+    ///
+    /// let coords = VectorCoords::from_f32(vec![1.0, -2.0]);
+    /// let texts: Vec<String> = coords.map_coords(|c| c.text());
+    /// assert_eq!(texts, ["1.0", "-2.0"]);
+    /// ```
+    pub fn map_coords<R>(&self, mut f: impl FnMut(Coord) -> R) -> Vec<R> {
+        let mut out = Vec::with_capacity(self.len());
+        self.try_for_each_coord(|c| {
+            out.push(f(c));
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .expect("the closure is infallible");
+        out
+    }
+
+    /// Visit every coordinate in order with **early exit**, dispatching once on
+    /// the family then running a tight typed loop (each arm is
+    /// [`Iterator::try_for_each`] over the native slice). The one family
+    /// dispatch is what [`VectorCoords::iter`] cannot express — its
+    /// per-coordinate [`VectorCoords::coord_at`] visit stopped hoisting once the
+    /// half-width variants (ADR-0736) landed. [`VectorCoords::map_coords`]
+    /// delegates here; [`VectorCoords::invariant_violation`] stops at the first
+    /// violated coordinate.
+    pub(crate) fn try_for_each_coord<E>(
+        &self,
+        mut f: impl FnMut(Coord) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            VectorCoords::F32(xs) => xs.iter().try_for_each(|&x| f(Coord::F(f64::from(x)))),
+            VectorCoords::F64(xs) => xs.iter().try_for_each(|&x| f(Coord::F(x))),
+            VectorCoords::Int(xs) => xs.iter().try_for_each(|&x| f(Coord::I(x))),
+            VectorCoords::F16(xs) => xs.iter().try_for_each(|&b| f(Coord::F(f16_to_f64(b)))),
+            VectorCoords::Bf16(xs) => xs.iter().try_for_each(|&b| f(Coord::F(bf16_to_f64(b)))),
+        }
     }
 
     /// Decoded or coerced coordinates packed per family — the ONE
@@ -292,8 +487,8 @@ impl VectorCoords {
     /// vector, and the one-family-per-vector rule have one spelling.
     /// `None` when an element does not conform to the kind or the
     /// coordinates mix families (the caller maps that to its own typed
-    /// error); the canonical constructors re-assert the invariant
-    /// regardless.
+    /// error; [`VectorCoords::try_from_coords`] carries the reason instead);
+    /// the canonical constructors re-assert the invariant regardless.
     ///
     /// The `Coord::I` token under a float kind packs as the `Int` family
     /// at full `i64` range (its equality with the float spelling is the
@@ -302,39 +497,79 @@ impl VectorCoords {
         coord: crate::value::VectorCoordKind,
         coords: impl Iterator<Item = Coord>,
     ) -> Option<VectorCoords> {
-        use crate::value::VectorCoordKind;
-        let tokens = coords.collect::<Vec<_>>();
-        // One verdict per coordinate — `coord_conforms` owns the rule;
-        // this policy adds only the family selection on top.
-        for c in &tokens {
-            coord_conforms(coord, *c).ok()?;
-        }
-        let mut ints: Option<Vec<i64>> = None;
-        let mut floats: Option<Vec<f64>> = None;
-        for c in tokens {
+        Self::try_from_coords(coord, coords).ok()
+    }
+
+    /// [`from_coords`](VectorCoords::from_coords) with the reason: the first
+    /// violated per-coordinate rule (the one [`Coord::conforms_to`] rule) with
+    /// its index, or the family-mix verdict, as a typed [`PackError`]. The one packing policy — a caller that
+    /// reports why a buffer does not conform (the durable decoder, the Arrow
+    /// reader) asks here instead of re-walking the coordinates.
+    pub fn try_from_coords(
+        coord: crate::value::VectorCoordKind,
+        coords: impl Iterator<Item = Coord>,
+    ) -> Result<VectorCoords, PackError> {
+        let family = kind_family(coord);
+        let mut ints: Vec<i64> = Vec::new();
+        let mut floats: Vec<f64> = Vec::new();
+        // One pass, one verdict per coordinate — `coord_conforms` owns the
+        // rule and runs before the coordinate is bucketed, so the first
+        // violation wins and nothing is materialized twice; this policy
+        // adds only the family selection on top.
+        for (index, c) in coords.enumerate() {
+            coord_conforms(coord, c).map_err(|reason| PackError::Coordinate { index, reason })?;
             match c {
-                Coord::I(n) => ints.get_or_insert_with(Vec::new).push(n),
-                Coord::F(f) => floats.get_or_insert_with(Vec::new).push(f),
+                Coord::I(n) => ints.push(n),
+                Coord::F(f) => floats.push(f),
             }
         }
-        match (ints, floats) {
+        match (ints.is_empty(), floats.is_empty()) {
             // The empty vector takes its kind's own family.
-            (None, None) if coord == VectorCoordKind::Float64 => {
-                Some(VectorCoords::from_f64(Vec::new()))
-            }
-            (None, None) if coord.is_integer() => Some(VectorCoords::from_int(Vec::new())),
-            (None, None) => Some(VectorCoords::from_f32(Vec::new())),
-            (Some(xs), None) => Some(VectorCoords::from_int(xs)),
-            (None, Some(xs)) if coord == VectorCoordKind::Float64 => {
-                Some(VectorCoords::from_f64(xs))
-            }
-            (None, Some(xs)) => Some(VectorCoords::from_f32(
-                xs.iter().map(|&f| f as f32).collect::<Vec<_>>(),
-            )),
+            (true, true) => Ok(Self::empty_in(family)),
+            (false, true) => Ok(VectorCoords::from_int(ints)),
+            // `coord_conforms` rejected every float under an integer kind
+            // above, so the family here is a float one.
+            (true, false) => Ok(Self::from_floats(family, &floats)
+                .expect("coord_conforms refuses float coordinates under an integer kind")),
             // The engine writes homogeneous coordinates — a family mix is
             // a crafted document.
-            _ => None,
+            (false, false) => Err(PackError::MixedFamilies),
         }
+    }
+
+    /// The empty vector of `family` — the one empty-buffer table.
+    fn empty_in(family: VectorFamily) -> VectorCoords {
+        match family {
+            VectorFamily::F32 => VectorCoords::from_f32(Vec::new()),
+            VectorFamily::F64 => VectorCoords::from_f64(Vec::new()),
+            VectorFamily::I64 => VectorCoords::from_int(Vec::new()),
+            VectorFamily::F16 => VectorCoords::from_f16_bits(Vec::<u16>::new()),
+            VectorFamily::Bf16 => VectorCoords::from_bf16_bits(Vec::<u16>::new()),
+        }
+    }
+
+    /// Float coordinates packed into `family` — the one narrowing table. The
+    /// caller proved every value exact in its kind (`coord_conforms`), so the
+    /// casts and the 16-bit encodings lose nothing. `None` for the integer
+    /// family, which holds no floats.
+    fn from_floats(family: VectorFamily, xs: &[f64]) -> Option<VectorCoords> {
+        Some(match family {
+            VectorFamily::F64 => VectorCoords::from_f64(xs.to_vec()),
+            VectorFamily::F32 => {
+                VectorCoords::from_f32(xs.iter().map(|&f| f as f32).collect::<Vec<_>>())
+            }
+            VectorFamily::F16 => VectorCoords::from_f16_bits(
+                xs.iter()
+                    .map(|&f| f32_to_f16_bits(f as f32))
+                    .collect::<Vec<_>>(),
+            ),
+            VectorFamily::Bf16 => VectorCoords::from_bf16_bits(
+                xs.iter()
+                    .map(|&f| f32_to_bf16_bits(f as f32))
+                    .collect::<Vec<_>>(),
+            ),
+            VectorFamily::I64 => return None,
+        })
     }
 
     /// [`from_coords`](VectorCoords::from_coords) over already-coerced
@@ -385,16 +620,16 @@ impl VectorCoords {
         // kind's precision check. The `Int` family is legal under every
         // kind (its equality with the float spelling is the exact
         // numeric rule), so only float buffers are gated.
-        if family_of(self) != kind_family(coord) && family_of(self) != "Int" {
+        if !self.family_pairs_with(coord) {
             return Err(format!(
                 "vector coordinate family does not match kind {}",
                 coord.canonical_name()
             ));
         }
-        for c in self.iter() {
-            coord_conforms(coord, c)?;
-        }
-        Ok(())
+        // `coord_conforms` is the one per-coordinate rule; `try_for_each_coord`
+        // gives the one-family-dispatch typed walk and stops at the first
+        // violation (the error path is an engine bug, never a data condition).
+        self.try_for_each_coord(|c| coord_conforms(coord, c))
     }
 }
 
@@ -438,6 +673,190 @@ mod tests {
         assert_eq!(
             VectorCoords::from_int(vec![1]),
             VectorCoords::from_f64(vec![1.0])
+        );
+    }
+
+    #[test]
+    fn try_from_coords_names_the_first_violation_and_picks_the_kinds_family() {
+        use crate::value::VectorCoordKind;
+        // Each float kind packs into its own family; the empty vector too.
+        for (kind, family) in [
+            (VectorCoordKind::Float16, VectorFamily::F16),
+            (VectorCoordKind::BFloat16, VectorFamily::Bf16),
+            (VectorCoordKind::Float32, VectorFamily::F32),
+            (VectorCoordKind::Float64, VectorFamily::F64),
+            (VectorCoordKind::Int8, VectorFamily::I64),
+        ] {
+            let empty = VectorCoords::try_from_coords(kind, std::iter::empty()).unwrap();
+            assert_eq!(empty.family(), family, "{kind:?}");
+            assert!(empty.is_empty());
+        }
+        // The reason is the canonical per-coordinate message, first violation.
+        let err = VectorCoords::try_from_coords(
+            VectorCoordKind::Float16,
+            [Coord::F(0.5), Coord::F(1.0 / 3.0), Coord::F(f64::NAN)].into_iter(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PackError::Coordinate {
+                index: 1,
+                reason: "coordinate 0.3333333333333333 loses precision in FLOAT16".to_owned()
+            }
+        );
+        // A float under an integer kind and a family mix are refused.
+        assert!(
+            VectorCoords::try_from_coords(VectorCoordKind::Int8, [Coord::F(0.5)].into_iter())
+                .is_err()
+        );
+        assert!(
+            VectorCoords::try_from_coords(
+                VectorCoordKind::Float64,
+                [Coord::F(0.5), Coord::I(1)].into_iter()
+            )
+            .unwrap_err()
+                == PackError::MixedFamilies
+        );
+    }
+
+    // ADR-0706 moved the shape/variant/range validation this test used to
+    // exercise at the encoder into the canonical `CypherValue::vector`
+    // constructor: a malformed Vector can no longer be *constructed*, so
+    // nothing downstream re-checks it. The dim-mismatch shape is gone
+    // entirely (the constructor derives `dim`); the range/precision/family
+    // rejections are the constructor's invariant asserts, covered below. The
+    // typed user-input rejections live at the coercion boundaries — the
+    // serde decoder's fail-closed paths and `vector()`'s error classes.
+    #[test]
+    #[should_panic(expected = "out of INTEGER8 range")]
+    fn vector_constructor_rejects_a_width_overflow() {
+        CypherValue::vector(VectorCoordKind::Int8, VectorCoords::from_int(vec![128]));
+    }
+
+    #[test]
+    #[should_panic(expected = "family does not match kind")]
+    fn vector_constructor_rejects_an_f32_buffer_under_a_half_width_kind() {
+        // ADR-0736: a FLOAT16 vector holds the 16-bit family, so an `f32`
+        // buffer — even an exactly representable one — is a family mismatch.
+        CypherValue::vector(VectorCoordKind::Float16, VectorCoords::from_f32(vec![1.0]));
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite")]
+    fn vector_constructor_rejects_a_non_finite_half_width_pattern() {
+        // The 16-bit pattern cannot spell an out-of-range finite value (the
+        // coercion boundary refuses 1e5 for FLOAT16 as a typed error); the
+        // pattern that could sneak in is infinity (0x7c00).
+        CypherValue::vector(
+            VectorCoordKind::Float16,
+            VectorCoords::from_f16_bits(vec![0x7c00u16]),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite")]
+    fn vector_constructor_rejects_a_nan_float64_coordinate() {
+        CypherValue::vector(
+            VectorCoordKind::Float64,
+            VectorCoords::from_f64(vec![f64::NAN]),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "family does not match kind")]
+    fn vector_constructor_rejects_a_family_kind_mismatch() {
+        CypherValue::vector(VectorCoordKind::Int64, VectorCoords::from_f64(vec![1.0]));
+    }
+
+    /// Each family arm accepts a conforming buffer and rejects a non-finite or
+    /// out-of-range coordinate, asserting that arm's own failure class.
+    #[test]
+    fn invariant_violation_walks_every_family_arm() {
+        for (kind, ok, bad, expected) in [
+            (
+                VectorCoordKind::Float32,
+                VectorCoords::from_f32(vec![0.5, -1.5]),
+                VectorCoords::from_f32(vec![0.5, f32::NAN]),
+                "non-finite FLOAT32",
+            ),
+            (
+                VectorCoordKind::Float64,
+                VectorCoords::from_f64(vec![0.5, -1.5]),
+                VectorCoords::from_f64(vec![0.5, f64::INFINITY]),
+                "non-finite FLOAT",
+            ),
+            (
+                VectorCoordKind::Float16,
+                VectorCoords::from_f16_bits(vec![0x3c00u16, 0xc100]),
+                VectorCoords::from_f16_bits(vec![0x3c00u16, 0x7c00]),
+                "non-finite FLOAT16",
+            ),
+            (
+                VectorCoordKind::BFloat16,
+                VectorCoords::from_bf16_bits(vec![0x3f80u16, 0xc020]),
+                VectorCoords::from_bf16_bits(vec![0x3f80u16, 0x7f80]),
+                "non-finite BFLOAT16",
+            ),
+            (
+                VectorCoordKind::Int8,
+                VectorCoords::from_int(vec![-3, 127]),
+                VectorCoords::from_int(vec![0, 128]),
+                "out of INTEGER8 range",
+            ),
+        ] {
+            assert!(ok.invariant_violation(kind).is_ok(), "{kind:?} ok");
+            let err = bad.invariant_violation(kind).unwrap_err();
+            assert!(err.contains(expected), "{kind:?}: {err}");
+        }
+        // The Int family stays legal under a float kind at full range.
+        assert!(VectorCoords::from_int(vec![i64::MAX])
+            .invariant_violation(VectorCoordKind::Float32)
+            .is_ok());
+    }
+
+    /// ADR-0772: the no-declaration kind is FLOAT16, so a producer that packs
+    /// under it lands in the two-byte family and its `f16` durable tag,
+    /// widening back losslessly. The values are exact binary16, so the
+    /// widening is bit-exact; the full durable round trip is the sibling
+    /// `a_half_width_vector_round_trips_through_its_own_tag`.
+    #[test]
+    fn an_undeclared_vector_stores_half_width() {
+        assert_eq!(DEFAULT_STORED_VECTOR_KIND, VectorCoordKind::Float16);
+        let coords = VectorCoords::from_coords(
+            DEFAULT_STORED_VECTOR_KIND,
+            [Coord::F(0.5), Coord::F(-1.25), Coord::F(3.0)].into_iter(),
+        )
+        .expect("half-width-exact coordinates");
+        assert_eq!(coords.family(), VectorFamily::F16);
+        assert!(coords.is_half_width());
+        assert_eq!(coords.byte_len(), 2 * 3);
+        assert_eq!(coords.to_f64_vec(), vec![0.5, -1.25, 3.0]);
+        assert_eq!(coords.to_durable().0, "f16");
+        // The declared kind is untouched: an explicit FLOAT32 stays four bytes.
+        let declared = VectorCoords::from_coords(
+            VectorCoordKind::Float32,
+            [Coord::F(0.5), Coord::F(-1.25), Coord::F(3.0)].into_iter(),
+        )
+        .expect("f32-exact coordinates");
+        assert_eq!(declared.family(), VectorFamily::F32);
+        assert_eq!(declared.byte_len(), 4 * 3);
+    }
+
+    /// ADR-0736 §3 / ADR-0772: a coordinate outside the FLOAT16 range fails
+    /// with the typed per-coordinate error, never a saturation to infinity.
+    #[test]
+    fn an_undeclared_vector_refuses_out_of_range_coordinates() {
+        let err = VectorCoords::try_from_coords(
+            DEFAULT_STORED_VECTOR_KIND,
+            [Coord::F(0.5), Coord::F(70_000.0)].into_iter(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PackError::Coordinate {
+                index: 1,
+                reason: "coordinate 70000 loses precision in FLOAT16".to_owned()
+            }
         );
     }
 }

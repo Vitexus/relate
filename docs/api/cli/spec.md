@@ -33,6 +33,23 @@ floor from its `readelf --version-info` symbol versions, fails the release
 when it exceeds `GLIBC_2.35`, and hands the derived value to the APT and
 RPM builders.
 
+`relate-linux-arm64` runs on any arm64 Linux with glibc 2.35 or newer
+(Debian 12+, Ubuntu 22.04+, Fedora 36+): it is cross-compiled in the same
+pinned `rust:1.99-bookworm` container — a Linux leg built on a moving
+runner links against that runner's glibc and ships above the floor, which
+is exactly what the arm64 binary once did — and the same
+`scripts/check-glibc-floor.sh relate-linux-arm64` gate fails the release
+above `GLIBC_2.35`, handing the arm64 APT lane its own derived floor,
+never the x86-64 leg's value.
+
+The shipped Linux natives carry the same floor: `librelate_ffi.so` —
+staged into `@relate/relate-linux-x64`/`@relate/relate-linux-arm64`, the
+Java natives and the NuGet RIDs — is built in that same pinned container
+and gated by the same script, so every glibc-linked Linux artifact the
+release ships, not only the CLI binaries, honors the floor. The Python
+wheel builds separately under manylinux (its own, older floor), and the
+Android natives link bionic, not glibc.
+
 The installers carry the same requirement: on a Linux whose glibc is below
 that floor — or that is not glibc-based (musl, where no glibc version can
 be determined) — `install.sh` refuses before downloading anything, printing
@@ -42,7 +59,8 @@ refuses to start. The floor value is one literal in the installer, the
 release gate, and this section — held together by the installer harness's
 drift guard.
 
-The Debian/Ubuntu package declares that derived floor — `Depends: libc6
+The Debian/Ubuntu package declares the derived floor of its own
+architecture's binary — `Depends: libc6
 (>= <the derived floor>)` — and is served from the signed APT repository at
 <https://relatedb.ai/apt> ([ADR-0659](../../adr/0659-package-manager-distribution-channels.md),
 install steps in the README).
@@ -128,7 +146,7 @@ relate feedback [TEXT | enable | disable] [--category NAME] [--expected TEXT] [-
 relate agent-feedback [--category NAME] --expected TEXT --observed TEXT [--command PATH] [--error-code CODE] [--model MODEL] [--request-id UUID]
 relate pull [--from FILE] --query Q [--param N=V] [--allow-plaintext] --database PATH  # Q: statement, `;`-list, file, or `-`
 relate push --to CREDS --database PATH [--query Q | --labels L1,L2 | --types T1,T2] [--batch-size N] [--nodes-update POLICY] [--rels-update POLICY] [--updated-at NAME[,NAME]] [--rel-mode MODE] [--merge-key LABEL:PROP[,PROP]] [--rel-key TYPE:PROP[,PROP]] [--unkeyed-labels ACTION] [--dry-run] [--json] [--allow-plaintext]
-relate import --database PATH --nodes TAG=FILE[,FILE...] [--relationships TYPE=FILE[,FILE...]] [--on-error fail|skip] [--null TEXT] [--check] [--json] [--pretty] [--max-rows N]
+relate import --database PATH --nodes TAG=FILE[,FILE...] [--relationships TYPE=FILE[,FILE...]] [--on-error fail|skip] [--null TEXT] [--graph-type] [--check] [--json] [--pretty] [--max-rows N]
 relate run <name> [flags]
 relate extension init <name> [--lang sh|py|ts|rust]
 relate extension install <name> [--github REPO@TAG|@SHA] [--url URL | --from DIR|URL] [--version V] [--force] [--re-approve | --approve SHA]
@@ -170,6 +188,30 @@ The bare form is the same session (ADR-0231): `relate` with no statement
 and no command word opens the interactive shell when stdin is a terminal —
 `--database PATH` still selects the store — and prints the top-level help
 with exit code 0 when stdin is piped or redirected.
+
+### Classifying a statement without running it — `--classify` (ADR-0773)
+
+`--classify` is a `query`-verb flag (the bare path-first form rejects it as
+an unknown flag, exit **2**). With it, every statement of the session is
+classified through `Connection::classify` instead of executed: the
+plan-derived query type (`r` / `w` / `rw` / `s`, ADR-0162/ADR-0332), the
+structured plan tree and the plan-time notifications of the statement **as
+typed** — the `EXPLAIN` run's result shape with no `EXPLAIN` keyword wrapped
+around it, so a `PROFILE`-prefixed statement classifies as what it wraps
+(`relate query --classify "PROFILE CREATE (n)"` reports `w`) and a planned
+write leaves the graph untouched. A statement that cannot be planned fails
+with the same text and exit code a plain run reports — the statement as
+typed, the caret at the caller's column.
+
+The result renders exactly like an `EXPLAIN` statement's ([EXPLAIN and
+PROFILE output](#explain-and-profile-output-adr-03440345)): the plan table
+in `table` mode, and the plan object carrying the classification under
+`queryType` in the `json` / `jsonl` / `envelope` / `toon` modes.
+
+```bash
+relate query --classify "RETURN 2"
+relate query --classify --mode envelope "PROFILE CREATE (n)"
+```
 
 ### Loading a store from a source — `--load` (ADR-0500)
 
@@ -1132,7 +1174,10 @@ indexes and unrecognized constraint kinds are skipped with a stderr note and
 counted — schema replay never fails a pull. On success it prints
 `pulled N new / M reused nodes, P new / Q reused rels (+ C constraints, I indexes; S schema skipped) to PATH`. Exit codes:
 0 on success, 1 on runtime/network/engine failure, 2 for missing
-`--query` / `--database`, `:memory:`, or unknown flags — printing the `pull`
+`--query` / `--database`, `:memory:`, unknown flags, or a pre-verb rider
+— an access flag or a query takes the shared refusal (a read-only fence
+must not silently vanish on a command that writes), and a store flag
+gets the redirect naming the post-verb spelling — printing the `pull`
 usage line and a `--help` hint
 ([Help and usage errors](#help-and-usage-errors)). `NEO4J_URI` errors never
 echo the raw URI: a URI carrying userinfo — an `@` anywhere after the scheme,
@@ -1265,11 +1310,43 @@ A bare `run` is the missing-name usage error naming what is installed —
 `run requires an action name (installed: alpha, beta)` — or, in the
 shipped zero-installed state, the wording that names the same install
 path. Exit codes: **2** usage (an uninstalled name, an unknown flag, a
-manifest problem), **1** runtime (a wire or child failure — the typed
+manifest problem, a pre-verb store or access flag, or a query combined
+with the command), **1** runtime (a wire or child failure — the typed
 host errors of ADR-0430 §5), **0** success. An unknown flag near-miss
 suggests from the action's own flag table, and the action-scope synopsis
 and hint name the action — all manifest data, rendered sanitized so a
 package author cannot forge structure into the host's output.
+
+The riders a command line can carry before the verb are not part of
+`run` (exit 2 with the `run` usage line and a `--help` hint;
+[Help and usage errors](#help-and-usage-errors)):
+
+- a pre-verb store flag (`-d`/`--database` before the verb) is refused
+  with `run takes --database after the verb, not before it (relate run
+  <name> --database PATH)` — the verb's store flag is post-verb-only,
+  the host-owned store (ADR-0383);
+- a pre-verb access flag (`--read-only`, ADR-0306/ADR-0480) or a query
+  is refused with the shared `run cannot be combined with a query or an
+  access flag (--read-only)` — the mount offers no read-only mode: its
+  host owns the store and opens it writable, so a read-only fence is a
+  loud refusal, never a silently-dropped suggestion. When the fence and
+  the store flag ride the same line, the fence's refusal is the one
+  that answers — the same ordered walk every refusing verb applies.
+
+Both refusals fire at parse, before the store is opened — a pre-verb
+`--read-only run <name> -d PATH` creates no store and writes nothing.
+
+The same rider rule covers every lifecycle verb whose own grammar takes
+`--database` after the verb — `serve`, `info`, `import`, `pull`, `push`
+alike: a pre-verb store sighting on any of them is the redirect naming
+that verb's post-verb spelling (never a silently-dropped path), and on
+the pulling/pushing verbs a pre-verb `--read-only` or query is the
+shared refusal (their targets open writable). The store-less verbs
+(`clone`, `extension`, `agent-context`) take no store flag in any
+position, and the verbs that run no store and no statement (`skill`,
+`upgrade`, `telemetry`, `feedback`, `agent-feedback`) accept a rider as
+inert — the accepted-and-inert class the `--namespace` row states for
+the same commands.
 
 Telemetry reports command `run` with action `extension` — never the
 installed action's name (ADR-0429 §9, ADR-0079's anonymity rule).
@@ -1387,6 +1464,7 @@ relate import -d ./so --nodes Tag=tags_map.csv,tags.parquet
 | `--relationships TYPE=FILE[,FILE...]` | | Relationship files for type `TYPE`. Same file forms. Repeatable |
 | `--on-error fail\|skip` | `fail` | `fail` stops at the first bad row (duplicate id, unresolved endpoint, unparsable value); `skip` records it in the report and continues |
 | `--null TEXT` | none | A CSV cell equal to `TEXT` (for example `null`) is a null: the property is omitted, and an `:int` column accepts it. An empty cell is always null. Parquet nulls are always nulls |
+| `--graph-type` | off | Install a graph type derived from the headers as the store's current graph type ([Graph type](#graph-type)); under `--check`, report it and write nothing |
 | `--check` | off | Run the whole pass and print the report (counts and resolved schema) without creating a store |
 | `--json` | on when stdout is not a terminal | One JSON object on stdout |
 | `--pretty` | off | Indent the JSON |
@@ -1397,6 +1475,7 @@ The JSON report has the fields `check`, `store`, `nodes`, `relationships`,
 `kind`, `tag`, `files`, `columns` with the header cell as written, such as
 `id:ID(Person)`, and its resolved `type`; the stored property is the name before the colon),
 `rejected` (`total`, `rows` with `file`/`line`/`reason`, `truncated`),
+`graph_type` (only with `--graph-type`: the specification text installed),
 `elapsed_ms` and `peak_rss_bytes`. An `https://` source refuses a redirect to
 plaintext. On a terminal without `--json` the
 command prints a one-line human summary. Progress, one JSON object per
@@ -1406,7 +1485,7 @@ Exit codes follow the shared envelope (ADR-0194):
 
 | Exit | `error.code` | `error.kind` | Cause |
 | --- | --- | --- | --- |
-| `2` | `usage_error` | `argument` | Bad flags or environment values, a path or glob that matches no file |
+| `2` | `usage_error` | `argument` | Bad flags or environment values, a path or glob that matches no file, or a pre-verb rider on the command line (an access flag or a query takes the shared refusal; a store flag gets the redirect naming `import`'s own post-verb `--database`) |
 | `5` | `conflict` | `conflict` | The target already exists |
 | `6` | `validation_error` | `argument` | Rejected input under `--on-error fail`, an undeclared id group, a malformed, unreadable or reordered file, or a non-success HTTP status (the message carries `file:line`) |
 | `1` | `fatal_error` | `io` | Read, write or network failure |
@@ -1428,6 +1507,37 @@ relate import -d ./store \
 
 See [the import example](examples/import.md).
 
+### Graph type
+
+`--graph-type` (ADR-0751) installs a graph type derived from the headers, so
+the imported store declares the same model a notebook-built one does. It is
+derived from the headers and the counts the run keeps, so it costs no time
+per row, and it is installed without checking the rows again: the import has
+already coerced every value, resolved every endpoint and refused every
+duplicate or null id.
+
+- **Node types.** One per node group, identified by the group's first label
+  (further labels stay on the nodes and are not typed). A named `ID` column is
+  the key (`INTEGER` or `STRING`, `NOT NULL IS KEY`); its backing index
+  replaces the id range index. Every other property is declared with its type
+  and no `NOT NULL`: a present value must have the type, an absent one (an
+  empty or null cell) is allowed.
+- **Types.** `int`, `float`, `string`, `boolean`, `date`, `localdatetime`,
+  `datetime` become `INTEGER`, `FLOAT`, `STRING`, `BOOLEAN`, `DATE`,
+  `LOCAL DATETIME`, `ZONED DATETIME`; an array column `LIST<T NOT NULL>`; a
+  vector column `VECTOR<T>(N)`.
+- **Relationship patterns.** One per relationship type (each `:TYPE` value
+  seen). An endpoint carries a label when the groups using the type agree on
+  one label for that end's id group; otherwise it is left unlabeled.
+- **Refused (exit 6, naming the files).** A label declared by two groups
+  with different id groups, id columns or property types; a typed label that
+  more nodes carry than its own groups loaded (an extra label of another group
+  or a `:LABEL` value).
+
+Afterwards `SHOW CURRENT GRAPH TYPE` lists the types, and a mistyped value or
+a duplicate key is refused. Names are not supported: the type is the store's
+current graph type.
+
 ## `push` command
 
 `relate push --to CREDS --database PATH …` (ADR-0401) is `pull`'s mirror:
@@ -1439,7 +1549,15 @@ the local store's uniqueness and node/relationship key constraints
 and sent as batched, parameterized UNWIND statements —
 `UNWIND $rows AS row MERGE (n:`Movie` {`title`: row.key.`title`}) SET n += row.props`
 — with every value a typed parameter envelope, so a pushed property keeps
-its Cypher type (`DATE`, `POINT`, `UUID`, …) on the remote. A label with no
+its Cypher type (`DATE`, `POINT`, `UUID`, …) on the remote. Each batch's
+request `Content-Type` is the lowest typed-JSON dialect that carries its
+values (ADR-0401 §2): base types travel as
+`application/vnd.neo4j.query.v1.0`, a batch carrying a `VECTOR` property
+as `.v1.1` (Neo4j 2025.11+), a `UUID` as `.v1.2` (Neo4j 2026.07+) — so a
+push into a server that predates a dialect (Neo4j 2026.04 rejects `.v1.2`
+with HTTP 415) still lands every batch it can represent, and a batch the
+server cannot read fails naming the dialect and the values that gated it.
+A label with no
 merge key fails closed by default: it is reported and skipped, never
 guessed; `--merge-key` supplies one, `--unkeyed-labels create` switches to
 one-shot `CREATE` rows (non-idempotent). Nothing in V1 deletes remote
@@ -1488,7 +1606,9 @@ not audit remote constraint drift — a local merge key the remote does not
 enforce can still merge correctly but permits pre-existing remote
 duplicates. Exit codes: 0 success (including a dry run), 1
 runtime/remote/engine failure, 2 usage (missing `--to`/`--database`,
-`:memory:`, more than one scope selector, unknown flags) — printing the
+`:memory:`, more than one scope selector, unknown flags, or a pre-verb
+rider — an access flag or a query takes the shared refusal, a store
+flag the redirect naming the post-verb spelling) — printing the
 `push` usage line and a `--help` hint. A `--namespace` flag is rejected in
 both positions (push always reads the `neo4j` namespace).
 
@@ -1500,7 +1620,10 @@ relate push --to neo4j.env --database ./movies
 A byte-array property cannot be pushed (the engine's byte array is
 statement-scoped, ADR-0327) and fails with
 `push failed: property "blob": a byte array property …`; graph elements in
-property position fail the same way. There is no silent STRING fallback.
+property position fail the same way. A `VECTOR` property whose coordinate
+type the Query API's `coordinatesType` vocabulary does not carry
+(`FLOAT16`, `BFLOAT16`) and a non-finite vector coordinate fail the same
+way, before any request. There is no silent STRING fallback.
 
 A `--from` env file that is group- or world-readable (Unix mode `& 0o077 != 0`)
 triggers a non-fatal warning naming the file and suggesting `chmod 600`, but
@@ -1604,7 +1727,10 @@ the read beside a live writer works there), 2 for a missing or
 an extra positional, a missing `--database`, a
 duplicated `--json`, an unknown flag, `:memory:`, or a query or pre-verb
 access flag (`--read-only`, ADR-0306/ADR-0480) combined with the
-command — printing the `info` usage line and a `--help`
+command — and a pre-verb store flag is the redirect naming the
+post-verb spelling, `info takes --database after the verb, not before
+it (relate info --database PATH)`, never a silently-dropped path —
+printing the `info` usage line and a `--help`
 hint ([Help and usage errors](#help-and-usage-errors)):
 
 ```bash
@@ -1724,10 +1850,10 @@ line above, and the MCP surface keeps the `serve: MCP (streamable HTTP)
 listening on …` notice (no Neo4j counterpart to match). Exit codes:
 0 on a clean signal shutdown, 1 on startup failures (auth, open, bind),
 2 for usage errors (no surface flag, missing `--database`, an unknown
-flag, a bad port, a repeated or pre-verb `--read-only` — the
-access flags are once-only and post-verb-only, and the pre-verb error
-names the post-verb spelling (ADR-0306 §6) — and a query combined with
-the command):
+flag, a bad port, a repeated or pre-verb `--read-only`, or a pre-verb
+`-d`/`--database` — the access and store flags are once-only and
+post-verb-only, and a pre-verb error names the post-verb spelling
+(ADR-0306 §6) — and a query combined with the command):
 
 ```bash
 relate serve --database ./mydata --http 7474 --mcp 8000
@@ -1838,13 +1964,16 @@ boxed operator table as `-mode table` — `version`, the `planner*`/`runtime*`
 identity args (named honestly `relate`) and — on a `PROFILE` tree —
 `Memory`; child nodes keep the engine's own args.
 
-`-mode json` emits the object form: one `{"plan": ..., "notifications": [...]}`
-object for an `EXPLAIN` statement, `{"data": [...], "plan": ...,
-"notifications": [...]}` for a `PROFILE` statement (the wrapped statement's
-own rows beside the plan). `-mode jsonl` emits one line per data row, then
-one final plan line (`{"plan": ..., "notifications": [...]}`; an `EXPLAIN`
+`-mode json` emits the object form: one `{"plan": ..., "queryType": ...,
+"notifications": [...]}` object for an `EXPLAIN` statement, `{"data": [...],
+"plan": ..., "queryType": ..., "notifications": [...]}` for a `PROFILE`
+statement (the wrapped statement's own rows beside the plan). `queryType` is
+the plan-derived query type (`r` / `w` / `rw` / `s`, ADR-0162/ADR-0332) — the
+classification a `relate query --classify` run reports (ADR-0773). `-mode
+jsonl` emits one line per data row, then
+one final plan line (`{"plan": ..., "queryType": ..., "notifications": [...]}`; an `EXPLAIN`
 statement has no rows, so the plan line is the whole output). `-mode
-envelope` carries the same `"plan"` and `"notifications"` keys beside
+envelope` carries the same `"plan"`, `"queryType"` and `"notifications"` keys beside
 `columns`, `columnTypes`, `rows` and `truncated` — an `EXPLAIN` envelope
 has empty `columns`/`rows`. The `notifications` list is the complete
 engine-native notification shape (ADR-0363 decision 9; see
@@ -1857,17 +1986,19 @@ so objects appear in the encoder's construction order (`"plan"` before
 
 ```
 $ relate --database demo.cypherl -mode json "EXPLAIN MATCH (p:Person)-[k:KNOWS]->(f:Person) RETURN p.name AS who"
-{"plan":{"args":{"Details":"1 item(s)","Id":0,"planner":"relate","planner-impl":"relate","planner-version":"1.2.1","runtime":"relate","runtime-impl":"relate","runtime-version":"1.2.1","string-representation":"Cypher 5\n\nPlanner relate\n\nRuntime relate\n\nRuntime version 1.2.1\n\nQuery: MATCH (p:Person)-[k:KNOWS]->(f:Person) RETURN p.name AS who\nPlan:\n+------------------+----+----------------------------------+\n| Operator         | Id | Details                          |\n+------------------+----+----------------------------------+\n| + ProduceResults | 0  | 1 item(s)                        |\n+------------------+----+----------------------------------+\n| | + Expand       | 1  | (p:Person)-[k:KNOWS]->(f:Person) |\n+------------------+----+----------------------------------+","version":"5"},"children":[{"args":{"Details":"(p:Person)-[k:KNOWS]->(f:Person)","Id":1,"PatternEngine":"auto"},"identifiers":[],"operatorType":"Expand"}],"identifiers":[],"operatorType":"ProduceResults"},"notifications":[],"timings":{"elapsed_ms":1.313,"parse_ms":0.971,"plan_ms":0.0095,"execute_ms":0.331333,"lex_parse_ms":0.010125,"rewrite_ms":0.001291,"lower_ms":0.01275,"result_generation_ms":0.0},"planCache":"miss"}
+{"plan":{"args":{"Details":"1 item(s)","Id":0,"planner":"relate","planner-impl":"relate","planner-version":"1.2.1","runtime":"relate","runtime-impl":"relate","runtime-version":"1.2.1","string-representation":"Cypher 5\n\nPlanner relate\n\nRuntime relate\n\nRuntime version 1.2.1\n\nQuery: MATCH (p:Person)-[k:KNOWS]->(f:Person) RETURN p.name AS who\nPlan:\n+------------------+----+----------------------------------+\n| Operator         | Id | Details                          |\n+------------------+----+----------------------------------+\n| + ProduceResults | 0  | 1 item(s)                        |\n+------------------+----+----------------------------------+\n| | + Expand       | 1  | (p:Person)-[k:KNOWS]->(f:Person) |\n+------------------+----+----------------------------------+","version":"5"},"children":[{"args":{"Details":"(p:Person)-[k:KNOWS]->(f:Person)","Id":1,"PatternEngine":"auto"},"identifiers":[],"operatorType":"Expand"}],"identifiers":[],"operatorType":"ProduceResults"},"queryType":"r","notifications":[],"timings":{"elapsed_ms":1.313,"parse_ms":0.971,"plan_ms":0.0095,"execute_ms":0.331333,"lex_parse_ms":0.010125,"rewrite_ms":0.001291,"lower_ms":0.01275,"result_generation_ms":0.0},"planCache":"miss"}
 ```
 
 ```
 $ relate --database demo.cypherl -mode envelope "EXPLAIN MATCH (p:Person)-[k:KNOWS]->(f:Person) RETURN p.name AS who"
-{"columns":[],"columnTypes":[],"rows":[],"truncated":false,"plan":{"args":{"Details":"1 item(s)","Id":0,"planner":"relate","planner-impl":"relate","planner-version":"1.2.1","runtime":"relate","runtime-impl":"relate","runtime-version":"1.2.1","string-representation":"Cypher 5\n\nPlanner relate\n\nRuntime relate\n\nRuntime version 1.2.1\n\nQuery: MATCH (p:Person)-[k:KNOWS]->(f:Person) RETURN p.name AS who\nPlan:\n+------------------+----+----------------------------------+\n| Operator         | Id | Details                          |\n+------------------+----+----------------------------------+\n| + ProduceResults | 0  | 1 item(s)                        |\n+------------------+----+----------------------------------+\n| | + Expand       | 1  | (p:Person)-[k:KNOWS]->(f:Person) |\n+------------------+----+----------------------------------+","version":"5"},"children":[{"args":{"Details":"(p:Person)-[k:KNOWS]->(f:Person)","Id":1,"PatternEngine":"auto"},"identifiers":[],"operatorType":"Expand"}],"identifiers":[],"operatorType":"ProduceResults"},"notifications":[],"timings":{"elapsed_ms":0.341,"parse_ms":0.272,"plan_ms":0.0087,"execute_ms":0.059,"lex_parse_ms":0.0078,"rewrite_ms":0.0006,"lower_ms":0.0093,"result_generation_ms":0.0},"planCache":"miss"}
+{"columns":[],"columnTypes":[],"rows":[],"truncated":false,"plan":{"args":{"Details":"1 item(s)","Id":0,"planner":"relate","planner-impl":"relate","planner-version":"1.2.1","runtime":"relate","runtime-impl":"relate","runtime-version":"1.2.1","string-representation":"Cypher 5\n\nPlanner relate\n\nRuntime relate\n\nRuntime version 1.2.1\n\nQuery: MATCH (p:Person)-[k:KNOWS]->(f:Person) RETURN p.name AS who\nPlan:\n+------------------+----+----------------------------------+\n| Operator         | Id | Details                          |\n+------------------+----+----------------------------------+\n| + ProduceResults | 0  | 1 item(s)                        |\n+------------------+----+----------------------------------+\n| | + Expand       | 1  | (p:Person)-[k:KNOWS]->(f:Person) |\n+------------------+----+----------------------------------+","version":"5"},"children":[{"args":{"Details":"(p:Person)-[k:KNOWS]->(f:Person)","Id":1,"PatternEngine":"auto"},"identifiers":[],"operatorType":"Expand"}],"identifiers":[],"operatorType":"ProduceResults"},"queryType":"r","notifications":[],"timings":{"elapsed_ms":0.341,"parse_ms":0.272,"plan_ms":0.0087,"execute_ms":0.059,"lex_parse_ms":0.0078,"rewrite_ms":0.0006,"lower_ms":0.0093,"result_generation_ms":0.0},"planCache":"miss"}
 ```
 
 `-mode toon` emits the terse structural form — one `plan:` entry with the
 tree beneath it, then one `notifications:` entry with the complete
-notification list, then the `timings:` and `planCache:` entries, all
+notification list, then one `queryType:` entry with the plan-derived query
+type as a bare token (`r` / `w` / `rw` / `s`), then the `timings:` and
+`planCache:` entries, all
 rendered by toon's nested-value rule (inline compact JSON); a `PROFILE`
 statement emits its `rows[...]` block first, then those blocks:
 
@@ -1877,6 +2008,8 @@ plan:
   {"args":{"Details":"1 item(s)","Id":0,"planner":"relate","planner-impl":"relate","planner-version":"1.2.1","runtime":"relate","runtime-impl":"relate","runtime-version":"1.2.1","string-representation":"Cypher 5\n\nPlanner relate\n\nRuntime relate\n\nRuntime version 1.2.1\n\nQuery: MATCH (p:Person)-[k:KNOWS]->(f:Person) RETURN p.name AS who\nPlan:\n+------------------+----+----------------------------------+\n| Operator         | Id | Details                          |\n+------------------+----+----------------------------------+\n| + ProduceResults | 0  | 1 item(s)                        |\n+------------------+----+----------------------------------+\n| | + Expand       | 1  | (p:Person)-[k:KNOWS]->(f:Person) |\n+------------------+----+----------------------------------+","version":"5"},"children":[{"args":{"Details":"(p:Person)-[k:KNOWS]->(f:Person)","Id":1,"PatternEngine":"auto"},"identifiers":[],"operatorType":"Expand"}],"identifiers":[],"operatorType":"ProduceResults"}
 notifications:
   []
+queryType:
+  r
 timings:
   {"elapsed_ms":0.544,"parse_ms":0.437,"plan_ms":0.016,"execute_ms":0.09,"lex_parse_ms":0.016,"rewrite_ms":0.0015,"lower_ms":0.024,"result_generation_ms":0.0}
 planCache:
@@ -2169,14 +2302,20 @@ The plan table's `Details` cell marks the executed rung
 `[kernel chain hops=3]`, `[kernel hub-star]`, `[kernel frontier-nfa]`,
 or `[kernel walker]`.
 
-`VectorScanMatrix` and `VectorScanValue` (ADR-0705) count the vector
-similarity scans a clause ran, by the path that served each: the packed
-matrix, or the `Value` sweep it declines to (a view with uncommitted
-writes, a relationship or multi-label index, a vector the matrix cannot
-pack exactly). Both keys are emitted together, with the metric set, on an
-operator that ran at least one scan — a zero names the path that did not
-serve — and are absent otherwise. The two paths return identical answers;
-this is the one place the choice is visible.
+`VectorScanValue` and `VectorScanCompanion` (ADR-0424) count the vector
+similarity scans a clause ran, by the path that served each: the binary
+companion's prune and exact rerank, or the exact `Value` sweep it declines
+to (a view with uncommitted writes, a relationship or multi-label index, a
+vector the companion cannot code; the packed `f32` matrix was deleted,
+ADR-0786). The two keys are emitted together, with the metric set, on an
+operator that ran at least one scan — a zero names a path that did not
+serve — and are absent otherwise. The companion returns exact scores too,
+and its id set is the exact top-k up to the estimator's stated error (the
+rerank guarantee: every row whose upper bound reaches the window is
+rescored, so a search reranks as many rows as the bound requires — on data
+where the estimate cannot separate the top-k, the search degrades toward the
+exact scan rather than silently dropping neighbours; ADR-0784). This is the
+one place the choice is visible.
 
 The deprecated `_profile_plan`/`_profile_time`/`_profile_rows`/
 `_profile_mutations` columns are **removed** (ADR-0345's sanctioned
@@ -2250,7 +2389,7 @@ on stdout, after any rows already written, so `... | jq` sees the cause:
 | `retryable` | boolean | `true` only for a write-write `conflict`; a locked store is not retryable until its other opener exits |
 | `statement` | number | present only for a multi-statement run: the 1-based index of the failed statement |
 | `statements` | number | present with `statement`: how many statements the input held |
-| `committed` | number | present with `statement`: how many earlier statements are durable, all that completed, or `0` while an explicit `.begin` transaction is open |
+| `committed` | number | present with `statement`: how many earlier statements are durable — autocommit statements and the whole of committed `.begin`…`.commit` blocks; a block closed by `.rollback` counts none of its statements, and while an explicit `.begin` transaction is open, its statements (from the `.begin` on) are not durable either |
 | `column` | number, optional | syntax errors only (ADR-0290): the 1-based character column the error points at, within `source` |
 | `source` | string, optional | syntax errors only: the line of the statement the parser echoed, sanitized to one line |
 | `line` | number, optional | syntax errors only, when the parser reported a position but no source line: the 1-based line within the statement |
@@ -2334,9 +2473,18 @@ statement 2 of 3 failed; 1 completed and committed; 1 not run
 {"error":{"code":"validation_error","column":9,"committed":1,"exit_code":6,"kind":"syntax","message":"…","retryable":false,"source":"RETRN 2","statement":2,"statements":3}}
 ```
 
-Inside an open `.begin` transaction the earlier statements are not durable, and
-the line says so: `statement 3 of 4 failed; 2 completed, not committed (open
-transaction); 1 not run`, with `"committed":0`. A `.`-command such as `.begin`
+Inside an open `.begin` transaction the statements from its `.begin` on are
+not durable, and the line says so: `statement 3 of 4 failed; 2 completed (0
+committed, 2 in the open transaction, not committed); 1 not run`, with
+`"committed":0`. Statements before the `.begin` are durable however the run
+ends — an autocommit statement or an earlier committed `.begin`…`.commit`
+block — so the same failure after them reads `statement 4 of 5 failed; 3
+completed (1 committed, 2 in the open transaction, not committed); 1 not run`,
+with `"committed":1`. A block closed by `.rollback` is durable none of
+itself: after one, the middle clause gains its slice — `statement 6 of 7
+failed; 5 completed (0 committed, 2 in the open transaction, not committed,
+3 rolled back); 1 not run` — and the same holds outside any transaction
+(`4 completed (1 committed, 3 rolled back)`). A `.`-command such as `.begin`
 or `.timer on` counts toward the numbering, as typed; empty fragments and a
 trailing `;` do not. Only a failed Cypher statement reports: a failed
 `.`-command (say `.commit` with no open transaction) stops the run with its
@@ -2460,6 +2608,7 @@ one line, so a multi-statement run is JSON Lines of envelopes:
 | `rowCap` | object | present only when the [row cap](#row-cap) cut the rows (ADR-0403): `{"kept": N, "total": M}` — the rows printed and the rows the statement returned |
 | `notifications` | array of objects | the complete query notification list (ADR-0363 decision 9), always present and `[]` on a plain run; entries carry `code`, `gql_status`, `severity`, `category`, `title`, `description`, `remedy` and `operator_id` on operator-scoped kinds. See [Query notifications](#query-notifications-adr-0363) |
 | `plan` | object | present only on an `EXPLAIN`/`PROFILE` result: the structured plan tree ([EXPLAIN and PROFILE output](#explain-and-profile-output-adr-03440345)) |
+| `queryType` | string | present exactly when `plan` is: the plan-derived query type `r` / `w` / `rw` / `s` (ADR-0162/ADR-0332) — the classification a `relate query --classify` run reports (ADR-0773) |
 | `timings` | object | the statement's timing block (LABS-1120), always present: `elapsed_ms` (the ADR-0221 wall-clock total) with its always-on `parse_ms` / `plan_ms` / `execute_ms` split (ADR-0491) and the fine sub-split — `lex_parse_ms` (lexing + AST build), `rewrite_ms` (the CIP-231 resolver pass), `lower_ms` (validation + lowering, fused), all sub-windows of `parse_ms`, and `result_generation_ms` (the result build), a sub-window of `execute_ms`. All non-negative milliseconds; every fine window never exceeds its coarse phase. On a plan-cache hit the fine parse windows are `0` — nothing was parsed — which `planCache` explains |
 | `planCache` | string | the plan-cache outcome (LABS-1120, ADR-0687, ADR-0700): `miss` (no cached plan served — the first run of a template, or a hit whose cached plan was rejected for literal-shape safety), `hit-raw-fastpath` (stage 1: the raw statement text matched), `hit-template` (stage 2: the auto-parameterized template matched), `replan` (a hit whose cached lowered AST was rebuilt into a fresh plan before serving — the store-wide epoch moved on schema DDL or graph replacement, the per-key value statistics the plan read changed (ADR-0700; a plan that read none is never compared), an entry that recorded an absent name saw a commit, or the plan's own grade degraded past its re-plan threshold), `bypassed` (the cache was not consulted — a caller parameter map carrying the reserved `__AUTO_*__` prefix, or a statement the normalizer refuses). Invalidation is per token footprint, not per commit (ADR-0687): a cached plan survives commits outside the labels, relationship types and property keys it reads; drift within 2x re-stamps the entry and serves a clean hit; at or past 2x the entry is marked dirty and still serves, re-planning only once the plan's own grade degrades |
 
@@ -2479,7 +2628,8 @@ terminal `timings:` and
 as a bare token). The strict text formats (`csv`, `cypher`) and the human
 `table` mode carry none of it — the interactive session's `.timer` line
 remains the human rendering. An `EXPLAIN`/`PROFILE` result is one
-`{"plan": ..., "notifications": [...]}` object in `--json`/`--jsonl`, with
+`{"plan": ..., "queryType": ..., "notifications": [...]}` object in
+`--json`/`--jsonl`, with
 the complete list. A failure prints the [error
 envelope](#query-run-errors) as in the other JSON modes. New fields may be
 added; existing ones are never renamed.
@@ -2541,7 +2691,10 @@ When an unknown flag is a close match for a real one of the same scope — the
 query run or the command (dashes, underscores and case ignored, small edit
 distance; ADR-0192) — a `Did you mean '<flag>'?` line follows the `Error:`
 line. No close match, no line; a rejected positional or subcommand word never
-gets one:
+gets one; and a flag spelled exactly like the rejected one never does either
+— the suggestion must differ from what was typed, so a flag that belongs to
+a sibling action of the same command does not come back as its own fix
+(`skill list --force`: only `install` and `remove` take `--force`):
 
 ```text
 Error: unknown flag: --readonly
@@ -2555,6 +2708,12 @@ Error: unexpected argument to clone: --wal-dri
 Did you mean '--wal-dir'?
 Usage: relate clone [--wal-dir DIR] [--to-snapshot-format F] SOURCE DEST
 Run 'relate clone --help' for more information.
+```
+
+```text
+Error: unexpected argument to skill: --force
+Usage: relate skill install|remove|list|check [--agent NAME] [--force]
+Run 'relate skill --help' for more information.
 ```
 
 Errors that already print no usage are unchanged: an invalid `--mode`,
@@ -2592,10 +2751,12 @@ See the [executable help example](examples/help.md).
 | `RELATE_EXPRESSION_MEMO_BUDGET` | (none) | Shared live-bytes budget of the executor's memo tables for one statement, in whole MiB (ADR-0657): a plain non-negative integer, no sign or unit. Unset or blank keeps 16; each table's ceiling is half the budget. `0` allocates no budgeted table, so pure checks run as without a memo (the regex cache and the `IN`-list index stay on; the node-label memo is a budgeted table and is off at zero). A value that does not parse, or is too large for bytes, fails the open (exit 1) with `Failed to open Relate: semantic error: invalid RELATE_EXPRESSION_MEMO_BUDGET …` before the store lease. Speed and memory only, never results. No flag; library embeddings use `OpenOptions::expression_memo_budget` |
 | `RELATE_WAL_PAYLOAD_LIMIT` | (none) | Default per-commit WAL record cap (ADR-0650). Unset or blank keeps the 256 MiB default. A positive `SIZE` (bytes or mb/mib/gb/gib) raises or lowers it — one commit whose serialized record crosses it is refused with the message naming the `CALL { … } IN TRANSACTIONS` alternative. `0` and a value that does not parse fail the open naming the variable. Independent of `RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT`, which bounds how many large commits may be in flight |
 | `RELATE_LOAD_THREADS` | (none) | The most threads an open's load phase (snapshot decode, adjacency rebuild) may use (ADR-0664). Unset or blank uses the machine's `available_parallelism()`. A positive integer sets the count. `0` or a value that is not a positive integer fails the open with `Error::Semantic` naming the variable, exit 2, before the store is leased, so no store directory is left behind. A still-set pre-rename spelling of the variable is rejected the same way as every retired name (ADR-0517), naming `RELATE_LOAD_THREADS` |
+| `RELATE_QUERY_THREADS` | (none) | Maximum worker threads for parallel morsel-driven query execution over read-only MVCC snapshots. Unset, blank, or `0` uses `available_parallelism()` (capped at `64`); a positive integer sets the worker count (capped at `64`; `1` forces serial execution). Unparseable values fall back to serial execution (`1`). Always `1` on `wasm32` |
 | `RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT` | `--concurrent-logical-workspace-limit` | Default concurrent logical-workspace pool (ADR-0452). Unset or blank leaves admission off. A positive `SIZE` (bytes or mb/mib/gb/gib) turns admission on. `0` exits 2 with `Error: invalid RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT: must be positive`; a value that does not parse exits 2 with `Error: invalid RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT: …` (no usage dump). The flag overrides it. `--help` and `--version` still win. A set `RELATE_TOKEN_ADMISSION` fails open: that variable is ignored; set this one |
 | `RELATE_MAX_TRAVERSAL_DEPTH` | `--max-traversal-depth` | Default traversal-depth admission limit (LABS-610, ADR-0466). Unset or blank uses 500. Values are 1 through 2000; `0`, a value over the ceiling, and a non-integer exit 2 with `Error: invalid RELATE_MAX_TRAVERSAL_DEPTH: …` (no usage dump). The flag overrides it. `--help` and `--version` still win |
-| `RELATE_SAFE_MODE` | `--safe` / `--no-safe` | Default safe mode (LABS-680, ADR-0477): `1` turns it on, `0` off; unset or blank is off. Any other value exits 2 with `Error: invalid RELATE_SAFE_MODE: '<v>' is not 1 or 0` (no usage dump). The flags override it, and `--no-safe` beats an enabled environment default. `--help` and `--version` still win |
+| `RELATE_SAFE_MODE` | `--safe` / `--no-safe` | Default safe mode (LABS-680, ADR-0477): `1` turns it on, `0` off; unset or blank is off. Any other value exits 2 with `Error: invalid RELATE_SAFE_MODE: '<v>' is neither 1 nor 0` (no usage dump). The flags override it, and `--no-safe` beats an enabled environment default. `--help` and `--version` still win |
 | `RELATE_LOAD_CSV_DIR` | `--load-csv-dir` | Explicit fallback CSV directory when the flag is absent; neither set means local files are denied (ADR-0081) |
+| `RELATE_LOAD_CSV_MAX_BYTES` | `--load-csv-max-bytes` | Default per-file byte cap for a `LOAD CSV` source, local or remote (ADR-0081): a `SIZE` (bytes or mb/mib/gb/gib), `1` through 64 MiB; unset or blank keeps 8 MiB. `0`, an over-ceiling value, and a value that does not parse fail the open (exit 1) with `Failed to open Relate: semantic error: invalid RELATE_LOAD_CSV_MAX_BYTES: …` before the store lease. The flag overrides it, and a decided flag never reads the variable. Read once at open by every surface — `query`, `serve`, and library embeddings — so a served store shares the CLI's cap |
 | `RELATE_TELEMETRY` | usage metrics | `0`/`false`/`off` disable, `1`/`true`/`on` enable anonymous usage metrics (ADR-0079); unrecognized values fall through to the config file |
 | `DO_NOT_TRACK` | usage metrics | `1`/`true` disable anonymous usage metrics; beats every other layer (ADR-0079) |
 | `NEO4J_URI` | `pull` | Source Query API URI when `--from` is omitted (ADR-0080); see the `pull` notes above for accepted schemes |
@@ -2609,8 +2770,9 @@ See the [executable help example](examples/help.md).
 | `RELATE_FEEDBACK_TOKEN` | agent feedback | Override the compiled-in Mixpanel project token (dev/test) — the one shared Labs project usage metrics also reports into (ADR-0588 §3, revised); the endpoint is resolved at `relate feedback enable`, while the token itself is read at send time. An explicitly empty value means no default destination; reports then go only to a loopback `RELATE_FEEDBACK_ENDPOINT` — also the migration path to a dedicated feedback project |
 | `RELATE_BULK_BATCH_THRESHOLD` | query engine | Estimated touched-entity count at which an eligible global bulk write (`MATCH (n) DETACH DELETE n`, cross-product `CREATE`, global `SET`/`REMOVE`) switches to batched commits; default `10000` (ADR-0209). Unset defaults; a set value that does not parse as a positive integer fails `Database::open` with a semantic error (same contract as `RELATE_LOGICAL_GRAPH_SIZE_LIMIT`); read once at open |
 | `RELATE_BULK_BATCH_BUDGET` | query engine | Estimated touched-entity budget per batch commit of an eligible global bulk write; default `25000` (ADR-0209). Unset defaults; a set value that does not parse as a positive integer fails `Database::open` with a semantic error (same contract as `RELATE_LOGICAL_GRAPH_SIZE_LIMIT`); read once at open |
-| `RELATE_PREVIEW` | query engine | One of three additive preview sources (ADR-0371, ADR-0719), resolved once at `Database::open` as their union — this variable, the typed `--preview` flag (the same grammar), and the store-committed `relate.yaml` `preview:` list (any directory store, or in-band inside a `.rl` bundle — a writable open imports a `relate.yaml` beside the bundle into it and renames the host file `relate.loaded.yaml`, an empty one clearing the bundle's copy; a read-only open ignores it. The engine never edits the file, and an unknown key, name, or format version fails the open naming the file; `SHOW SETTINGS` reports the resolved rows as `relate.preview.<name>`, enabled features only, as a database-administration command from any namespace). The variable is a comma-separated list of kebab-case feature names, whitespace tolerated. Unset or empty enables nothing. An unknown name fails `Database::open` (exit 1) with `Error: …: invalid RELATE_PREVIEW value: unknown preview feature '<name>' (known features: …)` naming the known names — fail-closed, never silently ignored. Eighteen features are gated live: `hybrid-search` (CIP-278 hybrid search `COMBINE`, ADR-0379), `local-callables` (`DEFINE PROCEDURE`/`DEFINE FUNCTION`, CIP-231, ADR-0382), `ontology` (the `db.ontology.*` procedure family, ADR-0378), the CIP graph-type trio — `graph-type-opt-props` (CIP-283 optional properties `prop :: ANY`), `graph-type-default-values` (`DEFAULT ON COMMIT <value expression>`, CIP-262) and `graph-type-implied-labels` (CIP-266 implied labels, inheritance) — `obfuscated-literals` (the Neo4j `******` dummy literal, gated at the lexer so the disabled form is the parser's own syntax error — ADR-0454), `mixed-label-syntax` (Neo4j's mixed-label-syntax allowance: colon-conjunction, GQL label symbols and `IS` may mix across one clause's label expressions — ADR-0456), `float16-coordinate-types` (CIP-280 FLOAT16/BFLOAT16 vector coordinate types in `VECTOR<…>` type expressions and the `vector()` constructor — ADR-0464), `chronological-comparisons` (Cypher 25's four chronological operators — `IS [NOT] BEFORE`, `AFTER`, `SAME INSTANT`, `SAME REPRESENTATION` — ADR-0467), `coll-zip` (CIP-274's `coll.zip`, ADR-0497), `coll-has` (CIP-286's `coll.hasAnyOf`/`coll.hasAllOf`/`coll.hasNoneOf`, ADR-0497), `gql-stddev-aliases` (CIP-245's `stddev_samp`/`stddev_pop` spellings, ADR-0497), `graph-type-show-variants` (the `SHOW CURRENT GRAPH TYPE` consolidated and flattened display variants, ADR-0638), `cypher-annotations` (CIP-281 clause-level `@name(params)` annotations: parsed, checked and discarded, no runtime effect; gated at the lexer, so the disabled form is the parser's own `unexpected character: @` syntax error — ADR-0371, ADR-0454), `path-construction` (the `PATH [ ... ]` path constructor, ADR-0637), `path-concatenation` (`||` on two paths, ADR-0637) and `vortex-store` (the experimental Vortex columnar property store, ADR-0665: an alternative storage representation behind the executor's store seam — point reads and the equality and aggregate lookups route to it, writes publish through its delta overlay — the registry's first storage-representation row, ADR-0703, gated at `Database::open` rather than at a parse or dispatch site; it attaches the store for every open in the process, and a build without the `vortex-store` cargo feature fails the open closed naming the feature). A one-element `PATH [n]` builds a zero-length path when the statement uses the word `path` (any case) nowhere else (labels and property names count) and the constructor is not inside an interpolated-string embed; otherwise it stays a subscript. `path-construction` gates syntax, so the constructor invoked while disabled fails with the authored `preview feature …` error; `path-concatenation` gates operator typing, so `||` on paths while disabled keeps the existing `||` operand type error. The name gates are one of the four gate-location exceptions ADR-0497 records: they gate *name admission*, not syntax, so a gated name invoked while disabled fails with the registry's ordinary unknown-function rejection (`UnknownFunction: <name>`, 42N48) exactly like any unknown name — never the authored `preview feature …` error, which would advertise a name the catalogue must not list. While a name gate is off its names are also absent from `SHOW FUNCTIONS`. With `ontology` off, every `db.ontology.*` call fails with the authored `semantic error: SemanticError: preview feature 'ontology' is not enabled: set RELATE_PREVIEW=ontology`, and `SHOW PROCEDURES` omits the four rows; with it on, the four rows are listed and every call runs (their contracts are revised, ADR-0667). Enabling it on a served store — `relate serve` with Bolt, HTTP or MCP — exposes the four procedures, including the store-level writers `db.ontology.set` and `db.ontology.drop`, to every connected client: the gate is the server process's environment, read once at open, not a per-caller check. A gated feature invoked while disabled fails with `Error: …: preview feature '<name>' is not enabled: set RELATE_PREVIEW=<name>`; the storage-representation row is the one exception with no authored disabled form — while `vortex-store` is off nothing changes and no statement can ask for the store |
+| `RELATE_PREVIEW` | query engine | One of three additive preview sources (ADR-0371, ADR-0719), resolved once at `Database::open` as their union — this variable, the typed `--preview` flag (the same grammar), and the store-committed `relate.yaml` `preview:` list (any directory store, or in-band inside a `.rl` bundle — a writable open imports a `relate.yaml` beside the bundle into it and renames the host file `relate.loaded.yaml`, an empty one clearing the bundle's copy; a read-only open ignores it. The engine never edits the file, and an unknown key, name, or format version fails the open naming the file; `SHOW SETTINGS` reports the resolved rows as `relate.preview.<name>`, enabled features only, as a database-administration command from any namespace). The variable is a comma-separated list of kebab-case feature names, whitespace tolerated. Unset or empty enables nothing. An unknown name fails `Database::open` (exit 1) with `Error: …: invalid RELATE_PREVIEW value: unknown preview feature '<name>' (known features: …)` naming the known names — fail-closed, never silently ignored. Five features are gated live: `local-callables` (`DEFINE PROCEDURE`/`DEFINE FUNCTION`, ADR-0382), `ontology` (the `db.ontology.*` procedure family, ADR-0378), `mixed-label-syntax` (Neo4j's mixed-label-syntax allowance: colon-conjunction, GQL label symbols and `IS` may mix across one clause's label expressions — ADR-0456), `coll-zip` (the `coll.zip` list-zipping collection function, ADR-0497's name gate: callable and `SHOW FUNCTIONS`-listed only while on — while off the name is the ordinary `UnknownFunction` rejection, 42N48, with no `SHOW FUNCTIONS` row) and `vortex-store` (the experimental Vortex columnar property store, ADR-0665: an alternative storage representation behind the executor's store seam — point reads and the equality and aggregate lookups route to it, writes publish through its delta overlay — the registry's first storage-representation row, ADR-0703, gated at `Database::open` rather than at a parse or dispatch site; it attaches the store for every open in the process, and a build without the `vortex-store` cargo feature fails the open closed naming the feature). A registry row may also be hidden (ADR-0756): its gated construct fails closed with its own authored not-supported error, its gated function names answer as the ordinary unknown-function rejection (`UnknownFunction: <name>`, 42N48) with no `SHOW FUNCTIONS` row, its lexer-gated syntax keeps the parser's own syntax error, and no preview source names it — the known-features listing is the complete set of togglable scopes. With `ontology` off, every `db.ontology.*` call fails with the authored `semantic error: SemanticError: preview feature 'ontology' is not enabled: set RELATE_PREVIEW=ontology`, and `SHOW PROCEDURES` omits the four rows; with it on, the four rows are listed and every call runs (their contracts are revised, ADR-0667). Enabling it on a served store — `relate serve` with Bolt, HTTP or MCP — exposes the four procedures, including the store-level writers `db.ontology.set` and `db.ontology.drop`, to every connected client: the gate is the server process's environment, read once at open, not a per-caller check. A gated feature invoked while disabled fails with `Error: …: preview feature '<name>' is not enabled: set RELATE_PREVIEW=<name>`; the storage-representation row is the one exception with no authored disabled form — while `vortex-store` is off nothing changes and no statement can ask for the store |
 | `RELATE_PATTERN_ENGINE` | query engine | Diagnostic pattern-engine switch (ADR-0519): `auto`, `nfa`, or `walk`, read once at open by every session (`query`, `serve`, and library embeddings — there is no flag, the variable is the whole surface). Unset, blank, or `auto` routes exactly as today; `nfa` forces the frontier NFA rung (ADR-0478) onto every frontier-compilable clause (its cost gate is bypassed; every structural, answer-shape and budget proof stands, declines still fail through); `walk` stands the traversal kernels (ADR-0473, ADR-0478) down, so the batch scan-filter chain and the per-row walker serve every clause. A value that is not one of the three fails the open with `Error: …: invalid RELATE_PATTERN_ENGINE: invalid pattern engine "…"; expected auto, nfa, or walk` — never a silent default. Diagnostic-only — a measurement instrument for the pattern-engine spike, not a supported tuning knob — and never Cypher syntax: a statement cannot select its engine. It dies with the old engines it switches between |
+| `RELATE_VECTOR_COMPANION` | query engine | The binary companion's escape hatch (ADR-0424, ADR-0780): a BINARY-quantized vector index (the DDL default) is served by the RaBitQ prune plus an exactly rescored rerank, and `off`, `0`, `false` or `no` (case-insensitive) sends every index back to the exact paths. Unset, empty and every other value keep it on (the default); read per search, never Cypher syntax, no flag. `vector.quantization.type` `'NONE'`/`'SCALAR'` are never companion-served. Every returned score is exact, and the id set is the exact top-k up to the estimator's stated error: the closing pass rescored every row whose upper bound reaches the window, so recall is no longer set by the rerank width (the stored `vector.default_search_expansion_factor`, floored at 6; a value above 1000 is rejected by the DDL). On real embeddings (Cohere Embed v3) recall@10 measured 0.995–1.0; on unstructured synthetic data the pass reranks more rows instead of dropping neighbours, degrading toward the exact scan. `PROFILE` and `relate.plan/v1` name the serving path (`companion`, `value_scan`) |
 
 ## Query-engine flags
 
@@ -2619,6 +2781,7 @@ See the [executable help example](examples/help.md).
 | `-d`, `--database PATH` | `:memory:` | Directory (WAL + snapshot), a `.rl` single-file bundle, or `:memory:` (ADR-0200). `-d` is the short form |
 | `QUERY` | unset | One-shot Cypher on the path-first form. Omit it on a terminal and the interactive shell opens (ADR-0231); piped or redirected, the process prints help. A stdin script is `query` with no `STATEMENT` |
 | `-c, --command <CYPHER>` | unset | Same as positional `QUERY` (cannot combine with both) |
+| `--classify` | off | `query` verb only (the bare path-first form rejects it as an unknown flag, exit 2): classify each statement instead of executing it (ADR-0773) — the plan-derived query type, plan tree and plan-time notifications of the statement as typed, rendered like an `EXPLAIN` result (`queryType` in the machine modes). See [`--classify`](#classifying-a-statement-without-running-it----classify-adr-0773) |
 | `--json` / `--csv` / `--jsonl` / `--markdown` / `--toon` | auto: `table` on a terminal, `jsonl` otherwise (ADR-0107), `toon` when agent mode is in effect ([ADR-0426](#agent-mode-adr-0407)) | Output format shortcuts; an explicit shortcut always overrides the default. `json` renders indented on a terminal and compact (one line) when stdout is piped or redirected (ADR-0240) |
 | `--pretty` | off | Force indented `json` output even when stdout is not a terminal (ADR-0240); ignored by the other modes |
 | `--timings` | off | Append the per-statement terminal timing line to `--jsonl` output (ADR-0581): one keyed `{"timings": {...}, "planCache": "..."}` line after any plan and `rowCap` lines — a zero-row statement emits exactly that line. Without it the jsonl stream is pure rows. Ignored by the other modes: `--json` and `--mode envelope` always carry the timing rider, `--toon` its terminal entries |
@@ -2627,7 +2790,7 @@ See the [executable help example](examples/help.md).
 | `--noheader` | off | Suppress column headers |
 | `--fetch-params N=SRC` | unset | Fetch an `http(s)` URL or read a file, parse it as JSON, and bind it as the parameter `N` (repeatable; 64 MiB cap, 60 s timeout). A CLI-process fetch, not an engine capability — no URL allowlist, same trust as piping through `--param` (ADR-0267). Parses in every build; the fetch needs the `fetch-params` feature (in `full` and `agent`, not `minimal`) and fails closed at resolution without it ([Build bundles](#build-bundles); ADR-0270) |
 | `--param N=V` | unset | Bind a Cypher parameter (repeatable); `V` is a JSON scalar, array, or map, or a bare word string. A statement that references a parameter no `--param`/`--fetch-params` binds fails with `ParameterMissing: Expected parameter(s): <names>` (exit 6, ADR-0308) |
-| `--snapshot-format parquet\|json\|markdown` | parquet with the `parquet` feature, else json (`RELATE_SNAPSHOT_FORMAT`, codec names) | Snapshot codec for an **empty** directory (ADR-0050). `parquet` needs the `parquet` feature (in `full`, not `agent` or `minimal`); without it `--help` lists `(json, markdown)` and `parquet` fails at open ([Build bundles](#build-bundles)). The Parquet codec's checkpoints are wide-column parts (ADR-0553) — one typed column per promoted property key beside a residual tagged-JSON tail, a `format_version` 5 manifest (6 with an ontology); a legacy-encoded store upgrades at its next checkpoint, never the reverse. `markdown` (ADR-0406) makes the directory an Obsidian-compatible vault: the `.md` files with YAML frontmatter are the storage, the engine's state lives in the hidden `.relate/` sidecar; opening an existing vault requires the opt-in (a `.relate/manifest.json` naming the markdown codec also selects it) |
+| `--snapshot-format parquet\|json\|markdown` | parquet with the `parquet` feature, else json (`RELATE_SNAPSHOT_FORMAT`, codec names) | Snapshot codec for an **empty** directory (ADR-0050). `parquet` needs the `parquet` feature (in `full`, not `agent` or `minimal`); without it `--help` lists `(json, markdown)` and `parquet` fails at open ([Build bundles](#build-bundles)). The Parquet codec's checkpoints are wide-column parts (ADR-0553) — one typed column per promoted property key beside a residual tagged-JSON tail, a `format_version` 7 manifest (8 with an ontology); a legacy-encoded store upgrades at its next checkpoint, never the reverse. `markdown` (ADR-0406) makes the directory an Obsidian-compatible vault: the `.md` files with YAML frontmatter are the storage, the engine's state lives in the hidden `.relate/` sidecar; opening an existing vault requires the opt-in (a `.relate/manifest.json` naming the markdown codec also selects it); a vault file whose frontmatter block is present but does not parse fails the open naming the file and the offending line (ADR-0746) |
 | `--wal-dir PATH` | `<DATABASE>/wal` | Local WAL directory (Native URIs). Rejected for `.rl` bundles |
 | `--checkpoint-interval-secs N` | `300` (`RELATE_CHECKPOINT_INTERVAL_SECS`) | Timed checkpoint period; `0` disables. Persistent URIs only |
 | `--durability-mode full\|everysecond\|snapshot` | `full` (`RELATE_DURABILITY_MODE`) | Commit durability policy (ADR-0077, ADR-0470). Relaxed modes acknowledge before a WAL barrier |
@@ -2637,13 +2800,14 @@ See the [executable help example](examples/help.md).
 | `--max-traversal-depth N` | `500` (`RELATE_MAX_TRAVERSAL_DEPTH`) | Largest explicit traversal hop bound (LABS-610, ADR-0466). Values 1 through 2000; an `*1..N` / `{1,N}` bound above it fails at admission with `TraversalDepthExceeded` (syntax error). A safety limit, not a database limit |
 | `--safe` / `--no-safe` | off (`RELATE_SAFE_MODE=1/0`) | Opt-in safe mode (LABS-680, ADR-0477): refuse a new named node without a label, and a `MATCH` read whose final `RETURN`/`WITH` has no `LIMIT` and no reducing aggregate, as `SafeModeViolation` (syntax error, exit 6). Policy, not a database limit |
 | `--vortex-store` | off (`RELATE_PREVIEW=vortex-store` turns it on for every open in the process) | Attach the experimental Vortex columnar property store (ADR-0665, ADR-0703) at open: point reads and the equality and aggregate lookups route to it, writes publish through its delta overlay; answers and the Cypher dialect are unchanged. Value-less, no negation. Needs the `vortex-store` feature; without it the flag is an unknown flag and `--help` omits it, and any opt-in (this flag or the row) fails the open (exit 1) with `vortex property store is not compiled into this build (enable the "vortex-store" cargo feature)`. An attached open prints `note: the experimental Vortex property store is attached (--vortex-store / RELATE_PREVIEW=vortex-store); answers and the Cypher dialect are unchanged` on stderr |
-| `--preview NAME[,NAME]` | none (the `RELATE_PREVIEW` variable and the store's `relate.yaml` `preview:` list are the other sources) | The typed preview opt-in (ADR-0719): a comma-separated list of kebab-case feature names, the same grammar as `RELATE_PREVIEW`, validated at parse time — a bad name exits 2 with `Error: invalid --preview: …: unknown preview feature '<name>' (known features: …)`. Additive with the variable and the store-committed list (the open resolves the union, read once; no runtime surface mutates it). A repeat accumulates (`--preview ontology --preview coll-zip` enables both); see `SHOW SETTINGS` for the resolved rows (`relate.preview.<name>`, enabled features only) |
+| `--preview NAME[,NAME]` | none (the `RELATE_PREVIEW` variable and the store's `relate.yaml` `preview:` list are the other sources) | The typed preview opt-in (ADR-0719): a comma-separated list of kebab-case feature names, the same grammar as `RELATE_PREVIEW`, validated at parse time — a bad name exits 2 with `Error: invalid --preview: …: unknown preview feature '<name>' (known features: …)`. Additive with the variable and the store-committed list (the open resolves the union, read once; no runtime surface mutates it). A repeat accumulates (`--preview ontology --preview local-callables` enables both); see `SHOW SETTINGS` for the resolved rows (`relate.preview.<name>`, enabled features only) |
 | `--timeout DURATION` | unset (no bound) | Per-statement wall-clock bound (ADR-0241, enforced by the engine's statement deadline, ADR-0692; the same value the session's `.timeout` dot command sets): bare number = seconds, `ms`/`s`/`m` suffixes, fractions allowed (`1.5s`); `0` disables. A timed-out statement prints `Error: query timed out after <duration>`, exits 7, and carries `code: "timeout"` in the JSON error envelope |
 | `--max-rows N` | `100` under a detected agent harness with stdout not a terminal, otherwise unlimited (`RELATE_MAX_ROWS`) | Rows printed per statement; `0` is unlimited. A bad value exits 2 ([Row cap](#row-cap)) |
 | `--width N` | the terminal width, else an exported `COLUMNS` (both floored at 20), else the natural width | Wrap the human `table` output to N columns: the widest columns shrink and their cells wrap over several lines (LABS-399). `markdown` ignores it; a run with no terminal answer (a pipe, no `COLUMNS`) keeps the natural width. A bad value or a width under 20 exits 2 |
 | `--read-only[=FRESHNESS]` | off | Open an existing database without writing, checkpointing, or migrating (ADR-0136; the ADR-0480 spelling). A native directory can be open beside a writer. A `.rl` file opens only while no writer holds it. `:memory:` rejects writes and creates nothing. FRESHNESS is `snapshot` (the default: the frozen state at open) or `live` (tail a native-directory WAL and reload across a checkpoint gap, the former `--follow`, ADR-0137; refused for `.rl` and `:memory:`). The value is attached-form only (`--read-only live` is a usage error naming the attached spelling, never a swallowed path or query), and the flag is once-only |
-| `--load-csv-dir PATH` | denied (`RELATE_LOAD_CSV_DIR` fallback) | Allow local `LOAD CSV` only for regular files under this canonical directory; flag overrides env (ADR-0081). Per-file byte limit is 8 MiB (cannot be raised via CLI) |
-| `--load-csv-remote` | off (no environment fallback) | Allow `LOAD CSV` to read `http://` and `https://` URLs through the CLI's fetcher (ADR-0723). Redirects are followed up to 10 hops, and an `https` URL is pinned to `https` on every hop, so a redirect to plaintext is refused; one 60 s timeout covers the request. The per-source byte limit is the local file's (8 MiB). A URL carrying credentials is refused. Needs the `load-csv-remote` feature (`full`, `agent`): the flag parses in every build, and a build without it exits 1 with `--load-csv-remote is not compiled into this build (enable the "load-csv-remote" feature)`; `--help` lists it only when compiled in. Not accepted by `relate serve`. It enables no local file access, and `--load-csv-dir` enables no URL. See [Remote sources](#load-csv-remote-sources) |
+| `--load-csv-dir PATH` | denied (`RELATE_LOAD_CSV_DIR` fallback) | Allow local `LOAD CSV` only for regular files under this canonical directory; flag overrides env (ADR-0081) |
+| `--load-csv-max-bytes SIZE` | `8 MiB` (`RELATE_LOAD_CSV_MAX_BYTES` fallback) | Per-file byte cap for a `LOAD CSV` source, local or remote (ADR-0081): bytes or mb/mib/gb/gib, `1` through 64 MiB (the ceiling; the default is 8 MiB). A source over the cap fails with `LOAD CSV file exceeds byte limit: the per-file cap is <cap>; split the file, raise it with --load-csv-max-bytes or RELATE_LOAD_CSV_MAX_BYTES (up to 64 MiB), or build a new store with relate import` — the configured cap named, never the source's path. `0`, an over-ceiling value, and a bad SIZE exit 2 naming the flag |
+| `--load-csv-remote` | off (no environment fallback) | Allow `LOAD CSV` to read `http://` and `https://` URLs through the CLI's fetcher (ADR-0723). Redirects are followed up to 10 hops, and an `https` URL is pinned to `https` on every hop, so a redirect to plaintext is refused; one 60 s timeout covers the request. The per-source byte limit is the local file's (`--load-csv-max-bytes`, default 8 MiB). A URL carrying credentials is refused. Needs the `load-csv-remote` feature (`full`, `agent`): the flag parses in every build, and a build without it exits 1 with `--load-csv-remote is not compiled into this build (enable the "load-csv-remote" feature)`; `--help` lists it only when compiled in. Not accepted by `relate serve`. It enables no local file access, and `--load-csv-dir` enables no URL. See [Remote sources](#load-csv-remote-sources) |
 | `--namespace neo4j\|system\|system_ontologies` | `neo4j` | Session namespace for the run (ADR-0118): every statement without `USE` targets it, in one-shot, piped and interactive use. Names match case-insensitively; any other value exits 2 with the top-level usage line and the `--help` hint before the store opens ([Help and usage errors](#help-and-usage-errors)). `system_ontologies` is visible only under the `ontology` preview opt-in (ADR-0593; ADR-0719's sources: `RELATE_PREVIEW`, `--preview`, or the store's `relate.yaml`): without the opt-in the store opens but the session connect fails with `Graph not found: system_ontologies` (exit 6) and `SHOW DATABASES` lists the two CE rows; with it the namespace is visible but not queryable (ADR-0242 — only the ADR-0116 §2 administration commands run from there — `SHOW DATABASES`, `SHOW DEFAULT/HOME DATABASE`, `SHOW SETTINGS` (ADR-0719) and `ALTER DATABASE … SET DEFAULT LANGUAGE` — every other statement exits 6 with 42N17's not-queryable text). No short form, env var or dot-command; not accepted by `pull`, in either flag position (exit 2). `skill`/`upgrade`/`telemetry` never open a store, so a pre-verb `--namespace` is accepted and inert there. |
 | `--` | | Treat all following arguments as positional |
 | `-h, --help` / `--version` | | Usage / version. `--version` prints two lines — `Relate v<version>` then `License: Apache 2.0 (binary)` — in every mode but `json` (`--csv` and `--jsonl` included, ADR-0432); `--version --json` prints one compact JSON object on one line with the members `arch`, `license`, `name`, `os`, `version` — `arch` and `os` name the machine the binary runs on, `name` is `relate`, `version` is the release, and `license` is the one contract-bearing value, `Apache 2.0 (binary)`, by name only, never the license text (ADR-0193, ADR-0432); the concrete recordings stay in [`docs/reference/cli-flags.md`](../../reference/cli-flags.md) and [`examples/agents.md`](examples/agents.md). After a command word, `relate <command> --help` prints that command's help ([Help and usage errors](#help-and-usage-errors)) |
@@ -2751,26 +2915,30 @@ source: under `WITH HEADERS` the header record is line 1 and the first data
 row is line 2, without headers the first row is line 1, and a blank record
 counts as a line. `file()` is the source exactly as the query spelled it
 (for example `people.csv` or a `file:///…` URL), never the resolved host
-path. Both are `null` outside a `LOAD CSV`. They read the row the clause
-built, so a `WITH` that computes them in the same projection as the record
-(`WITH row, linenumber() AS line`) keeps the value, while a later clause
-that sees only a projected row (`WITH row RETURN linenumber()`) gets `null`:
-compute them where the record is bound. Neo4j reports the most recent
-`LOAD CSV` through session state instead, so that last case differs.
+path. Both are `null` outside a `LOAD CSV`. A non-aggregating `WITH` (plain, `*`, or one that drops the record variable)
+carries them forward, so `WITH row RETURN linenumber()` answers; an aggregating
+`WITH` ends the per-record context and they are `null` afterwards. A
+`CALL { … }` body does not see them (Neo4j does).
 
 For enabled `LOAD CSV`, relative paths resolve within the configured root;
 absolute paths require local `file:///` and must remain under it. Traversal,
 symlink escapes and special files fail as `LOAD CSV file unavailable`, with no
-path or OS error leaked. Files over 8,388,608 bytes fail with `LOAD CSV file
-exceeds byte limit`; repeated references to a file in one statement reuse
+path or OS error leaked. A file over the per-file cap (8,388,608 bytes by
+default; `--load-csv-max-bytes` / `RELATE_LOAD_CSV_MAX_BYTES`, 1 byte through
+64 MiB) fails with `LOAD CSV file exceeds byte limit: the per-file cap is
+<cap>; split the file, raise it with --load-csv-max-bytes or
+RELATE_LOAD_CSV_MAX_BYTES (up to 64 MiB), or build a new store with relate
+import` — the configured cap named, never the source's path; repeated
+references to a file in one statement reuse
 the bounded source bytes. See the [executable CLI example](examples/load_csv.md).
 
 <a id="load-csv-remote-sources"></a>**Remote sources (`--load-csv-remote`,
 ADR-0723).** Without the flag, an `http://` or `https://` source fails with
 `LOAD CSV remote sources are not enabled` (every other scheme stays
 `LOAD CSV file unavailable`). With it, the CLI fetches the URL once per
-statement and reads the body like a local file: the same 8 MiB limit and the
-same `LOAD CSV file exceeds byte limit` error, UTF-8 text required. A
+statement and reads the body like a local file: the same per-file cap
+(`--load-csv-max-bytes`, default 8 MiB) and the same extended
+`LOAD CSV file exceeds byte limit: …` refusal, UTF-8 text required. A
 fragment (`#…`) is dropped, the scheme and host are case-insensitive (spellings
 of one URL are one source), and a query string is kept, so presigned links
 work. Failures are generic and never name the URL or host: `LOAD CSV remote

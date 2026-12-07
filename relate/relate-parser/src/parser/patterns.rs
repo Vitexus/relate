@@ -1,5 +1,27 @@
 use super::*;
 
+/// Which grammar a pattern-path body is being read under. Every pattern
+/// position — a clause's own patterns, the `shortestPath()` sugar body, a
+/// parenthesized group's body, a pattern predicate, and the speculative
+/// `=`-gate probe — reads the general grammar, where node factors may be
+/// juxtaposed directly and the juxtaposition gate the planner runs on the
+/// finished pattern answers the illegal pairs. A pattern comprehension's
+/// body is the one exception: the reference engine rejects a juxtaposed
+/// path pattern there at the `(` of the second element — a syntax error,
+/// never the planner's juxtaposition message — so its body reader refuses
+/// a plain node pattern directly after a node element (the adjacent-pair
+/// spelling; the legal juxtapositions, a node beside a parenthesized
+/// quantified path pattern, take the group arm and stay accepted).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BodyGrammar {
+    /// A pattern position: juxtaposed node patterns parse; the planner's
+    /// gate rejects the illegal pairs on the finished pattern.
+    Pattern,
+    /// A pattern comprehension body: an adjacent node pair is a syntax
+    /// error at the second element's `(`.
+    Comprehension,
+}
+
 /// The property spec and element `WHERE` read after a node or relationship
 /// element's variable and label/type spec.
 #[derive(Default)]
@@ -35,6 +57,22 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_pattern_path(&mut self) -> ParseResult<PatternPath> {
+        self.parse_pattern_path_under(BodyGrammar::Pattern)
+    }
+
+    /// The pattern-comprehension entry of [`Self::parse_pattern_path`]:
+    /// the same named-path prefix and sugar handling, with the body read
+    /// under [`BodyGrammar::Comprehension`] — the one grammar without
+    /// node-pattern juxtaposition. Used by the comprehension's committing
+    /// parse only; the `=`-gate probe stays on the general reader, because
+    /// its verdict answers "a pattern follows the `=`", which a
+    /// juxtaposed body still satisfies — the commit then applies the
+    /// comprehension grammar and raises the authored rejection.
+    pub(super) fn parse_pattern_comprehension_path(&mut self) -> ParseResult<PatternPath> {
+        self.parse_pattern_path_under(BodyGrammar::Comprehension)
+    }
+
+    fn parse_pattern_path_under(&mut self, grammar: BodyGrammar) -> ParseResult<PatternPath> {
         // Optional named-path prefix: `p = ...`. Consumed up front so that a
         // path variable assigned to a top-level parenthesized path pattern
         // (`p = ((a)-[r]->(b))`, CIP-19 basic-structure #15) is recognized
@@ -48,12 +86,13 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        self.parse_pattern_path_named(outer_var)
+        self.parse_pattern_path_named(outer_var, grammar)
     }
 
     fn parse_pattern_path_named(
         &mut self,
         outer_var: Option<SmallName>,
+        grammar: BodyGrammar,
     ) -> ParseResult<PatternPath> {
         // Pre-GPM `shortestPath(...)`/`allShortestPaths(...)` used as a
         // top-level MATCH pattern is one reader of its own
@@ -82,7 +121,7 @@ impl<'a> Parser<'a> {
                 // (`subpath_binding_allowed`) and threaded through the body
                 // reader unchanged.
                 let allowed = subpath_binding_allowed(outer_var.is_some(), selector.as_ref());
-                let mut path = self.parse_pattern_path_body(allowed)?;
+                let mut path = self.parse_pattern_path_body(allowed, grammar)?;
                 path.mode = mode;
                 path.selector = selector;
                 path
@@ -165,10 +204,15 @@ impl<'a> Parser<'a> {
         if self.peek_at(1).ty != TokenType::LeftParen {
             return Ok(None);
         }
+        // The sugar's own body keeps the general grammar even inside a
+        // comprehension commit: the wrapper's body is a pattern position
+        // in its own right (`[p = shortestPath((n)-->(m)) | p]`).
         self.next_token(); // consume shortestPath/allShortestPaths
         self.next_token(); // consume (
-        let mut path =
-            self.parse_pattern_path_body(subpath_binding_allowed(true, Some(&selector)))?;
+        let mut path = self.parse_pattern_path_body(
+            subpath_binding_allowed(true, Some(&selector)),
+            BodyGrammar::Pattern,
+        )?;
         self.expect(TokenType::RightParen)?;
         if contains_gpm_quantification(&path.elements) {
             return Err(self.error(
@@ -211,7 +255,9 @@ impl<'a> Parser<'a> {
     /// factors may be juxtaposed directly (no relationship between them,
     /// e.g. `(x)((a)-->(b))*` or `((a)-->(b))*((c)-->(d))*`); a relationship
     /// factor must always be preceded by an already-parsed element and
-    /// followed by a node or quantified factor.
+    /// followed by a node or quantified factor. Under
+    /// [`BodyGrammar::Comprehension`] the adjacent node pair is the one
+    /// juxtaposition this grammar refuses at parse time (see the enum).
     ///
     /// `subpath_binding_allowed` is the 42N42 sub-path-binding rule
     /// resolved by the enclosing reader (the path is named, or the search
@@ -220,6 +266,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_pattern_path_body(
         &mut self,
         subpath_binding_allowed: bool,
+        grammar: BodyGrammar,
     ) -> ParseResult<PatternPath> {
         let mut path = PatternPath {
             variable: None,
@@ -275,6 +322,21 @@ impl<'a> Parser<'a> {
                     }
                 }
                 TokenType::LeftParen => {
+                    // The comprehension body's one grammar rule: a node
+                    // pattern directly after a node element is the
+                    // juxtaposed pair the reference engine rejects at this
+                    // `(` (a syntax error; pattern positions answer the
+                    // planner's juxtaposition message instead). Checked
+                    // before the token is consumed so the error points at
+                    // the second element's `(`.
+                    if grammar == BodyGrammar::Comprehension
+                        && matches!(path.elements.last(), Some(PatternElement::Node(_)))
+                    {
+                        return Err(self.error(
+                            "JuxtaposedNodePatterns: a pattern comprehension body cannot \
+                             juxtapose node patterns",
+                        ));
+                    }
                     let node = self.parse_node_pattern()?;
                     path.elements.push(PatternElement::Node(node));
                 }
@@ -446,7 +508,7 @@ impl<'a> Parser<'a> {
     /// validation (upper bound > 0 if present, lower bound <= upper
     /// bound).
     pub(super) fn parse_quantifier(&mut self) -> ParseResult<PathQuantifier> {
-        self.side_effects.quantifiers.gpm_form = true;
+        self.side_effects.clause_local.quantifiers.gpm_form = true;
         match self.peek_type() {
             TokenType::Star => {
                 self.next_token();
@@ -506,25 +568,27 @@ impl<'a> Parser<'a> {
     /// one-token lookahead:
     ///
     /// - a leading `WHERE` is the variable only when the next token cannot
-    ///   start the inline element predicate (`)`, `]`, `:`, `IS`, `$`, `-`,
-    ///   `<-`, `WHERE`); otherwise the inline-predicate meaning wins, so
+    ///   start the inline element predicate (`)`, `]`, `:`, `IS`, `$`,
+    ///   `WHERE`) or a relationship head (the head spellings are read
+    ///   through [`TokenType::is_relationship_start`], so their `oC_Dash`
+    ///   and `oC_LeftArrowHead` Unicode alternatives are members by
+    ///   derivation); otherwise the inline-predicate meaning wins, so
     ///   `(WHERE 1 = 1)` stays an anonymous element with a predicate while
     ///   `(WHERE)` and `(where WHERE true)` read `WHERE` as the variable.
-    ///   The `-`/`<-` entries are the fused relationship spellings of
-    ///   ADR-0191's recorded set; a spaced left head never reaches this
-    ///   lookahead — it can only continue a path *after* the element
-    ///   closes, so `MATCH (WHERE) < - [:R] - (b)` reads `WHERE` as the
-    ///   variable through the `)` entry (the same reading live Neo4j
-    ///   2026.10 gives it), and the expression-context claim of a spaced
-    ///   head stays the deferred split recorded on
-    ///   `TokenType::is_relationship_start`;
+    ///   A spaced left head never reaches this lookahead — it can only
+    ///   continue a path *after* the element closes, so `MATCH (WHERE) < -
+    ///   [:R] - (b)` reads `WHERE` as the variable through the `)` entry
+    ///   (the same reading live Neo4j 2026.10 gives it), and the
+    ///   expression-context claim of a spaced head stays the deferred
+    ///   split recorded on `TokenType::is_relationship_start`;
     /// - a leading `IS` is the variable only when the next token cannot
     ///   start a label spec; otherwise the variable-less GPM
     ///   label-introducer meaning wins, so `(IS)`/`[IS]` read `IS` as the
-    ///   variable while `(IS A&B)`/`-[IS R]->` keep `IS` as the introducer.
-    ///   The label-spec test is the shared offset-aware
-    ///   `peek_can_start_label_expr_at`, so this lookahead and the
-    ///   expression-level label reader cannot drift apart.
+    ///   variable while `(IS A&B)`/`-[IS R]->` keep `IS` as the introducer
+    ///   (a doubled `IS` included: `[ IS IS !R]` binds the first `IS` as
+    ///   the variable, `[ IS IS]` keeps the introducer reading). The one
+    ///   home of that policy, shared with the expression-level label
+    ///   reader, is `peek_is_binds_pattern_name_at` in the label grammar.
     ///
     /// Also used by the pattern-comprehension/predicate lookahead
     /// (`node_pattern_precedes_relationship`), which must skip exactly the
@@ -535,18 +599,20 @@ impl<'a> Parser<'a> {
             return false;
         }
         match ty {
-            TokenType::WHERE => matches!(
-                self.peek_at(offset + 1).ty,
-                TokenType::RightParen
-                    | TokenType::RightBracket
-                    | TokenType::Colon
-                    | TokenType::IS
-                    | TokenType::Parameter
-                    | TokenType::Dash
-                    | TokenType::ArrowLeft
-                    | TokenType::WHERE
-            ),
-            TokenType::IS => !self.peek_can_start_label_expr_at(offset + 1),
+            TokenType::WHERE => {
+                let next = self.peek_at(offset + 1).ty;
+                next.is_relationship_start()
+                    || matches!(
+                        next,
+                        TokenType::RightParen
+                            | TokenType::RightBracket
+                            | TokenType::Colon
+                            | TokenType::IS
+                            | TokenType::Parameter
+                            | TokenType::WHERE
+                    )
+            }
+            TokenType::IS => self.peek_is_binds_pattern_name_at(offset),
             _ => true,
         }
     }
@@ -558,7 +624,10 @@ impl<'a> Parser<'a> {
         let mut tail = ElementTail::default();
         if self.peek_type() == TokenType::LeftBrace {
             tail.has_properties = true;
-            let pairs = self.parse_map_literal()?;
+            // Pattern property maps keep Relate's wider key grammar: a
+            // quoted string-literal key (`{'a': 1}`) stays accepted here
+            // (see `MapKeyGrammar`).
+            let pairs = self.parse_map_literal(MapKeyGrammar::NameOrString)?;
             tail.properties = pairs.into_iter().map(|p| (p.key, p.value)).collect();
         } else if self.peek_type() == TokenType::Parameter {
             tail.has_properties = true;
@@ -617,6 +686,7 @@ impl<'a> Parser<'a> {
             // a dead end here (see `chain_tail_ends_where`). The scoped
             // guard keeps the depth balanced across the `?`.
             let spec = self.with_pattern_element_depth(|p| p.parse_label_spec(false))?;
+            self.note_pattern_spec_clause_local(&spec);
             node.label_expr = Some(spec.expr);
         }
 
@@ -642,7 +712,7 @@ impl<'a> Parser<'a> {
     /// quantifier-mixing check.
     fn parse_legacy_hop_bounds(&mut self) -> ParseResult<(u32, Option<u32>)> {
         debug_assert_eq!(self.peek_type(), TokenType::Star);
-        self.side_effects.quantifiers.legacy_bracket = true;
+        self.side_effects.clause_local.quantifiers.legacy_bracket = true;
         self.next_token();
         let lower = if self.peek_type() == TokenType::Integer {
             let tok = self.next_token();
@@ -683,21 +753,30 @@ impl<'a> Parser<'a> {
     ///   comparison `>` never reaches this position (those are read
     ///   inside the bracket WHERE, or in the clause after the pattern
     ///   ends).
+    ///
+    ///   Every position takes either spelling family, mixed freely: the
+    ///   plain head dash and the tail dash accept the `oC_Dash` Unicode
+    ///   alternatives beside the ASCII `-`, the spaced left head is the
+    ///   ASCII `<` or a `oC_LeftArrowHead` alternative followed by a dash
+    ///   of either family, and the spaced right head is the ASCII `>` or
+    ///   a `oC_RightArrowHead` alternative (the lexer emits each
+    ///   Unicode spelling as its own single-character token, so the
+    ///   fused and spaced arms compose them without a fusion matrix).
     fn read_relationship_heads(&mut self, rel: &mut RelPattern) -> ParseResult<(bool, bool)> {
         let tok = self.next_token();
         let left_arrow = match tok.ty {
             TokenType::ArrowLeft => true,
-            TokenType::Dash => false,
-            TokenType::LessThan => {
+            TokenType::LessThan | TokenType::UnicodeLeftArrowHead => {
                 let dash = self.next_token();
-                if dash.ty != TokenType::Dash {
+                if !dash.ty.is_pattern_dash() {
                     return Err(self.error_at_token(
                         &dash,
-                        format!("expected - after <, got {:?}", dash.literal),
+                        format!("expected - after {}, got {:?}", tok.literal, dash.literal),
                     ));
                 }
                 true
             }
+            ty if ty.is_pattern_dash() => false,
             _ => {
                 return Err(
                     self.error_at_token(&tok, format!("expected - or <-, got {:?}", tok.literal))
@@ -710,22 +789,24 @@ impl<'a> Parser<'a> {
         }
 
         let right_tok = self.next_token();
-        let right_head = match right_tok.ty {
-            TokenType::ArrowRight => true,
-            TokenType::Dash => {
-                if self.peek_type() == TokenType::GreaterThan {
-                    self.next_token();
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => {
-                return Err(self.error_at_token(
-                    &right_tok,
-                    format!("expected -> or -, got {:?}", right_tok.literal),
-                ));
-            }
+        if !right_tok.ty.is_relationship_tail() {
+            return Err(self.error_at_token(
+                &right_tok,
+                format!("expected -> or -, got {:?}", right_tok.literal),
+            ));
+        }
+        // The tail dash carries the arrowhead when a spaced `>` — the
+        // ASCII or the oC_RightArrowHead spelling — follows it.
+        let right_head = if right_tok.ty == TokenType::ArrowRight {
+            true
+        } else if matches!(
+            self.peek_type(),
+            TokenType::GreaterThan | TokenType::UnicodeRightArrowHead
+        ) {
+            self.next_token();
+            true
+        } else {
+            false
         };
         Ok((left_arrow, right_head))
     }

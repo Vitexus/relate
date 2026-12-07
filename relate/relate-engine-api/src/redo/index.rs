@@ -325,6 +325,10 @@ pub fn holds_index_pair(row: &IndexDef, label: &str, property: &str) -> bool {
 /// chain, so a new detail field lands in every rendering at once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexFacts {
+    /// The index's (or owning constraint's) catalog name — the one spelling
+    /// every name-bearing reader of the resolved facts reports, so a reader
+    /// never re-joins `named_indexes` to recover it.
+    pub name: String,
     pub kind: IndexKindSpec,
     pub relationship: bool,
     pub labels: Vec<String>,
@@ -345,32 +349,38 @@ impl IndexFacts {
         backing: Option<&ConstraintDef>,
     ) -> Self {
         let kind = IndexKindSpec::resolve(detail, &index.property);
-        let relationship = detail.is_some_and(|detail| detail.relationship)
-            || backing.is_some_and(|constraint| constraint.relationship);
-        if let Some(detail) = detail {
-            return Self {
-                kind,
-                relationship,
-                labels: detail.labels.clone(),
-                properties: detail.properties.clone(),
-                with_properties: detail.with_properties.clone(),
-            };
-        }
-        if let Some(constraint) = backing {
-            return Self {
-                kind,
-                relationship,
-                labels: vec![constraint.label.clone()],
-                properties: constraint.properties.clone(),
-                with_properties: Vec::new(),
-            };
-        }
+        // The one selected source answers every field — the detail, else
+        // the owning constraint, else the legacy row's encoding — so one
+        // fact never mixes two sources' answers.
+        let (relationship, labels, properties, with_properties) = if let Some(detail) = detail {
+            (
+                detail.relationship,
+                detail.labels.clone(),
+                detail.properties.clone(),
+                detail.with_properties.clone(),
+            )
+        } else if let Some(constraint) = backing {
+            (
+                constraint.relationship,
+                vec![constraint.label.clone()],
+                constraint.properties.clone(),
+                Vec::new(),
+            )
+        } else {
+            (
+                false,
+                vec![index.label.clone()],
+                legacy_property_names(&index.property),
+                Vec::new(),
+            )
+        };
         Self {
+            name: index.name.clone(),
             kind,
             relationship,
-            labels: vec![index.label.clone()],
-            properties: legacy_property_names(&index.property),
-            with_properties: Vec::new(),
+            labels,
+            properties,
+            with_properties,
         }
     }
 }
@@ -441,22 +451,30 @@ impl IndexDetailSpec {
 
     /// Node `(label, property)` pairs this detail materializes and charges.
     /// Relationship indexes, multi-label indexes, and kinds other than
-    /// single-property TEXT or POINT, or RANGE, contribute nothing.
+    /// single-property TEXT, POINT or VECTOR, or RANGE, contribute nothing.
+    /// VECTOR's pair is the one its lazily built cache slots (the packed
+    /// matrix and the binary companion) are keyed on, so the drop path
+    /// retires them with the index (ADR-0705, ADR-0424).
     pub fn covered_pairs(&self) -> Vec<(&str, &str, IndexKindSpec)> {
-        if self.relationship || self.labels.len() != 1 || self.properties.is_empty() {
+        if self.relationship || self.labels.len() != 1 {
             return Vec::new();
         }
         let label = self.labels[0].as_str();
+        // Exhaustive over the kind vocabulary: a new kind is a compile error
+        // here rather than a silent fall into "covers nothing".
         match self.kind {
-            IndexKindSpec::Text | IndexKindSpec::Point if self.properties.len() == 1 => {
-                vec![(label, self.properties[0].as_str(), self.kind)]
+            IndexKindSpec::Text | IndexKindSpec::Point | IndexKindSpec::Vector => {
+                match self.properties.as_slice() {
+                    [property] => vec![(label, property.as_str(), self.kind)],
+                    _ => Vec::new(),
+                }
             }
             IndexKindSpec::Range => self
                 .properties
                 .iter()
                 .map(|property| (label, property.as_str(), IndexKindSpec::Range))
                 .collect(),
-            _ => Vec::new(),
+            IndexKindSpec::Fulltext | IndexKindSpec::Lookup => Vec::new(),
         }
     }
 

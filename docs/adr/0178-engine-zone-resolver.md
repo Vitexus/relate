@@ -195,3 +195,34 @@ only), a different rule recorded in [ADR-0177](./0177-bolt-parameter-conversion.
   source's stored offset disambiguate an overlap. A zoned literal that names
   an explicit offset inside a gap stays an error, because no offset is valid
   there (Neo4j raises 22N05).
+- **2026-12-02 — a zoned literal that writes no offset resolves a DST
+  overlap at the earliest occurrence.** The reference engine (java.time
+  resolution, which keeps the first occurrence of an overlap) answers the
+  fall-back half the old parser rejected:
+  `datetime('2024-10-27T01:30[Europe/London]')` is
+  `2024-10-27T01:30:00+01:00[Europe/London]` and
+  `datetime('2024-11-03T01:30[America/New_York]')` is
+  `2024-11-03T01:30:00-04:00[America/New_York]`. This supersedes this ADR's
+  statement that the zoned-string parser is deliberately not a caller and
+  rejects DST overlaps, and its rejected "also single-source `parse.rs`'s
+  strict `.single()` parser" alternative: `parse_zoned_dt` now selects the
+  earliest-occurrence policy for a literal that writes no offset. An offset
+  written beside the bracket still selects its own occurrence of the
+  overlap, and the 2026-11-02 gap shift above stands. `zone_offset_at` — the
+  exported resolver this ADR defines — is unchanged, and its
+  Bolt/arithmetic callers keep their pinned outcomes.
+- **2026-12-03 — the exported resolvers accept the `UTC`/`GMT`-prefixed
+  family as its constant offset.** `zone_offset_at` and
+  `zone_offset_at_utc` resolve a `UTC`/`GMT`-prefixed zone spelling
+  (`UTC`, `GMT+03:00`, …) through the one offset grammar instead of the
+  tz database: the family is the reference engine's `ZoneId.of("UTC")`
+  class, a zone *region* with fixed rules there, whose offset never
+  depends on the wall clock or the instant — chrono-tz cannot parse the
+  prefixed tails, and the constant offset is the family's exact rules.
+  This refines the 2026-12-02 note above ("the exported resolver is
+  unchanged"): the resolver's IANA calendar path is unchanged, and the
+  family arm is an accepted-spelling widening, not a new policy — the
+  Bolt DateTimeZoneId decoder's `tz_id` of `"GMT+03:00"` (a real Neo4j
+  value) resolved to an unknown-zone refusal before it. A wall clock in
+  such a zone is never in a gap or an overlap, so the typed outcomes
+  stand.

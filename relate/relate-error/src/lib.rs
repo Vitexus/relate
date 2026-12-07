@@ -30,17 +30,17 @@ mod nested_class;
 mod storage;
 
 pub use classification::{
-    client_message, error_info, log_internal_original, ErrorInfo, ErrorStage, ARGUMENT_ERROR_CODE,
-    ARGUMENT_VALUE_ERROR_CODE, ARITHMETIC_ERROR_CODE, CONSTRAINT_VALIDATION_FAILED_CODE,
-    DATABASE_NOT_FOUND_CODE, ENTITY_NOT_FOUND_CODE, INTERNAL_ERROR_INFO, INTERNAL_MESSAGE,
-    MEMORY_POOL_OUT_OF_MEMORY_CODE, OUTDATED_CODE, PARAMETER_MISSING_CODE,
+    client_message, embedded_message, error_info, log_internal_original, ErrorInfo, ErrorStage,
+    ARGUMENT_ERROR_CODE, ARGUMENT_VALUE_ERROR_CODE, ARITHMETIC_ERROR_CODE,
+    CONSTRAINT_VALIDATION_FAILED_CODE, DATABASE_NOT_FOUND_CODE, INTERNAL_ERROR_INFO,
+    INTERNAL_MESSAGE, MEMORY_POOL_OUT_OF_MEMORY_CODE, OUTDATED_CODE, PARAMETER_MISSING_CODE,
     PROCEDURE_CALL_FAILED_CODE, PROCEDURE_NOT_FOUND_CODE, SEMANTIC_ERROR_CODE, SYNTAX_ERROR_CODE,
     TRANSACTION_OUT_OF_MEMORY_CODE, TRANSACTION_TIMED_OUT_CLIENT_CONFIGURATION_CODE,
     TRANSACTION_TIMED_OUT_CODE, TYPE_ERROR_CODE, UNKNOWN_ERROR_CODE,
 };
 pub use nested_class::{
-    nested_error_class, NestedErrorClass, GQLSTATUS_DATABASE_NOT_FOUND, GQLSTATUS_GENERAL,
-    GQLSTATUS_SYNTAX,
+    nested_error_class, NestedErrorClass, ACCESS_MODE_CODE, ENTITY_NOT_FOUND_CODE,
+    GQLSTATUS_DATABASE_NOT_FOUND, GQLSTATUS_GENERAL, GQLSTATUS_SYNTAX,
 };
 pub use relate_core::{
     duplicate_variable_detail, undefined_variable_detail, unknown_function_detail, ErrorKind,
@@ -49,15 +49,19 @@ pub use relate_core::{
 pub use relate_parser::ParseError;
 pub use storage::StorageError;
 
-/// The two `COUNT { … }` statement-shape UNION rule message bodies (CIP-66),
-/// single-sourced because two layers raise them byte-identically after
-/// [`ErrorKind::DifferentColumnsInUnion`]'s name: the front's validate
-/// battery (`validate_count_subquery_union_shapes`, rejecting before
-/// lowering) and the executor's per-row defense-in-depth scan
+/// The `COUNT { … }` statement-shape UNION mix rule's message body
+/// (CIP-66), single-sourced because two layers raise it byte-identically
+/// after [`ErrorKind::DifferentColumnsInUnion`]'s name: the front's
+/// validate battery (`validate_count_subquery_union_shapes`, rejecting
+/// before lowering) and the executor's per-row defense-in-depth scan
 /// (`eval_count_query`, for callers that bypass validation). The rendered
 /// text is pinned contract (ADR-0003's message immutability rule).
+/// REL8-2678 retired the sibling constant this shared (an all-omitted
+/// distinct UNION is now judged arm-by-arm by the 42N71
+/// allowed-conclusion list — `relate_parser::error::conclusion_refusal_message`
+/// — not blanket-rejected), so this mix rule is the family's one
+/// remaining shared body.
 pub const COUNT_UNION_MIX_MESSAGE: &str = "cannot mix explicit and omitted RETURN";
-pub const COUNT_UNION_OMITTED_MESSAGE: &str = "omitted RETURN requires UNION ALL";
 
 /// The typed engine error channel. Per ADR 0003 it has four variants:
 ///

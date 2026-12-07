@@ -61,7 +61,7 @@ fn importing_with_may_only_name_outside_variables() {
         "WITH 1 AS n CALL { WITH n+1 AS x RETURN x } RETURN x",
         "WITH 1 AS n CALL { WITH collect(n) AS ns RETURN ns } RETURN ns",
         "WITH 1 AS n CALL { WITH *, 1 AS x RETURN x } RETURN x",
-        "WITH 1 AS n CALL { WITH n ORDER BY n.prop RETURN x } RETURN x",
+        "WITH 1 AS n CALL { WITH n ORDER BY n.prop RETURN n AS y } RETURN y",
         "WITH 1 AS n CALL { WITH DISTINCT n RETURN n+1 AS x } RETURN x",
         "WITH 1 AS n CALL { WITH n LIMIT 1 RETURN n+1 AS x } RETURN x",
         "WITH 1 AS n CALL { WITH n AS m RETURN m+1 AS x UNION WITH n RETURN n-1 AS x } RETURN x",
@@ -168,4 +168,139 @@ fn a_with_bearing_expression_body_still_rejects_unwind_shadowing() {
 fn a_use_after_a_transactions_call_is_still_misplaced() {
     let err = crate::rejection("MATCH (n) CALL { CREATE (:X) } IN TRANSACTIONS USE neo4j RETURN n");
     assert!(err.contains("InvalidPlacementOfUseClause"), "{err}");
+}
+
+/// The juxtaposition gate runs on write-clause pattern positions too:
+/// the pair is the pattern grammar's rule, indifferent to whether the
+/// clause reads or writes, so CREATE and MERGE answer the same message
+/// the MATCH paths do. This corpus pins the planner layer's own facts —
+/// the two repro rows' exact rejection text, and that the comma form
+/// still plans; the wider spelling family (pair at head/tail/middle,
+/// shared boundary variable, named-path spelling, a group body as the
+/// whole pattern, a juxtaposed sibling beside a comma-separated
+/// neighbour) and the executing comma-form controls are pinned once,
+/// engine-side, in `match_shape_validation.rs`'s write-clause section.
+/// (A spelling that also carries a write-only fault — a var-length
+/// relationship or a quantified group — answers the front end's write
+/// rejection first, as it already did.)
+#[test]
+fn write_clause_patterns_run_the_juxtaposition_gate() {
+    for src in ["CREATE (a) (b)", "MERGE (a) (b)"] {
+        let err = rejection(src);
+        assert!(
+            err.contains("Juxtaposition is currently only supported for quantified path patterns"),
+            "{src}: {err}"
+        );
+    }
+    accepted("CREATE (a), (b)");
+}
+
+/// The map-form SET source rule reaches the planner's entry through the
+/// front end's validation: a statically non-map source (a literal-typed
+/// expression, or a property read off an entity — live's `'ANY'`) is the
+/// compile-time 22NB1 rejection, while a source that can be a map plans.
+/// The wider spelling family is pinned front-side, beside the rule
+/// (`validate/set_map_source/tests.rs`).
+#[test]
+fn a_statically_non_map_set_source_is_rejected() {
+    for (src, kind) in [
+        ("MATCH (n) SET n = 1/0", "INTEGER"),
+        ("MATCH (n) SET n += 'x'", "STRING"),
+        ("MATCH (h:Holder) MATCH (n) SET n = h.lbl", "ANY"),
+    ] {
+        let err = rejection(src);
+        assert!(
+            err.contains(&format!(
+                "InvalidArgumentType: Type mismatch: expected to be MAP, NODE or RELATIONSHIP but was '{kind}'"
+            )),
+            "{src}: {err}"
+        );
+    }
+    for src in [
+        "MATCH (n) SET n = $map",
+        "MATCH (n), (m) SET n = properties(m)",
+        "UNWIND $rows AS row MATCH (n) SET n += row.props",
+    ] {
+        accepted(src);
+    }
+}
+
+/// REL8-2590: an aggregate nested inside an aggregate rejects wherever
+/// the nesting hides — a `CASE` arm or a scalar wrapper's arguments
+/// around the inner call, and the clause-level nested statement bodies
+/// (a `CALL { … }` subquery body, a UNION arm beyond the head) the
+/// scope driver's clause loop cannot see — with the same
+/// `NestedAggregation` the direct `count(count(*))` raises, instead of
+/// silently answering a value (`max(CASE … count(*) …)` answered null,
+/// `size(collect(sum(0.5)))` answered 0). The nesting-free neighbours
+/// plan: a scalar wrapper over one aggregate, a CASE over plain values
+/// inside an aggregate, and clean aggregations inside a nested body.
+#[test]
+fn aggregates_nested_in_aggregates_reject_through_every_spelling() {
+    for src in [
+        "MATCH (n:Person) RETURN max(CASE WHEN false THEN count(*) ELSE 25 END) AS x",
+        "UNWIND [] AS u RETURN size(collect(sum(0.5))) AS x",
+        "CALL () { MATCH (n:Person {name:'nobody'}) RETURN count(count(*)) AS k } RETURN k",
+        "UNWIND [1, 2] AS u RETURN max(CASE u WHEN 1 THEN count(*) ELSE 0 END) AS x",
+        "UNWIND [1, 2] AS u RETURN head(collect(collect(u))) AS x",
+        "CALL { CALL { RETURN count(count(*)) AS k } RETURN k } RETURN k",
+        "MATCH (n) RETURN 1 AS x UNION MATCH (m) RETURN count(count(*)) AS x",
+        "MATCH (n) RETURN EXISTS { MATCH (m) RETURN count(count(*)) } AS e",
+        "MATCH (n) RETURN COUNT { MATCH (m) RETURN count(count(*)) } AS c",
+    ] {
+        let err = rejection(src);
+        assert!(err.contains("NestedAggregation"), "{src}: {err}");
+    }
+    for src in [
+        "UNWIND [1, 2] AS u RETURN size(collect(u)) AS s",
+        "UNWIND [1, 2] AS u RETURN max(CASE WHEN u > 1 THEN u ELSE 0 END) AS x",
+        "UNWIND [1, 2] AS u RETURN CASE WHEN true THEN count(*) ELSE 0 END AS x",
+        "CALL { MATCH (n) WITH count(n) AS c RETURN c } RETURN c",
+        // Two aggregates beside each other inside a body, not nested.
+        "CALL { MATCH (n) WITH count(n) + count(*) AS x RETURN x } RETURN x",
+        "MATCH (n:Person) CALL (n) { MATCH (m:Movie) RETURN count(m) AS c } RETURN n, c",
+        "MATCH (n) RETURN EXISTS { MATCH (m) RETURN m } AS e",
+    ] {
+        accepted(src);
+    }
+}
+
+/// REL8-2592: a MATCH's WHERE is a per-row filter, never a HAVING — an
+/// aggregate in it rejects with the one `InvalidAggregation`, whatever
+/// the boolean around it folds to and whether or not the pattern carries
+/// a quantified path pattern. The QPP form used to slip past the check
+/// (the planner's QPP exemption), failing only at execution on a
+/// populated graph and silently accepting on an empty one; the
+/// constant-folded forms hide the aggregate behind `OR true` /
+/// `AND false`, which the reference engine still rejects at compile time.
+/// The legal neighbours plan: an aggregating projection, and the
+/// aggregating WHERE of an aggregating WITH (HAVING, ADR-0453).
+#[test]
+fn an_aggregate_in_a_match_where_rejects_qpp_or_constant_folded_alike() {
+    for src in [
+        "MATCH (n1:Person) WHERE (count(*) > 1) OR true RETURN n1.name",
+        "MATCH (n1:Person) WHERE false AND (count(*) > 1) RETURN n1.name",
+        "MATCH (:Genre)-[:IN_GENRE*2]-(n1:Person) WHERE (count(*) > 1) OR true RETURN n1.name",
+        "MATCH (n:Person)-[:KNOWS*1..2]->(m) WHERE count(*) > 1 RETURN n",
+        "MATCH (n:Person)-[:KNOWS*1..2]->(m) WHERE n.age > count(*) RETURN n",
+        // The agreeing non-constant shape, unchanged.
+        "MATCH (n1:Person) WHERE (count(*) > 1) OR (n1.name = 'x') RETURN n1.name",
+    ] {
+        let err = rejection(src);
+        assert!(
+            err.contains("InvalidAggregation: aggregations are not allowed in WHERE"),
+            "{src}: {err}"
+        );
+    }
+    for src in [
+        "MATCH (n) RETURN count(*) AS c",
+        // A legal aggregation context stays legal beside the same
+        // constant-folded boolean.
+        "MATCH (n) RETURN count(*) AS c, true OR false AS t",
+        "MATCH (u:U) WITH u.v AS g, count(*) AS c WHERE count(*) > 2 RETURN collect(g) AS gs",
+        // A QPP-bearing MATCH with a plain predicate is untouched.
+        "MATCH (n:Person)-[:KNOWS*1..2]->(m) WHERE n.age > 1 RETURN n",
+    ] {
+        accepted(src);
+    }
 }
