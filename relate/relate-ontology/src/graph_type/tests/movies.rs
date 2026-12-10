@@ -20,7 +20,7 @@ fn movies_mapping() -> GraphTypeMapping {
 
 /// Node types, in document order: no aliases, the identifying labels,
 /// the implied labels, the declared property names (the resolved
-/// names — `email`'s display name is `e-mail`) — and the required
+/// names) — and the required
 /// declarations are NOT NULL.
 #[test]
 fn node_types_declare_labels_and_properties() {
@@ -30,7 +30,7 @@ fn node_types_declare_labels_and_properties() {
     assert_eq!(actor.alias, None);
     assert_eq!(actor.identifying_label, "Actor");
     assert!(actor.implied_labels.is_empty());
-    assert_eq!(property_names(actor), ["id", "name", "e-mail"]);
+    assert_eq!(property_names(actor), ["id", "name", "email"]);
     let movie = &mapping.body.node_types[1];
     assert_eq!(movie.alias, None);
     assert_eq!(movie.identifying_label, "Movie");
@@ -125,9 +125,9 @@ fn constraint_definitions_keep_document_order_and_names() {
                 GraphTypeConstraintVerb::Key
             ),
             (
-                Some("e-mail_Actor_uniq".to_owned()),
+                Some("email_Actor_uniq".to_owned()),
                 false,
-                vec!["e-mail".to_owned()],
+                vec!["email".to_owned()],
                 GraphTypeConstraintVerb::Unique
             ),
             (
@@ -152,20 +152,36 @@ fn constraint_definitions_keep_document_order_and_names() {
     );
 }
 
-/// The seven skip reports, exactly.
+/// The seven skip reports, exactly — the four structured cells each
+/// (ADR-0826).
 #[test]
 fn skip_reports_are_the_seven_exactly() {
     let mapping = movies_mapping();
     assert_eq!(
-        mapping.skipped,
+        rendered(&mapping.skipped),
         [
-            "aliases on DIRECTED",
-            "cardinality on ACTED_IN.to",
-            "description on DIRECTED",
-            "description on DIRECTED.score",
-            "one_of on Movie.genre",
-            "optional labels on Movie",
-            "reference on DIRECTED",
+            row("DIRECTED", None, "NO_EQUIVALENT", "aliases on DIRECTED"),
+            row(
+                "ACTED_IN",
+                None,
+                "NO_EQUIVALENT",
+                "cardinality on ACTED_IN.to"
+            ),
+            row("DIRECTED", None, "NO_EQUIVALENT", "description on DIRECTED"),
+            row(
+                "DIRECTED",
+                Some("score"),
+                "NO_EQUIVALENT",
+                "description on DIRECTED.score"
+            ),
+            row(
+                "Movie",
+                Some("genre"),
+                "NO_EQUIVALENT",
+                "one_of on Movie.genre"
+            ),
+            row("Movie", None, "NO_EQUIVALENT", "optional labels on Movie"),
+            row("DIRECTED", None, "NO_EQUIVALENT", "reference on DIRECTED"),
         ]
     );
 }

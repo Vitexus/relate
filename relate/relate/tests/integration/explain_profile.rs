@@ -12,8 +12,9 @@ use crate::common;
 
 use relate::{QueryType, Value};
 
+use common::fixtures::connection;
 use common::plan::{find_node, find_nodes, plan};
-use common::{connection, scalar_one};
+use common::rows::scalar_one;
 use relate_model::wire::plan_keys;
 
 #[test]
@@ -274,7 +275,11 @@ fn profile_returns_data_plus_statistics() {
     // The per-operator metrics: rows produced and elapsed time, > 0 for
     // an operator that did work.
     let metrics = scan.metrics.expect("the scan operator's metrics");
-    assert_eq!(metrics.rows, 2, "the scan produced the two Person rows");
+    assert_eq!(
+        metrics.rows,
+        Some(2),
+        "the scan produced the two Person rows"
+    );
     assert!(metrics.time_ns > 0, "{metrics:?}");
 }
 
@@ -307,7 +312,7 @@ fn profile_read_reports_no_mutations() {
     assert_eq!(result.header.columns, ["n"]);
     let tree = plan(&result);
     let metrics = tree.metrics.expect("the projection operator's metrics");
-    assert_eq!(metrics.rows, 1);
+    assert_eq!(metrics.rows, Some(1));
     assert_eq!(result.stats.nodes_created, 0);
 }
 
@@ -327,7 +332,7 @@ fn profile_conditional_reports_the_memory_of_its_output_rows() {
     assert_eq!(result.rows.len(), 2, "the WHEN projects both driving rows");
     let conditional = find_node(plan(&result), "Conditional").expect("the WHEN operator");
     let metrics = conditional.metrics.expect("the WHEN operator's metrics");
-    assert_eq!(metrics.rows, 2);
+    assert_eq!(metrics.rows, Some(2));
     assert!(
         metrics.memory_bytes >= 2 * value.len() as u64,
         "the tick reads the clause's output rows, not nulled slots: {metrics:?}"
@@ -613,9 +618,12 @@ fn explain_bare_relationship_expand_has_no_ladder_estimate() {
     assert!(expand.details.contains("()-[k:KNOWS]->()"), "{tree:?}");
     assert!(expand.estimate.is_none(), "{tree:?}");
     // The wire form carries neither key.
-    assert_eq!(common::wire_arg(expand, plan_keys::ESTIMATED_ROWS), None);
     assert_eq!(
-        common::wire_arg(expand, plan_keys::ESTIMATE_PROVENANCE),
+        common::plan::wire_arg(expand, plan_keys::ESTIMATED_ROWS),
+        None
+    );
+    assert_eq!(
+        common::plan::wire_arg(expand, plan_keys::ESTIMATE_PROVENANCE),
         None
     );
 }
@@ -759,166 +767,6 @@ fn explain_range_start_narrates_node_index_seek_by_range() {
         Some(3),
         "the window over ages 8..10: {tree:?}"
     );
-}
-
-const FUSED_STATEMENT: &str = "MATCH (p:Person)-[:ACTED_IN]->(m:Movie)<-[:ACTED_IN]-(co:Person) \
-                                WHERE p.name = 'Alice' RETURN co.name";
-
-/// The seek-started fixture's `EXPLAIN` and `PROFILE` trees, each with
-/// its prefix: the fused parent is `children[0]` of the root.
-fn fused_breakdown_trees() -> Vec<(&'static str, relate::PlanNode)> {
-    let mut conn = connection();
-    conn.query("CREATE RANGE INDEX person_name FOR (p:Person) ON (p.name)")
-        .unwrap();
-    conn.query(
-        "CREATE (a:Person {name: 'Alice'})-[:ACTED_IN]->(m:Movie {title: 'Dune'})\
-         <-[:ACTED_IN]-(b:Person {name: 'Bob'})",
-    )
-    .unwrap();
-    ["EXPLAIN", "PROFILE"]
-        .into_iter()
-        .map(|prefix| {
-            let result = conn.query(&format!("{prefix} {FUSED_STATEMENT}")).unwrap();
-            (prefix, plan(&result).clone())
-        })
-        .collect()
-}
-
-fn step_metrics(step: &relate::PlanNode) -> Option<relate::FusedChildMetrics> {
-    step.fused().and_then(|fused| fused.metrics)
-}
-
-/// Virtual plan operators: an index-seek-started MATCH breaks down into
-/// display-only fused children — the seek step and one `Expand` step per
-/// hop of the logical pattern, each fused into the parent. EXPLAIN and
-/// PROFILE build the same shape.
-#[test]
-fn fused_breakdown_has_a_seek_step_and_one_expand_step_per_hop() {
-    for (prefix, tree) in fused_breakdown_trees() {
-        let parent = &tree.children[0];
-        assert_eq!(parent.operator, "NodeIndexSeek", "{prefix}: {tree:?}");
-        assert!(
-            parent.fused().is_none(),
-            "{prefix}: the parent is the fused operator"
-        );
-        assert_eq!(
-            parent.children.len(),
-            3,
-            "{prefix}: the seek step plus one Expand step per hop: {tree:?}"
-        );
-        let seek = &parent.children[0];
-        assert_eq!(seek.operator, "NodeIndexSeek", "{prefix}: {tree:?}");
-        assert_eq!(
-            seek.details, "RANGE INDEX p:Person(name) WHERE name = 'Alice'",
-            "{prefix}: {tree:?}"
-        );
-        let hop0 = &parent.children[1];
-        assert_eq!(hop0.operator, "Expand", "{prefix}: {tree:?}");
-        assert_eq!(
-            hop0.details, "(p:Person)-[:ACTED_IN]->(m:Movie)",
-            "{prefix}: {tree:?}"
-        );
-        let hop1 = &parent.children[2];
-        assert_eq!(
-            hop1.details, "(m:Movie)<-[:ACTED_IN]-(co:Person)",
-            "{prefix}: {tree:?}"
-        );
-        for step in &parent.children {
-            assert_eq!(
-                step.fused().map(|fused| fused.parent),
-                Some(parent.id),
-                "{prefix}: {tree:?}"
-            );
-        }
-    }
-}
-
-/// The steps carry estimates off the ADR-0218 ladder, and the ids stay
-/// pre-order and dense: the steps ride right behind their parent.
-#[test]
-fn fused_breakdown_steps_carry_estimates_and_dense_pre_order_ids() {
-    for (prefix, tree) in fused_breakdown_trees() {
-        let parent = &tree.children[0];
-        let (seek, hop0, hop1) = (
-            &parent.children[0],
-            &parent.children[1],
-            &parent.children[2],
-        );
-        assert_eq!(seek.estimated_rows(), Some(1), "{prefix}: {tree:?}");
-        assert!(hop0.estimated_rows().is_some(), "{prefix}: {tree:?}");
-        assert!(hop1.estimated_rows().is_some(), "{prefix}: {tree:?}");
-        assert_eq!(parent.id, 1, "{prefix}: {tree:?}");
-        assert_eq!((seek.id, hop0.id, hop1.id), (2, 3, 4), "{prefix}: {tree:?}");
-    }
-}
-
-/// On PROFILE the parent keeps the clause's totals and a child carries a
-/// metric only where a real counter measured the step (the seek's phase
-/// time and node reads) — never a copy of the parent's rows, time or
-/// memory. EXPLAIN measures nothing.
-#[test]
-fn fused_breakdown_children_carry_only_measured_metrics() {
-    for (prefix, tree) in fused_breakdown_trees() {
-        let parent = &tree.children[0];
-        let (seek, hop0, hop1) = (
-            &parent.children[0],
-            &parent.children[1],
-            &parent.children[2],
-        );
-        if prefix == "PROFILE" {
-            let parent_metrics = parent.metrics.expect("PROFILE stamps the clause");
-            assert!(parent_metrics.rows > 0, "{tree:?}");
-            let seek_metrics = step_metrics(seek).expect("the seek step's pair");
-            assert!(seek_metrics.node_reads >= 1, "{tree:?}");
-            assert!(
-                seek.metrics.is_none() && hop0.metrics.is_none() && hop1.metrics.is_none(),
-                "a child never copies the parent's rows, time or memory: {tree:?}"
-            );
-            assert!(
-                step_metrics(hop0).is_none() && step_metrics(hop1).is_none(),
-                "no real per-hop counter exists: {tree:?}"
-            );
-        } else {
-            assert!(step_metrics(seek).is_none(), "EXPLAIN measures nothing");
-        }
-    }
-}
-
-/// The wire form carries the fused fact beside the id and details — the
-/// `FusedInto` key's presence IS "fused child", no separate flag — and
-/// never the parent's metric block on a child.
-#[test]
-fn fused_breakdown_wire_form_links_each_child_to_its_parent() {
-    for (prefix, tree) in fused_breakdown_trees() {
-        let parent = &tree.children[0];
-        let (seek, hop0) = (&parent.children[0], &parent.children[1]);
-        assert_eq!(
-            common::wire_arg(seek, "Fused"),
-            None,
-            "{prefix}: no redundant flag beside the parent link"
-        );
-        assert_eq!(
-            common::wire_arg(seek, "FusedInto"),
-            Some(Value::Int(parent.id as i64)),
-            "{prefix}"
-        );
-        assert_eq!(
-            common::wire_arg(seek, "Rows"),
-            None,
-            "{prefix}: a child never carries the parent's rows"
-        );
-        if prefix == "PROFILE" {
-            assert!(
-                matches!(common::wire_arg(seek, "SeekTimeNs"), Some(Value::Int(_))),
-                "{prefix}: the seek step's measured pair rides the wire"
-            );
-            assert_eq!(
-                common::wire_arg(hop0, "SeekTimeNs"),
-                None,
-                "{prefix}: a hop step carries no metrics"
-            );
-        }
-    }
 }
 
 #[test]

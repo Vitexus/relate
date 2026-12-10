@@ -4,7 +4,8 @@
 
 | Form | Open as | Notes |
 |------|---------|-------|
-| Directory | `relate --database ./mydata` | WAL + snapshot (Parquet by default in builds with that codec, else JSON; `--help` lists what is compiled in). `--snapshot-format` only on an **empty** directory (values as `--help` lists); never mix codecs in one database. Parquet checkpoints are wide-column parts (ADR-0553). |
+| Directory | `relate --database ./mydata` | WAL + snapshot (Parquet by default in builds with that codec, else JSON; `--help` lists what is compiled in). `--snapshot-format` on an **empty** directory or unbootstrapped markdown vault (values as `--help` lists); never mix codecs in one database. Parquet checkpoints are wide-column parts (ADR-0553). Unbootstrapped markdown vaults open directly into memory with zero disk mutations under `--read-only`, `--load`, `clone`, and `serve --read-only` — auto-detected from `.md` files or committed ontology (`ontology.yaml`/`ontology.json`/`relate.yaml`), or on any existing directory with `--snapshot-format markdown`; `--read-only=live` is refused without a WAL (ADR-0807). |
+| Markdown vault | `relate --database ./notes --snapshot-format markdown` | A folder of `<Label>/<name>.md` notes (YAML frontmatter, `[[wikilinks]]` as relationships) is the store; a hidden `.relate/` sidecar holds the WAL and manifest, and `index.md`/`log.md` views are regenerated. A writable open needs the flag (a plain folder never auto-detects); `--read-only`/`--load` auto-detect. `--markdown-body-properties` (or `RELATE_MARKDOWN_BODY_PROPERTIES`) picks which properties render as the note body. Guide: `docs/guides/obsidian-vault.md`; example: `relate/relate-storage/tests/fixtures/odyssey-vault/`. |
 | Single file | `relate --database ./mydata.rl` | `.rl` bundle: WAL + snapshot inside one host file (ADR-0074). Same semantics as the directory form — copy the one file to back it up. |
 | Ephemeral | `relate` | Gone when the process exits. Default when no path is given. |
 
@@ -16,7 +17,9 @@ imported by copying it to `<dir>/graph.json` before opening.
 - Durability model: `full` (default) barriers the WAL before acknowledgement;
   `everysecond` barriers in the background; `snapshot` relies on completed
   checkpoints. A checkpoint rewrites the snapshot (Parquet shards or
-  `graph.json`).
+  `graph.json`). Force one on demand with the `.checkpoint` dot command, or,
+  over a served surface (HTTP, Bolt, MCP), the standalone statement
+  `CALL db.checkpoint()` (yields `success, message`; ADR-0839).
 - Directory backup: `relate clone ./db ./db-clone`. The source stays
   read-only, including beside a writer, and the clone is a new directory at
   the LSN visible on open. It does not follow later commits. Refused for
@@ -148,9 +151,9 @@ db.ontology.set($ontology)` stored one. The document engine is the
 published spec library (ADR-0744 §4): a refused document's validation
 messages are the library's own texts. Under the same opt-in,
 `CALL dbms.listCapabilities() YIELD name, value WHERE name =
-'ontology.supported.version' RETURN value` answers the highest spec
-version the engine accepts (today `1.2.0`, as
-`{"value":"1.2.0"}`, ADR-0741) — the
+'ontology.supported_version' RETURN value` answers the highest spec
+version the engine accepts (today `2.0.0`, as
+`{"value":"2.0.0"}`, ADR-0741) — the
 same pin `set` validates against, so check it before writing a document
 against a newer spec.
 The procedures act on the session database and only `neo4j` holds the

@@ -87,7 +87,8 @@ fn put_group_values<const N: usize>(
 /// emission helper per riding group beside this fn, so base_args
 /// reads as base fields + row estimate + peak workspace + metrics.
 pub(super) fn put_metrics(args: &mut BTreeMap<String, Value>, metrics: &ClauseMetrics) {
-    put_metric(args, plan_keys::ROWS, u128::from(metrics.rows));
+    // An uncounted `Rows` (ADR-0866) is absent, never a fabricated number.
+    put_optional_metric(args, plan_keys::ROWS, metrics.rows.map(u128::from));
     put_metric(args, plan_keys::TIME_NS, metrics.time_ns);
     put_metric(args, plan_keys::DB_HITS, u128::from(metrics.db_hits));
     // ADR-0463: the expression allocation charged by the operator's
@@ -101,6 +102,12 @@ pub(super) fn put_metrics(args: &mut BTreeMap<String, Value>, metrics: &ClauseMe
         args,
         plan_keys::EXPRESSION_BUILT_BYTES,
         u128::from(metrics.expression_built_bytes),
+    );
+    // ADR-0871: per-operator peak working-set bytes, emitted only when nonzero.
+    put_optional_metric(
+        args,
+        plan_keys::PEAK_WORKING_SET_BYTES,
+        (metrics.peak_working_set_bytes > 0).then(|| u128::from(metrics.peak_working_set_bytes)),
     );
     put_read_kinds_and_phases(args, metrics);
     put_start(args, metrics.start);
@@ -148,7 +155,8 @@ fn put_start(args: &mut BTreeMap<String, Value>, start: Option<relate_executor::
 }
 
 /// LABS-1117: which rung served the clause's MATCH walk — the chain,
-/// the hub-star, the frontier-NFA rung, or the per-row walker.
+/// the hub-star, the frontier-NFA rung, the shortest-path route, or the
+/// per-row walker.
 /// Emitted only when a rung served the clause, with the metric set;
 /// the chain's hop count rides beside it.
 fn put_kernel(args: &mut BTreeMap<String, Value>, kernel: Option<relate_executor::KernelRung>) {

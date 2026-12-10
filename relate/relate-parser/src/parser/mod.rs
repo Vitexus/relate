@@ -2,12 +2,15 @@ use crate::ast::*;
 use crate::error::{ParseError, ParseResult, SUPPORTED_CYPHER_VERSION};
 use crate::lexer::tokenize_with_options;
 use crate::token::{is_clause_boundary, is_contextual_clause_keyword, Token, TokenType};
+use relate_model::{SourceSpan, Spanned};
 use relate_names::SmallName;
 mod comprehension_where;
+mod hop_args;
 mod side_effects;
 mod speculation;
 
 use comprehension_where::{ComprehensionWhereContext, PipeScan};
+pub use hop_args::{HopArg, HopArgs, ParsedStatement};
 use side_effects::{LabelMixFlags, LabelMixTarget, PatternSideEffectFlags};
 use speculation::{ProbeGate, Speculation};
 
@@ -106,6 +109,25 @@ pub fn parse_with_options(
     parser.parse()
 }
 
+/// [`parse_with_options`] with the statement's bound parameters, so a
+/// variable-length hop bound written as a parameter (`*1..$n`, gated by
+/// `varlen-param-bounds`, ADR-0869) resolves to its integer while the AST is
+/// built: everything downstream sees the literal spelling's tree. The result
+/// also says whether any bound came from a parameter ([`ParsedStatement`]).
+pub fn parse_with_hop_args<'a>(
+    input: &'a str,
+    options: crate::lexer::ParseOptions,
+    hop_args: HopArgs<'a>,
+) -> ParseResult<ParsedStatement> {
+    let mut parser = Parser::new(input, "query text", options)?;
+    parser.hop_args = Some(hop_args);
+    let statement = parser.parse()?;
+    Ok(ParsedStatement {
+        statement,
+        hop_params_used: parser.hop_param_used,
+    })
+}
+
 /// Parse a bare value expression under explicit parse-affecting preview
 /// opt-ins ([`crate::lexer::ParseOptions`]). Used for CIP-261 interpolation
 /// embeds: the `{...}` body of an interpolated string literal is a full
@@ -123,7 +145,26 @@ pub(crate) fn parse_expression_str_with_options(
     input: &str,
     options: crate::lexer::ParseOptions,
 ) -> ParseResult<Expr> {
+    parse_expression_text(input, options, true)
+}
+
+/// The interpolation-embed sub-parse: [`parse_expression_str_with_options`]
+/// with every node left unspanned, since the fragment's offsets are not
+/// positions in the statement (ADR-0800).
+pub(crate) fn parse_embedded_expression_str(
+    input: &str,
+    options: crate::lexer::ParseOptions,
+) -> ParseResult<Expr> {
+    parse_expression_text(input, options, false)
+}
+
+fn parse_expression_text(
+    input: &str,
+    options: crate::lexer::ParseOptions,
+    spans: bool,
+) -> ParseResult<Expr> {
     let mut parser = Parser::new(input, "expression text", options)?;
+    parser.spans = spans;
     let expr = parser.parse_expression()?;
     if parser.peek().ty != TokenType::EOF {
         return Err(parser
@@ -234,9 +275,6 @@ struct Parser<'a> {
     /// [`MAX_NESTING_DEPTH`] (ADR-0257) so deeply nested subquery bodies
     /// cannot overflow the stack via pure statement recursion.
     statement_depth: u32,
-    /// Memo for [`Parser::path_ident_never_bound`]: the token scan runs at
-    /// most once per parse.
-    path_ident_never_bound_memo: std::cell::OnceCell<bool>,
     /// Current statement-block nesting depth (ADR-0257): incremented on
     /// entering `parse_statement_block`, decremented on exit. Every
     /// statement-nesting cycle funnels through `parse_statement_block` --
@@ -317,6 +355,19 @@ struct Parser<'a> {
     /// entry point's options; never mutated mid-parse, so nested and
     /// speculative parses all observe one dialect.
     options: crate::lexer::ParseOptions,
+    /// The statement's bound parameters as far as a variable-length hop
+    /// bound needs them (ADR-0869): `None` outside the parameterized entry.
+    hop_args: Option<HopArgs<'a>>,
+    /// Whether any hop bound was read from a parameter, so the caller can
+    /// keep a statement whose plan depends on parameter values out of the
+    /// plan cache.
+    hop_param_used: bool,
+    /// Whether token offsets are statement positions, so expression nodes
+    /// carry spans (ADR-0800). `false` only for an interpolation embed's
+    /// fragment, lexed apart from the statement with its escapes resolved:
+    /// its offsets would point into the wrong text, so its nodes stay
+    /// unspanned.
+    spans: bool,
     /// Which label-mixing accumulator the clause being parsed feeds (see
     /// [`LabelMixTarget`]). Saved and restored around each clause so a
     /// nested subquery body's clauses choose their own side.
@@ -446,7 +497,6 @@ impl<'a> Parser<'a> {
             label_mix_target: LabelMixTarget::None,
             in_when_branch_body: 0,
             statement_depth: 0,
-            path_ident_never_bound_memo: std::cell::OnceCell::new(),
             block_depth: 0,
             expr_depth: 0,
             clause_depth: 0,
@@ -456,6 +506,9 @@ impl<'a> Parser<'a> {
             speculation: Speculation::default(),
             pattern_element_depth: 0,
             options,
+            hop_args: None,
+            hop_param_used: false,
+            spans: true,
         })
     }
 
@@ -487,10 +540,11 @@ impl<'a> Parser<'a> {
     /// peek-then-consume pair. (The one site without a token to read —
     /// simple-CASE's plain-value default, `parse_when_operand_element` —
     /// builds from the table's own [`TokenType::EQUALS`] constant.)
-    fn take_comparison_spelling(&mut self) -> Option<&'static str> {
+    fn take_comparison_spelling(&mut self) -> Option<(&'static str, u32)> {
         let spelling = self.peek_type().comparison_spelling()?;
+        let at = self.start_offset();
         self.next_token();
-        Some(spelling)
+        Some((spelling, at))
     }
 
     /// Looks ahead `offset` tokens past the current position (0 == `peek`)
@@ -504,64 +558,33 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// True if the current token is a case-insensitive identifier matching
-    /// `word` — the generic probe for the many contextual keywords that are
-    /// not reserved words in the lexer: type grammar words (`VALUE`,
-    /// `PROPERTY`, `MAP`) and schema/administration words (`DEFAULT`,
-    /// `KEY`, ...).
+    /// True if the current token is an unescaped case-insensitive identifier
+    /// matching `word` (per [`Token::is_bare_ident`]) — the generic probe for
+    /// the many contextual keywords that are not reserved words in the lexer:
+    /// type grammar words (`VALUE`, `PROPERTY`, `MAP`) and schema/administration
+    /// words (`DEFAULT`, `KEY`, ...).
     pub(super) fn peek_is_ident(&self, word: &str) -> bool {
         self.peek_at_is_ident(0, word)
     }
 
-    /// Like `peek_is_ident`, but `offset` tokens ahead (0 == `peek_is_ident`).
+    /// Like [`Self::peek_is_ident`], but `offset` tokens ahead (0 == `peek_is_ident`).
     pub(super) fn peek_at_is_ident(&self, offset: usize, word: &str) -> bool {
-        Self::token_is_ident(self.peek_at(offset), word)
+        self.peek_at(offset).is_bare_ident(word)
     }
 
     /// `<keyword> <non-reserved word>` lookahead: `lead` is the keyword
-    /// token (`AS`, `WITH`), the second token an ident-like non-reserved
+    /// token (`AS`, `WITH`), the second token an unescaped non-reserved
     /// word spelled `word` (`ANALYZER`, `CONSTANT`, `CONSOLIDATED` -- the
     /// set grows with the grammar, so the shape lives once).
     pub(super) fn peek_keyword_word(&self, lead: TokenType, word: &str) -> bool {
-        self.peek_type() == lead
-            && self.peek_at(1).ty.is_ident_like()
-            && self.peek_at(1).literal.eq_ignore_ascii_case(word)
+        self.peek_type() == lead && self.peek_at(1).is_bare_ident(word)
     }
 
-    /// True if `tok` is a case-insensitive identifier matching `word` — the
-    /// token-level core of [`Self::peek_at_is_ident`], for call sites that
+    /// True if `tok` is an unescaped case-insensitive identifier matching
+    /// `word` — delegates to [`Token::is_bare_ident`] for call sites that
     /// already hold the token.
     pub(super) fn token_is_ident(tok: &Token, word: &str) -> bool {
-        tok.ty == TokenType::Identifier && tok.literal.eq_ignore_ascii_case(word)
-    }
-
-    /// Whether the token at absolute index `i` is the identifier `PATH`
-    /// directly followed by `[` -- the one spelling of the constructor's
-    /// opener, shared by the parse-time peek and the whole-statement scan.
-    pub(super) fn is_path_opener_at(&self, i: usize) -> bool {
-        self.tokens
-            .get(i)
-            .is_some_and(|tok| Self::token_is_ident(tok, "PATH"))
-            && self
-                .tokens
-                .get(i + 1)
-                .is_some_and(|next| next.ty == TokenType::LeftBracket)
-    }
-
-    /// Whether every identifier spelled `path` (any case) in the whole
-    /// statement is directly followed by `[`. A variable is introduced and
-    /// used by tokens that are never followed by `[` (`path = ...`, `AS
-    /// path`, `RETURN path`), so when this holds `path` is bound nowhere and
-    /// a `PATH [x]` cannot be a subscript of it: the one-element path
-    /// constructor (ADR-0637). Conservative by construction -- any other use
-    /// of the name keeps the subscript reading.
-    pub(super) fn path_ident_never_bound(&self) -> bool {
-        *self.path_ident_never_bound_memo.get_or_init(|| {
-            self.tokens
-                .iter()
-                .enumerate()
-                .all(|(i, tok)| !Self::token_is_ident(tok, "PATH") || self.is_path_opener_at(i))
-        })
+        tok.is_bare_ident(word)
     }
 
     /// True when the cursor is on the `ALL` set-quantifier spelling
@@ -610,9 +633,9 @@ impl<'a> Parser<'a> {
     /// Returns Some("name") for Variable("name"), or Some("a.b") for nested property accesses
     /// on variables that look like namespace paths.
     fn extract_namespace(expr: &Expr) -> Option<String> {
-        match expr {
-            Expr::Variable(name) => Some(name.with_str(str::to_owned)),
-            Expr::Property(prop) => {
+        match &expr.kind {
+            ExprKind::Variable(name) => Some(name.with_str(str::to_owned)),
+            ExprKind::Property(prop) => {
                 Self::extract_namespace(&prop.expr).map(|ns| format!("{}.{}", ns, prop.property))
             }
             _ => None,
@@ -843,8 +866,10 @@ pub use patterns::selector_is_selective;
 mod schema;
 mod search;
 mod show;
+mod spans;
 mod statement;
 mod types;
+mod value_defs;
 
 // The map-literal key grammar lives in its own leaf; imported here so
 // the subtree's `use super::*` glob imports see it unchanged.

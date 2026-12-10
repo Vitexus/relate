@@ -42,7 +42,9 @@ resolution. No release download or custom extraction occurs at runtime.
 | `RelateDatabase.InMemory`, `DefaultNamespace` | `:memory:` and `neo4j`. |
 | `Open(location)`, `OpenInMemory()`, `OpenReadOnly(location)` | Open/create a store, create an isolated memory store, or open an existing store without writes. Empty/null locations fail. |
 | `OpenAsync(location, cancellationToken)` | Schedules `Open` on the thread pool. Cancellation applies before execution. |
-| `Location`, `IsReadOnly`, `IsDisposed`, `NativeAbiVersion` | Opening location/mode, disposed state, and checked native ABI major. |
+| `OpenBytes(bundleBytes)`, `OpenBytesAsync(bundleBytes, cancellationToken)` | The ephemeral `.rl` bundle-bytes grammar (ADR-0835); see [below](#opening-from-rl-bundle-bytes-adr-0835). |
+| `CloneFromBytes(bundleBytes, destination)`, `CloneFromBytesAsync(bundleBytes, destination, cancellationToken)` | The durable-target bundle-bytes grammar (ADR-0835); nothing is opened — call `Open(destination)` for the clone. |
+| `Location`, `IsReadOnly`, `IsDisposed`, `NativeAbiVersion` | Opening location/mode (`<bundle bytes>` for a bytes open), disposed state, and checked native ABI major. |
 | `Connect(namespace = null)` | Create a session; null selects `neo4j`. Namespace matching is case-insensitive. |
 | `Checkpoint()`, `CheckpointAsync(token)` | Flush a durable store; no-op for memory stores, error for read-only stores. |
 | Database `Dispose()`, `DisposeAsync()` | Idempotently close all owned connections, then the native database. |
@@ -70,9 +72,37 @@ enumerators run before taking the connection lock. If the transaction identity
 changes during preparation (including auto-commit to an explicit transaction),
 the pending query throws `InvalidOperationException` instead of changing scope.
 
-Namespaces are `neo4j` and `system`; `system_ontologies` is available only when
-`RELATE_PREVIEW=ontology` was set before opening the database. A statement's
+Namespaces are `neo4j` and `system`. A statement's
 `USE` target is reported by the result and does not change the session default.
+
+## Opening from `.rl` bundle bytes (ADR-0835)
+
+`RelateDatabase.OpenBytes(bundleBytes)` is the ephemeral grammar: the exact
+contents of a `.rl` single-file bundle — a downloaded artifact, an HTTP
+response body, an attachment — opened in memory as a read-only view with no
+host file, no lock and no filesystem touch on the source side. The snapshot
+loads and any in-bundle WAL past the checkpoint replays; the bytes are read
+only while the load runs. Reads succeed; writes and `Checkpoint` fail with
+the engine's read-only refusal, exactly like `OpenReadOnly`. `IsReadOnly` is
+`true` and `Location` reports the display value `<bundle bytes>`. Bundle
+bytes are untrusted input: a malformed container (including an empty buffer)
+throws a storage-class `RelateException` (`Stage` `Internal`, `Kind`
+`StorageError`), never an empty database. `OpenBytes` takes a
+`ReadOnlySpan<byte>` — a slice of a larger buffer opens without a copy — or a
+`byte[]`; the async twins take a `ReadOnlyMemory<byte>` or a `byte[]` and
+schedule the native work on the thread pool.
+
+`RelateDatabase.CloneFromBytes(bundleBytes, destination)` is the
+durable-target grammar: the same bytes `OpenBytes` reads, published into a new
+store at `destination` by the engine's clone machinery. The destination's
+suffix picks the format (`.rl` or legacy `.cl` bundle, anything else a native
+directory); it must not already exist — an existing destination is refused,
+not adopted — and a failure after it is created removes it. The bytes are
+validated before anything is created: a refused source never leaves a
+destination behind, and `:memory:` is refused as a destination. Nothing is
+opened; call `Open(destination)` for the writable clone. `CloneFromBytes`
+takes the same input forms as `OpenBytes`, and `CloneFromBytesAsync` the
+async forms.
 
 ## Parameters and input validation
 
@@ -99,9 +129,13 @@ requires preserved properties; trimmed/NativeAOT applications are not validated.
 | IEnumerable / byte array, dictionary / object | LIST, MAP |
 
 Locations, Cypher text, namespaces, parameter/map keys and zone IDs are C strings
-and reject embedded NUL with `ArgumentException`. Length-delimited string
-parameter values preserve embedded NUL and UTF-8. Always bind user values as
-parameters instead of concatenating Cypher.
+and reject embedded NUL and lone UTF-16 surrogates with `ArgumentException`.
+Length-delimited string parameter values preserve embedded NUL and UTF-8; a lone
+surrogate (low, high or a reversed pair) in a value, list element, map key or
+parameter name is rejected with `ArgumentException` naming the offending
+parameter path rather than silently stored as U+FFFD, and valid surrogate pairs
+round-trip unchanged. Always bind user values as parameters instead of
+concatenating Cypher.
 
 ## Results and value types
 
@@ -171,7 +205,9 @@ return their bookmark from commit. Null means no commit sequence was produced.
 
 `RelateException` extends Exception and has default, message, message+inner,
 and full-detail constructors. It carries `Code`, `GqlStatus`, `Stage`
-(Unknown/Compile/Runtime/Internal), `IsRetryable` and `Kind` (the
+(Unknown/Compile/Runtime/Internal), `IsRetryable`, `Position` (an `ErrorPosition(Line, Column, Offset)` for an
+error the engine located in the statement, ADR-0824: 1-based line and
+character column, byte offset; `null` otherwise) and `Kind` (the
 machine-readable binding kind, ADR-0745: `"StorageError"`,
 `"SyntaxError"`, `"WriteConflict"` — the failure class to branch on
 without parsing the message; the `Message` is the engine's own text for
@@ -189,5 +225,6 @@ Missing libraries throw `DllNotFoundException`; incompatible binaries can throw
 Run `dotnet run --project docs/api/dotnet/examples` from the repository root
 after building `relate-ffi`. [Program.cs](examples/Program.cs) asserts typed
 parameters, graph values, metadata, namespaces, transactions, errors, async
-queries and result lifetime. The adopted [three-language tests](../../../clients/dotnet/tests)
+queries, result lifetime and the bundle-bytes grammars. The adopted
+[three-language tests](../../../clients/dotnet/tests)
 exercise the remaining value/conversion factories and lifecycle APIs.

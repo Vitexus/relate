@@ -7,10 +7,13 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 
 use relate_core::{Error, Result, Value};
-use relate_ir::{walk_scope_children, ChildScope, Expr};
-use relate_names::SmallName;
+use relate_ir::{walk_scope_children, BinaryOp, ChildScope, Expr};
+use relate_names::{FunctionName, SmallName};
 
-use crate::eval::{binary, eval, eval_case_with, expr_vars, row_independent_leaf, short_circuit};
+use crate::eval::{
+    eval, eval_case_with, eval_connective, eval_function_with, expr_vars, row_independent_leaf,
+    with_absorbing_fold,
+};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
@@ -49,6 +52,11 @@ pub(crate) enum AggScope<'a, 'e> {
     Folded {
         folded: &'a FoldedGroup<'e>,
         seed: Option<&'a Row>,
+        /// The once-evaluated simple-CASE operand while that CASE's arm
+        /// predicates evaluate; `Expr::CaseOperand` reads it. Carried
+        /// beside the seed, never merged into it, so an empty group's
+        /// missing seed stays missing for every other leaf.
+        case_operand: Option<&'a Value>,
     },
     Discover(&'a RefCell<Vec<&'e Expr>>),
 }
@@ -64,12 +72,57 @@ impl<'a, 'e> AggScope<'a, 'e> {
     /// non-aggregate leaf asks about the row whose names the projection's
     /// aliases shadow.
     pub(crate) fn of_group(folded: &'a FoldedGroup<'e>, seed: Option<&'a Row>) -> Self {
-        Self::Folded { folded, seed }
+        Self::Folded {
+            folded,
+            seed,
+            case_operand: None,
+        }
     }
 
     /// The discovery pass: aggregate calls are recorded into `found`.
     pub(super) fn discovering(found: &'a RefCell<Vec<&'e Expr>>) -> Self {
         Self::Discover(found)
+    }
+
+    /// This scope with `value` as the CASE operand the arm predicates'
+    /// [`Expr::CaseOperand`] leaves read; the group's accumulators and seed
+    /// are unchanged. A `None` value (an expression outside the simple
+    /// CASE's arm predicates) keeps the scope's operand. Only a folded
+    /// scope evaluates arms (the discovery pass walks the CASE as a
+    /// compound), so a discovery scope is returned as it is.
+    fn with_case_operand<'b>(&self, value: Option<&'b Value>) -> AggScope<'b, 'e>
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Folded {
+                folded,
+                seed,
+                case_operand,
+            } => AggScope::Folded {
+                folded,
+                seed: *seed,
+                case_operand: value.or(*case_operand),
+            },
+            Self::Discover(found) => AggScope::Discover(found),
+        }
+    }
+
+    /// The value of the [`Expr::CaseOperand`] leaf: the enclosing CASE's
+    /// operand while its arm predicates evaluate, `null` in the discovery
+    /// pass (the call sites are being recorded, no value is read), and an
+    /// internal error for a placeholder reached outside its CASE.
+    fn case_operand(&self) -> Result<Value> {
+        match self {
+            Self::Folded {
+                case_operand: Some(value),
+                ..
+            } => Ok((*value).clone()),
+            Self::Folded { .. } => Err(Error::internal(
+                "a CASE operand reference was evaluated outside its CASE",
+            )),
+            Self::Discover(_) => Ok(Value::Null),
+        }
     }
 
     /// The row a non-aggregate leaf is asked about; the discovery pass has
@@ -123,7 +176,13 @@ fn fresh_prefix(graph: &ExecGraph<'_>, seed: Option<&Row>, expr: &Expr) -> Strin
 /// that reads it back — one pass over both sides, so the name stream the
 /// combinator inserts and the names its rebuilt expression references
 /// cannot drift apart.
+///
+/// A syntax argument ([`Expr::is_syntax_argument`]) is read in place by its
+/// form row, never bound or evaluated alone.
 fn bind_child<'e>(children: &mut Vec<(String, &'e Expr)>, name: String, child: &'e Expr) -> Expr {
+    if child.is_syntax_argument() {
+        return child.clone();
+    }
     children.push((name.clone(), child));
     // The synthetic combinator name enters the IR's name domain here,
     // classified once at construction.
@@ -192,67 +251,26 @@ pub(crate) fn agg_eval<'e>(
 ) -> Result<Value> {
     match expr {
         Expr::CountStar => scope.aggregate_call(expr),
-        Expr::Function { name, .. } => {
-            // The canonical aggregate classification lives in
-            // `relate-ir` (single definition, re-exported by
-            // `relate-front::agg`; lowering has already canonicalized
-            // alias spellings). One classify answers both questions —
-            // whether this is an aggregate at all, and which kind — so the
-            // aggregate-call policy below reads the same table, not a second
-            // spelling of it. A non-aggregate function keeps the transparent
-            // scalar wrapper: every argument is an enclosing child of the
-            // compound bind-and-rebuild.
-            if name.with_str(relate_ir::classify_aggregate).is_none() {
-                return agg_eval_compound(graph, scope, expr, params);
-            }
-            scope.aggregate_call(expr)
+        Expr::CaseOperand => scope.case_operand(),
+        Expr::Function { name, args, .. } => {
+            agg_eval_function(graph, scope, expr, name, args, params)
         }
-        // ADR-0198 ruling 2: an aggregate call in any CASE arm belongs to
-        // this enclosing projection, so the discovery pass walks every
-        // WHEN condition, THEN result and ELSE — which arm a group takes
-        // is not knowable before it folds. Discovery therefore rides the
-        // one bind-and-rebuild ([`agg_eval_compound`], the canonical walk
-        // every compound takes) rather than a second listing of CASE's
-        // child layout; the folded pass then reads the one shared CASE
-        // policy ([`eval_case_with`]) with this evaluator, so a CASE over
-        // an aggregate selects as lazily as the row-scalar form: an
-        // unselected arm's scalar expression — an erroring division, say
-        // — never evaluates, while the aggregate call it carries was
-        // still folded with the group.
         Expr::Case {
+            operand,
             when_then,
             else_expr,
-        } => {
-            if scope.is_discovery() {
-                return agg_eval_compound(graph, scope, expr, params);
-            }
-            eval_case_with(when_then, else_expr, |expr| {
-                agg_eval(graph, scope, expr, params)
-            })
+        } => agg_eval_case(
+            graph,
+            scope,
+            expr,
+            operand.as_deref(),
+            when_then,
+            else_expr,
+            params,
+        ),
+        Expr::Binary { op, left, right } => {
+            agg_eval_binary(graph, scope, expr, *op, left, right, params)
         }
-        // The same absorbing-constant fold `eval`'s scalar `Expr::Binary`
-        // arm applies (`count(*) OR true` never evaluates `count(*)`): tried
-        // before the bind-and-rebuild, which would otherwise `agg_eval` the
-        // discarded operand — discovering and computing an aggregate call
-        // the folded value never reads. A non-absorbing binary node falls
-        // through to the same compound path every other arm below rides.
-        Expr::Binary { op, left, right } => match op.absorbing_constant(left, right) {
-            Some(_) if scope.is_discovery() => Ok(Value::Null),
-            Some(folded) => Ok(Value::Bool(folded)),
-            // Outside discovery a decided left operand ends the connective
-            // as it does in `eval` (ADR-0761): the right operand's scalar
-            // parts (`1 / x`) are never evaluated. Both operands are read
-            // once — the left's aggregates are already bound — and combined
-            // directly, so a nested chain stays linear.
-            None if op.decisive_value().is_some() && !scope.is_discovery() => {
-                let l = agg_eval(graph, scope, left, params)?;
-                match short_circuit(*op, &l)? {
-                    Some(decided) => Ok(Value::Bool(decided)),
-                    None => binary(graph, *op, l, agg_eval(graph, scope, right, params)?),
-                }
-            }
-            None => agg_eval_compound(graph, scope, expr, params),
-        },
         // Every compound arm rides the one bind-and-rebuild (see
         // `bind_enclosing_children`, which owns the rationale).
         Expr::List(_)
@@ -264,16 +282,34 @@ pub(crate) fn agg_eval<'e>(
         | Expr::AllReduce { .. }
         | Expr::Unary { .. }
         | Expr::Property { .. }
+        | Expr::DynamicProperty { .. }
+        | Expr::LabelPredicate { .. }
         | Expr::IsType { .. }
         | Expr::IsNormalized { .. }
         | Expr::ChronoCompare { .. }
         | Expr::Subscript { .. }
         | Expr::Slice { .. }
-        | Expr::MapProjection { .. } => agg_eval_compound(graph, scope, expr, params),
-        // The row-independent leaves resolve without a seed, so an empty
-        // group keeps the literal's result (ADR-0503); every other leaf
-        // asks the seed row, and there is none for an empty group.
-        _ => match row_independent_leaf(expr, params) {
+        | Expr::MapProjection { .. }
+        | Expr::PathConstruct { .. } => agg_eval_compound(graph, scope, expr, params),
+        // Exhaustive leaf arm: row-independent leaves resolve without a seed,
+        // so an empty group keeps the literal's result (ADR-0503); every other
+        // leaf asks the seed row, and there is none for an empty group. No
+        // `_ =>` wildcard so a new `Expr` variant forces explicit placement.
+        Expr::RuntimeValue(_)
+        | Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::String(_)
+        | Expr::Parameter(_)
+        | Expr::Variable(_)
+        | Expr::Star
+        | Expr::DistanceMetric(_)
+        | Expr::PatternPred { .. }
+        | Expr::ShortestPath { .. }
+        | Expr::ExistsSubquery { .. }
+        | Expr::CountSubquery { .. }
+        | Expr::CollectSubquery { .. } => match row_independent_leaf(expr, params) {
             Some(leaf) => leaf,
             None => match scope.seed() {
                 Some(row) => eval(graph, row, expr, params),
@@ -281,6 +317,118 @@ pub(crate) fn agg_eval<'e>(
             },
         },
     }
+}
+
+/// A CASE in an aggregate projection. ADR-0198 ruling 2: an aggregate call
+/// in any CASE arm belongs to this enclosing projection, so the discovery
+/// pass walks every WHEN condition, THEN result and ELSE — which arm a group
+/// takes is not knowable before it folds. Discovery therefore rides the one
+/// bind-and-rebuild ([`agg_eval_compound`], the canonical walk every
+/// compound takes) rather than a second listing of CASE's child layout; the
+/// folded pass then reads the one shared CASE policy ([`eval_case_with`])
+/// with this evaluator, so a CASE over an aggregate selects as lazily as the
+/// row-scalar form: an unselected arm's scalar expression — an erroring
+/// division, say — never evaluates, while the aggregate call it carries was
+/// still folded with the group. The once-evaluated simple-CASE operand
+/// rides the scope, read by the arm predicates' `CaseOperand` leaves.
+fn agg_eval_case<'e>(
+    graph: &ExecGraph<'_>,
+    scope: AggScope<'_, 'e>,
+    expr: &'e Expr,
+    operand: Option<&'e Expr>,
+    when_then: &'e [(Expr, Expr)],
+    else_expr: &'e Option<Box<Expr>>,
+    params: &BTreeMap<String, Value>,
+) -> Result<Value> {
+    eval_or_discover(graph, scope, expr, params, || {
+        eval_case_with(operand, when_then, else_expr, |expr, bound| {
+            agg_eval(graph, scope.with_case_operand(bound), expr, params)
+        })
+    })
+}
+
+/// A call in an aggregate projection. The canonical aggregate
+/// classification lives in `relate-ir` (single definition, re-exported by
+/// `relate-front::agg`; lowering has already canonicalized alias
+/// spellings): an aggregate call reads its group's folded value. Any other
+/// call is transparent — discovery walks every argument through the
+/// bind-and-rebuild, so each nested aggregate call is folded; outside
+/// discovery the scalar dispatch runs with this evaluator, so `coalesce`
+/// stops at its first non-null argument here as it does in `eval`. A form
+/// row takes syntax, not values, and keeps the bind-and-rebuild.
+fn agg_eval_function<'e>(
+    graph: &ExecGraph<'_>,
+    scope: AggScope<'_, 'e>,
+    expr: &'e Expr,
+    name: &FunctionName,
+    args: &'e [Expr],
+    params: &BTreeMap<String, Value>,
+) -> Result<Value> {
+    if relate_ir::is_agg_call(expr) {
+        return scope.aggregate_call(expr);
+    }
+    eval_or_discover(graph, scope, expr, params, || {
+        eval_function_with(
+            graph,
+            name,
+            args,
+            |arg| agg_eval(graph, scope, arg, params),
+            || agg_eval_compound(graph, scope, expr, params),
+        )
+    })
+}
+
+/// A binary operator in an aggregate projection, through `eval`'s one
+/// absorbing-constant fold (`count(*) OR true` never evaluates
+/// `count(*)`): a folded node walks neither operand, so discovery records
+/// no aggregate call in the discarded one. Every other node is walked by
+/// discovery and, outside it, ends `AND`/`OR` on a decided left operand
+/// (ADR-0761) — each operand read once, so a nested chain stays linear.
+fn agg_eval_binary<'e>(
+    graph: &ExecGraph<'_>,
+    scope: AggScope<'_, 'e>,
+    expr: &'e Expr,
+    op: BinaryOp,
+    left: &'e Expr,
+    right: &'e Expr,
+    params: &BTreeMap<String, Value>,
+) -> Result<Value> {
+    with_absorbing_fold(
+        op,
+        left,
+        right,
+        |folded| {
+            Ok(if scope.is_discovery() {
+                Value::Null
+            } else {
+                Value::Bool(folded)
+            })
+        },
+        || {
+            eval_or_discover(graph, scope, expr, params, || {
+                eval_connective(graph, op, left, right, |operand| {
+                    agg_eval(graph, scope, operand, params)
+                })
+            })
+        },
+    )
+}
+
+/// The discovery split every transparent combinator shares: discovery walks
+/// `expr` through the bind-and-rebuild ([`agg_eval_compound`]) so every
+/// nested aggregate call is recorded, and the folded pass answers through
+/// `folded`, which reads the group's values.
+fn eval_or_discover<'e>(
+    graph: &ExecGraph<'_>,
+    scope: AggScope<'_, 'e>,
+    expr: &'e Expr,
+    params: &BTreeMap<String, Value>,
+    folded: impl FnOnce() -> Result<Value>,
+) -> Result<Value> {
+    if scope.is_discovery() {
+        return agg_eval_compound(graph, scope, expr, params);
+    }
+    folded()
 }
 
 /// The one compound bind-and-rebuild tail: bind every enclosing child of

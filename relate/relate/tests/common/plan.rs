@@ -5,6 +5,17 @@
 //! (`common::plan::…`, the `common::store` precedent); the module's
 //! `pub fn`s are the member list.
 
+/// The prefix a plan's MATCH detail line spells its strategy under
+/// (`strategy: <name>`) — the one home of the probes' needle.
+pub const STRATEGY_PREFIX: &str = "strategy: ";
+
+/// The strategy name a MATCH detail line carries, `None` for any other node.
+pub fn strategy_of(node: &relate::PlanNode) -> Option<&str> {
+    node.details
+        .rsplit_once(STRATEGY_PREFIX)
+        .map(|(_, name)| name)
+}
+
 /// The plan tree an `EXPLAIN`/`PROFILE` statement stamps on its result —
 /// the shared guarded accessor: the per-test files never re-spell
 /// `plan_root().expect(…)`.
@@ -22,47 +33,106 @@ pub fn metrics(node: &relate::PlanNode) -> Option<&relate::ClauseMetrics> {
     node.metrics.as_ref()
 }
 
-/// The one descent: visits `node` and its descendants pre-order, `f`
-/// returning `false` to stop the walk. Every query in this family is a
-/// policy over this walk — the queries below are the three protocols
-/// (first match, collect, fold) and every future probe adds a policy,
-/// never a recursion.
-fn walk<'a>(node: &'a relate::PlanNode, f: &mut impl FnMut(&'a relate::PlanNode) -> bool) -> bool {
+/// One PROFILE operator's peak working set: the loud reader for a node the
+/// caller already knows a PROFILE statement stamped [`metrics`] on.
+pub fn operator_peak_working_set(node: &relate::PlanNode) -> u64 {
+    metrics(node)
+        .expect("a PROFILE operator stamps clause metrics")
+        .peak_working_set_bytes
+}
+
+/// Which children a descent visits: every child, or only the executed
+/// children [`relate::PlanNode::executed_children`] admits.
+#[derive(Clone, Copy)]
+enum ChildScope {
+    All,
+    Executed,
+}
+
+/// The one descent: visits `node` and its descendants under `scope`
+/// pre-order, `f` returning `false` to stop the walk. Every query in this
+/// family is a policy over this walk — the queries below are the three
+/// protocols (first match, collect, fold) and every future probe adds a
+/// policy, never a recursion.
+fn walk_scope<'a>(
+    node: &'a relate::PlanNode,
+    scope: ChildScope,
+    f: &mut impl FnMut(&'a relate::PlanNode) -> bool,
+) -> bool {
     if !f(node) {
         return false;
     }
-    node.children.iter().all(|child| walk(child, f))
+    match scope {
+        ChildScope::All => node
+            .children
+            .iter()
+            .all(|child| walk_scope(child, scope, f)),
+        ChildScope::Executed => node
+            .executed_children()
+            .all(|child| walk_scope(child, scope, f)),
+    }
 }
 
-/// The first (pre-order) node satisfying `predicate` — first-match
-/// over [`walk`], the projection twin's `bool` spelling: `find_node`
-/// by operator name, `served` by its rung metric.
-pub fn find_node_where<'a>(
+fn walk<'a>(node: &'a relate::PlanNode, f: &mut impl FnMut(&'a relate::PlanNode) -> bool) -> bool {
+    walk_scope(node, ChildScope::All, f)
+}
+
+fn find_map_node_scope<'a, T>(
     node: &'a relate::PlanNode,
+    scope: ChildScope,
+    of: impl Fn(&'a relate::PlanNode) -> Option<T>,
+) -> Option<T> {
+    let mut found = None;
+    // The projection runs once per visited node: `walk_scope` stops the
+    // moment this returns `false`, so a hit ends the descent.
+    walk_scope(node, scope, &mut |node: &'a relate::PlanNode| {
+        found = of(node);
+        found.is_none()
+    });
+    found
+}
+
+fn find_node_scope<'a>(
+    node: &'a relate::PlanNode,
+    scope: ChildScope,
     predicate: impl Fn(&relate::PlanNode) -> bool,
 ) -> Option<&'a relate::PlanNode> {
-    find_map_node(node, |node: &'a relate::PlanNode| {
+    find_map_node_scope(node, scope, |node: &'a relate::PlanNode| {
         predicate(node).then_some(node)
     })
 }
 
+/// The first (pre-order) node satisfying `predicate` — first-match
+/// over [`find_node_scope`], the projection twin's `bool` spelling: `find_node`
+/// by operator name, `served` by its rung metric.
+pub fn find_node_where(
+    node: &relate::PlanNode,
+    predicate: impl Fn(&relate::PlanNode) -> bool,
+) -> Option<&relate::PlanNode> {
+    find_node_scope(node, ChildScope::All, predicate)
+}
+
+/// The first (pre-order) executed node satisfying `predicate` — the
+/// [`relate::PlanNode::executed_children`] twin of [`find_node_where`],
+/// skipping display-only breakdown children and batched subquery bodies.
+pub fn find_executed_node_where(
+    node: &relate::PlanNode,
+    predicate: impl Fn(&relate::PlanNode) -> bool,
+) -> Option<&relate::PlanNode> {
+    find_node_scope(node, ChildScope::Executed, predicate)
+}
+
 /// The first (pre-order) projection a node's `of` yields — the
 /// projection-taking probe every first-match read descends through
-/// (`find_node_where` is its `bool` spelling): the projection runs once
+/// (`find_node_where` and `find_executed_node_where` are its `bool`
+/// spellings over [`find_map_node_scope`]): the projection runs once
 /// per matching node, never twice, and may capture — no `Copy` bound,
 /// the walk's closure borrows it.
 pub fn find_map_node<'a, T>(
     node: &'a relate::PlanNode,
     of: impl Fn(&'a relate::PlanNode) -> Option<T>,
 ) -> Option<T> {
-    let mut found = None;
-    // The projection runs once per visited node: `walk` stops the
-    // moment this returns `false`, so a hit ends the descent.
-    walk(node, &mut |node: &'a relate::PlanNode| {
-        found = of(node);
-        found.is_none()
-    });
-    found
+    find_map_node_scope(node, ChildScope::All, of)
 }
 
 /// The first node with the given operator name, pre-order — the shared
@@ -73,22 +143,66 @@ pub fn find_node<'a>(node: &'a relate::PlanNode, operator: &str) -> Option<&'a r
     find_node_where(node, |node| node.operator == operator)
 }
 
-/// Every node satisfying `predicate`, pre-order — collect over
-/// [`walk`], the predicate-taking twin of [`find_node_where`] the
-/// family's module doc promises: a new collect probe adds a predicate,
-/// never another recursion.
-pub fn find_nodes_where<'a>(
+/// The first executed node with the given operator name, pre-order — the
+/// [`relate::PlanNode::executed_children`] twin of [`find_node`], skipping
+/// display-only breakdown children and batched subquery bodies.
+pub fn find_executed_node<'a>(
     node: &'a relate::PlanNode,
+    operator: &str,
+) -> Option<&'a relate::PlanNode> {
+    find_executed_node_where(node, |node| node.operator == operator)
+}
+
+/// Neither population scan — `NodeByLabelScan` nor `AllNodesScan` —
+/// anywhere in the tree: the scan-free half of a plan-shape pin (a
+/// keyed population's test asserts its seek operator once through
+/// [`find_node`] and this, never re-spelling both absent scans per
+/// test). `context` names the statement for the failure message.
+pub fn assert_scan_free(tree: &relate::PlanNode, context: &str) {
+    assert!(
+        find_node_where(tree, |node| matches!(
+            node.operator.as_str(),
+            "NodeByLabelScan" | "AllNodesScan"
+        ))
+        .is_none(),
+        "{context}: no scan narrated anywhere: {tree:?}"
+    );
+}
+
+fn collect_scope<'a>(
+    node: &'a relate::PlanNode,
+    scope: ChildScope,
     predicate: impl Fn(&relate::PlanNode) -> bool,
 ) -> Vec<&'a relate::PlanNode> {
     let mut collected = Vec::new();
-    walk(node, &mut |node: &'a relate::PlanNode| {
+    walk_scope(node, scope, &mut |node: &'a relate::PlanNode| {
         if predicate(node) {
             collected.push(node);
         }
         true
     });
     collected
+}
+
+/// Every node satisfying `predicate`, pre-order — collect over
+/// [`walk_scope`], the predicate-taking twin of [`find_node_where`] the
+/// family's module doc promises: a new collect probe adds a predicate,
+/// never another recursion.
+pub fn find_nodes_where(
+    node: &relate::PlanNode,
+    predicate: impl Fn(&relate::PlanNode) -> bool,
+) -> Vec<&relate::PlanNode> {
+    collect_scope(node, ChildScope::All, predicate)
+}
+
+/// Every executed node satisfying `predicate`, pre-order — the
+/// [`relate::PlanNode::executed_children`] twin of [`find_nodes_where`],
+/// skipping display-only breakdown children and batched subquery bodies.
+pub fn find_executed_nodes_where(
+    node: &relate::PlanNode,
+    predicate: impl Fn(&relate::PlanNode) -> bool,
+) -> Vec<&relate::PlanNode> {
+    collect_scope(node, ChildScope::Executed, predicate)
 }
 
 /// Every node with the given operator name, pre-order — the shared
@@ -158,6 +272,20 @@ pub fn assert_one_operator(first: &mut Option<String>, node: &relate::PlanNode) 
     }
 }
 
+/// Collect every operator name in `root` in pre-order across its full depth.
+pub fn operators(root: &relate::PlanNode) -> Vec<&str> {
+    find_nodes_where(root, |_| true)
+        .into_iter()
+        .map(|node| node.operator.as_str())
+        .collect()
+}
+
+/// Assert two plan trees have identical operator sequences in pre-order across
+/// their full depth.
+pub fn assert_same_shape(a: &relate::PlanNode, b: &relate::PlanNode) {
+    assert_eq!(operators(a), operators(b));
+}
+
 /// The `vector_scan` group the `relate.plan/v1` document carries under a
 /// served operator's `actual`, at any depth.
 pub fn plan_wire_vector_scan(result: &relate::QueryResult) -> serde_json::Value {
@@ -167,4 +295,17 @@ pub fn plan_wire_vector_scan(result: &relate::QueryResult) -> serde_json::Value 
     }
     let doc = relate::plan_wire_json(result).unwrap().expect("a plan");
     group(&doc["root"]).expect("a served operator names its vector-scan group")
+}
+
+/// One wire arg of the given plan node, spelled once for the plan-metric
+/// suites that read serialized args: the node's serialized `args` map
+/// entry, cloned out — `None` when the producer emitted no such key.
+pub fn wire_arg(node: &relate::PlanNode, key: &str) -> Option<relate::Value> {
+    let relate::Value::Map(map) = node.to_value() else {
+        panic!("to_value is a map");
+    };
+    let Some(relate::Value::Map(args)) = map.get(relate_model::wire::plan_keys::ARGS) else {
+        panic!("args is a map");
+    };
+    args.get(key).cloned()
 }

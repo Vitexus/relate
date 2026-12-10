@@ -6,7 +6,6 @@ mod manifest;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_ownership;
 mod open;
-#[cfg(not(target_arch = "wasm32"))]
 mod open_uri;
 mod schema_files;
 mod snapshot;
@@ -35,8 +34,8 @@ pub use checkpoint::{
     init_empty_wal, published_checkpoint_lsn, snapshot_data_bytes,
 };
 pub use codec::cut::{CheckpointCut, Rewrite};
-pub use codec::markdown::recorded_body_properties;
 pub use codec::markdown::MarkdownBodyProperties;
+pub use codec::markdown::{recorded_body_properties, recorded_label_keys};
 pub use codec::open_config::CodecOpenConfig;
 pub use codec::vortex::shard_object_name;
 /// The Vortex shard codec's install hook (ADR-0665), compiled only behind
@@ -57,8 +56,9 @@ pub use open::{
 };
 #[doc(hidden)]
 pub use open::{
-    open_store_notifying, open_store_readonly_with_ontology, open_store_with_report,
-    open_writer_wal_notifying, OpenReport, OpenedStore, ReadonlyStore,
+    open_store_for_mode, open_store_notifying, open_store_readonly_with_ontology,
+    open_store_with_report, open_writer_wal_notifying, OpenAdmission, OpenReport, OpenedStore,
+    ReadonlyStore,
 };
 /// The preview-feature set type [`StoreConfig::preview`] returns —
 /// re-exported so the declaration's type is nameable where the config
@@ -82,12 +82,13 @@ pub use store_config::{
 /// The typed marker a checkpoint dump reports — nameable at the crate
 /// root because the `checkpoint` family above hands it to every caller.
 pub use version::PublishedMarker;
-pub use vfs::{
-    atomic_write, is_bundle_path, read_to_vec, MemoryVfs, Vfs, VfsEntryKind, VfsFile, VfsMeta,
-    VfsOpen, BUNDLE_EXTENSION, LEGACY_BUNDLE_EXTENSION,
-};
+pub use vfs::BundleVfs;
 #[cfg(not(target_arch = "wasm32"))]
-pub use vfs::{BundleVfs, NativeVfs};
+pub use vfs::NativeVfs;
+pub use vfs::{
+    atomic_write, is_bundle_path, read_to_vec, removal_segments, MemoryVfs, Removal, Vfs,
+    VfsEntryKind, VfsFile, VfsMeta, VfsOpen, BUNDLE_EXTENSION, LEGACY_BUNDLE_EXTENSION,
+};
 #[doc(hidden)]
 pub use wal::ONTOLOGY_MAGIC;
 #[doc(hidden)]
@@ -103,7 +104,7 @@ pub struct StoreTarget {
     pub(crate) vfs: Arc<dyn Vfs>,
     wal_vfs: Arc<dyn Vfs>,
     wal_prefix: String,
-    native_root: Option<PathBuf>,
+    pub(crate) native_root: Option<PathBuf>,
     wal_native: Option<PathBuf>,
     pub(crate) codec: SnapshotCodecKind,
     /// The resolved codec-specific open-time configuration
@@ -111,19 +112,13 @@ pub struct StoreTarget {
     pub(crate) codec_config: Option<CodecOpenConfig>,
 }
 
-/// Message prefix of the [`Error::Storage`] an exclusive destination create
-/// raises when the destination already exists (ADR-0161).
-///
-/// The publish path (clone/snapshot/restore) recognizes this prefix to leave
-/// a pre-existing destination untouched: the exclusive create made nothing,
-/// so there is nothing to remove. One shared constant keeps the producer and
-/// the recognizer from drifting apart.
-pub const DESTINATION_EXISTS: &str = "destination already exists";
-
-/// The destination-already-exists storage error (ADR-0161), prefixed by
-/// [`DESTINATION_EXISTS`].
+/// The destination-already-exists storage error (ADR-0161): the typed
+/// [`Error::DestinationExists`] refusal, whose one body rendering lives
+/// with the variant in `relate_core` (`destination_exists_text`).
 pub(crate) fn destination_exists(path: &Path) -> Error {
-    Error::storage(format!("{DESTINATION_EXISTS}: {}", path.display()))
+    Error::DestinationExists {
+        detail: Some(path.display().to_string()),
+    }
 }
 
 /// `error` with its message rewritten by `f`, keeping its variant and so
@@ -231,9 +226,10 @@ pub fn parse_uri_opening(
 ///
 /// The destination must not exist: a `.rl` host file or native directory
 /// already there — including one that races into the create window, or a
-/// symlinked final component, which is never followed — fails with an
-/// [`Error::Storage`] prefixed [`DESTINATION_EXISTS`] instead of being
-/// adopted. Ordinary opens keep adopting existing stores.
+/// symlinked final component, which is never followed — fails with the
+/// typed [`Error::DestinationExists`](relate_core::Error::DestinationExists)
+/// refusal instead of being adopted. Ordinary opens keep adopting
+/// existing stores.
 pub fn parse_uri_creating(
     uri: &str,
     wal_dir: Option<PathBuf>,
@@ -255,6 +251,33 @@ pub fn parse_uri_creating_with_config(
     parse_uri_inner(uri, wal_dir, requested, OpenMode::CreateExclusive, config)
 }
 
+/// The bytes form of a `.rl` bundle open (ADR-0835), container half:
+/// `bytes` are the exact contents of a `.rl` single-file bundle, parsed
+/// into an in-memory bundle VFS — no host file, no lock, no filesystem
+/// touch. `wal_dir` is refused exactly as a `.rl` path open refuses it.
+/// A malformed container is a typed [`Error::Storage`], never an empty
+/// database. The concrete `BundleVfs` keeps the bytes-form provenance in
+/// the type; the caller owns the sequencing between this and
+/// [`parse_bundle_bytes_with_vfs`]: a store-committed config peeked
+/// through the returned VFS may need to act (the Vortex shard-codec
+/// install) before the target half resolves the codec.
+#[doc(hidden)]
+pub fn bundle_bytes_vfs(bytes: &[u8], wal_dir: Option<PathBuf>) -> Result<Arc<BundleVfs>> {
+    open_uri::open_bundle_bytes_vfs(bytes, wal_dir)
+}
+
+/// The bytes form's target half: the store target over the VFS
+/// [`bundle_bytes_vfs`] returned — the same evidence-resolved codec and
+/// codec-configuration install the `.rl` path arm runs.
+#[doc(hidden)]
+pub fn parse_bundle_bytes_with_vfs(
+    vfs: Arc<BundleVfs>,
+    requested: Option<SnapshotCodecKind>,
+    config: Option<CodecOpenConfig>,
+) -> Result<StoreTarget> {
+    open_uri::bundle_store_target(vfs, requested, config)
+}
+
 fn parse_uri_inner(
     uri: &str,
     wal_dir: Option<PathBuf>,
@@ -264,8 +287,10 @@ fn parse_uri_inner(
 ) -> Result<StoreTarget> {
     if is_memory_uri(uri) {
         // No lease to protect; the installer's own refusal covers a
-        // mismatched configuration.
-        let store = memory_store_with_codec(requested.unwrap_or_default())?;
+        // mismatched configuration. `memory_store_for_mode` establishes
+        // the empty in-memory WAL at construction for read-only opens so
+        // `open_store_for_mode` dispatches purely on `OpenMode`.
+        let store = memory_store_for_mode(SnapshotCodecKind::created(requested), mode)?;
         return install_config(store, config);
     }
     if let Some(codec) = requested {
@@ -315,8 +340,10 @@ fn parse_filesystem_uri(
     open_uri::open_native_uri(&path, wal_dir, requested, mode, config)
 }
 
+const DEFAULT_VFS_WAL_PREFIX: &str = "wal";
+
 pub fn memory_store() -> StoreTarget {
-    memory_target(SnapshotCodecKind::default())
+    on_vfs(Arc::new(MemoryVfs::new()), SnapshotCodecKind::default())
 }
 
 /// `:memory:` store with an explicit codec. Fails closed with a `Storage`
@@ -332,24 +359,74 @@ pub fn memory_store() -> StoreTarget {
 /// );
 /// ```
 pub fn memory_store_with_codec(codec: SnapshotCodecKind) -> Result<StoreTarget> {
+    memory_store_for_mode(codec, OpenMode::OpenOrCreate)
+}
+
+fn memory_store_for_mode(codec: SnapshotCodecKind, mode: OpenMode) -> Result<StoreTarget> {
     codec::check_available(codec)?;
-    Ok(memory_target(codec))
+    let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
+    match mode {
+        OpenMode::ReadOnly => readonly_vfs_target(vfs, None, codec),
+        // A `:memory:` store has no prior destination on disk, so
+        // `CreateExclusive` coincides with `OpenOrCreate`.
+        OpenMode::OpenOrCreate | OpenMode::CreateExclusive => Ok(on_vfs(vfs, codec)),
+    }
 }
 
-fn memory_target(codec: SnapshotCodecKind) -> StoreTarget {
-    on_vfs(Arc::new(MemoryVfs::new()), codec)
-}
-
-fn on_vfs(vfs: Arc<dyn Vfs>, codec: SnapshotCodecKind) -> StoreTarget {
+pub(crate) fn on_vfs(vfs: Arc<dyn Vfs>, codec: SnapshotCodecKind) -> StoreTarget {
     StoreTarget {
         wal_vfs: Arc::clone(&vfs),
         vfs,
-        wal_prefix: "wal".into(),
+        wal_prefix: DEFAULT_VFS_WAL_PREFIX.into(),
         native_root: None,
         wal_native: None,
         codec,
         codec_config: None,
     }
+}
+
+/// Construct a read-only [`StoreTarget`] over `vfs` for `codec`: when the
+/// target carries no WAL segments and no published snapshot, and `codec`
+/// admits a virtual read-only WAL on this VFS (ADR-0807), attach a fresh empty
+/// in-memory WAL so [`open_store_readonly`] loads with zero writes to `vfs`.
+/// Otherwise keep `vfs` as the WAL backing so existing segments replay or a
+/// durable WAL-less store fails closed per ADR-0136.
+fn readonly_vfs_target(
+    vfs: Arc<dyn Vfs>,
+    native_root: Option<PathBuf>,
+    codec: SnapshotCodecKind,
+) -> Result<StoreTarget> {
+    let mut target = on_vfs(vfs, codec);
+    target.native_root = native_root;
+    let (wal_vfs, wal_prefix) = target.wal_vfs();
+    let ops = codec::codec_ops(codec);
+    let use_virtual_wal = !wal::has_segments(&*wal_vfs, wal_prefix)?
+        && !(ops.has_published_snapshot)(&target)?
+        && (ops.admits_virtual_readonly_wal)(&target)?;
+    if use_virtual_wal {
+        return on_vfs_with_empty_memory_wal(target.vfs, target.native_root, codec);
+    }
+    Ok(target)
+}
+
+/// Construct a read-only target backed by `vfs` (and optional `native_root`)
+/// paired with a fresh empty in-memory WAL so [`open_store_readonly`] loads
+/// with zero writes to `vfs`.
+pub(crate) fn on_vfs_with_empty_memory_wal(
+    vfs: Arc<dyn Vfs>,
+    native_root: Option<PathBuf>,
+    codec: SnapshotCodecKind,
+) -> Result<StoreTarget> {
+    let (wal_vfs, wal_prefix) = wal::empty_memory_wal_vfs()?;
+    Ok(StoreTarget {
+        vfs,
+        wal_vfs,
+        wal_prefix: wal_prefix.into(),
+        native_root,
+        wal_native: None,
+        codec,
+        codec_config: None,
+    })
 }
 
 pub fn wal_dir(target: &StoreTarget) -> Option<&Path> {
@@ -418,18 +495,20 @@ impl StoreTarget {
     /// so a config-refused construction never reaches the writable
     /// leg's adoption rename — the native leg's fail-before-mutation
     /// order (every refusing check first, the rename last), shared by
-    /// both legs. The pre-read step then runs mode-aware inside the
-    /// construction (`codec::markdown::prepare_legacy_engine_dir_vfs`,
-    /// the twin of the native open's pre-lease legs), so the mode
-    /// threads past the refusal into the adoption itself — no bare
-    /// writability bool at this boundary, the same way `open_store`
-    /// threads `read_only` and `follow`. A writable construction adopts
-    /// a legacy `.cypherlite/` engine directory; a read-only one refuses
-    /// an un-adopted legacy markdown sidecar and leaves the mirror-only
-    /// legacy shape (a classic store's schema mirror alone) inert —
-    /// never renaming, exactly as the native read-only open behaves;
-    /// a create-exclusive construction is left untouched. `None`
-    /// configures nothing and gates nothing.
+    /// both legs. A writable construction adopts a legacy `.cypherlite/`
+    /// engine directory; a read-only one refuses an un-adopted legacy
+    /// markdown sidecar and leaves the mirror-only legacy shape (a
+    /// classic store's schema mirror alone) inert — never renaming,
+    /// exactly as the native read-only open behaves; a create-exclusive
+    /// construction refuses a VFS that holds any entry at all — the
+    /// pool spelling of ADR-0161's exclusive create (ADR-0836) — and
+    /// never reaches the adoption. On a read-only open with no WAL
+    /// segments and no published snapshot yet, a target whose codec admits a
+    /// virtual read-only WAL (non-durable VFS, or an unbootstrapped markdown
+    /// vault per ADR-0807) is paired with a fresh empty in-memory WAL so
+    /// loading never mutates the caller's VFS, while a bootstrapped store or a
+    /// durable classic VFS without a WAL still fails closed per ADR-0136.
+    /// `None` configures nothing and gates nothing.
     pub fn from_vfs_with_codec_opening(
         vfs: Arc<dyn Vfs>,
         codec: SnapshotCodecKind,
@@ -445,7 +524,22 @@ impl StoreTarget {
         // leg's `ensure_pre_lease(hint.or(requested))`.
         codec::open_config::ensure_pre_lease(config.as_ref(), Some(codec))?;
         codec::markdown::prepare_legacy_engine_dir_vfs(&*vfs, mode)?;
-        install_config(on_vfs(vfs, codec), config)
+        let target = match mode {
+            OpenMode::ReadOnly => readonly_vfs_target(vfs, None, codec)?,
+            // The pool spelling of ADR-0161's exclusive create: a VFS
+            // has no path to refuse, so the mode itself carries the
+            // contract — the destination must be empty, any entry at
+            // all refusing with the typed destination-exists error the
+            // publish paths frame with their verb (ADR-0836).
+            OpenMode::CreateExclusive => {
+                if !vfs.list_dir("")?.is_empty() {
+                    return Err(Error::DestinationExists { detail: None });
+                }
+                on_vfs(vfs, codec)
+            }
+            OpenMode::OpenOrCreate => on_vfs(vfs, codec),
+        };
+        install_config(target, config)
     }
 
     /// In-process WAL (`:memory:`). No timed checkpoint (ADR-0041).
@@ -468,7 +562,6 @@ impl StoreTarget {
     pub fn vfs(&self) -> Arc<dyn Vfs> {
         Arc::clone(&self.vfs)
     }
-
     pub(crate) fn wal_vfs(&self) -> (Arc<dyn Vfs>, &str) {
         (Arc::clone(&self.wal_vfs), self.wal_prefix.as_str())
     }

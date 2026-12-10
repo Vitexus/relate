@@ -74,6 +74,7 @@ a JSON object — no C structs cross the ABI:
 | `retryable` | bool | the drivers' transient test: `true` exactly when re-running the same work may succeed |
 | `kind` | string | the machine-readable binding kind (ADR-0745): `"StorageError"`, `"SyntaxError"`, `"WriteConflict"`, … — the failure class to branch on without parsing the message; `"InternalError"` for the boundary's own failures |
 | `message` | string | the engine's own `Display` text through the in-process embedder's policy (ADR-0745) — the internal stage's storage, locked and IO messages cross, naming the store the embedding host itself supplied, while the engine-internal variant keeps the fixed `internal error` (its text is engine internals, including the panic payloads the engine's own containment wraps into it); the boundary's own message for a NULL/poisoned handle or a refused argument; the fixed `internal error` for a caught panic |
+| `line`, `column`, `offset` | integer, optional | where a located error points in the statement (ADR-0824), after `message`: the 1-based line, the 1-based character column and the byte offset of the offending text's start. Present only for an error the engine raised at a source position (most semantic rejections of a statement, ADR-0867); absent, never `null`, otherwise. Positions are statement-relative. The `message` text is unchanged: render the position from these fields. Clients that decode the shape must ignore keys they do not know |
 
 The classification — `code`, `gql_status`, `stage`, `retryable` — comes from
 the engine's single table (`relate::error_info`), and `kind` from the one
@@ -150,7 +151,9 @@ Every function the header declares. `relate_status` is
 | Function | Returns | Notes |
 | --- | --- | --- |
 | `relate_database_open(const char *uri, relate_database *out, char **error_json)` | status | `":memory:"`, a Native directory, or a `file://…` / `*.rl` URI; `*out` NULL on error |
-| `relate_database_open_read_only(const char *uri, relate_database *out, char **error_json)` | status | opens an existing store without writing, checkpointing or creating (ADR-0136); reads succeed, writes and checkpoints fail "database is read-only" |
+| `relate_database_open_read_only(const char *uri, relate_database *out, char **error_json)` | status | opens an existing store without writing, checkpointing or creating (ADR-0136); reads succeed; a write is a statement failure that rides the result and `relate_checkpoint` a status failure on its error channel, both carrying the engine's read-only refusal (kind `WriteOnReadOnlyAccessDatabase`, `gql_status` `42N18`, the engine's own message) |
+| `relate_database_open_bytes(const uint8_t *ptr, size_t len, relate_database *out, char **error_json)` | status | the ephemeral bytes grammar (ADR-0835): the exact contents of a `.rl` bundle opened as a read-only view — no host file, no lock, no filesystem touch on the source side. The snapshot loads, any in-bundle WAL past the checkpoint replays, and the buffer is released once the load completes. Reads succeed; writes and checkpoints are refused exactly like `relate_database_open_read_only`. `ptr`/`len` follow the params builder's trusted-length contract (§ The params builder): the buffer must hold `len` bytes, a NULL `ptr` with `len` 0 is the empty buffer (the engine refuses it as a store), NULL with bytes to read is a refused call. `*out` NULL on error |
+| `relate_database_clone_from_bytes(const uint8_t *ptr, size_t len, const char *dest, char **error_json)` | status | the durable-target bytes grammar (ADR-0835): the same bytes `relate_database_open_bytes` reads, published into a new store at `dest` by the engine's clone machinery — `dest`'s suffix picks the format (`.rl` / legacy `.cl` bundle, else Native directory), `dest` must not already exist (an existing destination is refused, not adopted), a failure after `dest` is created removes it, and the clone is a writable store. The source bytes validate before the destination is created: a refused source never leaves a destination. Same trusted-length contract and NULL rule as `relate_database_open_bytes`; a NULL `dest` is a refused call |
 | `relate_database_close(relate_database db)` | status | frees the handle (also when poisoned); `RELATE_ERROR` on NULL |
 | `relate_connect_namespace(relate_database db, const char *name, relate_connection *out, char **error_json)` | status | the one connect entry point, with a session namespace (ADR-0117, ADR-0220); NULL name selects `neo4j` |
 | `relate_conn_set_namespace(relate_connection conn, const char *name, char **error_json)` | status | changes the session namespace between transactions; a NULL name is a refused argument, never dereferenced |
@@ -186,7 +189,7 @@ result has no cells).
 | `relate_result_error_json(result)` | `const char *` | the error shape on an error result, NULL on a good result |
 | `relate_result_bookmark(result)` | `const char *` | the auto-commit bookmark (see Bookmarks) |
 | `relate_result_query_type(result)` | `const char *` | the query type (ADR-0162): exactly `"r"`, `"w"`, `"rw"` or `"s"`, classified from the plan; EXPLAIN/PROFILE report the wrapped statement's type |
-| `relate_result_namespace(result)` | `const char *` | the resolved namespace (ADR-0117): exactly `"neo4j"`, `"system"` or `"system_ontologies"` — the `USE` target when the statement carries one, otherwise the session namespace |
+| `relate_result_namespace(result)` | `const char *` | the resolved namespace (ADR-0117): exactly `"neo4j"` or `"system"` — the `USE` target when the statement carries one, otherwise the session namespace |
 | `relate_result_stats(result)` | `const char *` | the mutation counters as a JSON object string (ADR-0216): the canonical 11, snake_case, zeros included |
 | `relate_result_notifications(result)` | `const char *` | the query notifications as a JSON array string (ADR-0363), always present on a good result, `[]` on a plain run |
 | `relate_result_plan_json(result)` | `const char *` | the structured plan as a `relate.plan/v1` document (ADR-0381), NULL when the statement carried no plan |
@@ -340,7 +343,7 @@ are read as C strings; an interior NUL in a name is a defined refusal).
 | `relate_params_put_local_time(p, name, hour, minute, second, nanosecond, &err)` | wall clock only |
 | `relate_params_put_time(p, name, hour, minute, second, nanosecond, offset_seconds, zone, &err)` | wall clock + offset; a non-NULL zone supplies the offset, resolved at the current instant as Cypher's `time({timezone: …})` does — a TIME keeps no zone id |
 | `relate_params_put_local_datetime(p, name, y, mo, d, h, mi, s, ns, &err)` | wall clock only |
-| `relate_params_put_datetime(p, name, y, mo, d, h, mi, s, ns, offset_seconds, zone, &err)` | NULL zone: offset-only. Non-NULL named zone (an IANA region or a `UTC`/`GMT`-prefixed zone like `"UTC"`): the value keeps the zone in its canonical spelling (`utc` keeps `UTC`, `gmt+3` keeps `GMT+03:00`; the walker reads it back); the offset is resolved from it at that wall clock, `offset_seconds` ignored; a DST overlap takes the earlier offset (ADR-0178), a gap refuses |
+| `relate_params_put_datetime(p, name, y, mo, d, h, mi, s, ns, offset_seconds, zone, &err)` | NULL zone: offset-only. Non-NULL named zone (a tz-database region (`Europe/Berlin`, or a single-word name such as `Japan`) or a `UTC`/`GMT`-prefixed zone like `"UTC"`): the value keeps the zone in its canonical spelling (`utc` keeps `UTC`, `gmt+3` keeps `GMT+03:00`; the walker reads it back); the offset is resolved from it at that wall clock, `offset_seconds` ignored; a DST overlap takes the earlier offset (ADR-0178), a gap refuses; a spelling that names no zone (`EST`, `MST`, `HST`, an unknown name) refuses (ADR-0856) |
 | `relate_params_put_duration(p, name, months, days, seconds, nanos, &err)` | any int64 values; the walker reads back the engine's normalized split |
 | `relate_params_put_point(p, name, int32_t srid, x, y, const double *z, &err)` | 7203/4326 with `z` NULL; 9157/4979 with `z` pointing at the third coordinate; any other pairing refuses |
 | `relate_params_put_vector_float(p, name, const char *dtype, const double *values, size_t dim, &err)` | the four `FLOAT*` dtypes; each coordinate exactly representable |
@@ -391,14 +394,10 @@ See [`examples/bookmarks.c`](examples/bookmarks.c).
 
 ## Namespaces (ADR-0117)
 
-Every store has the fixed namespaces `neo4j`, `system` and
-`system_ontologies` (ADR-0116). A connection's session namespace — `neo4j`
+Every store has the fixed namespaces `neo4j` and `system` (ADR-0116,
+ADR-0830). A connection's session namespace — `neo4j`
 by default — is where its statements run when they carry no `USE` clause; a
 `USE` clause routes one statement only. Names match case-insensitively.
-`system_ontologies` is visible only under the `RELATE_PREVIEW=ontology` opt-in (ADR-0593; without it the namespace is invisible — unlisted, and every route to the name fails as an unknown database, 42N00) and not
-queryable (ADR-0229): every statement
-routed there — reads included — fails as an error result with the 42N17
-text; only the ADR-0116 §2 administration commands run from there.
 
 - `relate_connect_namespace(db, name, &conn, &err)` opens a connection
   whose session namespace is `name`; a NULL name selects `neo4j`.
@@ -518,11 +517,15 @@ plan.
 - `profiled` — `true` on a `PROFILE` tree (the nodes carry `actual`),
   `false` on `EXPLAIN` (`actual` is `null`).
 - `statement` — the planned statement as echoed, or `null`.
+- `statement_peak_working_set_bytes` — present on a `PROFILE` document when
+  nonzero (ADR-0871): the peak live logical working set (in unrounded bytes)
+  retained across the statement via ADR-0463's `WorkspaceCharge` meter; absent
+  when zero or on `EXPLAIN`.
 - Each node: `operator`, `details`, `identifiers`, `estimated_rows`
   (or `null`), `estimate_provenance` (`measured`, `sampled`, `statistic` or `defaulted`: the planner ladder level behind the estimate; `null` exactly when `estimated_rows` is, ADR-0708), `actual` (or `null`), `children`, and `warnings` — the
   remedy-bearing notifications raised for that operator, matched by
   operator id, each `{code, gql_status, severity, category, title,
-  description, remedy}`; `[]` when the operator raised none. `body_of` is the `CallSubquery` parent operator's id on the root of a batched `CALL { … } IN TRANSACTIONS` body subtree (REL8-2047), `null` on every node of the statement's own pipeline. `fused_into` is the fused parent operator's id on a display-only fused child (an index-seek MATCH's seek and hop steps), `null` on a real operator; `fused_metrics` is `{seek_ms, node_reads}` on a PROFILE seek step, else `null`. `actual` carries `rows`, `time_ms` (a float), `total_time_ms` (a
+  description, remedy}`; `[]` when the operator raised none. `body_of` is the `CallSubquery` parent operator's id on the root of a batched `CALL { … } IN TRANSACTIONS` body subtree (REL8-2047), `null` on every node of the statement's own pipeline. `fused_into` is the fused parent operator's id on a display-only fused child (an index-seek MATCH's seek and hop steps), `null` on a real operator; `fused_metrics` is `{seek_ms, node_reads}` on a PROFILE seek step, else `null`. `actual` carries `rows` (`null` when the engine did not count the operator's rows — a fold with no tally, ADR-0866), `time_ms` (a float), `total_time_ms` (a
   float, the operator's own time plus every descendant's — the cumulative
   form of `time_ms`), `seek_ms`/`walk_ms` (floats, the phase times: the
   candidate resolution and the relationship traversal each spent,
@@ -544,7 +547,10 @@ plan.
   `path-consumer`, `mode`, `carrying-row`, `pinned-binding`,
   `nested-spine`, `all-reduce-group`, `guarded-group`,
   `multiple-patterns`),
-  `db_hits`, `memory_bytes`, `expression_built_bytes`, the read-kind mix (`hops`,
+  `db_hits`, `memory_bytes`, `expression_built_bytes`, `peak_working_set_bytes`
+  (ADR-0871 — present only when nonzero: peak live logical working set retained
+  by the operator above its entry baseline, distinct from `memory_bytes`), the
+  read-kind mix (`hops`,
   `neighbor_walks`, `node_reads`), `batched` (whether the operator ran the
   ADR-0468 batch scan/filter/project chain over `Chunk` — `false` on every
   operator the chain declined), `zone_skips` (that chain's filter's zone
@@ -563,9 +569,10 @@ plan.
   whose arm ran batches (REL8-2047), absent otherwise; and the
   operator-specific counter groups, each present only when its operator
   ran on the node: `vector_scan` (`{value_scan, companion}` — the vector
-  scans by the path that served each: the binary companion of ADR-0424, or
-  the exact value sweep it declines to; the packed matrix was deleted,
-  ADR-0786), `expand_into` (`{probes, reversed}`) and `hash_join`
+  scans by the path that served each: the binary companion of ADR-0424
+  (approximate ids, exact scores, recall set by the expansion factor,
+  ADR-0801), or the exact value sweep it declines to; the packed matrix was
+  deleted, ADR-0786), `expand_into` (`{probes, reversed}`) and `hash_join`
   (`{build_rows, probe_rows, semi_mask_rejected}`).
 - Field names are `snake_case` and numbers are numbers; there is no nested
   `args` map and no rendered text to parse. A breaking change bumps the

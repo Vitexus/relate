@@ -42,7 +42,7 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 
 use relate_core::Result;
-use relate_parser::{Clause, Expr, LocalCallableKind, LocalDefinition, Statement};
+use relate_parser::{Clause, ExprKind, LocalCallableKind, LocalDefinition, Statement};
 
 use crate::ast::tree::{walk_statement_tree, walker_error};
 
@@ -125,10 +125,11 @@ pub static COMPAT_CALLABLES: &[CompatCallable] = &[
             CompatParam::new("vector", "LIST<FLOAT>"),
         ],
         returns: &[],
-        description: "Compatibility (ADR-0699): stores the embedding as a \
-                      list property — the Cypher `SET node[key] = vector` \
-                      the dynamic property key expresses.",
-        body: "SET node[key] = vector FINISH",
+        description: "Compatibility (ADR-0699, ADR-0822): stores the embedding \
+                      as a vector property of the default kind — the Cypher \
+                      `SET node[key] = vector(vector, size(vector))` the \
+                      dynamic property key expresses.",
+        body: "SET node[key] = vector(vector, size(vector)) FINISH",
     },
     CompatCallable {
         name: "db.create.setRelationshipVectorProperty",
@@ -139,10 +140,11 @@ pub static COMPAT_CALLABLES: &[CompatCallable] = &[
             CompatParam::new("vector", "LIST<FLOAT>"),
         ],
         returns: &[],
-        description: "Compatibility (ADR-0699): stores the embedding as a \
-                      list property — the Cypher `SET relationship[key] = \
-                      vector` the dynamic property key expresses.",
-        body: "SET relationship[key] = vector FINISH",
+        description: "Compatibility (ADR-0699, ADR-0822): stores the embedding \
+                      as a vector property of the default kind — the Cypher \
+                      `SET relationship[key] = vector(vector, size(vector))` \
+                      the dynamic property key expresses.",
+        body: "SET relationship[key] = vector(vector, size(vector)) FINISH",
     },
     CompatCallable {
         name: "apoc.create.addLabels",
@@ -345,7 +347,7 @@ pub(crate) fn inject(
             Ok(())
         },
         &mut |expr| {
-            if let Expr::FunctionCall(call) = expr {
+            if let ExprKind::FunctionCall(call) = &expr.kind {
                 call.name
                     .with_str(|name| or_bit(&called, name, LocalCallableKind::Function));
             }

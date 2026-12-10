@@ -42,9 +42,6 @@ pub(super) enum RetryHost {
 pub(super) struct StatementReservation {
     pub(super) ledger: relate_core::tokens::TokenLedger,
     key: crate::token_budget::PeakKey,
-    /// Plan bytes reserved for an uncached run. Dropped with the
-    /// reservation, which is the end of the statement.
-    plan: Option<PlanHold>,
 }
 
 impl StatementReservation {
@@ -54,14 +51,58 @@ impl StatementReservation {
     /// after the admission guard dropped — the ledger moves once the
     /// window closed.
     pub(super) fn settle(self, budget: &TokenBudget, outcome: &mut super::outcome::QueryOutcome) {
-        budget.observe(
-            self.key,
-            self.ledger
-                .receipt(relate_core::TokenOutcome::Success)
-                .peak_logical_bytes,
-        );
+        budget.observe(self.key, self.ledger.peak_logical_bytes());
         if let Ok(super::outcome::Executed::Rows(result)) = outcome.result.as_mut() {
             result._retained_ledger = Some(Box::new(self.ledger));
+        }
+    }
+}
+
+/// The statement's active workspace ledger: either an admission-capped
+/// [`StatementReservation`], a tracking-only unbounded ledger for `PROFILE`
+/// statements without a configured pool (ADR-0871), or none.
+pub(super) enum StatementLedger {
+    Admitted(StatementReservation),
+    ProfileTracking(relate_core::tokens::TokenLedger),
+    None,
+}
+
+impl StatementLedger {
+    pub(super) fn open(reservation: Option<StatementReservation>, profiled: bool) -> Self {
+        match reservation {
+            Some(res) => Self::Admitted(res),
+            None if profiled => {
+                Self::ProfileTracking(relate_core::tokens::TokenLedger::unbounded())
+            }
+            None => Self::None,
+        }
+    }
+
+    /// Whether the statement holds an admission reservation (and thus attaches
+    /// a receipt and settles into the pool budget).
+    pub(super) fn is_admitted(&self) -> bool {
+        matches!(self, Self::Admitted(_))
+    }
+
+    /// Whether any workspace ledger is installed (admission or PROFILE
+    /// tracking-only), so result-row retention is metered consistently.
+    pub(super) fn is_installed(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(super) fn install(&mut self) -> Option<relate_core::tokens::LedgerGuard<'_>> {
+        match self {
+            Self::Admitted(res) => Some(relate_core::tokens::LedgerGuard::install(&mut res.ledger)),
+            Self::ProfileTracking(ledger) => {
+                Some(relate_core::tokens::LedgerGuard::install(ledger))
+            }
+            Self::None => None,
+        }
+    }
+
+    pub(super) fn settle(self, budget: &TokenBudget, outcome: &mut super::outcome::QueryOutcome) {
+        if let Self::Admitted(res) = self {
+            res.settle(budget, outcome);
         }
     }
 }
@@ -84,63 +125,47 @@ impl Connection {
             .budget
             .reserve_keyed(|| self.inner.commit_ts(), cypher, params)
             .transpose()?
-            .map(|(ledger, key)| StatementReservation {
-                ledger,
-                key,
-                plan: None,
-            }))
+            .map(|(ledger, key)| StatementReservation { ledger, key }))
     }
 
     /// Charge the plan that is about to run. A hit is already on the cache
     /// ledger, and the statement reservation above is the workspace check
-    /// that sees that charge. An original compile reserves its plan on the
-    /// statement. A cacheable miss reserves on the cache ledger only when
-    /// the admission ceiling still has room.
-    pub(super) fn charge_plan(
-        &self,
-        memory: PlanMemory,
-        reservation: &mut Option<StatementReservation>,
-    ) -> Result<()> {
+    /// that sees that charge. An original compile reserves its plan bytes
+    /// and returns the [`PlanHold`] for the caller to keep alive until the
+    /// statement ends. A cacheable miss reserves on the cache ledger only
+    /// when the admission ceiling still has room.
+    pub(super) fn charge_plan(&self, memory: PlanMemory) -> Result<Option<PlanHold>> {
         let budget = &self.inner.resolved.budget;
-        // Park a hold on the statement reservation. A hold exists only
-        // when the budget is on, and the budget is on exactly when
-        // `reserve_statement` produced a reservation — so a held plan
-        // without one is a broken invariant, not a case to drop.
-        let park = |reservation: &mut Option<StatementReservation>, hold| {
-            reservation
-                .as_mut()
-                .expect("a plan hold implies an enabled budget, hence a statement reservation")
-                .plan = Some(hold);
-        };
         match memory {
-            PlanMemory::Cached => Ok(()),
+            PlanMemory::Cached => Ok(None),
             PlanMemory::Statement(bytes) => match budget.try_hold_admitted(bytes) {
-                HoldAttempt::Off => Ok(()),
-                HoldAttempt::Held(hold) => {
-                    park(reservation, hold);
-                    Ok(())
-                }
+                HoldAttempt::Off => Ok(None),
+                HoldAttempt::Held(hold) => Ok(Some(hold)),
                 HoldAttempt::Refused => Err(budget.plan_refusal(bytes)),
             },
             PlanMemory::Cacheable(pending) => {
                 let pending = *pending;
                 let bytes = pending.bytes;
                 match budget.try_hold_admitted(bytes) {
-                    HoldAttempt::Off => self.publish_cache_entry(pending, None),
-                    HoldAttempt::Held(hold) => self.publish_cache_entry(pending, Some(hold)),
-                    HoldAttempt::Refused => {
-                        // The cache ceiling refused the entry: the plan is
-                        // not published, and the statement carries it with
-                        // running-query growth when the pool allows. `Off`
-                        // cannot follow a `Refused` (same budget); a refused
-                        // grow leaves the plan uncharged by design — the
-                        // statement already holds its own reservation.
-                        if let HoldAttempt::Held(hold) = budget.try_hold_grow(bytes) {
-                            park(reservation, hold);
-                        }
+                    HoldAttempt::Off => {
+                        self.publish_cache_entry(pending, None);
+                        Ok(None)
                     }
+                    HoldAttempt::Held(hold) => {
+                        self.publish_cache_entry(pending, Some(hold));
+                        Ok(None)
+                    }
+                    // The cache ceiling refused the entry: the plan is not
+                    // published, and the statement carries it with
+                    // running-query growth when the pool allows. `Off`
+                    // cannot follow a `Refused` (same budget); a refused
+                    // grow leaves the plan uncharged by design — the
+                    // statement already holds its own reservation.
+                    HoldAttempt::Refused => match budget.try_hold_grow(bytes) {
+                        HoldAttempt::Held(hold) => Ok(Some(hold)),
+                        HoldAttempt::Off | HoldAttempt::Refused => Ok(None),
+                    },
                 }
-                Ok(())
             }
         }
     }

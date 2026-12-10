@@ -3,12 +3,14 @@
 //! ADR-0489, ADR-0492), and the shared class/detail helpers.
 
 use super::*;
-use crate::arity::*;
 
 #[test]
 fn capacity_display_is_stable() {
-    let e = Error::capacity(100, 64);
-    assert_eq!(e.to_string(), "capacity exceeded: used=100 limit=64");
+    let e = Error::capacity(100, 64, 30);
+    assert_eq!(
+        e.to_string(),
+        "capacity exceeded: used=100 limit=64 requested=30 (raise --logical-graph-size-limit)"
+    );
     assert!(matches!(
         e,
         Error::Capacity {
@@ -229,59 +231,6 @@ fn static_requires_boolean_and_into_syntax_keep_the_detail_only() {
             .to_string(),
         "syntax error: InvalidArgumentType: temporal value"
     );
-}
-
-/// One arity contract per shared builtin, by name: the front-end check, the
-/// planner's table and the executor's dispatch read the same count and
-/// text — the reference's direction-split sentences (probed 2026.10.2:
-/// the canonical spelling however the user spelled the name).
-#[test]
-fn builtin_arity_contracts_are_shared() {
-    assert_eq!(builtin_arity("char_length"), Some(CHAR_LENGTH_ARITY));
-    assert_eq!(builtin_arity("character_length"), Some(CHAR_LENGTH_ARITY));
-    assert_eq!(builtin_arity("nullif"), Some(NULLIF_ARITY));
-    assert_eq!(builtin_arity("format"), Some(FORMAT_ARITY));
-    assert_eq!(builtin_arity("vector"), Some(VECTOR_ARITY));
-    assert_eq!(
-        NULLIF_ARITY.violation(1),
-        Some("Insufficient parameters for function 'nullIf'")
-    );
-    assert_eq!(
-        NULLIF_ARITY.violation(3),
-        Some("Too many parameters for function 'nullIf'")
-    );
-    assert_eq!(NULLIF_ARITY.violation(2), None);
-    assert_eq!(
-        FORMAT_ARITY.violation(0),
-        Some(FORMAT_REQUIRES_ONE_OR_TWO_ARGUMENTS)
-    );
-    assert_eq!(FORMAT_ARITY.violation(1), None);
-    assert_eq!(FORMAT_ARITY.violation(2), None);
-    assert!(FORMAT_ARITY.violation(3).is_some());
-    assert!(VECTOR_ARITY.violation(3).is_none() && VECTOR_ARITY.violation(2).is_some());
-    assert_eq!(
-        CHAR_LENGTH_ARITY.violation(0),
-        Some("Insufficient parameters for function 'character_length'")
-    );
-    assert_eq!(
-        CHAR_LENGTH_ARITY.violation(2),
-        Some("Too many parameters for function 'character_length'")
-    );
-    assert_eq!(
-        builtin_arity("tail").map(|contract| (contract.violation(0), contract.violation(2))),
-        Some((
-            Some("Insufficient parameters for function 'tail'"),
-            Some("Too many parameters for function 'tail'")
-        ))
-    );
-    assert_eq!(
-        builtin_arity("size").map(|contract| (contract.violation(0), contract.violation(2))),
-        Some((
-            Some("Insufficient parameters for function 'size'"),
-            Some("Too many parameters for function 'size'")
-        ))
-    );
-    assert_eq!(builtin_arity("lower"), None);
 }
 
 /// ADR-0307: the three typed variants render exactly as the stringly
@@ -522,4 +471,37 @@ fn invalid_argument_type_expected_spells_the_shared_sentence() {
         e,
         Error::invalid_argument_type(expected_type_detail("LIST<ANY>", "INTEGER NOT NULL"))
     );
+}
+
+#[test]
+fn a_located_error_displays_as_its_inner_error() {
+    let inner = Error::semantic("Type mismatch: expected Boolean but was Integer");
+    let located = inner.clone().at(relate_model::Span::new(7, 8));
+    assert_eq!(located.to_string(), inner.to_string());
+    assert_eq!(located.span(), Some(relate_model::Span::new(7, 8)));
+    assert_eq!(located.unlocated(), &inner);
+    assert_eq!(inner.span(), None);
+}
+
+#[test]
+fn the_first_span_raised_wins() {
+    let e = Error::semantic("x")
+        .at(relate_model::Span::new(1, 2))
+        .at(relate_model::Span::new(5, 6));
+    assert_eq!(e.span(), Some(relate_model::Span::new(1, 2)));
+}
+
+#[test]
+fn a_located_error_reads_through_in_the_typed_accessors() {
+    let span = relate_model::Span::new(1, 2);
+    let named = Error::UniquenessViolation { name: "u".into() };
+    assert_eq!(
+        named.clone().at(span).typed_detail_text(),
+        named.typed_detail_text()
+    );
+    assert!(named.typed_detail_text().is_some());
+    // into_syntax re-classes the inner error and keeps the position.
+    let re = Error::semantic("d").at(span).into_syntax();
+    assert_eq!(re.span(), Some(span));
+    assert_eq!(re.unlocated(), &Error::syntax("d"));
 }

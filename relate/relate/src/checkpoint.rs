@@ -210,6 +210,19 @@ pub(crate) fn checkpoint_with(shared: &Shared, trigger: Trigger) -> Result<()> {
     }
 }
 
+/// The explicit checkpoint (`Database::checkpoint`, `CALL db.checkpoint()`,
+/// ADR-0839): [`writable`] under the explicit trigger.
+pub(crate) fn explicit(shared: &Shared) -> Result<()> {
+    writable(shared, Trigger::Explicit)
+}
+
+/// The writable gate, then the trigger's checkpoint — the one home of that
+/// pair, shared by the explicit entry and the close-shaped ones.
+pub(crate) fn writable(shared: &Shared, trigger: Trigger) -> Result<()> {
+    crate::shared::ensure_writable(shared)?;
+    checkpoint_with(shared, trigger)
+}
+
 pub(crate) fn wait_checkpoint_idle(shared: &Shared) -> Result<()> {
     wait_checkpoint_idle_within(shared, Duration::MAX)
 }
@@ -457,6 +470,13 @@ fn pin_dump_and_recycle(shared: &Shared, trigger: Trigger) -> Result<()> {
                 snapshot_ts,
                 ontology.as_deref(),
                 trigger.rewrite(),
+                // ADR-0804: the session's admission set, off the
+                // store-level services bundle — the census walks under
+                // the set THIS session's graph was loaded under, so a
+                // checkpoint can never act on files its admission
+                // never read, whatever a concurrently republished
+                // sidecar records.
+                shared.graph.markdown_exclude().to_vec(),
             )?,
         ))
     } else {

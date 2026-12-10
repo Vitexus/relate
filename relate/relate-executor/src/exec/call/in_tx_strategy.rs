@@ -12,9 +12,10 @@ use std::collections::BTreeMap;
 use relate_core::{Result, Value};
 use relate_ir::{Clause, Query};
 
-use super::{execute_query_seeded, row_product, scope_seed, SubquerySpec};
+use super::super::seeded_body::execute_query_seeded;
+use super::{row_product, scope_seed, BodySeed, SubquerySpec};
 use crate::ctx::QueryCtx;
-use crate::exec::call::in_transactions::ChargedRows;
+use crate::exec::call::in_tx_batch::ChargedRows;
 use crate::exec::evidence::clause_evidence;
 use crate::exec::row_production::body_projects_rows;
 use crate::overlay::ExecGraph;
@@ -52,7 +53,7 @@ pub fn batch_pass_admission(query: &Query) -> bool {
 }
 
 /// The structural exclusion (ADR-0669): a `WITH`-carrying body needs
-/// the importing-scope re-attach (`run_nested_clauses_scoped`), which
+/// the importing-scope re-attach (`run_nested_clauses`), which
 /// re-attaches one scope row per nested invocation — per-row by
 /// construction (the legacy importing-`WITH` form keeps the per-row
 /// path with it).
@@ -193,7 +194,7 @@ pub(super) fn pass_batch_rows(
     let mut seeds = ChargedRows::from_rows(
         batch
             .iter()
-            .map(|row| scope_seed(graph, spec.query, spec.scope, row))
+            .map(|row| scope_seed(graph, spec.query, spec.scope, row).map(BodySeed::into_row))
             .collect::<Result<Vec<_>>>()?,
     )?;
     // The seeds are a second copy of the batch, live for the crossing's

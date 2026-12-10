@@ -561,6 +561,12 @@ pub struct Token<'a> {
     pub literal: Cow<'a, str>,
     pub line: usize,
     pub col: usize,
+    /// Byte offset of the token's first byte in the text the lexer was given
+    /// (statement-relative, ADR-0800). `0` for a synthesized token.
+    pub offset: u32,
+    /// Byte offset one past the token's last byte (`offset == end` for a
+    /// synthesized token).
+    pub end: u32,
     /// Optional symbolic openCypher-TCK error-*detail* name carried by a
     /// [`TokenType::Error`] token (e.g. `"InvalidNumberLiteral"`,
     /// `"InvalidUnicodeLiteral"`). The parser propagates it onto the
@@ -568,9 +574,19 @@ pub struct Token<'a> {
     /// malformed number/unicode literal reports its specific TCK detail rather
     /// than the generic `UnexpectedSyntax`. `None` for every non-error token.
     pub detail: Option<&'static str>,
+    /// Whether this token was authored backtick-quoted (e.g. `` `PATH` ``).
+    /// Set by the lexer in its backtick arm so contextual unescaped-keyword
+    /// checks read a token fact instead of peeking back into source bytes.
+    pub(crate) quoted: bool,
 }
 
 impl<'a> Token<'a> {
+    /// Whether this token is an unescaped (`!quoted`) identifier matching
+    /// `word` ASCII case-insensitively.
+    pub(crate) fn is_bare_ident(&self, word: &str) -> bool {
+        self.ty == TokenType::Identifier && !self.quoted && self.literal.eq_ignore_ascii_case(word)
+    }
+
     /// The `$(expr)` dynamic-opener sentinel: a Parameter token with the
     /// empty literal — the reserved encoding the lexer emits for the `(`
     /// glued to the `$`, the parser expands
@@ -595,8 +611,25 @@ impl<'a> Token<'a> {
             literal: literal.into(),
             line,
             col,
+            offset: 0,
+            end: 0,
             detail: None,
+            quoted: false,
         }
+    }
+
+    /// Mark this token as authored backtick-quoted.
+    pub(crate) fn with_quoted(mut self) -> Self {
+        self.quoted = true;
+        self
+    }
+
+    /// The token with its source byte range set (the lexer's one place that
+    /// knows where a token sits).
+    pub(crate) fn with_range(mut self, offset: u32, end: u32) -> Self {
+        self.offset = offset;
+        self.end = end;
+        self
     }
 
     /// Build a [`TokenType::Error`] token tagged with a TCK error-detail name
@@ -608,11 +641,8 @@ impl<'a> Token<'a> {
         detail: &'static str,
     ) -> Self {
         Token {
-            ty: TokenType::Error,
-            literal: literal.into(),
-            line,
-            col,
             detail: Some(detail),
+            ..Self::new(TokenType::Error, literal, line, col)
         }
     }
 }

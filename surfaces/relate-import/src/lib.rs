@@ -14,9 +14,11 @@ mod row;
 mod run;
 mod source;
 mod spill;
+mod stats;
 mod store;
 
 pub use error::{ImportError, Location, Result};
+pub use header::vector_header_help;
 pub use mapping::{MapEntry, Mapping};
 pub use report::{Listed, Rejected, Report, MAX_LISTED_REJECTS};
 pub use run::{parse_group, run, FileGroup, OnError, Options};

@@ -14,13 +14,12 @@ use relate_model::EntityKind;
 
 use crate::ctx::ExecCtx;
 use crate::exec::candidates::{
-    enumerated_node_prop, index_population, node_population_ids, ranked_candidates,
-    resolve_search_index, TopWindow,
+    node_population_ids, ranked_candidates, resolve_search_index, TopWindow,
 };
 use crate::exec::count_vector_scan;
 use crate::exec::ddl_options::index_config;
 use crate::exec::search_filters::{
-    entity_filters_pass, prepare_search_filters, search_filter_passes, PreparedSearchFilter,
+    entity_filters_pass, prepare_search_filters, PreparedSearchFilter,
 };
 use crate::metrics::VectorScanCounters;
 use crate::overlay::ExecGraph;
@@ -29,20 +28,39 @@ use crate::vector_config::{
     QuantizationType, StorableMetric, StoredVectorConfig, COMPANION_MIN_EXPANSION,
 };
 use crate::vector_rabitq::CompanionQuery;
-use crate::vector_similarity::{value_coords, PreparedQuery};
+use crate::vector_similarity::{value_coords, CandidateCoords, PreparedQuery};
 
-// The exact-rerank policy (the rerank width, the rank bar and upper bound, the
-// separation rule, and the `Reranker`) lives in its own child module so the
-// scan orchestration here stays one concern.
+// The exact-rerank policy (the rerank width and the `Reranker`) lives in its
+// own child module so the scan orchestration here stays one concern.
+mod exact_pool;
+#[cfg(test)]
+mod exact_scan_tests;
 mod rerank;
 
-use rerank::{companion_width, finite_or_infinity, Reranker};
+use rerank::Reranker;
+
+// The exact-scan seam's reader: the counter lives in the child module beside
+// the one pool drive that bumps it (line 74's rerank re-export is the same
+// shape), keeping the crate's one public path
+// (`relate_executor::take_vector_parallel_scans`).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use exact_pool::take_vector_parallel_scans;
+
+// The exact-rerank seam's reader: the counter lives in the child module beside
+// the one rescore that bumps it, and this re-export keeps the crate's one
+// public path (`relate_executor::take_vector_companion_reranked_rows`).
+#[cfg(feature = "test-hooks")]
+pub use rerank::take_vector_companion_reranked_rows;
 
 pub(crate) fn vector_operand(value: &Value) -> Result<Option<Vec<f64>>> {
-    // The query side converts once per search (ADR-0256) through the one
-    // candidate reader (ADR-0706): a packed VECTOR widens out of its
-    // family, a list keeps the per-element read — both with the scan's
-    // own skip contract for non-numbers.
+    // The query side converts once per search (ADR-0256), classifying the
+    // carrier through the shared `value_coords` reader (ADR-0706) while
+    // applying the query-side numeric policy per variant: a packed VECTOR
+    // widens out of its family, a list reads numeric entries via
+    // `Value::as_number` so non-finite floats reach
+    // `PreparedQuery::prepare_for_metric` and carry the `ArgumentError` class
+    // instead of collapsing onto a non-numeric `TypeError`.
     if matches!(value, Value::Null) {
         return Ok(None);
     }
@@ -51,9 +69,14 @@ pub(crate) fn vector_operand(value: &Value) -> Result<Option<Vec<f64>>> {
             "InvalidValueType: vector search requires a numeric list or VECTOR",
         ));
     };
-    let values = coords
-        .to_f64_vec()
-        .ok_or_else(|| Error::ty("InvalidValueType: vector coordinates must be finite numbers"))?;
+    let values = match coords {
+        CandidateCoords::Vector(coords) => coords.to_f64_vec(),
+        CandidateCoords::List(list) => list
+            .iter()
+            .map(Value::as_number)
+            .collect::<Option<Vec<f64>>>()
+            .ok_or_else(|| Error::ty("InvalidValueType: vector coordinates must be numbers"))?,
+    };
     if values.is_empty() {
         return Err(Error::ty(
             "InvalidValueType: vector search requires a non-empty vector",
@@ -93,14 +116,15 @@ fn stored_config(
 }
 
 /// The catalog-descriptor phase: fetch the index detail and options,
-/// validate the kind and `indexConfig` leaves, and parse the metric and
-/// the one indexed property — everything the scan needs before a
-/// candidate is ever scored.
-pub(crate) fn resolve_vector_index(
+/// validate the kind, `indexConfig` leaves, query dimension, and
+/// metric-specific query domain (finiteness, and positive finite L2 norm for
+/// cosine), and hoist the per-search [`PreparedQuery`] — everything the scan
+/// needs before a candidate is ever scored.
+pub(crate) fn resolve_vector_index<'a>(
     graph: &ExecGraph<'_>,
     index_name: &str,
-    query: &[f64],
-) -> Result<VectorScan> {
+    query: &'a [f64],
+) -> Result<VectorScan<'a>> {
     // The shared SEARCH index resolution (stellar round 3, std-6): the
     // schema read, the missing-index policy, and the wrong-kind
     // rejection are the one spelling in `exec::candidates`, shared with
@@ -115,6 +139,10 @@ pub(crate) fn resolve_vector_index(
         return Err(Error::ty("VectorIndexDimensionalityMismatch"));
     }
     let metric = config.metric;
+    // Validate the query vector for the index's metric and hoist its
+    // per-search facts once (ADR-0256): a zero-norm or non-finite cosine
+    // query is rejected here before any candidate scan or companion lookup.
+    let query = PreparedQuery::prepare_for_metric(metric, query)?;
     // A vector index always indexes exactly one property (catalog DDL
     // invariant) — no fabricated empty property name, and a drifted
     // multi-property detail fails loudly instead of first() quietly
@@ -144,6 +172,7 @@ pub(crate) fn resolve_vector_index(
         property,
         metric,
         companion_expansion,
+        query,
     })
 }
 
@@ -151,9 +180,9 @@ pub(crate) fn resolve_vector_index(
 /// resolver ([`resolve_vector_index`]): the catalog detail (whose
 /// relationship flag is the entity kind's fact — one derivation,
 /// [`crate::redo::IndexDetailSpec::entity_kind`] — and whose labels gate
-/// the population), the single indexed property, and the stored
-/// similarity metric.
-pub(crate) struct VectorScan {
+/// the population), the single indexed property, the stored similarity
+/// metric, and the metric-validated [`PreparedQuery`].
+pub(crate) struct VectorScan<'a> {
     pub(crate) detail: crate::redo::IndexDetailSpec,
     pub(crate) property: String,
     pub(crate) metric: StorableMetric,
@@ -162,6 +191,9 @@ pub(crate) struct VectorScan {
     /// did not disable it (the default is on, ADR-0424). `None` keeps the
     /// exact paths.
     pub(crate) companion_expansion: Option<f64>,
+    /// The metric-validated query facts, hoisted once by
+    /// [`resolve_vector_index`] so no scan can bypass query validation.
+    pub(crate) query: PreparedQuery<'a>,
 }
 
 /// The SEARCH clause's vector candidate generation — the fulltext
@@ -182,32 +214,28 @@ pub(crate) fn index_candidates(
     let scan = resolve_vector_index(graph, &index.index_name, query)?;
     let (kind, prepared) =
         prepare_search_filters(&index.filters, &scan.detail, graph, input, params)?;
-    let candidates = scan_candidates(ctx, &scan, query, window, &prepared)?;
+    let candidates = scan_candidates(ctx, &scan, window, &prepared)?;
     Ok((kind, candidates))
 }
 
 /// The bare similarity scan over resolved facts: every live entity the
 /// index's population covers, scored per candidate and gated by the
 /// prepared filters, the best `limit` survivors materialized through the
-/// one ranked composition. The entity kind is the resolved index's own —
-/// one derivation every caller already holds.
+/// one ranked composition. The entity kind and validated query live on
+/// `scan` — one derivation every caller already holds.
 pub(crate) fn scan_candidates(
     ctx: ExecCtx<'_>,
-    scan: &VectorScan,
-    query: &[f64],
+    scan: &VectorScan<'_>,
     limit: usize,
     filters: &[PreparedSearchFilter<'_>],
 ) -> Result<Vec<(Value, f64)>> {
-    let ExecCtx { graph, .. } = ctx;
+    let graph = ctx.graph;
     let kind = scan.detail.entity_kind();
-    // The per-search query facts (ADR-0256 hoist, stellar round 2 bundle):
-    // norm and zero-guard are shared by every candidate's cosine.
-    let prepared = PreparedQuery::prepare(query);
     // ADR-0424: the binary companion answers when it can serve this view
     // exactly; otherwise the exact `Value` sweep runs unchanged. The serving
     // path is recorded against the clause (PROFILE's vector-scan counters),
     // so the companion's decline is observable, not inferred.
-    let companion = companion_window(graph, scan, &prepared, limit, filters)?;
+    let companion = companion_window(graph, scan, limit, filters)?;
     let (top, served) = match companion {
         Some(top) => (
             top,
@@ -217,7 +245,7 @@ pub(crate) fn scan_candidates(
             },
         ),
         None => (
-            value_window(graph, scan, &prepared, limit, filters)?,
+            value_window(ctx, scan, limit, filters)?,
             VectorScanCounters {
                 value_scan: 1,
                 ..VectorScanCounters::default()
@@ -239,47 +267,34 @@ pub(crate) fn scan_candidates(
 /// node's other properties only for a row the window would keep.
 /// Relationship indexes sweep the population's records.
 fn value_window(
-    graph: &ExecGraph<'_>,
-    scan: &VectorScan,
-    prepared: &PreparedQuery<'_>,
+    ctx: ExecCtx<'_>,
+    scan: &VectorScan<'_>,
     limit: usize,
     filters: &[PreparedSearchFilter<'_>],
 ) -> Result<TopWindow> {
+    let graph = ctx.graph;
     let VectorScan {
         detail,
         property,
         metric,
+        query: prepared,
         ..
     } = scan;
-    // The one per-candidate scan body: coordinate parse and score of the
-    // indexed property the arm fetched; the arms differ only in how they
-    // fetch it and in how the filter gate reads the row.
-    let score_of =
-        |value: Option<&Value>| -> Option<f64> { value_coords(value?)?.score(*metric, prepared) };
-    let mut top = TopWindow::vector_window(limit);
-    if detail.relationship {
-        // Relationship carriers: the base has no per-type postings, so the
-        // population is the sweep and each record's properties are in hand.
-        for (id, properties) in index_population(graph, detail) {
-            if let Some(score) = score_of(properties.get(property)) {
-                top.push_if_passes(score, id, || {
-                    search_filter_passes(graph, id, &properties, filters)
-                })?;
-            }
-        }
-    } else {
-        // Node indexes (ADR-0706 decision 3): one single-key read per id,
-        // never the per-candidate full-map rebuild; the node's other
-        // properties are read only when a filter must see a row the window
-        // would keep.
-        for id in node_population_ids(graph, detail) {
-            let value = enumerated_node_prop(graph, id, property);
-            if let Some(score) = score_of(value.as_ref()) {
-                top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))?;
-            }
+    match detail.entity_kind() {
+        EntityKind::Relationship => exact_pool::relationship_window(
+            graph, detail, property, *metric, prepared, limit, filters,
+        ),
+        EntityKind::Node => {
+            // Node indexes (ADR-0706 decision 3): one single-key read per id,
+            // never the per-candidate full-map rebuild; the node's other
+            // properties are read only when a filter must see a row the
+            // window would keep. The population is enumerated once and handed
+            // to the one exact-scan body, which the pool or the serial
+            // fallback drives (ADR-0879).
+            let ids = node_population_ids(graph, detail);
+            exact_pool::node_window(ctx, &ids, scan, limit, filters)
         }
     }
-    Ok(top)
 }
 
 /// The filter gate of an enumerated node: `true` with no filters (no
@@ -308,29 +323,30 @@ fn single_label_exact_view<'a>(
     (!detail.relationship && graph.has_no_pending_writes()).then_some(label.as_str())
 }
 
-/// The binary-companion scan (ADR-0424): stage 1 estimates every coded row's
-/// score by AND-and-popcount and keeps the best `expansion x limit` by estimate
-/// (filters keep their pre-ranking semantics: a row's filters are read only
-/// when the window would retain it); stage 2 rescores those survivors, and
-/// every carrier the companion could not code, with the exact kernel from
-/// the stored coordinates; a closing pass rescores any row whose estimate's
-/// upper bound still reaches the exact window's worst score. No returned
-/// score is an estimate. `None` when the companion cannot serve this search
-/// exactly (it is off for the index, a relationship or multi-label index, a
-/// view with uncommitted writes, a zero cosine query, a query it cannot
-/// code, or a declined build); the caller then takes the exact `Value` scan.
+/// The binary-companion scan (ADR-0424, ADR-0801): stage 1 estimates every
+/// coded row's score by AND-and-popcount and keeps the best `expansion x
+/// limit` by estimate (filters keep their pre-ranking semantics: a row's
+/// filters are read only when the window would retain it); stage 2 rescores
+/// those survivors, and every carrier the companion could not code, with the
+/// exact kernel from the stored coordinates. That is the standard approximate
+/// design — overfetch, then an exact rerank of the overfetch, nothing after —
+/// so the returned ids are approximate and the width sets recall while every
+/// returned score is exact (ADR-0801). `None` when the companion cannot serve
+/// this search (it is off for the index, a relationship or multi-label index,
+/// a view with uncommitted writes, a query it cannot code, or a declined
+/// build); the caller then takes the exact `Value` scan.
 fn companion_window(
     graph: &ExecGraph<'_>,
-    scan: &VectorScan,
-    prepared: &PreparedQuery<'_>,
+    scan: &VectorScan<'_>,
     limit: usize,
     filters: &[PreparedSearchFilter<'_>],
 ) -> Result<Option<TopWindow>> {
     let VectorScan {
         detail,
         property,
-        metric,
         companion_expansion,
+        query: prepared,
+        ..
     } = scan;
     let Some(expansion) = *companion_expansion else {
         return Ok(None);
@@ -338,9 +354,6 @@ fn companion_window(
     let Some(label) = single_label_exact_view(graph, detail) else {
         return Ok(None);
     };
-    if *metric == StorableMetric::Cosine && prepared.is_zero() {
-        return Ok(None);
-    }
     let dim = prepared.dimension();
     // A cancelled build returns the typed cancellation error instead of the
     // exact answer: the statement stops at the build's chunk boundary
@@ -356,7 +369,7 @@ fn companion_window(
             let query =
                 CompanionQuery::new(c.rotation(), c.centroid(), prepared.coords(), c.seed())?;
             Some(companion_scan(
-                graph, c, &query, scan, prepared, limit, expansion, filters,
+                graph, c, &query, scan, limit, expansion, filters,
             ))
         },
     );
@@ -366,148 +379,42 @@ fn companion_window(
 }
 
 /// The two stages over one served companion; see [`companion_window`].
-#[allow(clippy::too_many_arguments)]
 fn companion_scan(
     graph: &ExecGraph<'_>,
     companion: &crate::graph::VectorCompanion,
     query: &CompanionQuery,
-    scan: &VectorScan,
-    prepared: &PreparedQuery<'_>,
+    scan: &VectorScan<'_>,
     limit: usize,
     expansion: f64,
     filters: &[PreparedSearchFilter<'_>],
 ) -> Result<TopWindow> {
     let VectorScan {
-        property, metric, ..
+        property,
+        metric,
+        query: prepared,
+        ..
     } = scan;
     let mut reranker = Reranker::new(graph, property, *metric, query, prepared, filters, limit);
-    // Stage 1: the estimated window — the best `width` by estimate rank, and
-    // the largest estimate error seen (the closing pass's separation test).
-    let width = companion_width(expansion, limit, companion.len());
-    let mut survivors = TopWindow::vector_window(width);
-    let mut max_err = 0.0f64;
-    for (row, (id, bits, scalars)) in companion.rows().enumerate() {
-        if row % rerank::CANCEL_POLL_ROWS == 0 {
-            graph.check_cancelled()?;
-        }
-        let e = reranker.estimate(bits, scalars);
-        // A non-finite error disables the separation skip below; it never
-        // narrows it (the range guards make it unreachable).
-        max_err = max_err.max(finite_or_infinity(e.err));
-        survivors.push_if_passes(e.rank, id, || node_filters_pass(graph, id, filters))?;
-    }
-    // The window's worst retained estimate rank before the window is
-    // consumed; `None` means the window never filled, so every coded row is
-    // a survivor and the closing pass has nothing to add.
-    let window_rank = survivors.worst_score();
-    // Stage 2: the exact scores of the survivors and of the uncodable
-    // carriers. The carriers are rescored without being retained — the
-    // companion's own `exact` set is their membership test in stage 3, so the
-    // per-search survivor set never carries the population.
+    // Stage 1: the estimated window (the overfetch). Stage 2: the exact scores
+    // of those survivors and of the uncodable carriers, and nothing after —
+    // the overfetch window is the whole approximate contract (ADR-0801). The
+    // rerank policy owns both loops, their cancellation charge, and the
+    // test-hooks counter (which increments at the rescore itself).
+    let survivors = reranker.estimate_window(companion, expansion)?;
     reranker.rerank_window(survivors)?;
-    for id in companion.exact_ids() {
-        reranker.rescore(id)?;
-    }
-    // Stage 3: the rerank guarantee.
-    reranker.closing_pass(companion, window_rank, max_err)?;
+    reranker.rescore_all(companion.exact_ids())?;
     Ok(reranker.into_top())
 }
 
 // The companion's ignored measurement sweep (recall/latency over synthetic
 // and real corpora): test-only, a child of this module so it sees the private
-// closing-policy helpers, never part of a shipped build or CI.
+// rerank policy, never part of a shipped build or CI.
 #[cfg(test)]
 mod vector_rabitq_sweep_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::candidates::ranked_better_cmp;
-
-    /// Deterministic LCG: fixed corpus across runs and platforms.
-    fn lcg(state: &mut u64) -> u64 {
-        *state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        *state >> 11
-    }
-
-    /// Brute-force reference for the CIP-225 window: full sort by
-    /// `ranked_better_cmp`, drop `offset`, keep `limit`.
-    fn reference_window(rows: &[(i64, f64)], offset: usize, limit: usize) -> Vec<(i64, f64)> {
-        let mut sorted = rows.to_vec();
-        sorted.sort_by(|(left_id, left_score), (right_id, right_score)| {
-            ranked_better_cmp(*right_score, *right_id, *left_score, *left_id)
-        });
-        sorted.drain(..offset.min(sorted.len()));
-        sorted.truncate(limit);
-        sorted
-    }
-
-    /// ADR-0256: the bounded `TopWindow` collector produces exactly the rows
-    /// the full-collect `reference_window` oracle produces — score
-    /// descending, element id ascending on ties — across window sizes,
-    /// offsets, ties, and NaN-scored windows.
-    #[test]
-    fn top_window_matches_full_sort_reference() {
-        // One window-sweep spelling for every corpus below (stellar
-        // round 3, std-2): push all rows, then assert the bounded
-        // collector equals the full-sort oracle across the six window
-        // shapes. NaN != NaN under `==`, so the assertion compares
-        // score bit patterns — identical to `==` for the finite corpus.
-        let sweep = |rows: &[(i64, f64)], label: &str| {
-            let as_bits = |window: Vec<(i64, f64)>| -> Vec<(i64, u64)> {
-                window
-                    .into_iter()
-                    .map(|(id, score)| (id, score.to_bits()))
-                    .collect()
-            };
-            for &(offset, limit) in &[(0usize, 10usize), (0, 1), (5, 7), (3, 0), (0, 500), (17, 3)]
-            {
-                let mut top = TopWindow::new(offset, limit);
-                for &(id, score) in rows {
-                    top.push(score, id);
-                }
-                assert_eq!(
-                    as_bits(top.into_sorted_rows()),
-                    as_bits(reference_window(rows, offset, limit)),
-                    "{label} n={} offset={offset} limit={limit}",
-                    rows.len()
-                );
-            }
-        };
-        let mut state = 0x5eed_cafe_f00d_bee5u64;
-        for trial in 0..50 {
-            let n = 1 + (lcg(&mut state) % 200) as usize;
-            // Repeated scores force the element-id tiebreak. Non-finite
-            // scores are reachable in a real scan (stellar round 3,
-            // std-5): a nonzero query whose coordinate squares underflow
-            // (e.g. `[1e-320, 0.0]`) hoists a zero norm and the cosine
-            // divides by it to NaN — the all-zero guard up front does
-            // not cover it. NaN ties every finite score in
-            // `ranked_better_cmp`, so a mixed finite/NaN corpus has no
-            // transitive order (no consistent full-sort oracle); the
-            // all-NaN corpus below pins the tie path where the
-            // comparator is the pure element-id order.
-            let rows: Vec<(i64, f64)> = (0..n as i64)
-                .map(|id| {
-                    let score = match lcg(&mut state) % 10 {
-                        1 => 0.5,
-                        2 => 1.0,
-                        _ => (lcg(&mut state) % 1000) as f64 / 997.0,
-                    };
-                    (id, score)
-                })
-                .collect();
-            sweep(&rows, &format!("trial={trial}"));
-            // The NaN-scored corpus: every row NaN, so the score tie
-            // (`partial_cmp` → `Equal`) leaves the element-id tiebreak
-            // as the whole order — one total order the heap and the
-            // full-sort oracle share.
-            let nan_rows: Vec<(i64, f64)> = (0..n as i64).map(|id| (id, f64::NAN)).collect();
-            sweep(&nan_rows, "all-NaN");
-        }
-    }
 
     /// The companion's O(population) loops poll the statement's cancellation
     /// token (ADR-0111, the resource-consumption guard): a cancelled search
@@ -546,14 +453,15 @@ mod tests {
             let params = BTreeMap::new();
             let ctx = ExecCtx::new(&view, &params);
             let scan = resolve_vector_index(&view, "vidx", &query).unwrap();
-            assert!(
-                scan.companion_expansion.is_some(),
-                "the BINARY index engages the companion"
-            );
+            // The DDL default factor (3.0) is raised to the measured floor:
+            // the width, not a closing pass, is the recall contract
+            // (ADR-0801).
             assert_eq!(
-                scan_candidates(ctx, &scan, &query, 10, &[]).unwrap().len(),
-                10
+                scan.companion_expansion,
+                Some(COMPANION_MIN_EXPANSION),
+                "the BINARY index engages the companion at the floor"
             );
+            assert_eq!(scan_candidates(ctx, &scan, 10, &[]).unwrap().len(), 10);
         }
 
         // Serve the cached companion under a cancelled token: the scan polls
@@ -564,7 +472,7 @@ mod tests {
         let params = BTreeMap::new();
         let ctx = ExecCtx::new(&view, &params);
         let scan = resolve_vector_index(&view, "vidx", &query).unwrap();
-        let error = scan_candidates(ctx, &scan, &query, 10, &[]).unwrap_err();
+        let error = scan_candidates(ctx, &scan, 10, &[]).unwrap_err();
         assert_eq!(error, relate_core::Error::cancelled());
     }
 }

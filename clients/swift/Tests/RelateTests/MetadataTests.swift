@@ -32,12 +32,12 @@ private enum HostileDecodable: String, Decodable {
         // The closed vocabularies (ADR-0162, ADR-0117): every listed value
         // decodes, anything else is an ABI contract violation.
         for raw in ["r", "w", "rw", "s"] { _ = try QueryType.decode(raw) }
-        for raw in ["neo4j", "system", "system_ontologies"] { _ = try DatabaseNamespace.decode(raw) }
-        #expect(try DatabaseNamespace.decode("system_ontologies") == .systemOntologies)
+        for raw in ["neo4j", "system"] { _ = try DatabaseNamespace.decode(raw) }
         for bad in ["", "R", "x", "read"] {
             #expect(throws: RelateError.self) { try QueryType.decode(bad) }
         }
-        for bad in ["", "Neo4j", "other"] {
+        // A hidden namespace's name (ADR-0830) is as unknown as any other.
+        for bad in ["", "Neo4j", "other", "system_ontologies"] {
             #expect(throws: RelateError.self) { try DatabaseNamespace.decode(bad) }
         }
         do {
@@ -234,5 +234,18 @@ private enum HostileDecodable: String, Decodable {
         #expect(try conn.query("MATCH (n) RETURN count(n) AS c").scalar() == 0)
         let p = try #require(try conn.query("PROFILE MATCH (n) RETURN n").plan)
         #expect(p.profiled && p.root.actual != nil)
+    }
+
+    @Test func profileLeavesTheRowsOfAnUncountedOperatorNil() throws {
+        _ = try conn.query("CREATE (:Q)-[:R]->(:Q)")
+        let probe = try #require(
+            try conn.query("PROFILE MATCH (a:Q)-[:R]->(b:Q) RETURN count(DISTINCT b) > 0 AS any").plan)
+        func uncounted(_ node: PlanNode) -> Bool {
+            if let actual = node.actual, actual.rows == nil { return true }
+            return node.children.contains(where: uncounted)
+        }
+        // An existence probe stops at the first match, so the rows it matched
+        // are unknown: nil, never the folded row (ADR-0866).
+        #expect(uncounted(probe.root))
     }
 }

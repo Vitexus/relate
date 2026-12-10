@@ -25,6 +25,8 @@ use relate_core::{
 use relate_ir::{Direction, NodePattern, PathPattern};
 
 use crate::ctx::ExecCtx;
+use crate::exec::order_basis::OrderBasis;
+use crate::exec::ordered_source::{ordered_arm, StartSource};
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{
     bind_path_length, bind_pattern_node, node_candidates_for_want, rel_list_binding, Binding,
@@ -162,13 +164,25 @@ pub(crate) fn match_resolved_path(
     // candidate enumeration, so it fires even when the graph holds no
     // candidate for the other endpoint.
     check_prebound_entities(path, &row)?;
-    let probe = FarProbe::prepare(graph, path, &row, params, residual);
+    let probe = FarProbe::prepare(graph, path, &row, params, residual)?;
     if probe.blocks_path() {
         return Ok(());
     }
     // The used-set enters in its set form (the caller's pattern-chain
     // carrier) and walks in its arena form from here down.
     let used = UsedRels::from_set(&used);
+    if residual.conjuncts.is_empty()
+        && super::morsel_two_hop_intersect::try_walk_two_hop_csr_intersect(
+            ctx,
+            path,
+            rel_filters,
+            &row,
+            &used,
+            sink,
+        )?
+    {
+        return Ok(());
+    }
     // LABS-801: the path's rel-type filters arrive resolved — the caller
     // (the clause's pattern loop) builds them once per pattern, not per
     // row; every hop below filters the adjacency by interned id.
@@ -332,15 +346,46 @@ pub(crate) fn match_node(
     } = *pm;
     let np = &path.nodes[idx];
     let start_scan = idx == 0 && path.rels.is_empty();
-    let candidates = match forced {
-        Some(id) => match forced_candidate(np, probe, id) {
-            Some(ids) => ids,
+    // The start-node window question, decided once (ADR-0853): a clause that
+    // is one start-node scan under a top-k window names the order it may
+    // stop in. A property basis reads the range index in key order when one
+    // serves it; otherwise the candidate funnel runs as always.
+    let window = (start_scan && forced.is_none())
+        .then(|| sink.window_basis())
+        .flatten();
+    let walk = window
+        .as_ref()
+        .and_then(|basis| ordered_arm(graph, np, &row, residual.conjuncts, basis));
+    let mut source = match (walk, forced) {
+        (Some(walk), _) => StartSource::Walk(walk),
+        (None, Some(id)) => match forced_candidate(np, probe, id) {
+            Some(ids) => StartSource::Ids(ids),
             None => return Ok(()),
         },
-        None => {
+        (None, None) => {
             let plain_want = start_scan.then(|| sink.plain_want()).flatten();
-            node_candidates_for_want(graph, np, &row, params, residual.conjuncts, plain_want)?
+            StartSource::Ids(node_candidates_for_want(
+                graph,
+                np,
+                &row,
+                params,
+                residual.conjuncts,
+                plain_want,
+            )?)
         }
+    };
+    // When a full window ends the loop: a walk at each bucket boundary
+    // (`window` is its property basis); an id-ordered window on every
+    // candidate of a scan whose ids ascend strictly (checked, never assumed
+    // — an index seek or a bound start need not), since no later id enters
+    // the window. `window_basis` already proved the basis variable is this
+    // node's own.
+    let stop_at_bucket = matches!(source, StartSource::Walk(_));
+    let stop_at_candidate = match (&source, &window) {
+        (StartSource::Ids(ids), Some(OrderBasis::Id(_))) => {
+            ids.windows(2).all(|pair| pair[0] < pair[1])
+        }
+        _ => false,
     };
     // The residual's ready conjuncts, derived once for the whole candidate
     // loop (every candidate binds the same names before the residual
@@ -362,35 +407,28 @@ pub(crate) fn match_node(
     // path-name bind.
     let node_rung = &pm.ladder.node[idx];
     let complete_rung = &pm.ladder.complete;
-    // An id-ordered window stops a whole-clause node scan once it is full:
-    // the candidates ascend strictly (checked, never assumed — an index seek
-    // or a bound start need not), so no later id enters the window.
-    let id_ordered_var = np.variable.as_ref().filter(|_| {
-        start_scan && forced.is_none() && candidates.windows(2).all(|pair| pair[0] < pair[1])
-    });
-    for id in candidates {
+    // One candidate through the clause's checks and onward: `true` once the
+    // sink is satisfied and the loop is over.
+    let visit = |id: NodeId, sink: &mut dyn BindingSink| -> Result<bool> {
         graph.cancel_tick()?;
         if sink.halted() {
-            break;
-        }
-        if id_ordered_var.is_some_and(|var| sink.id_order_saturated(var)) {
-            break;
+            return Ok(true);
         }
         if np
             .variable
             .as_ref()
             .is_some_and(|var| var.with_str(|text| probe.rejects(text, id)))
         {
-            continue;
+            return Ok(false);
         }
         if !predicate_spec::candidate_ok(graph, gate, id)? {
-            continue;
+            return Ok(false);
         }
         // The admission's second half (predicate_spec.rs): a gated
         // candidate's one store read already covered `node_ok`'s
         // checks, so the pattern's own check runs only ungated.
         if !predicate_spec::admit(graph, gate, id, np, &row, params)? {
-            continue;
+            return Ok(false);
         }
         let mut row2 = row.clone();
         if !bind_pattern_node(
@@ -402,10 +440,10 @@ pub(crate) fn match_node(
             path.binds_path_value(),
             node_rung,
         ) {
-            continue;
+            return Ok(false);
         }
         if !super::pushdown::conjuncts_hold(graph, &row2, &ready, params)? {
-            continue;
+            return Ok(false);
         }
         if idx >= path.rels.len() {
             if path.binds_path_value() {
@@ -414,14 +452,22 @@ pub(crate) fn match_node(
                 bind_path_length(&mut row2, path, complete_rung, path_len);
             }
             sink.offer(graph, row2, &used)?;
-            if sink.halted() {
-                return Ok(());
-            }
         } else {
             crate::ctx::phase_walk(|| expand_rel(pm, idx, id, row2, used.clone(), path_len, sink))?;
-            if sink.halted() {
+        }
+        Ok(sink.halted())
+    };
+    while let Some(chunk) = source.next_chunk(graph)? {
+        for id in chunk {
+            if stop_at_candidate && sink.order_saturated() {
                 return Ok(());
             }
+            if visit(id, sink)? {
+                return Ok(());
+            }
+        }
+        if stop_at_bucket && sink.order_saturated() {
+            break;
         }
     }
     Ok(())

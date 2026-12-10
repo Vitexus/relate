@@ -1,18 +1,14 @@
 # Limitations
 
-Relate is `1.6.0`. It is a lightweight, embeddable, **single-process**
+Relate is `1.6.1`. It is a lightweight, embeddable, **single-process**
 graph database — closer to SQLite than to a clustered graph server or a
 columnar warehouse. Several of these are scope choices, not bugs.
 
 ## Fixed namespaces; one graph per statement (no cross-graph queries)
 
-A Relate store holds exactly the three fixed namespaces of ADR-0116 —
-`neo4j` (the user data graph), `system` (no graph data) and
-`system_ontologies` (visible only under the `RELATE_PREVIEW=ontology` opt-in (ADR-0593; without it the namespace is invisible — unlisted, and every route to the name fails as an unknown database, 42N00)) and not
-queryable, ADR-0229: every statement routed to it, reads included, fails
-with 42N17; only the database
-administration commands still run from there) — and a single query always
-runs against a single graph:
+A Relate store exposes exactly two fixed namespaces (ADR-0116, ADR-0830) —
+`neo4j` (the user data graph) and `system` (no graph data) — and a single
+query always runs against a single graph:
 
 - Multi-database switching is withdrawn: you cannot open several databases in
   a session and switch between them (the shell's `.open` / `.attach` / `.use`
@@ -23,10 +19,9 @@ runs against a single graph:
   composite-only and fail with 42N72; several distinct `USE` targets in one
   statement (across `UNION` arms, `CALL` subqueries or `NEXT`) fail with
   42NA5.
-- `SHOW DATABASES` returns exactly the three fixed-namespace rows: `neo4j`
-  (standard, read-write, `default` and `home`), `system` (system,
-  read-write) and `system_ontologies` (standard, read-only), all `online`
-  with empty `aliases`/`constituents`. `SHOW DEFAULT DATABASE` and
+- `SHOW DATABASES` returns exactly the two fixed-namespace rows: `neo4j`
+  (standard, read-write, `default` and `home`) and `system` (system,
+  read-write), both `online` with empty `aliases`/`constituents`. `SHOW DEFAULT DATABASE` and
   `SHOW HOME DATABASE` return `neo4j`; an unknown name returns no rows.
   Database administration follows Neo4j Community Edition: only
   `SHOW DATABASE[S]`, `SHOW DEFAULT/HOME DATABASE` and
@@ -157,28 +152,89 @@ by the fixed 1 000 000-pass per-statement budget (ADR-0395, raised
 from 100 000 by ADR-0670). All three limits
 are fixed: no option or environment override.
 
+The nested-evaluation budget counts passes of a nested body across the whole
+statement: a `CALL (x) { RETURN x AS y }` run once per row of
+`UNWIND range(1, 1000000)` sits exactly at the budget, and a 1 000 001st pass
+fails with `NestedEvaluationBudgetExceeded: nested evaluation exceeds 1000000
+passes per statement`. `CALL { … } IN TRANSACTIONS` does **not** reset the
+count per batch, and the message names no setting because there is none (it
+is `OperationalError` in Python). A body that runs as a single batch pass —
+`EXPLAIN` marks the `CallSubquery` operator `batch pass` rather than `per-row`,
+as for a plain `CREATE` body — is not charged per row:
+`UNWIND range(1, 1000001) AS x CALL (x) { CREATE (:B {x: x}) } IN TRANSACTIONS
+OF 1000 ROWS` completes. To stay under the budget, move the loop out of the
+statement (one statement per slice of rows), make the body a batch-pass shape,
+or replace the nested evaluation with a flat `UNWIND` or `reduce`.
+
 ## Traversal depth
 
 An explicit variable-length hop bound (`*1..N`, `*..N`, or the CIP-28
 group form `{1,N}`) is bounded at statement admission: a bound above the
 limit is rejected with `TraversalDepthExceeded` — a syntax error, before
 the statement is planned or run ([ADR-0466](https://github.com/relatedb/relate/blob/main/docs/adr/0466-traversal-depth-admission-limit.md)).
-An unbounded upper bound (`*`, `*1..`, `{1,}`) is exempt: the classic
-walk already stops at 32 hops, and the GPM walk machine runs unbounded
-walks to the live relationship count without touching the native stack
+A bound written as a parameter (preview `varlen-param-bounds`, ADR-0869) is
+resolved from the bound parameters first and meets the same limit. An
+unbounded upper bound (`*`, `*1..`, `{1,}`) is exempt, so the limit is
+not a ceiling on path length: on a 3 000-node chain `MATCH (a)-[:R*]->(b)`
+walks the full 2 999 hops, and walks run to the live relationship count
+without touching the native stack
 ([ADR-0758](https://github.com/relatedb/relate/blob/main/docs/adr/0758-gpm-walk-explicit-stack-machine.md)).
+Only an *explicit* bound above the limit is refused, even where no path is
+that long: `*1..600` is refused on a chain whose longest path is 10 hops. The count is of relationships, not of
+repetitions: a quantified path pattern is counted as its upper bound times
+the relationships in one repetition, so `((x)-[:V]->()-[:R]->()){0,300}`
+asks for 600 hops. The refusal quotes the bound the *query* asked for (`This
+query allows paths up to 600 hops`), not the configured limit, and is
+reported as a syntax error because it is raised at admission, before the
+statement runs.
 
 | | |
 |---|---|
-| What it protects | The process from unbounded traversal work (the limit predates the stack-safe walk machine; the admission contract stands). |
+| What it protects | The process from accidental exponential traversal work (every walker runs on an explicit heap stack; native stack overflow is no longer a hazard). |
 | Knob | `--max-traversal-depth N`, `RELATE_MAX_TRAVERSAL_DEPTH`, or `OpenOptions::max_traversal_depth`. |
-| Default | 500 hops. Valid values are 1 through 2000. |
-| Action | Lower the path bound, or raise the knob. The GPM walk machine serves every var-length `MATCH` spelling without per-hop recursion, so a raised knob is stack-safe there to the relationship count; the classic walker (pattern predicates like `EXISTS { (a)-[:R*1..N]->(b) }`) still recurses per hop and is the tight surface — WebAssembly's 16 MiB stack measured ≈2,700 hops in a debug build. |
+| Default | 500 hops. Valid values are 1 through 10000 ([ADR-0843](https://github.com/relatedb/relate/blob/main/docs/adr/0843-engine-aware-traversal-depth-limit.md)). |
+| Action | Lower the path bound, or raise the knob (up to 10000). Every traversal engine in Relate uses an explicit heap stack, so raising the knob is stack-safe on every surface including WebAssembly. |
 
-The `MATCH p = shortestPath(...)` route explores without a hop cap
-(ADR-0186) and is not covered by this limit; it is bounded by the
-relationship count. Neo4j has no equivalent traversal ceiling, so a query
-ported from Neo4j with an explicit bound above 500 needs the knob raised.
+Trail-or-stricter shortest-path selectors (`ANY SHORTEST`, `ALL SHORTEST`,
+`SHORTEST k`, `SHORTEST k GROUPS`) and `shortestPath(...)` /
+`allShortestPaths(...)` expressions are exempt from this admission limit
+([ADR-0186](https://github.com/relatedb/relate/blob/main/docs/adr/0186-match-clause-shortest-path-bfs.md),
+[ADR-0843](https://github.com/relatedb/relate/blob/main/docs/adr/0843-engine-aware-traversal-depth-limit.md));
+they run on the iterative BFS shortest-route engine and are bounded by the
+live relationship count. `WALK` and `REPEATABLE ELEMENTS` patterns remain
+subject to `max_traversal_depth`. Neo4j has no equivalent traversal ceiling,
+so a non-shortest-path query ported from Neo4j with an explicit bound above
+500 needs the knob raised.
+
+## Setting limits per surface
+
+The limits that have a setting use one name per surface and one default on
+every surface — native and WebAssembly alike (WebAssembly has no process
+environment, so its options object is the only source):
+
+| Limit | Default | CLI / `serve` | Rust `OpenOptions` | Python | WebAssembly `options` |
+|---|---|---|---|---|---|
+| Expression memory (per built value) | 256 MiB | `--expression-memory-limit SIZE` | `expression_memory_limit` | `RELATE_EXPRESSION_MEMORY_LIMIT` before `connect()` | `expressionMemoryLimit` (bytes; `0` = no cap) |
+| Explicit traversal bound | 500 hops (1–10000) | `--max-traversal-depth N` | `max_traversal_depth` | `RELATE_MAX_TRAVERSAL_DEPTH` before `connect()` | `maxTraversalDepth` |
+| Live graph + index | unlimited | `--logical-graph-size-limit SIZE` | `logical_graph_size_limit` | `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` | `logicalGraphSizeLimit` |
+| Concurrent workspace pool | admission off | `--concurrent-logical-workspace-limit SIZE` | `concurrent_logical_workspace_limit` | `RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT` | `concurrentLogicalWorkspaceLimit` |
+| Statement run time | none | `--timeout DURATION` | `Connection::set_statement_timeout` | `Connection.statement_timeout` | none (no timer thread in the browser build) |
+| Nested evaluations per statement | 1 000 000 | none | none | none | none |
+| Query text size / static nesting / value nesting | 4 MiB / 500 / 500 | none | none | none | none |
+
+Every environment variable above is also the CLI default when the flag is
+absent (`--max-traversal-depth` > `RELATE_MAX_TRAVERSAL_DEPTH` > 500), and
+an embedded open (`Database::open`, Python `relate.connect`) reads it once,
+when the connection opens: set it before `relate.connect(...)`. Refusal messages name the CLI spelling of a knob; on
+another surface use the matching cell of the table. The error class differs
+by surface: Python raises `DataError` for the expression cap,
+`ProgrammingError` for the traversal cap and `OperationalError` for the
+nested-evaluation budget (Bolt and HTTP report the traversal cap as a syntax
+error, 42N06). The expression cap is checked per value: a `range(1, N)` list
+is refused above about 5.6 million elements (5 592 404 elements are
+accepted, one more is refused at the default: a list slot is 48 bytes), while `UNWIND range(1, 9000000)`
+streams and is not. Raising the cap does not make the value cheaper: it is
+still held in memory.
 
 ## Memory limits
 

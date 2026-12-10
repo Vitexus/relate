@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use relate_core::{NodeId, Result, Value};
-use relate_ir::{Clause, Direction, Expr, PathPattern, PatternElement, UnaryOp};
+use relate_ir::{Clause, Expr, PathPattern, PatternElement, UnaryOp};
 use relate_names::SmallName;
 
 use crate::ctx::ExecCtx;
@@ -19,18 +19,23 @@ use crate::exec::sink::SinkProjection;
 use crate::pattern_walk::node_candidates;
 use crate::row::Row;
 
-use super::super::frontier_match::{
-    boundary, compile_frontier, BoundaryPair, Consumer, FrontierContract,
-};
+use super::super::frontier_match::{compile_frontier, BoundaryPair, Consumer, FrontierContract};
 use super::super::frontier_run::{single_quantified, target_statically_empty};
 use super::super::frontier_tables::arms;
-use super::super::nfa::Pool;
+use super::super::nfa::SelfArrivals;
 use super::{eligible, sweep_chunk, ChunkLanes, MsBfsWorkspace, SeedLookup, LANES};
 
 /// Reusable-workspace 64-lane correlated `EXISTS` evaluator.
 ///
 /// Retires hit lanes immediately (`active &= !live`) as soon as a target node
-/// admits, halting each chunk early when `active == 0`.
+/// admits, halting each chunk early when `active == 0`. Every arrival
+/// consults the pair the contract carries, per lane: the chunk's seed
+/// lookup resolves which lanes' seeds `node` is, and the pair admits
+/// only those — `Distinct` drops the lane whose seed `node` is, `Same`
+/// (the self-target) keeps only it, `Unconstrained` every lane. The
+/// seed's own re-arrival over an undirected hop keeps the re-arrival
+/// rule's cycle proof (`Pool::Default`) for the pairs it answers for:
+/// `Unconstrained` and `Same`.
 pub(super) fn exists_batch_with_ws(
     ctx: ExecCtx<'_>,
     contract: &FrontierContract<'_>,
@@ -52,11 +57,11 @@ pub(super) fn exists_batch_with_ws(
     let mut target_prepared = None;
     let pair = contract.consumer.pair();
 
-    let needs_undirected_self = pair == BoundaryPair::Unconstrained
-        && contract.nfa.min_hops == 1
-        && contract.nfa.transitions[0].direction == Direction::Both
-        && contract.pool == Pool::Default
-        && contract.nfa.max_hops.unwrap_or(u32::MAX) >= 1;
+    // The undirected-self window is `sweep_chunk`'s own
+    // ([`FrontierNfa::self_arrivals`] — the one spelling); which
+    // lanes the pass answers for is the pair's, asked per seed.
+    let needs_undirected_self =
+        contract.nfa.self_arrivals(contract.pool) == SelfArrivals::UndirectedCycle;
 
     let mut chunk = ChunkLanes::new();
     let mut pos = 0usize;
@@ -79,13 +84,12 @@ pub(super) fn exists_batch_with_ws(
         let mut seed_target_mask = 0u64;
         if needs_undirected_self {
             for (lane, &seed) in chunk.unique.iter().enumerate() {
-                if target_pred.admits(&mut target_prepared, ctx, seed)? {
+                if pair.admits(seed, seed) && target_pred.admits(&mut target_prepared, ctx, seed)? {
                     seed_target_mask |= 1u64 << lane;
                 }
             }
         }
-        let lookup =
-            (pair == BoundaryPair::Distinct).then(|| SeedLookup::from_seeds(&chunk.unique));
+        let lookup = SeedLookup::from_seeds(&chunk.unique);
         let mut hit_mask = 0u64;
         let _ = sweep_chunk(
             ws,
@@ -103,9 +107,7 @@ pub(super) fn exists_batch_with_ws(
             },
             |node, arrived_lanes, active| {
                 let mut live = arrived_lanes & *active;
-                if let Some(ref lookup) = lookup {
-                    live &= !lookup.self_bit(node);
-                }
+                live = pair.lanes(live, lookup.self_bit(node));
                 if live == 0 {
                     return Ok(ControlFlow::Continue(()));
                 }
@@ -144,6 +146,18 @@ pub(crate) struct BatchExistsConjunct<'a> {
     other_conjuncts: Vec<Expr>,
 }
 
+/// Whether any top-level conjunct in `conjuncts` is eligible for 64-lane MS-BFS
+/// batch `[NOT] EXISTS { (s)-[:R*]->(:T) }` evaluation on `required_var`.
+pub(crate) fn has_batch_exists_conjunct(
+    ctx: ExecCtx<'_>,
+    conjuncts: &[Expr],
+    required_var: Option<&SmallName>,
+) -> bool {
+    conjuncts
+        .iter()
+        .any(|expr| extract_batch_exists(ctx, expr, required_var).is_some())
+}
+
 /// Inspect `where_expr` for a top-level `AND` conjunct of the form
 /// `EXISTS { MATCH (s)-[:R*]->(:T) [WHERE ...] }` or its `NOT` negation
 /// whose subquery compiles via `compile_frontier(..., Consumer::Exists, ...)`
@@ -158,13 +172,20 @@ fn extract_batch_exists<'a>(
     let stats = GraphStats::new(ctx.graph.base(), ctx.params);
 
     for (idx, &expr) in flat_refs.iter().enumerate() {
+        // A comprehension's path shadow is a seed rule this batch's
+        // per-seed walk does not apply, so a shadowed body keeps the
+        // per-row evaluation.
         let (negated, query) = match expr {
-            Expr::ExistsSubquery { query } => (false, query),
+            Expr::ExistsSubquery { query, origin } if origin.path_shadow().is_none() => {
+                (false, query)
+            }
             Expr::Unary {
                 op: UnaryOp::Not,
                 expr: inner,
             } => match inner.as_ref() {
-                Expr::ExistsSubquery { query } => (true, query),
+                Expr::ExistsSubquery { query, origin } if origin.path_shadow().is_none() => {
+                    (true, query)
+                }
                 _ => continue,
             },
             _ => continue,
@@ -189,7 +210,7 @@ fn extract_batch_exists<'a>(
         let Some(sub_pat) = single_quantified(ctx.graph.base(), sub_patterns) else {
             continue;
         };
-        let Some((sub_start, _)) = boundary(sub_pat) else {
+        let Some((sub_start, _)) = sub_pat.boundary_nodes() else {
             continue;
         };
         let Some(seed_var) = sub_start.variable.as_ref() else {
@@ -219,6 +240,13 @@ fn extract_batch_exists<'a>(
             continue;
         };
         if !eligible(&contract, ctx.graph) {
+            continue;
+        }
+        // A pair-level conjunct (REL8-2951) rides the contract's
+        // pair-check list, which this batch's per-seed verdict never
+        // consults — the exists arm's arrival check does — so a sub-body
+        // carrying one keeps the per-row evaluation that checks it.
+        if !contract.pair_conjuncts.is_empty() {
             continue;
         }
         let mut sub_vars = BTreeSet::new();

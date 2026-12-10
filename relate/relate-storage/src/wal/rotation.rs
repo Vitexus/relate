@@ -8,7 +8,7 @@
 use relate_core::{Error, Result};
 
 use super::scan::{open_append, segment_path, write_magic};
-use super::{Wal, MAGIC, ONTOLOGY_MAGIC};
+use super::{Wal, MAGIC};
 
 impl Wal {
     /// Close the open segment so a checkpoint can dump `lsn <=` this return
@@ -41,23 +41,28 @@ impl Wal {
         self.swap_to_fresh_segment(true)
     }
 
-    /// ADR-0120 §4: an ontology op never lands in an `MDBWAL03` segment.
-    /// When one commits while the active segment is `MDBWAL03`, the WAL
-    /// first rotates to a fresh `MDBWAL04` segment — unconditionally, even
-    /// when the active segment holds no commits yet (where [`Wal::rotate`]
-    /// would no-op). From this point the store is treated as
+    /// Move appends onto a segment whose magic admits the record about to
+    /// land ([`SegmentMagic::admits`]): an ontology op never lands in an
+    /// `MDBWAL03` segment (ADR-0120 §4), and no record lands under an
+    /// older binary's magic (ADR-0854 §2). Unconditional — even when the
+    /// active segment holds no commits yet, where [`Wal::rotate`] would
+    /// no-op — so the first new record lands under a magic only this
+    /// binary reads. An ontology op switches the fresh segment to
+    /// `MDBWAL04` first; from that point the store is treated as
     /// ontology-holding until the store layer says otherwise through
-    /// [`Wal::set_ontology_held`].
-    pub(super) fn rotate_for_ontology_op(&mut self) -> Result<()> {
+    /// [`Wal::set_ontology_held`]. Any other record takes the held state's
+    /// write magic: `MDBWAL04` while the ontology is held, `MDBWAL03`
+    /// otherwise.
+    pub(super) fn rotate_to_admitting_magic(&mut self, ontology_op: bool) -> Result<()> {
         self.ensure_writable()?;
-        // Flip before the swap so the fresh segment gets `ONTOLOGY_MAGIC`
-        // (ADR-0120 §4).
-        self.ontology_held = true;
+        if ontology_op {
+            self.set_ontology_held(true);
+        }
         self.close_active_segment(true)
     }
 
     /// The rotation tail shared by [`Wal::rotate_inner`] and
-    /// [`Wal::rotate_for_ontology_op`]: barrier the old data segment once
+    /// [`Wal::rotate_to_admitting_magic`]: barrier the old data segment once
     /// (ADR-0077), close it out, and swap in the fresh segment.
     fn close_active_segment(&mut self, barrier: bool) -> Result<()> {
         // Barrier only if the open segment holds bytes appended since the last
@@ -96,13 +101,9 @@ impl Wal {
             self.poisoned = true;
             Error::storage("WAL segment ID overflow")
         })?;
-        let magic: &[u8; 8] = if self.ontology_held {
-            ONTOLOGY_MAGIC
-        } else {
-            MAGIC
-        };
+        let magic = self.new_segment_magic;
         let path = segment_path(&self.inner.prefix, next_id);
-        let next = match write_magic(&*self.inner.vfs, &path, magic, sync_magic)
+        let next = match write_magic(&*self.inner.vfs, &path, magic.bytes(), sync_magic)
             .and_then(|()| open_append(&*self.inner.vfs, &path))
         {
             Ok(next) => next,
@@ -113,7 +114,7 @@ impl Wal {
         };
         drop(std::mem::replace(&mut self.inner.file, next));
         self.inner.seg_id = next_id;
-        self.active_magic = *magic;
+        self.active_magic = magic;
         self.bytes = MAGIC.len() as u64;
         if self.inner.vfs.durable() {
             self.synced = false;

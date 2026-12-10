@@ -11,7 +11,7 @@
 //! (`ast::call` sets the same precedent).
 
 use super::{BinaryOp, ChronoOp, LabelExpr, PathPattern, Query, UnaryOp};
-use relate_names::{SmallName, Token};
+use relate_names::{FunctionName, SmallName, Token};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -57,16 +57,30 @@ pub enum Expr {
         right: Box<Expr>,
     },
     Function {
-        name: SmallName,
+        /// Compares ASCII case-insensitively for identity while `Display` and
+        /// `with_str` preserve the authored spelling.
+        name: FunctionName,
         distinct: bool,
         args: Vec<Expr>,
     },
     CountStar,
+    /// The value of the enclosing [`Expr::Case::operand`]: names the
+    /// once-evaluated test operand inside the arm predicates. The executor
+    /// evaluates the operand first, parks its value in a hidden row column,
+    /// and runs the arm predicates against that row, where this node reads
+    /// it back. Evaluated anywhere else it is an internal error, never a
+    /// value.
+    CaseOperand,
     Case {
+        /// The simple form's test operand when it is not a stable read: the
+        /// executor evaluates it once per CASE evaluation and every arm
+        /// predicate reads that value through [`Expr::CaseOperand`]. `None`
+        /// for the searched form and for a stable operand, which the parser
+        /// repeats in each predicate.
+        operand: Option<Box<Expr>>,
         /// `(predicate, result)` pairs, evaluated as booleans in order. The
-        /// parser lowers a simple-CASE test operand into each arm's equality
-        /// comparison, so the searched form is the only one that reaches the
-        /// executor.
+        /// parser lowers a simple-CASE test operand into each arm's
+        /// predicate, so every arm is a predicate whatever the CASE form.
         when_then: Vec<(Expr, Expr)>,
         else_expr: Option<Box<Expr>>,
     },
@@ -153,21 +167,46 @@ pub enum Expr {
     },
     ExistsSubquery {
         query: Query,
+        origin: SubqueryOrigin,
     },
     CountSubquery {
         query: Query,
+        origin: SubqueryOrigin,
     },
     CollectSubquery {
         query: Query,
-        /// The body's own path-variable binding, when the front
-        /// synthesized the body from a pattern comprehension (ADR-0685):
-        /// a comprehension's path variable shadows any outer name of the
-        /// same spelling for the body's whole scope, so the nested seed
-        /// must not import it — the one difference from a user-written
-        /// `collect { … }`, whose rebinding of an outer name is the
-        /// `VariableAlreadyBound` error.
-        path_shadow: Option<SmallName>,
+        origin: SubqueryOrigin,
     },
+}
+
+/// The spelling an expression-subquery body (`EXISTS`/`COUNT`/`COLLECT`)
+/// was lowered from: the two differ in what the body's pattern may do with
+/// an outer name.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubqueryOrigin {
+    /// A user-written `EXISTS`/`COUNT`/`COLLECT { … }`: its pattern may
+    /// shadow an outer non-entity name, and rebinding an outer entity name
+    /// is the `VariableAlreadyBound` error.
+    Subquery,
+    /// The body the front synthesized from a pattern comprehension
+    /// (ADR-0685), or the `EXISTS` body an emptiness test over one reduces
+    /// it to: every outer name its pattern mentions joins, so an outer
+    /// non-entity name there is a type conflict. `path_shadow` is the
+    /// comprehension's path variable, which shadows any outer name of the
+    /// same spelling for the body's whole scope, so the nested seed must
+    /// not import it.
+    Comprehension { path_shadow: Option<SmallName> },
+}
+
+impl SubqueryOrigin {
+    /// The name the body's own path variable shadows, if any — only a
+    /// comprehension's body carries one.
+    pub fn path_shadow(&self) -> Option<&SmallName> {
+        match self {
+            SubqueryOrigin::Subquery => None,
+            SubqueryOrigin::Comprehension { path_shadow } => path_shadow.as_ref(),
+        }
+    }
 }
 
 /// One entry of a map projection (`Expr::MapProjection`).
@@ -238,7 +277,10 @@ impl VectorMetric {
 // implement `PartialEq` only.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Bearing<'a> {
-    Subquery(&'a Query),
+    Subquery {
+        query: &'a Query,
+        shadow: Option<&'a SmallName>,
+    },
     Pattern(&'a PathPattern),
 }
 
@@ -310,15 +352,23 @@ impl Expr {
         )
     }
 
-    /// The one scope-bearing payload classification: the subquery body
-    /// or the pattern payload a scope-bearing variant carries, so a
-    /// payload-bearing walker's prologue is one exhaustive match on
-    /// [`bearing`](Self::bearing) instead of one accessor probe per half.
+    /// The one scope-bearing payload classification: the subquery body (with
+    /// any path-comprehension shadow binding it introduces) or the pattern
+    /// payload a scope-bearing variant carries, so a payload-bearing walker's
+    /// prologue is one exhaustive match on [`bearing`](Self::bearing) instead
+    /// of one accessor probe per half.
     pub fn bearing(&self) -> Option<Bearing<'_>> {
         if let Some(path) = self.pattern_path() {
-            Some(Bearing::Pattern(path))
-        } else {
-            self.subquery_body().map(Bearing::Subquery)
+            return Some(Bearing::Pattern(path));
+        }
+        match self {
+            Expr::ExistsSubquery { query, origin }
+            | Expr::CountSubquery { query, origin }
+            | Expr::CollectSubquery { query, origin } => Some(Bearing::Subquery {
+                query,
+                shadow: origin.path_shadow(),
+            }),
+            _ => None,
         }
     }
 
@@ -337,16 +387,12 @@ impl Expr {
 
     /// The subquery body this expression opens, if it is an
     /// expression-subquery variant (`EXISTS`/`COUNT`/`COLLECT`), else
-    /// `None` — the one published answer to "which expressions open a
-    /// subquery body", beside [`seek_value`](Self::seek_value), so a
-    /// future variant extends this accessor instead of being hunted down
-    /// in every consumer's match.
+    /// `None` — projected from [`bearing`](Self::bearing) so subquery-variant
+    /// recognition stays in one place.
     pub fn subquery_body(&self) -> Option<&Query> {
-        match self {
-            Expr::ExistsSubquery { query }
-            | Expr::CountSubquery { query }
-            | Expr::CollectSubquery { query, .. } => Some(query),
-            _ => None,
+        match self.bearing() {
+            Some(Bearing::Subquery { query, .. }) => Some(query),
+            Some(Bearing::Pattern(_)) | None => None,
         }
     }
 }
@@ -524,4 +570,19 @@ impl PredefinedType {
             PredefinedType::Uuid => "UUID",
         }
     }
+}
+
+/// The lazy-source vocabulary, one row both layers read (REL8-3263):
+/// `range` is the one lazy source — it streams element-wise through the
+/// executor's `open_source` (`lazy_range`), so a `WITH`-bound `range`
+/// whose every read is an `UNWIND` never needs its list. A new lazy
+/// source extends this row AND the executor's plan selection together.
+pub fn is_lazy_generator(expr: &Expr) -> bool {
+    matches!(expr, Expr::Function { name, .. } if name.with_str(is_lazy_generator_name))
+}
+
+/// The name row [`is_lazy_generator`] reads; the executor's resolved
+/// registry name tests the same fact (`lazy_range`).
+pub fn is_lazy_generator_name(name: &str) -> bool {
+    name == "range"
 }

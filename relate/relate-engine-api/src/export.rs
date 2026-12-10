@@ -5,12 +5,13 @@ use std::collections::HashSet;
 
 use relate_catalog::{ConstraintDef, IndexDef};
 use relate_core::{Node, NodeId, RelId, Relationship, Result};
-use relate_model::Constraint;
+use relate_model::{Constraint, EntityKind};
 
 use crate::catalog_image::CheckpointTheater;
+use crate::property_counts::GlobalCounts;
 use crate::redo::RedoOp;
 
-pub trait GraphExport {
+pub trait GraphExport: Sync {
     fn commit_ts(&self) -> u64;
     fn next_node_id(&self) -> i64;
     fn next_rel_id(&self) -> i64;
@@ -31,6 +32,16 @@ pub trait GraphExport {
     fn graph_type_spec(&self) -> Result<Option<String>>;
     /// SHOW-style catalog DDL the schema mirror writes beside a checkpoint.
     fn catalog_ddl(&self) -> Vec<String>;
+    /// The exact property counts of every live row of `kind` (ADR-0864),
+    /// when the graph keeps them: the row count and, per key, the rows
+    /// holding a non-null value of each value shape. The answer must equal
+    /// what [`GlobalCounts::observe_row`] over every live row would count,
+    /// so a graph that does not keep counters answers `None`, as the
+    /// default does, and the writer walks the rows. A checkpoint's cut
+    /// answers the counts it froze with its own rows.
+    fn global_property_counts(&self, _kind: EntityKind) -> Option<GlobalCounts> {
+        None
+    }
 }
 
 /// The checkpoint-dirty marks a graph with live write state carries: a

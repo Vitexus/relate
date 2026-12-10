@@ -26,15 +26,17 @@ type Rung = fn(&FoldCtx<'_>) -> Result<Option<FoldedReturn>>;
 
 /// The rungs that answer every match mode, in order: the boolean-count
 /// probe, the walk-count kernel (a bounded REPEATABLE ELEMENTS quantified
-/// pattern under a plain `count`), and the zero-row MS-BFS popcount /
-/// streaming `DISTINCT` fold.
-const ANY_MODE_RUNGS: [(Rung, Option<KernelRung>); 3] = [
+/// pattern under a plain `count`), the zero-row MS-BFS popcount /
+/// streaming `DISTINCT` fold, and the trail-free shortest-path count/length
+/// fold.
+const ANY_MODE_RUNGS: [(Rung, Option<KernelRung>); 4] = [
     (try_fold_boolean_count, None),
     (try_fold_walk_count, None),
     (
         super::frontier::ms_bfs::try_fold_ms_bfs_distinct,
         Some(KernelRung::FrontierNfa),
     ),
+    (super::gpm::try_fold_shortest_return, None),
 ];
 
 /// Which `MATCH` modes a fold rung admits.
@@ -91,7 +93,13 @@ pub(crate) struct FoldCtx<'a> {
     pub(super) params: &'a BTreeMap<String, Value>,
     pub(super) patterns: &'a [PathPattern],
     pub(super) where_clause: Option<&'a Expr>,
+    pub(super) match_mode: MatchMode,
     pub(super) tail: &'a [Clause],
+    /// The clause's VALUE scope — the one scope fact every rung's compile
+    /// reads ([`crate::ctx::ExecCtx::value_scope`]'s derivation, threaded
+    /// through the ladder so no rung fabricates an empty one while the
+    /// clause runs under real VALUE constants).
+    pub(super) value_scope: crate::eval::ValueScope<'a>,
 }
 
 /// Whether any fold would take the `MATCH` at `clauses[0]` — the streaming
@@ -107,8 +115,9 @@ pub(crate) fn fold_would_take(
     graph: &ExecGraph<'_>,
     clauses: &[Clause],
     params: &BTreeMap<String, Value>,
+    value_scope: crate::eval::ValueScope<'_>,
 ) -> Result<bool> {
-    Ok(try_match_folds(graph, &[], clauses, params)?.is_some())
+    Ok(try_match_folds(graph, &[], clauses, params, value_scope)?.is_some())
 }
 
 /// The fold family's answer for the `MATCH` at `clauses[0]` together with
@@ -118,6 +127,7 @@ pub(crate) fn try_match_folds(
     rows: &[Row],
     clauses: &[Clause],
     params: &BTreeMap<String, Value>,
+    value_scope: crate::eval::ValueScope<'_>,
 ) -> Result<Option<(FoldedReturn, Option<KernelRung>)>> {
     let Some((
         Clause::Match {
@@ -140,7 +150,9 @@ pub(crate) fn try_match_folds(
         params,
         patterns,
         where_clause: where_clause.as_ref(),
+        match_mode: *match_mode,
         tail,
+        value_scope,
     };
     for (rung, kernel) in ANY_MODE_RUNGS {
         if let Some(folded) = rung(&ctx)? {

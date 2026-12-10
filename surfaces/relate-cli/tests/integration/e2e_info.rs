@@ -362,7 +362,7 @@ fn seed_catalog(home: &std::path::Path, db: &std::path::Path) {
 fn assert_seeded_table(stdout: &str, layout: &str, nodes: u64, rels: u64) {
     assert!(stdout.contains(&format!("layout: {layout}")), "{stdout}");
     assert!(stdout.contains("codec: parquet"), "{stdout}");
-    assert!(stdout.contains("format version: 7"), "{stdout}");
+    assert!(stdout.contains("format version: 9"), "{stdout}");
     assert!(stdout.contains("checkpoint LSN: "), "{stdout}");
     assert!(stdout.contains("commit timestamp: "), "{stdout}");
     let (nodes_lsn, nodes_got) = labeled_count(stdout, "nodes").expect("nodes line");
@@ -407,7 +407,7 @@ fn assert_seeded_json(stdout: &str, layout: &str, nodes: u64, rels: u64) -> serd
         serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("bad JSON {stdout:?}: {e}"));
     assert_eq!(value["layout"], layout, "{value}");
     assert_eq!(value["codec"], "parquet", "{value}");
-    assert_eq!(value["format_version"], 7, "{value}");
+    assert_eq!(value["format_version"], 9, "{value}");
     assert!(value["checkpoint_lsn"].is_u64(), "{value}");
     assert_eq!(value["node_count"], nodes, "{value}");
     assert_eq!(value["rel_count"], rels, "{value}");
@@ -415,7 +415,10 @@ fn assert_seeded_json(stdout: &str, layout: &str, nodes: u64, rels: u64) -> serd
     assert!(value["total_bytes"].as_u64().unwrap() > 0, "{value}");
     assert!(value["wal_segments"].is_u64(), "{value}");
     // A UNIQUE constraint auto-creates its backing index, so the catalog
-    // holds two indexes: the constraint's and the explicit one.
+    // holds two indexes: the constraint's and the explicit one. Both rows
+    // name the schema — the bare property, the kind in `type` — never the
+    // legacy `{property}#{KIND}#{name}` storage encoding the constraint's
+    // backing row carries in the manifest (REL8-1208).
     let indexes = value["indexes"].as_array().unwrap();
     assert_eq!(indexes.len(), 2, "{value}");
     assert!(
@@ -423,6 +426,7 @@ fn assert_seeded_json(stdout: &str, layout: &str, nodes: u64, rels: u64) -> serd
             "name": "person_name",
             "label": "Person",
             "property": "name",
+            "type": "RANGE",
         })),
         "{value}"
     );
@@ -430,7 +434,8 @@ fn assert_seeded_json(stdout: &str, layout: &str, nodes: u64, rels: u64) -> serd
         indexes.contains(&serde_json::json!({
             "name": "person_id_unique",
             "label": "Person",
-            "property": "id#RANGE#person_id_unique",
+            "property": "id",
+            "type": "RANGE",
         })),
         "{value}"
     );

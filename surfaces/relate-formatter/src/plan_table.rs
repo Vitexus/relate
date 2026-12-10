@@ -133,6 +133,9 @@ pub(crate) enum PlanColumn {
     /// The expression allocation bytes (ADR-0463): the metric group's
     /// closer, reported separately from the row bytes beside it.
     ExpressionBuiltBytes,
+    /// Per-operator peak working-set logical bytes (ADR-0871): renders only
+    /// when at least one operator in the plan held charged workspace.
+    PeakWorkingSetBytes,
     /// The expression-memo `hits/probes` (ADR-0654), `*`-suffixed when any
     /// memo of the operator gave up: renders only when the statement used
     /// a memo (some operator or the root carries the group), empty where
@@ -152,7 +155,7 @@ impl PlanColumn {
     /// (the all-off and widest bundles assert the exact headers), so a
     /// variant added without a render-list entry fails there — not the
     /// compiler.
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Operator,
         Self::Id,
         Self::Details,
@@ -167,6 +170,7 @@ impl PlanColumn {
         Self::Degree,
         Self::MemoryBytes,
         Self::ExpressionBuiltBytes,
+        Self::PeakWorkingSetBytes,
         Self::Memo,
         Self::Ratio,
         Self::Warnings,
@@ -190,6 +194,7 @@ impl PlanColumn {
             Self::Degree => "Degree",
             Self::MemoryBytes => "Memory (Bytes)",
             Self::ExpressionBuiltBytes => "Expression Built (Bytes)",
+            Self::PeakWorkingSetBytes => "Peak Working Set (Bytes)",
             Self::Memo => "Memo",
             Self::Ratio => "Est/Actual",
             Self::Warnings => "Warnings",
@@ -217,6 +222,7 @@ impl PlanColumn {
             Self::Nodes => flags.metrics.is_some_and(|k| k.nodes),
             Self::Rels => flags.metrics.is_some_and(|k| k.rels),
             Self::Degree => flags.metrics.is_some_and(|k| k.degree),
+            Self::PeakWorkingSetBytes => flags.metrics.is_some_and(|k| k.peak_working_set),
             Self::Memo => flags.metrics.is_some_and(|k| k.memo),
             Self::Ratio => flags.metrics.is_some() && flags.estimate,
             Self::Warnings => flags.warnings,
@@ -255,7 +261,12 @@ impl PlanColumn {
             Self::EstimatedRows => estimated
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| PLAN_UNAVAILABLE.to_string()),
-            Self::Rows => metric_cell(row, |f| f.metrics.rows.to_string()),
+            // An uncounted `Rows` (ADR-0866) is the unavailable cell, never a number.
+            Self::Rows => metric_cell(row, |f| {
+                f.metrics
+                    .rows
+                    .map_or_else(|| PLAN_UNAVAILABLE.to_string(), |rows| rows.to_string())
+            }),
             Self::TimeMs => metric_cell(row, |f| metric_time_ms(f.metrics.time_ns)),
             // The cumulative cell: the bundle carries the total with the
             // metrics, so the cell reads a plain field — a fallback
@@ -269,11 +280,15 @@ impl PlanColumn {
             Self::ExpressionBuiltBytes => {
                 metric_cell(row, |f| f.metrics.expression_built_bytes.to_string())
             }
+            Self::PeakWorkingSetBytes => {
+                metric_cell(row, |f| read_kind_cell(f.metrics.peak_working_set_bytes))
+            }
             Self::Memo => metric_cell(row, |f| memo_cell(f.metrics.memo)),
             Self::Ratio => match (metrics.as_ref(), *estimated) {
-                (Some(f), Some(estimated)) => {
-                    ratio_cell(metric_u64(estimated), metric_u64(f.metrics.rows))
-                }
+                (Some(f), Some(estimated)) => f
+                    .metrics
+                    .rows
+                    .and_then(|rows| ratio_cell(metric_u64(estimated), metric_u64(rows))),
                 _ => None,
             }
             .unwrap_or_else(|| PLAN_UNAVAILABLE.to_string()),
@@ -538,7 +553,9 @@ pub(crate) fn never_executed(rows_out: u64, input_rows: Option<u64>, is_root: bo
 /// so the policy is applied in exactly one place, never a re-wrapped
 /// Option beside the match that opened it.
 fn never_executed_metrics(m: &PlanMetricsWire, input_rows: Option<u64>, is_root: bool) -> bool {
-    never_executed(metric_u64(m.rows), input_rows, is_root)
+    // An operator whose rows were not counted ran: it is never "never executed".
+    m.rows
+        .is_some_and(|rows| never_executed(metric_u64(rows), input_rows, is_root))
 }
 /// The one estimated-vs-actual ratio cell policy (ADR-0344 metric
 /// fields): the ratio renders as `{n.n}x` on nodes carrying both an
@@ -628,6 +645,19 @@ pub(crate) struct MetricKinds {
     /// `Memo` — some operator or the root carries the expression-memo
     /// group (ADR-0654), so the column is never an always-empty one.
     pub(crate) memo: bool,
+    /// `Peak Working Set (Bytes)` — some operator reported a nonzero
+    /// working-set peak (ADR-0871).
+    pub(crate) peak_working_set: bool,
+}
+
+impl MetricKinds {
+    fn merge(&mut self, other: Self) {
+        self.nodes |= other.nodes;
+        self.rels |= other.rels;
+        self.degree |= other.degree;
+        self.memo |= other.memo;
+        self.peak_working_set |= other.peak_working_set;
+    }
 }
 
 impl PlanColumnFlags {
@@ -644,18 +674,17 @@ impl PlanColumnFlags {
                 rels: metrics.metrics.reads.hops > 0,
                 degree: metrics.metrics.reads.neighbor_walks > 0,
                 memo: metrics.metrics.memo.is_some(),
+                peak_working_set: metrics.metrics.nonzero_peak_working_set_bytes().is_some(),
             };
             // The kinds fold into the group the first metrics-carrying
             // node opened — a kind cannot exist without the metric set
             // that carries it.
             self.metrics = Some(match self.metrics {
                 None => kinds,
-                Some(k) => MetricKinds {
-                    nodes: k.nodes || kinds.nodes,
-                    rels: k.rels || kinds.rels,
-                    degree: k.degree || kinds.degree,
-                    memo: k.memo || kinds.memo,
-                },
+                Some(mut k) => {
+                    k.merge(kinds);
+                    k
+                }
             });
             self.executed |= never_executed_metrics(&metrics.metrics, row.input_rows, row.is_root);
         }
@@ -697,8 +726,10 @@ pub(crate) struct PlanRow {
     /// the four metric fields together; a half-present set fails loudly
     /// at the wire accessor, never here.
     pub(crate) metrics: Option<relate_model::wire::PlanProfiledFacts>,
-    /// The input clause's produced rows — this operator's input, `None`
-    /// when the node has no input child (the statement's seed row).
+    /// The input clause's produced rows — this operator's input. `None`
+    /// for both absent cases: no input child (the statement's seed row) and
+    /// an input child whose rows were not counted (ADR-0866, including an
+    /// unexecuted `EXPLAIN` child).
     pub(crate) input_rows: Option<u64>,
     /// Whether this node is the tree's root.
     pub(crate) is_root: bool,

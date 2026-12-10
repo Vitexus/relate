@@ -17,21 +17,29 @@ pub type AttachHook = fn(&relate::Database) -> Result<(), String>;
 
 #[cfg(feature = "bolt")]
 pub mod bolt;
+pub mod counting_alloc;
 pub mod deep_plan;
 #[cfg(feature = "durability")]
 pub mod durability;
 #[cfg(feature = "envelope")]
 pub mod envelope;
+/// The committed stores of the unbounded-`EXISTS` regression matrix
+/// (REL8-2951) as one edge-list definition both seeded sides render —
+/// the executor's `Graph` fixtures and the integration tests' Cypher
+/// seeders.
+pub mod exists_matrix;
 #[cfg(feature = "fetch")]
 pub mod fetch;
 #[cfg(feature = "fold_shapes")]
 pub mod fold_shapes;
+pub mod fs_snapshot;
 pub mod fused_seek;
 pub mod git;
 #[cfg(feature = "graph")]
 pub mod graph;
 #[cfg(any(feature = "wire", feature = "loopback"))]
 pub mod loopback;
+pub mod markdown_vault;
 #[cfg(feature = "nested_eval")]
 pub mod nested_eval;
 pub mod peak_pool;
@@ -67,6 +75,51 @@ pub mod vfs_walk;
 /// depth tests recurse ~500 levels of parsing/lowering/validation, which
 /// overflows the default 2 MiB test-thread stack in debug builds.
 pub const BIG_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// The wall-clock budget every budgeted test leg answers within: the
+/// REL8-2951 legs answer in milliseconds on their committed stores, so
+/// this holds the fixed path with headroom on loaded CI runners while a
+/// regressed leg still fails in seconds, never a hang.
+pub const LEG_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The budgeted big-stack leg runner: `body` on a fresh worker with the
+/// engine's per-query stack shape ([`BIG_STACK_BYTES`]), bounded by
+/// `budget` on the caller's thread. The three named failures — the
+/// leg's timeout (the non-terminating walk a regression declines to),
+/// the leg's error, and a leg that panicked — live here once; every
+/// test leg supplies only its body and its post-receive asserts.
+///
+/// # Panics
+///
+/// Panics through the three named failures above, on the calling
+/// thread, naming `leg` in each message.
+pub fn budgeted_leg<T: Send + 'static>(
+    budget: std::time::Duration,
+    leg: &str,
+    body: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> T {
+    let (done, answer) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .stack_size(BIG_STACK_BYTES)
+        .spawn(move || {
+            let _ = done.send(
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+                    Ok(Ok(facts)) => Ok(facts),
+                    Ok(Err(error)) => Err(error),
+                    Err(panic) => Err(format!("the leg panicked: {panic:?}")),
+                },
+            );
+        })
+        .expect("the leg worker spawns");
+    match answer.recv_timeout(budget) {
+        Ok(Ok(facts)) => facts,
+        Ok(Err(error)) => panic!("REL8-2951 leg `{leg}` errored: {error}"),
+        Err(_) => panic!(
+            "REL8-2951 leg `{leg}` did not answer within {budget:?} — \
+             the trail enumeration is back"
+        ),
+    }
+}
 
 /// The nearest-rank percentile index over `len` samples (an ascending
 /// slice): `ceil(p * len) - 1`, clamped into range. The one definition of
@@ -136,44 +189,88 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The store-relative path join: an empty prefix yields the bare name,
+/// otherwise `/`-joined. The same policy as `relate-storage`'s
+/// crate-internal `vfs::virt_join` — test-support cannot link a
+/// `pub(crate)` item, so the policy's one spelling in this crate lives
+/// here and every consumer of the join (the VFS walk, the filesystem tree
+/// walks, and the storage integration fixtures' tree copier) consults it.
+/// When storage exports `virt_join` publicly, this helper deletes in favor
+/// of the engine's own.
+pub fn virt_join(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else if name.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+/// Every committed golden set under `testdata/stores/`, oldest first — one
+/// per generating release, never regenerated in place. The one spelling of
+/// the list: the engine, CLI and C ABI suites that open the sets consult it,
+/// so a release that adds a set (see `testdata/stores/README.md`) edits one
+/// place.
+pub const GOLDEN_STORE_SETS: &[&str] = &["v0.8.0", "v0.16.0"];
+
+/// A committed fixture store: `subpath` below the versioned set `set` of
+/// `testdata/stores/` (a [`GOLDEN_STORE_SETS`] member, or another committed
+/// set directory such as `v1.5.0-checkpoint-only`). The one spelling of the
+/// fixture root, resolved from this crate's own manifest directory, so the
+/// engine, CLI and C ABI suites compose fixture paths through it instead of
+/// each re-deriving `CARGO_MANIFEST_DIR/../../testdata/stores`. A fixture
+/// is never opened in place: copy it first ([`copy_dir_all`] or
+/// `std::fs::copy`).
+pub fn golden_store(set: &str, subpath: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/stores")
+        .join(set)
+        .join(subpath)
+}
+
 /// Walk `root` recursively in sorted entry order, collecting `leaf(path,
-/// rel)` for every file: `rel` is the `/`-joined path relative to `root`.
-/// A missing `root` yields an empty vector, so a store that was never
-/// created compares equal to another absent store.
+/// rel)` for every regular file or symlink: `rel` is the `/`-joined path
+/// relative to `root`. A missing `root` yields an empty vector, so a store
+/// that was never created compares equal to another absent store. Panics on
+/// any I/O error, non-UTF-8 entry name, or unsupported special entry.
 pub fn walk_tree<T>(
     root: &std::path::Path,
     mut leaf: impl FnMut(&std::path::Path, &str) -> T,
 ) -> Vec<T> {
-    fn walk<T>(
-        dir: &std::path::Path,
-        prefix: &str,
-        out: &mut Vec<T>,
-        leaf: &mut impl FnMut(&std::path::Path, &str) -> T,
-    ) {
-        let mut ents: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|ent| ent.unwrap())
-            .collect();
-        ents.sort_by_key(|ent| ent.file_name());
-        for ent in ents {
-            let name = ent.file_name().to_string_lossy().into_owned();
-            let rel = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            if ent.file_type().unwrap().is_dir() {
-                walk(&ent.path(), &rel, out, leaf);
-            } else {
-                out.push(leaf(&ent.path(), &rel));
-            }
-        }
-    }
     let mut out = Vec::new();
     if root.exists() {
-        walk(root, "", &mut out, &mut leaf);
+        fs_snapshot::visit_tree_entries(root, |path, rel, kind| match kind {
+            fs_snapshot::TreeEntryKind::File | fs_snapshot::TreeEntryKind::Symlink => {
+                out.push(leaf(path, rel))
+            }
+            fs_snapshot::TreeEntryKind::Dir => {}
+        });
     }
     out
+}
+
+/// Copy the directory tree at `from` to `to` (created, with its parents):
+/// every regular file byte for byte, subdirectories included, in the one
+/// tree walk ([`fs_snapshot::visit_tree_entries`]) every tree reader here
+/// shares — so a symlink, which a fixture store never holds, fails loudly
+/// instead of being followed. The one fixture copier for suites that open
+/// a committed store *copy*. Panics on any I/O error.
+pub fn copy_dir_all(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    fs_snapshot::visit_tree_entries(from, |path, rel, kind| {
+        let target = to.join(rel);
+        match kind {
+            fs_snapshot::TreeEntryKind::Dir => std::fs::create_dir_all(&target).unwrap(),
+            fs_snapshot::TreeEntryKind::File => {
+                std::fs::copy(path, &target).unwrap();
+            }
+            fs_snapshot::TreeEntryKind::Symlink => panic!(
+                "copy_dir_all: a fixture tree holds no symlinks: {}",
+                path.display()
+            ),
+        }
+    });
 }
 
 /// Remove `path` with `remove`, reporting a failure on stderr under `what`'s
@@ -404,6 +501,17 @@ mod tests {
     fn hex_is_lowercase_two_digits_per_byte() {
         assert_eq!(hex(&[]), "");
         assert_eq!(hex(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
+    }
+
+    #[test]
+    fn virt_join_spells_the_store_relative_join_policy() {
+        // The engine's `vfs::virt_join` policy, spelled once for this
+        // crate: empty prefix yields the bare name (the store root has
+        // no leading `/`), and an empty name never truncates the
+        // prefix.
+        assert_eq!(virt_join("", "top.md"), "top.md");
+        assert_eq!(virt_join("wal", "segment.log"), "wal/segment.log");
+        assert_eq!(virt_join("wal", ""), "wal");
     }
 
     /// The env policy opts every harness child out of telemetry

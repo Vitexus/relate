@@ -2,6 +2,7 @@
 //! the file-size budget; per-command page tests live beside their page).
 
 use super::*;
+use crate::parse_error::Rider;
 
 #[test]
 fn each_options_entry_renders_whole_and_in_table_order() {
@@ -449,36 +450,49 @@ fn the_rider_rows_state_a_stance_and_the_homes_their_grammars_take() {
         // The row's own flag vocabulary decides which riders it can
         // home — both store spellings count (`-d` beside
         // `--database`, ADR-0200).
-        let takes_store =
-            spec.flags.contains(&"-d") || spec.flags.contains(&crate::parse_error::STORE_FLAG);
-        let takes_access = spec.flags.contains(&crate::parse_error::ACCESS_FLAG);
         match spec.riders {
             RiderPolicy::Accepted => assert!(
                 !refuses(spec.topic),
                 "{}: the stance must be Accepted",
                 spec.word
             ),
-            RiderPolicy::Refused {
-                access_home,
-                store_home,
-            } => {
+            RiderPolicy::Refused { .. } => {
                 assert!(
                     refuses(spec.topic),
                     "{}: the stance must be Refused",
                     spec.word
                 );
-                assert_eq!(
-                    store_home.is_some(),
-                    takes_store,
-                    "{}: the store home must follow the grammar's own store flag",
-                    spec.word
-                );
-                assert_eq!(
-                    access_home.is_some(),
-                    takes_access,
-                    "{}: the access home must follow the grammar's own access flag",
-                    spec.word
-                );
+                // A row homes a rider exactly when its own grammar takes
+                // that rider after the verb (the spellings the typed
+                // vocabulary names per rider), and the home example shows
+                // the spelling the grammar takes.
+                for rider in Rider::WALK {
+                    let grammar_flags: Vec<&str> = rider
+                        .post_verb_flags()
+                        .iter()
+                        .copied()
+                        .filter(|flag| spec.flags.contains(flag))
+                        .collect();
+                    let home = spec.riders.home(rider);
+                    assert_eq!(
+                        home.is_some(),
+                        !grammar_flags.is_empty(),
+                        "{}: the {rider:?} home must follow the grammar's own flag",
+                        spec.word
+                    );
+                    // The example shows a spelling the grammar takes, as a
+                    // whole token — `-d` is a substring of `--database`,
+                    // so a substring check would pass for the wrong flag.
+                    if let Some(example) = home {
+                        assert!(
+                            example
+                                .split_whitespace()
+                                .any(|token| grammar_flags.contains(&token)),
+                            "{}: the {rider:?} home {example:?} must show one of {grammar_flags:?}",
+                            spec.word
+                        );
+                    }
+                }
             }
         }
     }

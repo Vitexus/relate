@@ -20,7 +20,7 @@ use relate_executor::{
     ReadAdmission, WriteScratch,
 };
 
-use relate_core::Namespace;
+use relate_core::ListedNamespace;
 use relate_error::{error_info, TYPE_ERROR_CODE};
 use relate_parser::PreambleMode;
 use relate_planner::{is_show_databases_with_next, LogicalPlan};
@@ -35,6 +35,7 @@ use super::Connection;
 use crate::commit::commit_write;
 use crate::gate::ResultStamp;
 use crate::phase_timing::TimingStamp;
+use crate::procedures::plan_mutates_store;
 use crate::{CancelToken, Error, QueryResult, Result, Value};
 
 /// The dispatch-only inputs bundled so `dispatch` stays under
@@ -330,6 +331,7 @@ impl Connection {
             memory,
             cache_template,
             spellings,
+            plan_depends_on_params: _,
         } = admission;
         let params = effective.as_ref().unwrap_or(budget_params);
         // LABS-1120: the admission's timing facts ride as the one carrier
@@ -353,20 +355,26 @@ impl Connection {
         if let Err(error) = self.write_batch_policy(logical) {
             return QueryOutcome::not_admitted(Err(error));
         }
-        let mut reservation = match self.reserve_statement(cypher, budget_params) {
+        let reservation = match self.reserve_statement(cypher, budget_params) {
             Ok(reservation) => reservation,
             Err(error) => return QueryOutcome::not_admitted(Err(error)),
         };
-        if let Err(error) = self.charge_plan(memory, &mut reservation) {
-            return QueryOutcome::not_admitted(Err(error));
-        }
-        // The admission guard: installs the reserved ledger on this thread
-        // for the statement's execution — a local (and the engaged check
-        // below) because its exclusive-borrow lifetime cannot be co-owned
-        // with the ledger it guards.
-        let guard = reservation
-            .as_mut()
-            .map(|reservation| relate_core::tokens::LedgerGuard::install(&mut reservation.ledger));
+        // Plan bytes reserved for an uncached run: held to the end of the
+        // statement, released after the reservation settles.
+        let plan_hold = match self.charge_plan(memory) {
+            Ok(hold) => hold,
+            Err(error) => return QueryOutcome::not_admitted(Err(error)),
+        };
+        // Install the statement's workspace ledger: admission-capped when
+        // reserved, tracking-only unbounded for PROFILE without a pool
+        // (ADR-0871), or none.
+        let mut statement_ledger = super::reservation::StatementLedger::open(
+            reservation,
+            preamble == PreambleMode::Profile,
+        );
+        let admitted = statement_ledger.is_admitted();
+        let accounting_active = statement_ledger.is_installed();
+        let guard = statement_ledger.install();
         super::admit_hold();
         let parse_plan_ns = crate::commit_timing::elapsed_nanos(timing_on.then_some(started));
         // PROFILE runs the statement through the normal dispatch, then
@@ -412,7 +420,7 @@ impl Connection {
         // Read and explicit-transaction results are charged here; an
         // auto-commit write charged its result before the WAL boundary in
         // `commit_write` (`retain_result_rows` owns that exemption).
-        if guard.is_some() && !auto_commit_write {
+        if accounting_active && !auto_commit_write {
             if let Err(error) = retain_result_rows(&outcome) {
                 outcome.result = Err(error);
             }
@@ -426,16 +434,18 @@ impl Connection {
         let mut outcome = if let Some(metrics) = metrics {
             let facts = RenderFacts::new(logical, admin, &stamp, started, timing, preamble);
             self.profile_epilogue(outcome, &facts, params, cypher, &metrics)
+        } else if matches!(stamp.qtype, crate::QueryType::Schema) {
+            let facts = RenderFacts::new(logical, admin, &stamp, started, timing, preamble);
+            self.schema_epilogue(outcome, &facts, params)
         } else {
             outcome
         };
-        if guard.is_some() {
+        if admitted {
             attach_receipt(&mut outcome);
         }
         drop(guard);
-        if let Some(reservation) = reservation {
-            reservation.settle(&self.inner.resolved.budget, &mut outcome);
-        }
+        statement_ledger.settle(&self.inner.resolved.budget, &mut outcome);
+        drop(plan_hold);
         if let Ok(executed) = outcome.result.as_mut() {
             // The header both `Executed` variants carry (`Failed`
             // included — its columns are user-visible too), read through
@@ -494,10 +504,9 @@ impl Connection {
     /// target namespace (ADR-0116 §3, §4, §10; ADR-0117 §2): the resolved
     /// `USE` target, or the session namespace when the statement carries no
     /// `USE`. Only `neo4j` and `system` targets (and administration
-    /// commands, which always use the `neo4j` catalog) reach here — every
-    /// non-administration statement routed to `system_ontologies` was
-    /// rejected by the namespace gate above the dispatch split
-    /// (ADR-0229 §1). Each arm produces the raw executor result, its
+    /// commands, which always use the `neo4j` catalog) reach here — a
+    /// hidden namespace was refused by the namespace gate above the
+    /// dispatch split (ADR-0830). Each arm produces the raw executor result, its
     /// admission flag, and — for the auto-commit write arm — the commit
     /// sequence the statement's WAL commit was assigned (ADR-0502 §7);
     /// the `stamp` metadata derived above the
@@ -523,7 +532,9 @@ impl Connection {
         // The write arm carries its commit sequence (ADR-0502 §7) beside
         // the executor result (`ArmOutput`); every other arm's output has
         // none — nothing it runs commits at the statement boundary.
-        let arm = if let Some(txn) = self.txn.as_ref() {
+        let arm = if let Err(e) = self.run_checkpoint_call(ctx.stamp.calls_checkpoint) {
+            ArmRun::NotAdmitted(Err(e))
+        } else if let Some(txn) = self.txn.as_ref() {
             self.txn_arm(txn, &ctx, logical, params, cypher, token)
         } else if self.auto_commit_write(ctx.stamp.write_route) {
             // Only reachable when the statement targets the `neo4j` graph:
@@ -613,8 +624,13 @@ impl Connection {
                 result,
                 commit_sequence,
             }) => Executed::Rows(
-                QueryResult::from_exec(result, ctx.stamp.namespace, ctx.stamp.qtype, stamp_tail)
-                    .with_commit_sequence(commit_sequence),
+                QueryResult::from_exec(
+                    result,
+                    ctx.stamp.namespace.into(),
+                    ctx.stamp.qtype,
+                    stamp_tail,
+                )
+                .with_commit_sequence(commit_sequence),
             ),
             // `staged` derives the planned output names (the UNION
             // column-agreement check ran in `plan`), so a planned statement
@@ -628,6 +644,19 @@ impl Connection {
             self.serve_key_statistics(token);
         }
         QueryOutcome { result, admitted }
+    }
+
+    /// ADR-0839: `CALL db.checkpoint()` runs the explicit checkpoint
+    /// (`Database::checkpoint`'s path: the read-only refusal, the idle wait,
+    /// the publish) before the statement executes; the executor then answers
+    /// the procedure's `(success, message)` row. The gate admitted only the
+    /// standalone call outside a transaction, so the statement running here
+    /// is the whole call. A failed checkpoint fails the statement.
+    fn run_checkpoint_call(&self, calls_checkpoint: bool) -> Result<()> {
+        if calls_checkpoint {
+            crate::checkpoint::explicit(&self.inner)?;
+        }
+        Ok(())
     }
 
     /// The auto-commit read arm: the admission protocol (read guard, target
@@ -659,7 +688,7 @@ impl Connection {
         // the capture is an `Arc` pointer clone, not a document copy.
         let admit = || -> Result<_> {
             let _read = self.inner.read_guard()?;
-            let target = self.dispatch_target(admin, namespace)?;
+            let target = self.dispatch_target(admin, namespace);
             let ontology_document = self.inner.ontology.get();
             let pin = target.pin_now()?;
             Ok((target, ontology_document, pin, target.schema_snapshot()))
@@ -695,10 +724,11 @@ impl Connection {
         ArmRun::Admitted(result.map(ArmOutput::read))
     }
 
-    /// The explicit-transaction arm: derive the target and admit the read
-    /// under the read guard, then run in the transaction's overlay. A
-    /// refused admission is [`ArmRun::Refused`], the read arm's one refusal
-    /// path.
+    /// The explicit-transaction arm: refuse a write statement on a
+    /// non-writable handle at the statement (the writability gate), derive
+    /// the target and admit the read under the read guard, then run in the
+    /// transaction's overlay. A refused admission is [`ArmRun::Refused`],
+    /// the read arm's one refusal path.
     fn txn_arm(
         &self,
         txn: &OpenTxn,
@@ -711,11 +741,21 @@ impl Connection {
         // `begin` pinned the transaction's view, and that pin keeps the
         // GraphCell from being replaced for the transaction's lifetime,
         // so deriving the target here is safe without a fresh guard.
-        let target = match self.dispatch_target(ctx.admin, ctx.stamp.namespace) {
-            Ok(target) => target,
-            Err(e) => return ArmRun::Refused(e),
-        };
+        let target = self.dispatch_target(ctx.admin, ctx.stamp.namespace);
         let shared = &self.inner;
+        // A write statement on a non-writable handle is refused here, at
+        // the statement, as the auto-commit arm refuses it — not at COMMIT
+        // after the overlay has accepted it and served it back to later
+        // statements (ADR-0136 §4). The same admission gate the commit path
+        // calls, so the two cannot drift.
+        // Keyed on the statement's write-attempt fact (`plan_mutates_store`,
+        // the access-mode gate's key), not the routing class: a read-only
+        // `LOAD CSV` or subquery is a read here.
+        if plan_mutates_store(logical) {
+            if let Err(e) = crate::ensure_writable(shared) {
+                return ArmRun::Refused(e);
+            }
+        }
         // `begin` already pinned the transaction's view. Only admission
         // must be serialized with poison publication, not its execution.
         let schema = match shared.read_guard() {
@@ -772,35 +812,27 @@ impl Connection {
         &'a self,
         _read: &'a crate::shared::ReadGuard<'_>,
         facts: &RenderFacts<'_>,
-    ) -> Result<ExecGraph<'a>> {
-        let target = self.dispatch_target(facts.admin, facts.namespace)?;
-        Ok(Self::statement_view(
-            target,
-            self.txn.as_ref().map(|txn| &txn.scratch),
-        ))
+    ) -> ExecGraph<'a> {
+        let target = self.dispatch_target(facts.admin, facts.namespace);
+        Self::statement_view(target, self.txn.as_ref().map(|txn| &txn.scratch))
     }
 
     /// The graph a statement in an explicit transaction runs against
     /// (ADR-0116 §3/§10): administration commands always use the store's
     /// `neo4j` graph from any namespace (ADR-0116 §2); a `system` session
-    /// reads the store's empty `system` graph. A `system_ontologies`
-    /// statement never reaches here — the namespace gate in
-    /// `plan_gate_classify` rejected every non-administration statement
-    /// routed there (ADR-0229 §1) — so that arm fails closed instead of
-    /// guessing a graph. The `neo4j` arm derefs the GraphCell, so call
+    /// reads the store's empty `system` graph. The namespace is listed by
+    /// type (ADR-0830), so a hidden one has no arm. The `neo4j` arm derefs
+    /// the GraphCell, so call
     /// only with a read guard held or a live pin (ADR-0137). (The
     /// auto-commit read path selects its target in `query_read`.)
     fn dispatch_target(
         &self,
         admin: bool,
-        namespace: Namespace,
-    ) -> Result<&crate::engines::LiveQuery> {
+        namespace: ListedNamespace,
+    ) -> &crate::engines::LiveQuery {
         match (admin, namespace) {
-            (true, _) | (false, Namespace::Neo4j) => Ok(&self.inner.graph),
-            (false, Namespace::System) => Ok(&self.inner.system),
-            (false, Namespace::SystemOntologies) => {
-                Err(Error::internal("system_ontologies is not queryable"))
-            }
+            (true, _) | (false, ListedNamespace::Neo4j) => &self.inner.graph,
+            (false, ListedNamespace::System) => &self.inner.system,
         }
     }
 }

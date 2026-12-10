@@ -49,6 +49,7 @@ pub(crate) use adj_guards::{
 mod adjacency;
 mod apply_redo;
 mod homogeneity;
+mod write_window;
 // The research-only heap-census harness (ADR-0476 quarantine shape): the
 // testing example of the same name reads it through the research feature.
 // Private module with root re-exports only (one public path per item).
@@ -78,25 +79,24 @@ pub(crate) use key_stats::{
 };
 mod label_mutation;
 mod label_probe;
+mod label_reclaim;
 mod pair_postings;
 mod pin;
 mod prop_read;
 mod prop_store;
+mod property_counts;
 pub use prop_store::{PropFold, PropStore, PublishedRow};
 mod query_stats;
 #[cfg(feature = "vortex-store")]
 mod vortex_store;
-pub use pin::SnapshotPin;
-#[cfg(test)]
-use pin::PIN_ACQUIRE_RETRIES;
-#[cfg(test)]
-use pin::PIN_CLAIMING;
-use pin::{PIN_FREE, PIN_SLOTS};
+pub use pin::{DetachedPin, PinHandle, SnapshotPin};
 #[cfg(feature = "vortex-store")]
 pub use vortex_store::{attach_vortex_store, VortexStore};
+mod range_seek;
 mod rebuild;
 mod redo_preflight;
 mod rel_postings;
+pub(crate) use range_seek::{range_holds, EqualityValues, RangeSeek};
 mod restore;
 mod schema_api;
 mod services;
@@ -124,7 +124,9 @@ mod vector_dirty;
 use contains_memo::ContainsMemo;
 #[cfg(test)]
 pub(crate) use contains_memo::CONTAINS_SAMPLE_BOUND;
-pub(crate) use declared::{spatial_holds, trigram_count, Extremum, RangeSeek, SpatialSeek};
+pub(crate) use declared::{
+    spatial_holds, trigram_count, Extremum, OrderedPostedWalk, SpatialSeek, WalkStep,
+};
 use declared::{GramIndex, PointIndex, RangeIndex};
 use fulltext_corpus_cache::FulltextWriteScope;
 use index::Indexes;
@@ -389,6 +391,10 @@ pub struct Graph {
     /// sibling lock. Per-field semantics, charges, and the bump/rebuild
     /// discipline live with the type in `graph/count_state.rs`.
     count_stats: Mutex<CountStats>,
+    /// ADR-0864: the exact per-key property counts of both kinds, moved at
+    /// the sites that install, change or remove a live row's properties
+    /// (`graph/property_counts.rs`).
+    property_counts: Mutex<property_counts::PropertyCounts>,
     /// LABS-351: per-(label, rel-type) out-degree histogram, log2-bucketed
     /// (bucket k counts nodes of the label whose out-degree on the rel type
     /// is 2^k..2^(k+1)-1). The mean degree (`rel_type_rows / label_rows`)
@@ -446,9 +452,8 @@ pub struct Graph {
     dirty_nodes: Mutex<HashSet<NodeId>>,
     dirty_rels: Mutex<HashSet<RelId>>,
 
-    /// In-flight snapshot pins (ADR-0038). Each slot is free / claiming / ts+1.
-    pins: Box<[AtomicU64]>,
-    pin_cursor: AtomicU64,
+    /// In-flight snapshot pins (ADR-0038); slot encoding and lifecycle live in [`pin::PinSlots`].
+    pin_slots: pin::PinSlots,
     /// Live graph + index logical bytes (ADR-0042).
     used_bytes: AtomicU64,
 }
@@ -476,6 +481,7 @@ impl Default for Graph {
             sealed_out: SealedArena::default(),
             sealed_in: SealedArena::default(),
             count_stats: Mutex::new(CountStats::default()),
+            property_counts: Mutex::new(property_counts::PropertyCounts::default()),
             degree_histograms: Mutex::new(degree_stats::DegreeHistograms::default()),
             two_hop_stats: Mutex::new(two_hop_stats::TwoHopTable::default()),
             constraint_keys: Mutex::new(ConstraintKeyIndex::default()),
@@ -492,8 +498,7 @@ impl Default for Graph {
             dirty_nodes: Mutex::new(HashSet::new()),
 
             dirty_rels: Mutex::new(HashSet::new()),
-            pins: (0..PIN_SLOTS).map(|_| AtomicU64::new(PIN_FREE)).collect(),
-            pin_cursor: AtomicU64::new(0),
+            pin_slots: pin::PinSlots::default(),
             used_bytes: AtomicU64::new(0),
         }
     }
@@ -651,93 +656,12 @@ impl Graph {
         }
     }
 
-    /// Begin a write statement: versions get xmin = commit_ts+1 until publish.
-    /// Returns `Execution` if the next timestamp is the unsupported sentinel.
-    pub fn begin_write(&self) -> Result<()> {
-        let ts = self
-            .commit_ts()
-            .checked_add(1)
-            .filter(|ts| *ts < u64::MAX)
-            .ok_or_else(|| relate_core::Error::execution("write timestamp exhausted"))?;
-        self.begin_write_at(ts)
-    }
-
-    /// Begin a write with an explicit txn id (ADR-0015 optimistic snapshot).
-    /// Returns `Execution` if `write_ts` is the unsupported sentinel.
-    pub fn begin_write_at(&self, write_ts: u64) -> Result<()> {
-        if write_ts == u64::MAX {
-            return Err(relate_core::Error::execution("write timestamp exhausted"));
-        }
-        self.write_epoch.fetch_add(1, Ordering::Release);
-        self.in_write.store(true, Ordering::Release);
-        self.write_ts.store(write_ts, Ordering::Release);
-        self.pending_redo.lock().unwrap().clear();
-        self.record_redo.store(true, Ordering::Release);
-        self.reset_stats();
-        Ok(())
-    }
-
     fn alloc_node_id(&self) -> Result<NodeId> {
         alloc_exhaustible_id(&self.next_node_id, "node")
     }
 
     fn alloc_rel_id(&self) -> Result<RelId> {
         alloc_exhaustible_id(&self.next_rel_id, "relationship")
-    }
-
-    pub fn pending_commit_ts(&self) -> u64 {
-        self.write_ts.load(Ordering::Acquire)
-    }
-
-    pub fn take_redo(&self) -> Vec<RedoOp> {
-        std::mem::take(&mut *self.pending_redo.lock().unwrap())
-    }
-
-    /// The write window's one close: publish `commit_ts`, feed the
-    /// attached store the rows this commit changed, then the shared
-    /// window end — a graph that took a write is live, whatever shape its
-    /// version chains hold.
-    fn end_write(&self, commit_ts: u64) {
-        // ADR-0665's feed ordering: the store's delta holds the
-        // publication's rows BEFORE a reader can resolve ts = commit_ts.
-        // Storing published_ts first opened a window where a reader
-        // resolved the new ts and the store — whose delta was still
-        // empty — answered point reads from its pre-commit columns
-        // beside the compact records' committed rows: a torn row. The
-        // feed's materialization reads the write window's own rows at
-        // the passed ts, never published_ts, so this order is the one
-        // both halves agree on; a reader at an older ts ignores the
-        // newer delta version, exactly as before.
-        self.publish_to_prop_store(commit_ts);
-        self.set_commit_ts(commit_ts);
-        self.close_window();
-        self.close_restoring();
-    }
-
-    /// Drop the in-flight flag and the buffered redo — the half of the
-    /// window's end a commit and an abort share. An abort leaves the restore
-    /// phase alone: it never opened a load, and the phase is the load's
-    /// guard, not the write's.
-    fn close_window(&self) {
-        self.in_write.store(false, Ordering::Release);
-        self.pending_redo.lock().unwrap().clear();
-    }
-
-    /// Publish after WAL fsync.
-    pub fn commit_write(&self) {
-        self.end_write(self.write_ts.load(Ordering::Acquire));
-    }
-
-    pub fn abort_write(&self) {
-        let ts = self.write_ts.load(Ordering::Acquire);
-        self.nodes.retain(|_, vers| vers.abort(ts));
-        self.rels.retain(|_, vers| vers.abort(ts));
-        // An aborted write never reaches the attached store's feed.
-        self.attached_store.clear();
-        self.rebuild_adj();
-        self.rebuild_indexes();
-        self.write_epoch.fetch_add(1, Ordering::Release);
-        self.close_window();
     }
 
     pub fn reset_stats(&self) {
@@ -889,6 +813,13 @@ impl Graph {
     /// scanning or allocating.
     pub(crate) fn approx_node_count(&self) -> u64 {
         self.nodes.upper_len() as u64
+    }
+
+    /// O(1) one-sided upper estimate of visible relationships (dense slot span
+    /// plus overflow entries, holes and deleted version chains included). Never
+    /// under-estimates live relationships, without scanning or allocating.
+    pub(crate) fn approx_rel_count(&self) -> usize {
+        self.rels.upper_len()
     }
 
     /// True inside a write that records redo; replay (`apply_redo_inner`) does not.

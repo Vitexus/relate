@@ -50,23 +50,31 @@ pub(crate) mod manifest {
     /// manifest is a v3 manifest plus the ontology selection.
     pub(crate) const ONTOLOGY_VERSION: u32 = 4;
     /// What the Parquet codec writes for a store without an ontology
-    /// object (ADR-0553): one typed column per promoted property key plus
-    /// a residual tagged-JSON tail (ADR-0534), a vector stored as its
-    /// packed buffer (ADR-0735). Version 5 is the same layout with the
-    /// element-wise vector spelling.
-    pub(crate) const WIDE_VERSION: u32 = 7;
+    /// object (ADR-0553): one typed column per promoted property key
+    /// (flat scalars of ADR-0534 plus fixed-size-list vector columns) and
+    /// a residual tagged-JSON tail carrying unpromoted keys with vectors
+    /// in their packed buffer form (ADR-0735). Versions 5/6 carry
+    /// element-wise vectors in residual JSON; versions 7/8 carry packed
+    /// base64 vectors in residual JSON without promoted vector columns.
+    pub(crate) const WIDE_VERSION: u32 = 9;
     /// What the Parquet codec writes when the manifest selects an ontology
-    /// object (ADR-0120 §5): a v8 manifest is a v7 manifest plus
+    /// object (ADR-0120 §5): a v10 manifest is a v9 manifest plus
     /// `ontology_path`.
-    pub(crate) const WIDE_ONTOLOGY_VERSION: u32 = 8;
+    pub(crate) const WIDE_ONTOLOGY_VERSION: u32 = 10;
     /// The wide pair before ADR-0735: readable, rewritten at the next
     /// checkpoint.
     const PRE_PACKED_WIDE_VERSION: u32 = 5;
     const PRE_PACKED_WIDE_ONTOLOGY_VERSION: u32 = 6;
+    /// The wide pair before promoted vector columns (ADR-0735): readable,
+    /// rewritten at the next checkpoint so vector keys promote to columns.
+    const PRE_VECTOR_COL_WIDE_VERSION: u32 = 7;
+    const PRE_VECTOR_COL_WIDE_ONTOLOGY_VERSION: u32 = 8;
     /// Every readable version; v1/v2 use the monolithic
     /// `nodes.parquet`/`relationships.parquet` fallback reader (ADR-0005,
     /// pre-ADR-0022 shards), v3/v4 carry the legacy tagged-JSON property
-    /// column, v5/v6 wide-column parts (ADR-0534).
+    /// column, v5/v6 wide-column parts with element-wise vectors
+    /// (ADR-0534), v7/v8 wide-column parts with packed residual vectors
+    /// (ADR-0735), v9/v10 wide-column parts with promoted vector columns.
     pub(crate) const READABLE: &[u32] = &[
         MIN_READABLE_VERSION,
         2,
@@ -74,6 +82,8 @@ pub(crate) mod manifest {
         ONTOLOGY_VERSION,
         PRE_PACKED_WIDE_VERSION,
         PRE_PACKED_WIDE_ONTOLOGY_VERSION,
+        PRE_VECTOR_COL_WIDE_VERSION,
+        PRE_VECTOR_COL_WIDE_ONTOLOGY_VERSION,
         WIDE_VERSION,
         WIDE_ONTOLOGY_VERSION,
     ];
@@ -362,60 +372,139 @@ impl PublishedMarker {
 /// segment by magic; `MDBWAL01`/`MDBWAL02` segments stay readable and
 /// keep their records, which decode in either vector spelling.
 pub(crate) mod wal {
-    use super::Classification;
+    /// Every WAL segment magic this binary reads, as one typed value —
+    /// the single vocabulary behind the scanner's readable gate, the
+    /// ontology-op corruption guard, the open-time held default and the
+    /// append handle's rotate-before-append rule, so no caller re-splits
+    /// the four byte strings into its own predicate.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum SegmentMagic {
+        /// `MDBWAL01`: the original magic; readable, never written.
+        Plain,
+        /// `MDBWAL02`: the ontology magic before ADR-0735; readable,
+        /// never written.
+        PrePackedOntology,
+        /// `MDBWAL03`: heads every new segment whose store holds no
+        /// ontology (the registry's current write marker).
+        Current,
+        /// `MDBWAL04`: heads a segment created while the store holds an
+        /// ontology, committed or still pending in the WAL (ADR-0120
+        /// §4); the frame layout is unchanged, the magic alone fails
+        /// older binaries closed.
+        Ontology,
+    }
 
-    /// Oldest segment magic this binary can replay.
-    pub(crate) const MIN_READABLE_MAGIC: &[u8; 8] = b"MDBWAL01";
-    /// Magic written at the head of a segment created while the store
-    /// holds an ontology, committed or still pending in the WAL
-    /// (ADR-0120 §4). The frame layout is unchanged; the magic alone
-    /// fails older binaries closed. `pub` (not `pub(crate)`) for the
-    /// same reason as `CURRENT_MAGIC`: the `wal` module re-exports it.
-    pub const ONTOLOGY_MAGIC: &[u8; 8] = b"MDBWAL04";
-    /// The ontology magic before ADR-0735: readable, never written.
-    const PRE_PACKED_ONTOLOGY_MAGIC: &[u8; 8] = b"MDBWAL02";
-    /// Magic this binary writes at the head of every new segment whose
-    /// store holds no ontology. `pub` (not `pub(crate)`) because the
-    /// doc-hidden public `wal::MAGIC` re-export is backed by this
-    /// constant.
-    pub const CURRENT_MAGIC: &[u8; 8] = b"MDBWAL03";
-    /// Every readable segment magic.
-    pub(crate) const READABLE_MAGICS: &[&[u8; 8]] = &[
-        MIN_READABLE_MAGIC,
-        PRE_PACKED_ONTOLOGY_MAGIC,
-        CURRENT_MAGIC,
-        ONTOLOGY_MAGIC,
-    ];
+    impl SegmentMagic {
+        /// Every readable magic, oldest first.
+        pub(crate) const ALL: [SegmentMagic; 4] = [
+            SegmentMagic::Plain,
+            SegmentMagic::PrePackedOntology,
+            SegmentMagic::Current,
+            SegmentMagic::Ontology,
+        ];
 
-    /// Classify a decoded segment magic (ADR-0127 Decision 2). `MDBWAL03`
-    /// and `MDBWAL04` are this binary's write magics — the choice is
-    /// per-segment ontology state, not format age — so the non-default
-    /// `MDBWAL04` classifies `Legacy` only in the registry's "not the
-    /// default write marker" sense. `MDBWAL01` and `MDBWAL02` are the same
-    /// pair before ADR-0735: readable, never written; no WAL migration
-    /// exists.
-    pub(crate) fn classify(magic: &[u8; 8]) -> Classification<[u8; 8]> {
-        match magic {
-            m if m == CURRENT_MAGIC => Classification::Current,
-            m if READABLE_MAGICS.contains(&m) => Classification::Legacy(*m),
-            m => Classification::Unreadable(*m),
+        /// Everything the registry states about this magic, in one
+        /// exhaustive match: a fifth magic is one new row here, and a
+        /// missing fact is a compile error, not a drifted predicate.
+        const fn facts(self) -> MagicFacts {
+            match self {
+                SegmentMagic::Plain => MagicFacts {
+                    bytes: b"MDBWAL01",
+                    written: false,
+                    holds_ontology: false,
+                },
+                SegmentMagic::PrePackedOntology => MagicFacts {
+                    bytes: b"MDBWAL02",
+                    written: false,
+                    holds_ontology: true,
+                },
+                SegmentMagic::Current => MagicFacts {
+                    bytes: b"MDBWAL03",
+                    written: true,
+                    holds_ontology: false,
+                },
+                SegmentMagic::Ontology => MagicFacts {
+                    bytes: b"MDBWAL04",
+                    written: true,
+                    holds_ontology: true,
+                },
+            }
+        }
+
+        /// The eight bytes that head a segment under this magic.
+        pub(crate) const fn bytes(self) -> &'static [u8; 8] {
+            self.facts().bytes
+        }
+
+        /// The magic a decoded segment header names, `None` for a header
+        /// this binary cannot read.
+        pub(crate) fn decode(bytes: &[u8; 8]) -> Option<SegmentMagic> {
+            Self::ALL.into_iter().find(|magic| magic.bytes() == bytes)
+        }
+
+        /// Whether a segment under this magic was created while the store
+        /// holds an ontology — the one predicate every ontology-magic
+        /// rule consults, so the pre-ADR-0735 ontology magic keeps its
+        /// meaning beside the current one.
+        pub(crate) fn holds_ontology(self) -> bool {
+            self.facts().holds_ontology
+        }
+
+        /// Whether this binary writes segments under this magic. Any
+        /// other readable magic was written by an older build, which also
+        /// reads it: a record appended under it reaches that build
+        /// (ADR-0854 §2).
+        pub(crate) fn is_written(self) -> bool {
+            self.facts().written
+        }
+
+        /// The write magic a fresh segment takes for the store's ontology
+        /// state (ADR-0120 §4): the write magic whose ontology fact matches
+        /// `ontology_held` — the inverse of [`SegmentMagic::holds_ontology`]
+        /// over the magics this binary writes.
+        pub(crate) fn written_for(ontology_held: bool) -> SegmentMagic {
+            Self::ALL
+                .into_iter()
+                .find(|magic| magic.is_written() && magic.holds_ontology() == ontology_held)
+                .expect("the registry writes one magic per ontology state")
+        }
+
+        /// Whether a record may be appended under this magic: it is a
+        /// write magic, and an ontology op additionally needs an
+        /// ontology-holding one (ADR-0120 §4, ADR-0854 §2). The one
+        /// admission rule the append handle's rotate-before-append asks.
+        pub(crate) fn admits(self, ontology_op: bool) -> bool {
+            self.is_written() && (!ontology_op || self.holds_ontology())
         }
     }
 
-    /// Whether a segment magic marks a segment created while the store
-    /// holds an ontology — the one predicate every ontology-magic rule
-    /// (the scanner's corruption guard, the open-time held default, the
-    /// rotate-before-append rule) consults, so the pre-ADR-0735 ontology
-    /// magic keeps its meaning beside the current one.
-    pub(crate) fn is_ontology_magic(magic: &[u8; 8]) -> bool {
-        magic == ONTOLOGY_MAGIC || magic == PRE_PACKED_ONTOLOGY_MAGIC
+    /// The facts [`SegmentMagic::facts`] states per magic.
+    struct MagicFacts {
+        bytes: &'static [u8; 8],
+        written: bool,
+        holds_ontology: bool,
     }
 
-    /// Whether a segment magic is readable. The single predicate behind
-    /// both the WAL scanner and the native-ownership admission, so they
-    /// cannot disagree about what a WAL segment is (ADR-0127 Decision 5).
+    /// The ontology magic's bytes. `pub` (not `pub(crate)`) because the
+    /// doc-hidden crate-root re-export hands it to the `relate` crate's
+    /// planting fixture, which re-stamps a segment without carrying a
+    /// second copy of the byte string; the `wal` module re-exports it for
+    /// segment rotation and its tests.
+    pub const ONTOLOGY_MAGIC: &[u8; 8] = SegmentMagic::Ontology.bytes();
+    /// The magic this binary writes at the head of every new segment whose
+    /// store holds no ontology. `pub` (not `pub(crate)`) because the
+    /// doc-hidden public `wal::MAGIC` re-export is backed by this
+    /// constant.
+    pub const CURRENT_MAGIC: &[u8; 8] = SegmentMagic::Current.bytes();
+
+    /// Whether a segment magic is readable — the native-ownership
+    /// admission's predicate (ADR-0127 Decision 5), and the same
+    /// [`SegmentMagic::decode`] gate the WAL scanner reads its header
+    /// through, so they cannot disagree about what a WAL segment is.
+    /// Which readable magics this binary also writes is
+    /// [`SegmentMagic::is_written`]'s.
     pub(crate) fn is_readable(magic: &[u8; 8]) -> bool {
-        !matches!(classify(magic), Classification::Unreadable(_))
+        SegmentMagic::decode(magic).is_some()
     }
 }
 

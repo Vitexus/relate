@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use relate_core::{NodeId, Value};
+use relate_core::{Error, NodeId, Result, Value};
 use relate_ir::{NodePattern, PathPattern};
 use relate_names::SmallName;
 
@@ -13,6 +13,7 @@ use crate::overlay::{intersect_ids, ExecGraph};
 use crate::pattern_walk::PatternMapRole;
 use crate::row::Row;
 
+use super::call::in_transactions::is_statement_fatal;
 use super::pushdown::Residual;
 use super::semi_mask::SemiMask;
 use crate::pattern_walk::{leaf_seek, pattern_props, Seek, ServedIds};
@@ -87,7 +88,7 @@ impl FarProbe {
         row: &Row,
         params: &BTreeMap<String, Value>,
         residual: &Residual<'_>,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut nodes = HashMap::new();
         let overlay_dirty = graph.overlay_changes_node_membership();
         for node in path.nodes.iter().skip(1) {
@@ -100,7 +101,7 @@ impl FarProbe {
             // Text render, once: the prefilter's tables and the servability
             // check are String-keyed.
             let labels: Vec<String> = node.label_names().map(|label| label.to_string()).collect();
-            let seeks = far_node_seeks(graph, node, &labels, var, row, params, residual);
+            let seeks = far_node_seeks(graph, node, &labels, var, row, params, residual)?;
             if seeks.is_empty() {
                 continue;
             }
@@ -114,11 +115,11 @@ impl FarProbe {
                 },
             );
         }
-        Self {
+        Ok(Self {
             nodes,
             filtering: Cell::new(false),
             semi_mask: None,
-        }
+        })
     }
 
     /// Install a SemiMask SIP filter on a shared join variable.
@@ -213,7 +214,7 @@ impl FarProbe {
                 Seek::Range(_, crate::graph::RangeSeek::Cmp { .. }) => {
                     FAR_RANGE_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
                 }
-                Seek::Range(_, crate::graph::RangeSeek::Eq(_) | crate::graph::RangeSeek::In(_)) => {
+                Seek::Range(_, crate::graph::RangeSeek::Equals(_)) => {
                     FAR_EQUALITY_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
                 }
                 _ => {}
@@ -270,17 +271,14 @@ fn initial_probe(
 
 /// An upper bound on the ids an equality (`=` / `IN`) seek can return on a
 /// labelled node: the smallest live count among its labels (each bucket is
-/// a subset of every one of its labels' ids). `None` for any other seek, an
+/// a subset of every one of its labels' ids). The labels are the seek's
+/// keyed population — for a mixed expression's base, a superset of the
+/// pattern's matches — so the bound prices what the probe would build,
+/// never the per-candidate-filtered count. `None` for any other seek, an
 /// unlabelled node, or a count of zero — the count is a plan-time estimate
 /// (ADR-0218), never proof of emptiness, so it only ever prices the probe.
 fn equality_upper_bound(graph: &ExecGraph<'_>, labels: &[String], seek: &Seek) -> Option<usize> {
-    if !matches!(
-        seek,
-        Seek::Range(
-            _,
-            crate::graph::RangeSeek::Eq(_) | crate::graph::RangeSeek::In(_)
-        )
-    ) {
+    if !seek.is_range_equality() {
         return None;
     }
     labels
@@ -291,6 +289,19 @@ fn equality_upper_bound(graph: &ExecGraph<'_>, labels: &[String], seek: &Seek) -
         .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
 }
 
+/// Whether `error` fails the whole statement rather than judging one
+/// property map's shape: what already ends a statement for every nested
+/// policy ([`is_statement_fatal`] — a cancellation, a statement deadline
+/// included, and the nested-evaluation budget refusal), plus the expression
+/// and processing budget refusals, which no map shape explains either.
+pub(super) fn ends_the_statement(error: &Error) -> bool {
+    is_statement_fatal(error)
+        || matches!(
+            error.unlocated(),
+            Error::Capacity { .. } | Error::ResourceLimit { .. }
+        )
+}
+
 fn far_node_seeks(
     graph: &ExecGraph<'_>,
     node: &NodePattern,
@@ -299,39 +310,50 @@ fn far_node_seeks(
     row: &Row,
     params: &BTreeMap<String, Value>,
     residual: &Residual<'_>,
-) -> Vec<Seek> {
-    let label_seekable = node.labels_serve_by_name();
+) -> Result<Vec<Seek>> {
     let mut seeks = Vec::new();
-    if label_seekable {
-        // The probe is lenient by design: a malformed property map just
-        // means no property seeks (the main funnel's typed error policy
-        // lives in pattern_props itself). The property-map seeks skip
-        // `Seek::servable` deliberately: they mirror the funnel's
-        // property-map lookup (`scan_ids`' label/property arm), which
-        // ADR-0493's crossover never gates — the crossover prices a
-        // WHERE window against the label scan it replaces, and the
-        // pattern map is that scan's own lookup. The label criterion is
-        // the enclosing `if`.
-        if let Ok(properties) = pattern_props(
+    // The label criterion the property-map arm reads is the seek
+    // family's own ([`Seek::labels_key_population`]): the retained
+    // labels key the population the map's lookups serve. The probe is
+    // lenient by design: a malformed property map just means no
+    // property seeks (the main funnel's typed error policy lives in
+    // pattern_props itself). The same evaluation can also fail the whole
+    // statement ([`ends_the_statement`]: cancellation — a statement
+    // deadline included, the connection maps it to a timeout — or a
+    // blown budget), which is no verdict on the map and propagates
+    // instead of degrading the plan into a seekless one; every other
+    // error stays "no seeks" here and is raised by the funnel when it
+    // evaluates the same map. The property-map seeks
+    // skip `Seek::servable` deliberately: they mirror the funnel's
+    // property-map lookup (`scan_ids`' label/property arm), which
+    // ADR-0493's crossover never gates — the crossover prices a
+    // WHERE window against the label scan it replaces, and the
+    // pattern map is that scan's own lookup.
+    if Seek::labels_key_population(labels) {
+        match pattern_props(
             graph,
             row,
             node.properties.as_ref(),
             PatternMapRole::Match,
             params,
         ) {
-            for (key, value) in properties {
-                seeks.push(Seek::Range(key, crate::graph::RangeSeek::Eq(value)));
+            Ok(properties) => {
+                for (key, value) in properties {
+                    seeks.push(Seek::Range(key, crate::graph::RangeSeek::eq(value)));
+                }
             }
+            Err(error) if ends_the_statement(&error) => return Err(error),
+            Err(_) => {}
         }
     }
     for conjunct in residual.conjuncts {
         let Some(seek) = leaf_seek(var, conjunct, graph, row, params) else {
             continue;
         };
-        if !seek.servable(graph, labels, label_seekable) {
+        if !seek.servable(graph, labels) {
             continue;
         }
         seeks.push(seek);
     }
-    seeks
+    Ok(seeks)
 }

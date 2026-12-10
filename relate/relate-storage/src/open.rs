@@ -13,6 +13,43 @@ use crate::store_config::StoreConfig;
 use crate::wal::Wal;
 use crate::{codec, version, SnapshotCodecKind, StoreTarget};
 
+/// The open's markdown vault admission directive (ADR-0804), as the
+/// two-variant mode it is — never a nullable `Option` whose `None` is
+/// a semantic sentinel: either a Follow session's **frozen** exclusion
+/// set ([`Self::Frozen`]) — the resolution the session opened with, so
+/// a gap reload's walk admits exactly what the session admitted and an
+/// edited `relate.yaml` changes the next open, never the session — or
+/// [`Self::Fresh`]: the load resolves the effective set from its
+/// **own** config read, the one read of the file the whole open
+/// shares. A pre-open resolution is impossible by construction: a
+/// `.rl` bundle's in-band config exists only after the open imports it
+/// (ADR-0719 decision 8), so the load's post-import read is the only
+/// read that can be the one read. Carried beside the mode through the
+/// open chain — typed, never a bare `Option` on a codec-generic entry.
+#[doc(hidden)]
+pub enum OpenAdmission {
+    /// A fresh open's directive: the load resolves the effective set
+    /// from its own one config read (ADR-0804).
+    Fresh,
+    /// A Follow session's frozen directive (ADR-0804): the session's
+    /// open-time exclusion set, read off the surviving services bundle.
+    Frozen(Vec<String>),
+}
+
+impl OpenAdmission {
+    /// The effective exclusion set for a markdown load: the frozen one
+    /// when the session froze it, else the config's declared list —
+    /// the one resolution the load's walk and the dirty-WAL guard
+    /// share (ADR-0804). Private: the load, three lines below, is its
+    /// one caller.
+    fn effective(&self, config: &StoreConfig) -> Vec<String> {
+        match self {
+            Self::Fresh => config.markdown_exclude().to_vec(),
+            Self::Frozen(frozen) => frozen.clone(),
+        }
+    }
+}
+
 /// A fresh snapshot load of a store — the guarded preamble
 /// ([`load_snapshot_with_schema_guard`]) included, like every other
 /// fresh load: a drifted `.relate/schema/` mirror refuses here too.
@@ -23,9 +60,26 @@ use crate::{codec, version, SnapshotCodecKind, StoreTarget};
 /// per path — `finish_restore` in the codec tail builds adjacency in one
 /// pass and emits its durable folded shape (ADR-0608).
 pub fn load<G: SnapshotGraph>(target: &StoreTarget) -> Result<G> {
-    let graph: G = load_snapshot_with_schema_guard(target)?.0.graph;
+    let graph: G = load_snapshot_with_schema_guard(target, &OpenAdmission::Fresh)?
+        .snapshot
+        .graph;
     graph.rebuild_indexes();
     Ok(graph)
+}
+
+/// What a fresh load hands the open tails (ADR-0719, ADR-0804): the
+/// codec's snapshot, the store's committed config, and the open's
+/// resolved admission set — named fields, so no caller parses the
+/// load's answer positionally.
+struct LoadedOpen<G: SnapshotGraph> {
+    snapshot: LoadedSnapshot<G>,
+    config: StoreConfig,
+    /// The open's resolved markdown admission (ADR-0804), COMPILED
+    /// once here — the load's walk and the open tail's dirty-WAL
+    /// guard share the one value, never a re-compile per role; the
+    /// declared spellings ride inside it for the values that record
+    /// them (the migrate path's cut, the facade's frozen follow set).
+    exclusions: codec::markdown::VaultExclusions,
 }
 
 /// Load the snapshot and its checkpoint LSN from one manifest read
@@ -34,25 +88,40 @@ pub fn load<G: SnapshotGraph>(target: &StoreTarget) -> Result<G> {
 /// and the ontology document the snapshot carries (ADR-0120; `None`
 /// when the store holds none). The store-committed config reads once
 /// at the top, codec-agnostically (ADR-0719): the whole file validates
-/// in its one reader, the locator threads into the markdown arm's
-/// committed-ontology discovery, and the parsed config returns BESIDE
-/// the codec's snapshot — a fact about the store root, never a field a
-/// codec loader fills.
+/// in its one reader, the locator and the exclusion list thread into
+/// the markdown arm's committed-ontology discovery and vault walk, and
+/// the parsed config returns BESIDE the codec's snapshot — a fact
+/// about the store root, never a field a codec loader fills.
 fn load_with_checkpoint_lsn<G: SnapshotGraph>(
     target: &StoreTarget,
-) -> Result<(LoadedSnapshot<G>, StoreConfig)> {
+    admission: &OpenAdmission,
+) -> Result<LoadedOpen<G>> {
+    // The open's one config read (ADR-0719): inside the load, where a
+    // `.rl` bundle's imported in-band copy is already visible — the
+    // only read that can be the one read (the locator, the preview
+    // surface and the resolved contract below all share this value).
     let config = crate::store_config::read(target)?;
     let locator = config.markdown_ontology();
+    // The open's one admission compile (ADR-0804): the admission
+    // directive's resolution — a Follow session's frozen set, or the
+    // config's own declared list — compiled once here so the load's
+    // walk and the open tail's guard read the same value, never a
+    // re-compile per role.
+    let exclusions = codec::markdown::VaultExclusions::of(&admission.effective(&config));
     let loaded = match target.codec {
         SnapshotCodecKind::Parquet => snapshot::load_with_checkpoint_lsn::<G>(target),
         SnapshotCodecKind::Json => codec::json::load_with_checkpoint_lsn::<G>(target),
         SnapshotCodecKind::Markdown => {
-            codec::markdown::load_with_checkpoint_lsn::<G>(target, locator)
+            codec::markdown::load_with_checkpoint_lsn::<G>(target, locator, &exclusions)
         }
         SnapshotCodecKind::Rkyv => codec::rkyv::load_with_checkpoint_lsn::<G>(target),
         SnapshotCodecKind::Vortex => codec::vortex::load_with_checkpoint_lsn::<G>(target),
     }?;
-    Ok((loaded, config))
+    Ok(LoadedOpen {
+        snapshot: loaded,
+        config,
+        exclusions,
+    })
 }
 
 /// The guarded open preamble every fresh snapshot load shares — the two
@@ -66,14 +135,15 @@ fn load_with_checkpoint_lsn<G: SnapshotGraph>(
 /// a fresh open.
 fn load_snapshot_with_schema_guard<G: SnapshotGraph>(
     target: &StoreTarget,
-) -> Result<(LoadedSnapshot<G>, StoreConfig)> {
-    let (loaded, config) = load_with_checkpoint_lsn::<G>(target)?;
+    admission: &OpenAdmission,
+) -> Result<LoadedOpen<G>> {
+    let loaded = load_with_checkpoint_lsn::<G>(target, admission)?;
     crate::schema_files::verify_open_schema_files(
         target,
-        &loaded.graph,
-        loaded.ontology.as_deref(),
+        &loaded.snapshot.graph,
+        loaded.snapshot.ontology.as_deref(),
     )?;
-    Ok((loaded, config))
+    Ok(loaded)
 }
 
 /// The codec-owned open tail, through the codec's one ops table
@@ -85,21 +155,20 @@ fn load_snapshot_with_schema_guard<G: SnapshotGraph>(
 /// vaults, the only deferred action today. The classic codecs have no
 /// such window, admit every replay, and defer nothing. The read-only
 /// open calls this with `None` — the guard alone, no deferred action;
-/// the writable open passes the action the load deferred.
+/// the writable open passes the action the load deferred. The callers
+/// build the shared tail and hand it through (never a positional
+/// re-spelling of it here); the markdown row takes the open's one
+/// admission set beside it (ADR-0804) — the same value the load's
+/// walk admitted.
 fn finish_open(
     target: &StoreTarget,
-    wal: &Wal,
-    checkpoint_lsn: u64,
-    deferred: Option<snapshot::DeferredOpenAction>,
+    tail: codec::OpenTail,
+    exclusions: &codec::markdown::VaultExclusions,
 ) -> Result<()> {
-    (codec_ops(target.codec).finish_open)(
-        target,
-        codec::ReplayWindow {
-            wal_lsn: wal.lsn,
-            checkpoint_lsn,
-        },
-        deferred,
-    )
+    match codec_ops(target.codec).finish_open {
+        codec::OpenTailFn::Classic(finish) => finish(target, tail),
+        codec::OpenTailFn::Markdown(finish) => finish(target, tail, exclusions),
+    }
 }
 
 /// The codec-owned post-open sweep, through the codec's one ops table
@@ -117,9 +186,10 @@ fn sweep_after_open(target: &StoreTarget) -> Result<()> {
 /// `format_version`, JSON `value_encoding`, or read-only marker) fails open
 /// with every WAL segment byte untouched (ADR-0114 Decision 2).
 ///
-/// A supported-older store is migrated to the current format before the
-/// first query is served (ADR-0127: migrate-on-open, hands-off,
-/// forward-only); see [`open_store_with_report`].
+/// A supported-older store is upgraded to the current format hands-off and
+/// forward-only (ADR-0127): at open when the open has a WAL tail to
+/// publish, otherwise at the first checkpoint that publishes, so an open
+/// that commits nothing leaves it untouched; see [`open_store_with_report`].
 pub fn open_store<G: SnapshotGraph + relate_engine_api::CheckpointDirtyMarks>(
     target: &StoreTarget,
 ) -> Result<(G, Wal)> {
@@ -132,23 +202,32 @@ pub fn open_store<G: SnapshotGraph + relate_engine_api::CheckpointDirtyMarks>(
 /// Skips migrate-on-open, orphan sweep, and torn-tail trim. Retries when the
 /// manifest changes during the load.
 pub fn open_store_readonly<G: SnapshotGraph>(target: &StoreTarget) -> Result<(G, Wal)> {
-    let opened = open_store_readonly_with_ontology::<G>(target, Error::WAL_PAYLOAD_CAP_BYTES)?;
+    let opened = open_store_readonly_with_ontology::<G>(
+        target,
+        Error::WAL_PAYLOAD_CAP_BYTES,
+        &OpenAdmission::Fresh,
+    )?;
     Ok((opened.graph, opened.wal))
 }
 
 /// [`open_store_readonly`] plus the store's current ontology document
 /// (ADR-0120), folded exactly as in [`open_store_with_report`], at the
-/// store's resolved per-record payload cap (ADR-0650).
+/// store's resolved per-record payload cap (ADR-0650). The markdown
+/// vault's effective exclusion set resolves from the load's own config
+/// read — the `admission` directive overrides it with a Follow
+/// session's frozen set (ADR-0804: an edited `relate.yaml` takes
+/// effect at the next open, never mid-session).
 #[doc(hidden)]
 pub fn open_store_readonly_with_ontology<G: SnapshotGraph>(
     target: &StoreTarget,
     payload_cap: u64,
+    admission: &OpenAdmission,
 ) -> Result<ReadonlyStore<G>> {
     const ATTEMPTS: u32 = 8;
     let mut last_err = None;
     for attempt in 0..ATTEMPTS {
         let before = manifest_stamp(target)?;
-        match open_store_readonly_once(target, payload_cap) {
+        match open_store_readonly_once(target, payload_cap, admission) {
             Ok(opened) => {
                 let after = manifest_stamp(target)?;
                 if before == after {
@@ -168,6 +247,33 @@ pub fn open_store_readonly_with_ontology<G: SnapshotGraph>(
     }
     Err(last_err
         .unwrap_or_else(|| Error::storage("read-only open could not observe a stable snapshot")))
+}
+
+/// Mode-aware store open: dispatches directly on `mode` — a read-only open
+/// loads through [`open_store_readonly_with_ontology`] with an empty
+/// [`OpenReport`] (no append handle, no trim, no deferred write; read-only
+/// `:memory:`, non-durable VFS, and unbootstrapped markdown targets already
+/// carry a virtual empty WAL from construction), while a writable open loads
+/// through [`open_store_notifying`]. The admission directive (ADR-0804)
+/// threads to both legs — the markdown vault's effective exclusion set
+/// rides whichever path the mode takes.
+#[doc(hidden)]
+pub fn open_store_for_mode<G: SnapshotGraph + relate_engine_api::CheckpointDirtyMarks>(
+    target: &StoreTarget,
+    mode: crate::OpenMode,
+    payload_cap: u64,
+    on_trim: &mut dyn FnMut(&crate::TrimmedTail),
+    admission: &OpenAdmission,
+) -> Result<OpenedStore<G>> {
+    match mode {
+        crate::OpenMode::ReadOnly => Ok(OpenedStore {
+            store: open_store_readonly_with_ontology(target, payload_cap, admission)?,
+            report: OpenReport::default(),
+        }),
+        crate::OpenMode::OpenOrCreate | crate::OpenMode::CreateExclusive => {
+            open_store_notifying(target, payload_cap, on_trim, admission)
+        }
+    }
 }
 
 /// Open the WAL read-only at the published checkpoint, without loading the
@@ -219,24 +325,31 @@ fn manifest_stamp(target: &StoreTarget) -> Result<Option<Vec<u8>>> {
 fn open_store_readonly_once<G: SnapshotGraph>(
     target: &StoreTarget,
     payload_cap: u64,
+    admission: &OpenAdmission,
 ) -> Result<ReadonlyStore<G>> {
-    let (
-        LoadedSnapshot {
-            graph,
-            checkpoint_lsn,
-            ontology,
-            committed,
-            ..
-        },
+    let LoadedOpen {
+        snapshot:
+            LoadedSnapshot {
+                graph,
+                checkpoint_lsn,
+                ontology,
+                committed,
+                ..
+            },
         config,
-    ) = load_snapshot_with_schema_guard::<G>(target)?;
+        exclusions,
+    } = load_snapshot_with_schema_guard::<G>(target, admission)?;
     let (wal_vfs, wal_prefix) = target.wal_vfs();
     let wal = Wal::open_readonly(wal_vfs, wal_prefix, checkpoint_lsn, payload_cap)?;
     // The read-only open tail: the one call with no deferred action —
     // for the markdown codec that is exactly the dirty-WAL guard
     // (`markdown::finish_open` runs its guard before any deferred
     // action); the classic codecs admit every replay.
-    finish_open(target, &wal, checkpoint_lsn, None)?;
+    finish_open(
+        target,
+        codec::OpenTail::over(&wal, checkpoint_lsn, None),
+        &exclusions,
+    )?;
     let ontology = replay_after_ontology(&graph, &wal, checkpoint_lsn, ontology)?;
     Ok(ReadonlyStore {
         graph,
@@ -286,12 +399,15 @@ pub struct ReadonlyStore<G: SnapshotGraph> {
     pub wal: Wal,
     pub ontology: Option<String>,
     pub committed: Option<crate::snapshot::CommittedSchema>,
-    /// The store's committed config (ADR-0719), read once at the top
-    /// of the load — the default (empty) contract for every store whose
-    /// root carries no `relate.yaml`. The facade's open unions its preview
-    /// declaration into the resolved set; a Follow reload carries it
-    /// but does not re-consult it (the dialect set is the open's
-    /// own, frozen on the services bundle).
+    /// The store's committed config (ADR-0719, ADR-0804), read once at
+    /// the top of the load — the default (empty) contract for every
+    /// store whose root carries no `relate.yaml`. The facade's open
+    /// unions its preview declaration into the resolved set and
+    /// installs its markdown exclusion list (codec-gated at the
+    /// facade) on the
+    /// store's services bundle; a Follow reload carries it but does
+    /// not re-consult it (the dialect set is the open's own, frozen
+    /// on the services bundle).
     pub config: StoreConfig,
 }
 
@@ -304,21 +420,26 @@ pub struct ReadonlyStore<G: SnapshotGraph> {
 ///
 /// ADR-0127 Decisions 2–4: one open flow. The codec loaders report the
 /// version marker they decoded, so detection costs no extra I/O; a legacy
-/// marker on a durable VFS is then migrated on the handles already open —
-/// checkpoint at the current format, rotate to a fresh segment with the
-/// current magic, recycle the covered segments. There is no second load,
-/// `Wal::open` or replay. Checkpoint publication follows the manifest-last
-/// tmp/rename rules (ADR-0089/ADR-0092), so a crash mid-migration leaves
-/// the old store intact and the next open re-migrates from scratch.
-/// `:memory:` never migrates (Decision 7). A store with an unreadable
-/// marker (newer binary, unknown magic) fails at the ADR-0114 gate inside
-/// the load, before any byte mutates.
+/// marker on a durable VFS whose WAL holds a tail to publish is then
+/// migrated on the handles already open — checkpoint at the current
+/// format, rotate to a fresh segment with the current magic, recycle the
+/// covered segments. There is no second load, `Wal::open` or replay.
+/// Checkpoint publication follows the manifest-last tmp/rename rules
+/// (ADR-0089/ADR-0092), so a crash mid-migration leaves the old store
+/// intact and the next open re-migrates from scratch. A legacy store with
+/// nothing to publish is left as it is: no byte changes unless the session
+/// commits, and the first checkpoint that publishes writes the current
+/// format (the WAL never appends under a magic the older binary reads,
+/// ADR-0854 §2). `:memory:` never migrates
+/// (Decision 7). A store with an unreadable marker (newer binary, unknown
+/// magic) fails at the ADR-0114 gate inside the load, before any byte
+/// mutates.
 #[doc(hidden)]
 pub fn open_store_with_report<G: SnapshotGraph + relate_engine_api::CheckpointDirtyMarks>(
     target: &StoreTarget,
     payload_cap: u64,
 ) -> Result<OpenedStore<G>> {
-    open_store_notifying(target, payload_cap, &mut |_| {})
+    open_store_notifying(target, payload_cap, &mut |_| {}, &OpenAdmission::Fresh)
 }
 
 /// [`open_store_with_report`] that also hands each torn tail to `on_trim`
@@ -327,48 +448,56 @@ pub fn open_store_with_report<G: SnapshotGraph + relate_engine_api::CheckpointDi
 /// trim is already durable when the loader returns, so a failed open
 /// must still surface it (a retry finds nothing left to report);
 /// `report.trimmed_tails` lists the same tails for a caller that only
-/// needs them after a successful open.
+/// needs them after a successful open. The markdown vault's effective
+/// exclusion set resolves from the load's own config read — the
+/// `admission` directive overrides it with a Follow session's frozen
+/// set (ADR-0804: an edited `relate.yaml` takes effect at the next
+/// open, never mid-session).
 #[doc(hidden)]
 pub fn open_store_notifying<G: SnapshotGraph + relate_engine_api::CheckpointDirtyMarks>(
     target: &StoreTarget,
     payload_cap: u64,
     on_trim: &mut dyn FnMut(&crate::TrimmedTail),
+    admission: &OpenAdmission,
 ) -> Result<OpenedStore<G>> {
-    let (
-        LoadedSnapshot::<G> {
-            graph,
-            checkpoint_lsn,
-            ontology,
-            marker,
-            deferred,
-            committed,
-        },
+    let LoadedOpen {
+        snapshot:
+            LoadedSnapshot::<G> {
+                graph,
+                checkpoint_lsn,
+                ontology,
+                marker,
+                deferred,
+                committed,
+            },
         config,
-    ) = load_snapshot_with_schema_guard::<G>(target)?;
+        exclusions,
+    } = load_snapshot_with_schema_guard::<G>(target, admission)?;
     let (wal_vfs, wal_prefix) = target.wal_vfs();
     let (mut wal, trimmed_tails) =
         Wal::open_notifying(wal_vfs, wal_prefix, checkpoint_lsn, payload_cap, on_trim)?;
     // The writable-open tail (ADR-0406 §5), codec-owned through the ops
     // table: the dirty-WAL guard first, then — no WAL deltas pending
     // over the loaded base — the load's deferred action runs.
-    finish_open(target, &wal, checkpoint_lsn, deferred)?;
+    finish_open(
+        target,
+        codec::OpenTail::over(&wal, checkpoint_lsn, deferred),
+        &exclusions,
+    )?;
     let ontology = replay_after_ontology(&graph, &wal, checkpoint_lsn, ontology)?;
     let mut report = OpenReport {
         migrations: version::MigrationReport::default(),
         trimmed_tails,
     };
-    if let version::SnapshotMarker::Legacy(legacy) = marker {
-        if target.is_fully_durable() {
-            migrate_legacy_marker(
-                target,
-                &graph,
-                &mut wal,
-                legacy,
-                ontology.as_deref(),
-                &mut report,
-            )?;
-        }
-    }
+    migrate_legacy_marker(
+        target,
+        &graph,
+        &mut wal,
+        marker,
+        ontology.as_deref(),
+        &mut report,
+        &exclusions,
+    )?;
     sweep_after_open(target)?;
     Ok(OpenedStore {
         store: ReadonlyStore {
@@ -382,7 +511,18 @@ pub fn open_store_notifying<G: SnapshotGraph + relate_engine_api::CheckpointDirt
     })
 }
 
-/// Normalize a legacy marker on a fully-durable store (ADR-0127): the
+/// What a writable open does with a loaded marker (ADR-0854): a legacy one
+/// on a fully durable store whose WAL holds a tail to publish is
+/// normalized now; with nothing to publish the store is left as it is — a
+/// session that commits nothing leaves it byte-identical (ADR-0646), still
+/// readable by the binary that wrote it, and the first checkpoint that
+/// publishes writes the current format (every codec's writer stamps it, the
+/// Parquet writer re-encodes every part over a legacy manifest, ADR-0553).
+/// Until then the append handle itself keeps every new record out of
+/// segments the older binary reads. A current marker and a non-durable
+/// target (`:memory:`) are untouched.
+///
+/// Normalizing, on a fully-durable store (ADR-0127): the
 /// migration checkpoint carries the loaded ontology document so a
 /// content-mismatched marker (ADR-0120 §8) is normalized, never dropped;
 /// it publishes at the graph's own commit timestamp, like every
@@ -397,14 +537,30 @@ fn migrate_legacy_marker<G: SnapshotGraph + relate_engine_api::CheckpointDirtyMa
     target: &StoreTarget,
     graph: &G,
     wal: &mut Wal,
-    legacy: version::LegacyMarker,
+    marker: version::SnapshotMarker,
     ontology: Option<&str>,
     report: &mut OpenReport,
+    exclusions: &codec::markdown::VaultExclusions,
 ) -> Result<()> {
+    let version::SnapshotMarker::Legacy(legacy) = marker else {
+        return Ok(());
+    };
+    if !target.is_fully_durable() || !wal.has_uncheckpointed() {
+        return Ok(());
+    }
     // The loaded marker arrives as the one value it is — the named
     // legacy payload, its subsystem and `from` never independent scalars.
     let version::LegacyMarker { subsystem, from } = legacy;
-    let published = crate::checkpoint_at(target, graph, wal.lsn, graph.commit_ts(), ontology)?;
+    // The migration checkpoint carries THIS open's resolved admission
+    // set (ADR-0804) — the set the just-loaded base walked under.
+    let published = crate::checkpoint_at(
+        target,
+        graph,
+        wal.lsn,
+        graph.commit_ts(),
+        ontology,
+        &exclusions.declared(),
+    )?;
     // A codec's marker subsystem is a per-codec constant — the ops table
     // fixes the dump and the load entry fixes the loader — so the
     // published fact's subsystem is the loaded one by construction; the
@@ -418,14 +574,15 @@ fn migrate_legacy_marker<G: SnapshotGraph + relate_engine_api::CheckpointDirtyMa
 
 /// Materialize the live graph: snapshot + streamed WAL records after `checkpoint_lsn`.
 pub fn load_with_wal<G: SnapshotGraph>(target: &StoreTarget, wal: &Wal) -> Result<G> {
-    let (
-        LoadedSnapshot::<G> {
-            graph,
-            checkpoint_lsn,
-            ..
-        },
-        _config,
-    ) = load_with_checkpoint_lsn::<G>(target)?;
+    let LoadedOpen {
+        snapshot:
+            LoadedSnapshot::<G> {
+                graph,
+                checkpoint_lsn,
+                ..
+            },
+        ..
+    } = load_with_checkpoint_lsn::<G>(target, &OpenAdmission::Fresh)?;
     replay_after(&graph, wal, checkpoint_lsn)?;
     Ok(graph)
 }

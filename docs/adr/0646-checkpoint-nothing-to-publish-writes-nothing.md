@@ -5,13 +5,14 @@ claim: 2904697b22ef6e4ecc601ca49f273a4c1f81556c
 date: 2026-11-21
 deciders: the maintainers
 name: 0646-checkpoint-nothing-to-publish-writes-nothing
-status: proposed
+status: accepted
 tags:
   - storage
 title: "A checkpoint with nothing to publish writes nothing: persist-on-drop and close paths skip the dump over a clean WAL and a published snapshot"
 REFERENCES:
-  - "[[adr/0406-markdown-vault-snapshot-codec]]"
   - "[[adr/0105-optional-parquet-codec]]"
+  - "[[adr/0406-markdown-vault-snapshot-codec]]"
+  - "[[adr/0854-legacy-store-migrates-at-first-publishing-checkpoint]]"
 ---
 
 # 0646: A checkpoint with nothing to publish writes nothing
@@ -100,3 +101,10 @@ hand-formatted files likewise survive a clean exit without the
 normalize-at-exit re-render a full dump would have performed — the
 guard's error text already directs external-edit users through close
 and reopen, so no documented contract moves.
+
+## Later references
+
+- [ADR-0854](./0854-legacy-store-migrates-at-first-publishing-checkpoint.md)
+  narrows §3: migration-on-open runs only when the open has an
+  uncheckpointed WAL tail, the predicate this ADR's skip uses; otherwise a
+  legacy store is left alone until a checkpoint publishes.

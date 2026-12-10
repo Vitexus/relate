@@ -123,3 +123,75 @@ fn a_call_body_return_of_a_property_access_still_requires_an_alias() {
         );
     }
 }
+
+/// Procedure `CALL` arguments evaluate against the pre-yield scope and
+/// `YIELD ... WHERE` evaluates against the post-yield scope in both
+/// scoped `CALL (...)` bodies and top-level queries.
+#[test]
+fn call_procedure_args_and_where_respect_yield_scope() {
+    accepts("CALL () { CALL db.labels() YIELD label AS lbl WHERE lbl = 'A' RETURN lbl }");
+    accepts(
+        "WITH 'idx' AS i CALL (i) { CALL db.index.fulltext.queryNodes(i, 'q') \
+         YIELD node AS m WHERE m.p = 1 RETURN m } RETURN m",
+    );
+
+    for (query, missing) in [
+        (
+            "CALL () { CALL db.labels() YIELD label AS lbl WHERE nosuch = lbl RETURN lbl }",
+            "nosuch",
+        ),
+        (
+            "CALL () { CALL db.index.fulltext.queryNodes('idx', nosuch) YIELD node RETURN node }",
+            "nosuch",
+        ),
+        (
+            "CALL db.index.fulltext.queryNodes('idx', nosuch) YIELD node RETURN node",
+            "nosuch",
+        ),
+        (
+            "CALL db.index.fulltext.queryNodes('idx', m) YIELD node AS m RETURN m",
+            "m",
+        ),
+    ] {
+        let error = validate_call_scope_clauses(&relate_parser::parse(query).unwrap()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("variable '{missing}' not defined")),
+            "{query}: {error}"
+        );
+    }
+}
+
+/// A bare `USE <name>` names a graph, never a variable: the scope-clause
+/// body accepts it exactly as the naked `CALL { ... }` form does (the
+/// namespace resolution owns the name, ADR-0116 §3 — a live server accepts
+/// both spellings). An imported variable named like the graph changes
+/// nothing: the bare name is still the graph's.
+#[test]
+fn a_bare_use_graph_name_in_a_scope_clause_body_is_not_a_variable_read() {
+    accepts("CALL () { USE neo4j RETURN 1 AS x } RETURN x");
+    accepts("CALL { USE neo4j RETURN 1 AS x } RETURN x");
+    accepts("WITH 1 AS a CALL (a) { USE neo4j RETURN a AS x } RETURN x");
+    accepts("WITH 'system' AS g CALL (g) { USE g RETURN 1 AS x } RETURN x");
+    // A dotted static name (the planner's `static_graph_name` rule) is a
+    // graph name too, not a read of its first segment.
+    accepts("CALL () { USE composite.constituent RETURN 1 AS x } RETURN x");
+    accepts("CALL () { USE (neo4j) RETURN 1 AS x } RETURN x");
+    accepts("CALL { USE composite.constituent RETURN 1 AS x } RETURN x");
+    // A USE after the import WITH reads the same way.
+    accepts("WITH 1 AS a CALL (a) { WITH a USE neo4j RETURN a AS x } RETURN x");
+}
+
+/// What a `USE` expression computes still reads the body's names: a
+/// non-bare graph expression with an undefined variable stays the
+/// definedness error.
+#[test]
+fn a_computed_use_graph_expression_still_reads_the_body_names() {
+    let query = "CALL () { USE graph.byName(nosuch) RETURN 1 AS x } RETURN x";
+    let error = validate_call_scope_clauses(&relate_parser::parse(query).unwrap()).unwrap_err();
+    assert!(
+        error.to_string().contains("variable 'nosuch' not defined"),
+        "{query}: {error}"
+    );
+}

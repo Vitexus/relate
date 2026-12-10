@@ -6,7 +6,7 @@ use crate::help::{HelpScope, HelpTopic};
 // conflict (and the pull/push `--namespace` refusals); every other exit
 // goes through `command_usage_error`, which needs no `HelpScope` of its
 // own.
-use crate::parse_error::ParseError;
+use crate::parse_error::{ParseError, Rider};
 
 use super::command_usage_error;
 use super::usage_error;
@@ -132,22 +132,6 @@ pub(crate) enum LifecycleCommand {
     /// A command word whose feature is compiled out of this build (ADR-0104).
     /// The word is the static [`COMMAND_WORDS`] member the user typed.
     NotIncluded { command: &'static str },
-}
-
-/// The riders a lifecycle command line carried before its verb —
-/// supplied-ness only (the values belong to their own resolutions): the
-/// one input `rider_conflict` reads — called by
-/// `parse_lifecycle_command`, between the help pre-scan and the
-/// sub-parser — named so a call site or test cannot swap two facts
-/// compilably (REL8-2959).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct RiderSightings {
-    /// A query rode the line (`-c` or a positional statement).
-    pub query: bool,
-    /// The access flag (`--read-only`, ADR-0480's one spelling).
-    pub access: bool,
-    /// The store flag (`-d`/`--database`).
-    pub store: bool,
 }
 
 impl LifecycleCommand {
@@ -279,7 +263,10 @@ impl LifecycleCommand {
 ///    redirects to the row's post-verb example; a sighting on a
 ///    storeless row falls through to the query (that grammar owns the
 ///    store, the one documented exception, REL8-2969);
-/// 3. then the query — the shared refusal.
+/// 3. then the snapshot-format flag (REL8-1207) — a refusing row names
+///    its own post-verb spelling when it has one (`serve`, `clone`) and
+///    states the refusal otherwise;
+/// 4. then the query — the shared refusal.
 ///
 /// An accepted row never conflicts (consumed or inert, the row's own
 /// doc records which class it is). The flag spellings come from the
@@ -290,29 +277,67 @@ impl LifecycleCommand {
 /// [`parse_lifecycle_command`] calls it once, between the no-effect
 /// exits and the sub-parser, and the end-to-end exit-2 pins are the
 /// e2e suite's.
-pub(super) fn rider_conflict(
-    spec: &crate::help::CommandSpec,
-    riders: RiderSightings,
-) -> Option<String> {
-    let crate::help::RiderPolicy::Refused {
-        access_home,
-        store_home,
-    } = spec.riders
-    else {
+pub(super) fn rider_conflict(spec: &crate::help::CommandSpec, riders: &[Rider]) -> Option<String> {
+    if !matches!(spec.riders, crate::help::RiderPolicy::Refused { .. }) {
         return None;
-    };
-    if riders.access {
-        return Some(match access_home {
-            Some(example) => redirect(spec.word, crate::parse_error::ACCESS_FLAG, example),
-            None => shared_refusal(spec.word),
-        });
     }
-    if let Some(example) = store_home.filter(|_| riders.store) {
-        return Some(redirect(spec.word, crate::parse_error::STORE_FLAG, example));
+    Rider::WALK
+        .into_iter()
+        .filter(|rider| riders.contains(rider))
+        .find_map(
+            |rider| match rider_answer(rider, spec.word, spec.riders.home(rider)) {
+                RiderAnswer::Refuse(message) => Some(message),
+                RiderAnswer::Pass => None,
+            },
+        )
+}
+
+/// What one sighted rider does on a refusing row: refuse with its message,
+/// or pass so the walk moves on to the next rider.
+enum RiderAnswer {
+    /// The usage error the walk stops at.
+    Refuse(String),
+    /// The row leaves this rider to its own grammar — the one documented
+    /// exception (REL8-2969): a store flag sighted on a row that homes no
+    /// store flag (a storeless verb: `clone`, `extension`,
+    /// `agent-context`), whose own grammar owns the store.
+    Pass,
+}
+
+/// One rider's answer on a refusing row — the message shapes of the
+/// walk, stated per rider in one place: the access fence redirects to
+/// its home or takes the shared refusal; the store flag redirects to its
+/// home and otherwise [`RiderAnswer::Pass`]es (the walk continues); the
+/// snapshot format names its home or states the refusal; the query is
+/// always the shared refusal.
+fn rider_answer(rider: Rider, word: &str, home: Option<&str>) -> RiderAnswer {
+    match rider {
+        Rider::Access => RiderAnswer::Refuse(match home {
+            Some(example) => redirect(word, crate::parse_error::ACCESS_FLAG, example),
+            None => shared_refusal(word),
+        }),
+        Rider::Store => match home {
+            Some(example) => {
+                RiderAnswer::Refuse(redirect(word, crate::parse_error::STORE_FLAG, example))
+            }
+            None => RiderAnswer::Pass,
+        },
+        Rider::Format => RiderAnswer::Refuse(format_refusal(word, home)),
+        Rider::Query => RiderAnswer::Refuse(shared_refusal(word)),
     }
-    // A store sighting on a storeless row is that grammar's own
-    // business — the walk continues, so the query step still answers.
-    riders.query.then(|| shared_refusal(spec.word))
+}
+
+/// The snapshot-format refusal (REL8-1207): the flag configures the
+/// statement session's open of an empty store, so a verb that does not
+/// consume it must not run as if it had — `clone --snapshot-format json`
+/// used to exit 0 and keep the source codec. A row with its own
+/// post-verb spelling names it as `home`; the rest state the refusal.
+fn format_refusal(word: &str, home: Option<&str>) -> String {
+    let flag = crate::parse_error::FORMAT_FLAG;
+    match home {
+        Some(example) => format!("{word} does not take {flag} before the verb (try: {example})"),
+        None => format!("{word} does not take {flag}"),
+    }
 }
 
 /// The redirect line, stated once for both homed riders: the flag's
@@ -335,17 +360,15 @@ fn shared_refusal(word: &str) -> String {
 /// Parse a lifecycle command: `word` is the static [`COMMAND_WORDS`] member
 /// the caller matched at the parse site, `rest` the arguments after it,
 /// `riders` the riders the same line carried before the verb (the one
-/// input [`rider_conflict`] reads), and `version_exit` whether the
-/// caller's `--version` no-side-effect exit is pending — an exit the
-/// caller owns, so no conflict may precede it. A word whose feature is
+/// input [`rider_conflict`] reads; empty while the caller's `--version`
+/// no-side-effect exit is pending, so no conflict precedes it). A word whose feature is
 /// not compiled in becomes [`LifecycleCommand::NotIncluded`] without
 /// looking at its arguments.
 pub(super) fn parse_lifecycle_command(
     word: &'static str,
     rest: &[String],
     namespace: Option<relate::Namespace>,
-    riders: RiderSightings,
-    version_exit: bool,
+    riders: &[Rider],
 ) -> LifecycleCommand {
     // Only the pull and push arms consume `namespace`; discard it
     // explicitly in builds without either feature so the signature reads
@@ -367,7 +390,7 @@ pub(super) fn parse_lifecycle_command(
     // comes through the one word→descriptor resolution (`find_command`);
     // a word whose feature is compiled out has none, and its
     // `NotIncluded` path answers no conflict.
-    if !wants_help(rest) && !version_exit {
+    if !wants_help(rest) {
         if let Some(spec) = crate::help::find_command(word) {
             if let Some(msg) = rider_conflict(spec, riders) {
                 usage_error(HelpScope::Command(spec.topic), &msg, None);

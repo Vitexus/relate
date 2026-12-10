@@ -132,14 +132,25 @@ fn v2_plan_node(value: &CypherValue, form: Form) -> relate::Result<Map<String, J
                 .collect(),
         ),
     );
-    let (db_hits, records, time_ns) = match node.metrics {
-        Some(m) => (m.db_hits, m.rows, m.time_ns),
-        // An EXPLAIN node carries no metrics: the fields read 0, which is
-        // the honest value (nothing was executed to measure).
-        None => (0, 0, 0),
+    // An EXPLAIN node carries no metrics: its fields read 0, which is the
+    // honest value (nothing was executed to measure). A profiled node's
+    // `records` is its counted rows; an operator whose rows the engine did
+    // not count (ADR-0866) carries no `records` field: absence is the whole
+    // "not counted" fact, never a fabricated number.
+    let time_ns = match node.metrics {
+        None => {
+            out.insert(V2_DB_HITS.into(), json!(0));
+            out.insert(V2_RECORDS.into(), json!(0));
+            0
+        }
+        Some(m) => {
+            out.insert(V2_DB_HITS.into(), json!(m.db_hits));
+            if let Some(records) = m.rows {
+                out.insert(V2_RECORDS.into(), json!(records));
+            }
+            m.time_ns
+        }
     };
-    out.insert(V2_DB_HITS.into(), json!(db_hits));
-    out.insert(V2_RECORDS.into(), json!(records));
     // The one nanoseconds-to-milliseconds conversion, as a float: Neo4j
     // carries fractional ms, and integer division would report 0 for
     // every sub-millisecond operator.

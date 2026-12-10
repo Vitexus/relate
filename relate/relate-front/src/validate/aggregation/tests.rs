@@ -174,23 +174,31 @@ fn the_front_end_ambiguity_gate_covers_variables_only() {
 #[test]
 fn projected_item_excludes_star_items() {
     let star = ReturnItem {
-        expr: Expr::Star,
+        alias_span: Default::default(),
+        expr: Expr::unspanned(ExprKind::Star),
         alias: None,
         all: true,
         source_text: None,
     };
     let named = ReturnItem {
-        expr: Expr::Variable("n".into()),
+        alias_span: Default::default(),
+        expr: Expr::unspanned(ExprKind::Variable("n".into())),
         alias: None,
         all: false,
         source_text: None,
     };
-    assert!(!is_projected_item(std::slice::from_ref(&star), &Expr::Star));
+    assert!(!is_projected_item(
+        std::slice::from_ref(&star),
+        &Expr::unspanned(ExprKind::Star)
+    ));
     assert!(is_projected_item(
         &[star, named.clone()],
-        &Expr::Variable("n".into())
+        &Expr::unspanned(ExprKind::Variable("n".into()))
     ));
-    assert!(!is_projected_item(&[named], &Expr::Variable("m".into())));
+    assert!(!is_projected_item(
+        &[named],
+        &Expr::unspanned(ExprKind::Variable("m".into()))
+    ));
 }
 // LABS-1615: the projected-item predicate is paren-transparent on both
 // sides — `(n.p1)` restates as `n.p1` and vice versa, and no paren
@@ -458,5 +466,67 @@ fn clean_aggregations_inside_nested_bodies_still_validate() {
     ] {
         let ok = validate_semantics(query);
         assert!(ok.is_ok(), "{query}: {ok:?}");
+    }
+}
+
+#[test]
+fn grouping_element_referencing_aggregation_alias_is_rejected() {
+    for query in [
+        "MATCH (n) RETURN count(n) AS c GROUP BY c",
+        "MATCH (n) WITH count(n) AS c GROUP BY c RETURN c",
+        "MATCH (a) RETURN a.p AS k, count(*) AS a GROUP BY k",
+        "MATCH (a) WITH a.p AS k, count(*) AS a GROUP BY k RETURN k, a",
+        "MATCH (a) RETURN a.p AS k, count(*) AS a GROUP BY (k)",
+        "CALL { MATCH (a) RETURN a.p AS k, count(*) AS a GROUP BY k } RETURN k",
+        "MATCH (n) RETURN COLLECT { MATCH (a) WITH a.p AS k, count(*) AS a GROUP BY k RETURN k } AS xs",
+    ] {
+        let err = validate_semantics(query).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            ErrorKind::InvalidAggregation,
+            "{query}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn grouping_element_alias_not_reaching_aggregation_stays_valid() {
+    for query in [
+        "MATCH (a) RETURN a.p AS k, count(*) AS c GROUP BY k",
+        "WITH [1, 2] AS xs RETURN [c IN xs | c + 1] AS k, count(*) AS c GROUP BY k",
+    ] {
+        let ok = validate_semantics(query);
+        assert!(ok.is_ok(), "{query}: {ok:?}");
+    }
+}
+
+// REL8-3184: function names are case-insensitive in Cypher, so ORDER BY
+// (and GROUP BY) matches a projected function expression regardless of
+// function-name casing while variables, property keys, and distinct
+// function names remain sensitive.
+#[test]
+fn order_by_matches_projected_function_case_insensitively() {
+    for query in [
+        "MATCH (n:Person) RETURN DISTINCT abs(n.age) ORDER BY ABS(n.age)",
+        "MATCH (n:Person) RETURN DISTINCT ABS(n.age) ORDER BY abs(n.age)",
+        "MATCH (n:Person) RETURN DISTINCT abs(n.age) ORDER BY AbS(n.age)",
+        "MATCH (n:Person) RETURN DISTINCT abs(n.age) ORDER BY 100 - ABS(n.age)",
+        "MATCH (n:Person) RETURN abs(n.age) AS a, count(*) ORDER BY ABS(n.age)",
+        "MATCH (n:Person) RETURN abs(n.age), count(*) ORDER BY ABS(n.age) + count(*)",
+        "MATCH (n:Person) RETURN abs(n.age), count(*) GROUP BY ABS(n.age) ORDER BY abs(n.age)",
+        "MATCH (n:Person) WITH DISTINCT abs(n.age) AS a ORDER BY ABS(n.age) RETURN a",
+    ] {
+        let ok = validate_semantics(query);
+        assert!(ok.is_ok(), "{query}: {ok:?}");
+    }
+
+    for query in [
+        "MATCH (n:Person) RETURN DISTINCT abs(n.age) ORDER BY sign(n.age)",
+        "MATCH (n:Person) RETURN DISTINCT abs(n.age) ORDER BY ABS(m.age)",
+        "MATCH (n:Person) RETURN DISTINCT abs(n.age) ORDER BY ABS(N.age)",
+        "MATCH (n:Person) RETURN DISTINCT abs(n.age) ORDER BY ABS(n.AGE)",
+    ] {
+        let err = validate_semantics(query).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UndefinedVariable, "{query}: {err:?}");
     }
 }

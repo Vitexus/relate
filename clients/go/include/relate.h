@@ -12,6 +12,11 @@
  *    "stage":"compile|runtime|internal","retryable":<bool>,
  *    "kind":"<binding kind>","message":"<message>"}
  *
+ * An error raised at a source position (ADR-0824) adds, after message,
+ * the integers "line", "column" (both 1-based; the column counts
+ * characters) and "offset" (byte offset), statement-relative; they are
+ * absent otherwise, never null. Decoders ignore keys they do not know.
+ *
  * The classification — code, gql_status, stage, retryable — is the
  * engine's single table (`relate::error_info`), and kind is the binding
  * kind from the engine's one binding table (`relate::binding_error_metadata`,
@@ -134,7 +139,7 @@ typedef enum relate_status {
 } relate_status;
 
 /*
- * Open a database: ":memory:", a Native directory, or a file://… / *.cl
+ * Open a database: ":memory:", a Native directory, or a file://… / *.rl
  * URI. On RELATE_ERROR, *out is NULL and *error_json (unless the
  * out-param itself is NULL) carries the ADR-0502 §2 shape; free it with
  * relate_free_string().
@@ -144,15 +149,60 @@ relate_status relate_database_open(const char *uri, relate_database *out, char *
 /*
  * Open an existing database without writing, checkpointing, or creating a
  * missing store (ADR-0136). Same out-param and error channel rules as
- * relate_database_open. Reads succeed; writes and checkpoints fail
- * with "database is read-only".
+ * relate_database_open. Reads succeed. A write is a statement failure that
+ * rides the result, and relate_checkpoint a status failure on its error
+ * channel; both carry the engine's read-only refusal (kind
+ * "WriteOnReadOnlyAccessDatabase", gql_status "42N18", the engine's own
+ * message).
  */
 relate_status relate_database_open_read_only(const char *uri, relate_database *out, char **error_json);
+
+/*
+ * The ephemeral bytes grammar (ADR-0835): open the store a .rl bundle's
+ * bytes carry — the exact contents of a .rl single-file bundle, a
+ * downloaded file, an attachment, an in-process buffer — as a read-only
+ * view with no host file, no lock and no filesystem touch on the source
+ * side. The snapshot loads, any in-bundle WAL past the checkpoint
+ * replays, and the bytes are released once the load completes: the
+ * handle keeps nothing of the buffer, which is read-only input. Reads
+ * succeed; writes and checkpoints are refused exactly like
+ * relate_database_open_read_only. A writable store from
+ * the same bytes is relate_database_clone_from_bytes below.
+ *
+ * ptr/len follow the params builder's trusted-length contract: the
+ * buffer behind ptr must hold len bytes — a short buffer is undefined
+ * behaviour the library cannot detect. A NULL ptr with len 0 is the
+ * canonical C spelling of the empty buffer (the engine refuses it as a
+ * store); a NULL ptr with bytes to read is a refused call.
+ *
+ * On RELATE_ERROR, *out is NULL and *error_json (unless the out-param
+ * itself is NULL) carries the ADR-0502 §2 shape; free it with
+ * relate_free_string().
+ */
+relate_status relate_database_open_bytes(const uint8_t *ptr, size_t len, relate_database *out, char **error_json);
+
+/*
+ * The durable-target bytes grammar (ADR-0835): publish the store a .rl
+ * bundle's bytes carry into a new store at dest — the same bytes
+ * relate_database_open_bytes reads, cloned through the engine's clone
+ * machinery. dest follows the suffix rule of every store destination:
+ * a path ending .rl (or the legacy .cl) is a single-file bundle,
+ * anything else a Native directory. dest must not already exist; a
+ * failure after dest is created removes it; the clone is a writable
+ * store whose next commit is the loaded sequence plus one. The source
+ * bytes are validated before dest is created — a refused source never
+ * leaves a destination behind.
+ *
+ * ptr/len carry relate_database_open_bytes's trusted-length contract and
+ * NULL rule. Same error channel rules: on RELATE_ERROR *error_json
+ * carries the shape.
+ */
+relate_status relate_database_clone_from_bytes(const uint8_t *ptr, size_t len, const char *dest, char **error_json);
 relate_status relate_database_close(relate_database db);
 
 /*
  * The one connect entry point (ADR-0220), with a session namespace
- * (ADR-0117): "neo4j", "system" or "system_ontologies", matched
+ * (ADR-0117): "neo4j" or "system", matched
  * case-insensitively. The namespace is the session default for statements
  * that carry no USE clause. A NULL name selects the default "neo4j"
  * namespace.
@@ -301,8 +351,8 @@ const char *relate_column_name(relate_query_result result, long long col);
 const char *relate_result_query_type(relate_query_result result);
 
 /*
- * The statement's resolved namespace (ADR-0117): exactly "neo4j", "system"
- * or "system_ontologies". This is the namespace the statement ran in -- the
+ * The statement's resolved namespace (ADR-0117): exactly "neo4j" or
+ * "system". This is the namespace the statement ran in -- the
  * USE target when the statement carries a USE clause, otherwise the session
  * namespace; it never reflects a session-namespace change by itself.
  *

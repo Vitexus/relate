@@ -1,6 +1,8 @@
 //! Expression nodes.
 
 use super::*;
+use relate_model::{HasSpan, Span};
+use relate_names::FunctionName;
 
 /// One segment of a CIP-261 interpolated string literal.
 #[derive(Debug, Clone, PartialEq)]
@@ -11,9 +13,49 @@ pub enum InterpPart {
     Interp(Box<Expr>),
 }
 
+/// One expression node: its [`ExprKind`] and, when it was parsed from
+/// source, its span (ADR-0800, ADR-0867): `start` is the position the
+/// reference engine reports for the node — the operator token of an infix,
+/// postfix or property node, a parenthesized node's inner start, otherwise the
+/// node's first token — and `end` the end of its last token. Only `start` is
+/// ever rendered. `None` marks a
+/// synthesized node (normalizer, desugaring, tests) and is never replaced by
+/// a fabricated range. Equality compares the kind only: a span never
+/// distinguishes two otherwise equal trees (plan caching, normalization and
+/// every AST-equality check ignore where a node was written).
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Option<Span>,
+}
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Expr) -> bool {
+        self.kind == other.kind
+    }
+}
+
+impl HasSpan for Expr {
+    fn span(&self) -> Option<Span> {
+        self.span
+    }
+}
+
+impl Expr {
+    /// A node with an explicit (possibly absent) source span.
+    pub fn new(kind: ExprKind, span: Option<Span>) -> Expr {
+        Expr { kind, span }
+    }
+
+    /// A synthesized node: no source text stands behind it.
+    pub fn unspanned(kind: ExprKind) -> Expr {
+        Expr { kind, span: None }
+    }
+}
+
 /// All expression types.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Expr {
+pub enum ExprKind {
     Literal(LiteralValue),
     List(Vec<Expr>),
     /// `PATH [n1, r1, n2, ...]` path constructor (preview `path-construction`):
@@ -61,6 +103,12 @@ pub enum Expr {
     /// parser never produces it and it references nothing, so no walker can
     /// mistake it for a variable.
     OptionValuePlaceholder,
+    /// The operand of a simple CASE whose test expression is not a stable
+    /// read, standing where the operand would be repeated in each `WHEN`'s
+    /// predicate (`parser/case.rs`). The operand itself is stored once in
+    /// [`CaseExpr::operand`] and evaluated once per CASE evaluation; the
+    /// placeholder names that value inside the arm predicates.
+    CaseOperand,
 }
 
 /// A literal value in the AST.
@@ -123,9 +171,12 @@ pub struct PropertyAccess {
 }
 
 /// Function call like count(x).
+///
+/// `name` uses [`FunctionName`] so equality compares function names ASCII
+/// case-insensitively while preserving the authored spelling for display.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionCallExpr {
-    pub name: SmallName,
+    pub name: FunctionName,
     pub args: Vec<Expr>,
     pub distinct: bool,
 }
@@ -233,19 +284,19 @@ impl Expr {
     /// A plain (non-`DISTINCT`) function call node, the shape every
     /// parser-lowered special form (`trim`, `normalize`, `vector`, ...) takes.
     pub fn call(name: &str, args: Vec<Expr>) -> Expr {
-        Expr::FunctionCall(FunctionCallExpr {
-            name: SmallName::from_name(name),
+        Expr::unspanned(ExprKind::FunctionCall(FunctionCallExpr {
+            name: FunctionName::from_name(name),
             args,
             distinct: false,
-        })
+        }))
     }
 
     /// The expression with any wrapping parentheses stripped (the lowering
     /// unwraps them, so every classifier reads through them).
     pub fn unparen(&self) -> &Expr {
-        match self {
-            Expr::Paren(inner) => inner.unparen(),
-            other => other,
+        match &self.kind {
+            ExprKind::Paren(inner) => inner.unparen(),
+            _ => self,
         }
     }
 
@@ -253,8 +304,8 @@ impl Expr {
     /// (`n {.p}`), paren-transparent at the outer wrapper and the base
     /// alike -- the shape that carries its own variable's name.
     pub fn map_projection_var(&self) -> Option<&SmallName> {
-        if let Expr::MapProjection(mp) = self.unparen() {
-            if let Expr::Variable(v) = mp.expr.unparen() {
+        if let ExprKind::MapProjection(mp) = &self.unparen().kind {
+            if let ExprKind::Variable(v) = &mp.expr.unparen().kind {
                 return Some(v);
             }
         }
@@ -385,6 +436,19 @@ pub enum ChronologicalOp {
     SameRepresentation,
 }
 
+impl ChronologicalOp {
+    /// The operator's Cypher token spelling — the single spelling table
+    /// shared by AST rendering and IR expression text.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChronologicalOp::Before => "BEFORE",
+            ChronologicalOp::After => "AFTER",
+            ChronologicalOp::SameInstant => "SAME INSTANT",
+            ChronologicalOp::SameRepresentation => "SAME REPRESENTATION",
+        }
+    }
+}
+
 /// `a IS [NOT] <chronological operator> b` (Cypher 25). `SameInstant`
 /// compares UTC instants, `SameRepresentation` the local clock plus zone
 /// identity (the `=` relation), and `Before`/`After` the instant ordering;
@@ -408,10 +472,18 @@ pub struct StringMatchExpr {
 }
 
 /// CASE expression. The simple form's test operand is lowered at parse time
-/// into each `WHEN`'s equality comparison (`parser/case.rs`), so the stored
-/// model is the searched form only: every condition is a predicate.
+/// into each `WHEN`'s predicate (`parser/case.rs`), so every condition is a
+/// predicate. An operand that is a stable read (a variable, a property of
+/// one, a literal, a parameter) is repeated in each predicate; any other
+/// operand (a function call, an aggregate, a subquery, ...) is stored once
+/// in `operand` and each predicate reads it through [`ExprKind::CaseOperand`],
+/// so it is evaluated once per CASE evaluation, as the language requires.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaseExpr {
+    /// The simple form's test operand when the predicates read it through
+    /// [`ExprKind::CaseOperand`]; `None` for the searched form and for a stable
+    /// operand repeated in the predicates.
+    pub operand: Option<Expr>,
     pub whens: Vec<WhenClause>,
     pub else_expr: Option<Expr>,
 }
@@ -478,7 +550,7 @@ pub struct ListComprehensionExpr {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PatternComprehensionExpr {
     pub path_variable: Option<SmallName>,
-    pub pattern: PatternPath,
+    pub pattern: Spanned<PatternPath>,
     pub where_expr: Option<Expr>,
     pub map_expr: Expr,
 }
@@ -507,7 +579,7 @@ pub struct AllReduceExpr {
 /// shortestPath() / allShortestPaths()
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShortestPathExpr {
-    pub pattern: PatternPath,
+    pub pattern: Spanned<PatternPath>,
     pub all: bool,
 }
 
@@ -552,5 +624,5 @@ pub struct HasLabelExpr {
 /// Pattern used as boolean predicate in WHERE, e.g. (n)-[:REL]->(m)
 #[derive(Debug, Clone, PartialEq)]
 pub struct PatternPredicateExpr {
-    pub pattern: PatternPath,
+    pub pattern: Spanned<PatternPath>,
 }

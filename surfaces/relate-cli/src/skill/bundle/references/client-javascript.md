@@ -36,7 +36,7 @@ const result = conn.query("RETURN 1 AS n");
 // result.bookmark: string | null // "relate:<n>" after an auto-commit
 //                           // write; null when it committed nothing
 // result.queryType: "r" | "w" | "rw" | "s"   (ADR-0162 wire code)
-// result.namespace: "neo4j" | "system" | "system_ontologies" (resolved)
+// result.namespace: "neo4j" | "system" (resolved)
 // result.plan: object | null — the relate.plan/v1 document (ADR-0381)
 // a seek-started MATCH nests display-only fused children (ADR-0622) — ordinary `children` entries; the wire plan marks them with `FusedInto`; this document adds `fused_into`/`fused_metrics` (null on a real operator)
 // a PROFILE operator's `actual.memo` — {probes, hits, inserts, refused, bytes, disabled_count[, kinds on the root]} — exists only when an expression memo was probed (ADR-0654); `bytes` is not part of `memory_bytes`
@@ -70,10 +70,20 @@ value becomes an auto-named `$p0` parameter, injection-safe by
 construction; equal primitives dedup to one parameter (objects by
 identity); unsupported values (`undefined`, functions, symbols,
 non-plain objects, cyclic structures) throw `TypeError` at any depth; a
+string that is not well-formed UTF-16 (a lone surrogate) rejects the
+same way as a value, map key, parameter name, zone, dtype, namespace
+name, database URI or statement text — instead of silently crossing as
+U+FFFD; a
 shared (acyclic) reference binds at each place it appears.
 
 ## Gotchas
 
+- **PROFILE `actual.rows` can be `null`:** the engine did not count the operator's rows (a fold with no tally, ADR-0866).
+
+- **`{ readOnly: true }` beside a writer needs a directory store** — a `.rl`
+  bundle admits one process at a time, so the read-only open throws
+  `RelateError` (`kind: "StorageError"`, message `storage locked: <path>`)
+  until the writer closes.
 - A result map key containing an interior NUL is refused with an error (the C ABI looks keys up NUL-terminated); string values keep their NULs.
 - **Native library resolution** — the platform optional-dependency
   (`@relate/<platform>-<arch>`) is the normal path;
@@ -96,7 +106,9 @@ shared (acyclic) reference binds at each place it appears.
 - **Errors are typed, retry by flag** — every failure throws
   `RelateError` carrying the engine's own classification: `code` (the
   Neo4j status code), `gqlStatus`, `stage` (`"compile"` / `"runtime"` /
-  `"internal"`), `retryable` (also `isRetriable`) and `kind` (the
+  `"internal"`), `retryable` (also `isRetriable`), `position` (`{line, column, offset}` when
+  the engine located the error in the statement, ADR-0824; `null` otherwise)
+  and `kind` (the
   machine binding kind, ADR-0745: `"StorageError"`, `"SyntaxError"`,
   `"WriteConflict"` — branch on it, never on the message; the message is
   the engine's own text for every engine error but the engine-internal
@@ -178,3 +190,4 @@ shared (acyclic) reference binds at each place it appears.
 Full contract: `docs/api/javascript/spec.md` (types, errors, lifecycle,
 namespaces).
 - **Statement timeout (ADR-0692):** `conn.setStatementTimeout(ms)` bounds each statement on the connection (`0` clears; the default is none). A statement past it throws a `RelateError` (`query timed out after …`); the connection stays usable.
+- **Bundle bytes open and clone (ADR-0835):** `Database.openBytes(bytes)` opens the store a `.rl` bundle's bytes carry (`Uint8Array` — a `Buffer` is one; anything else is a `TypeError`) as a read-only view — no host file, no lock, no filesystem touch on the source side; writes and checkpoints fail with the engine's read-only refusal (`kind: "WriteOnReadOnlyAccessDatabase"`). `Database.cloneFromBytes(bytes, dest)` publishes the same bytes into a new writable store at `dest` (suffix-inferred format — `.rl`/legacy `.cl` a bundle, anything else a Native directory; exclusive create; failure cleanup; a refused source never creates the destination); it returns no handle — `Database.open(dest)` afterwards. Malformed bytes throw the engine's `StorageError` (`not a Relate .rl bundle`), never an empty database. Runnable example: `docs/api/javascript/examples/bundle_bytes.js`.

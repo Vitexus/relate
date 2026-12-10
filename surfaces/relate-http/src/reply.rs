@@ -220,7 +220,7 @@ pub(crate) fn invalid_request_body(e: serde_json::Error) -> Reply {
 /// errors are genericized, everything else passes its message through.
 /// `metrics` is the optional receipt member on the error object.
 pub(crate) fn error_envelope(status: u16, code: &str, message: &str) -> Reply {
-    errors_reply(status, error_json(code, message, None))
+    errors_reply(status, error_json(code, message, None, None))
 }
 
 fn errors_reply(status: u16, error: Json) -> Reply {
@@ -234,12 +234,21 @@ pub(crate) fn errors_member(error: Json) -> (String, Member) {
     ("errors".to_string(), Member::Json(json!([error])))
 }
 
-/// One `errors[]` entry: the code and message, and the optional `metrics`
-/// receipt member.
-fn error_json(code: &str, message: &str, metrics: Option<Json>) -> Json {
+/// One `errors[]` entry: the code and message, the optional `metrics`
+/// receipt member, and the optional `position` of a located error
+/// (ADR-0824) — absent, never null, when the error is unlocated.
+fn error_json(
+    code: &str,
+    message: &str,
+    metrics: Option<Json>,
+    position: Option<&relate::Position>,
+) -> Json {
     let mut error = json!({"code": code, "message": message});
     if let Some(metrics) = metrics {
         error["metrics"] = metrics;
+    }
+    if let Some(p) = position {
+        error["position"] = json!({"line": p.line, "column": p.column, "offset": p.offset});
     }
     error
 }
@@ -333,7 +342,8 @@ pub(crate) fn run_error(e: &Error) -> Reply {
 /// (`crate::streamed`) write.
 pub(crate) fn engine_error(e: &Error) -> (u16, Json) {
     let info = error_info(e);
-    let status = match e {
+    // A located error maps as the error it wraps (ADR-0800).
+    let status = match e.unlocated() {
         Error::Capacity { .. } => 507,
         // The statement deadline (ADR-0692): the request timed out.
         Error::TimedOut { .. } => 408,
@@ -364,7 +374,10 @@ pub(crate) fn engine_error(e: &Error) -> (u16, Json) {
         metrics["retryable"] = json!(info.retryable);
         metrics
     });
-    (status, error_json(info.gql_status, &message, metrics))
+    (
+        status,
+        error_json(info.gql_status, &message, metrics, e.position()),
+    )
 }
 
 /// One parsed `Accept` entry: which servable family it names, if any.

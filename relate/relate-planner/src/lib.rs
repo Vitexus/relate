@@ -22,8 +22,8 @@
 //! - [`access`] — the one read/write/schema clause fold over a statement,
 //!   shared by [`namespaces`] and [`query_type`]
 //! - [`namespaces`] — the ADR-0116 namespace classifiers (§2
-//!   database-administration commands, §4 `system` / `system_ontologies`
-//!   gates, read/write classification); the §3 `USE` rules live in
+//!   database-administration commands, §4 `system` gate, read/write
+//!   classification); the §3 `USE` rules live in
 //!   [`use_target`]
 //! - [`query_type`] — the Neo4j Query API v2 `queryType` classifier
 //!   (r / w / rw / s), a projection of the shared [`access`] fold plus the
@@ -37,6 +37,7 @@
 
 mod access;
 mod agg;
+mod bare_node_parts;
 mod binding;
 mod clause_kind;
 mod const_with;
@@ -47,6 +48,7 @@ mod inline;
 mod literal;
 mod names;
 mod namespaces;
+mod optional_anti_join;
 mod order;
 mod path_length;
 mod pattern;
@@ -55,10 +57,13 @@ mod query_type;
 mod resolve;
 mod rewrite;
 mod rewrite_exprs;
+mod rewrite_scopes;
 mod scan_order;
 mod stats;
+mod unwind_hoist;
 mod use_target;
 mod validate;
+mod volatile_keys;
 
 pub use crate::clause_kind::{
     clause_is_ddl_command, clause_is_with, clause_keyword, clause_mutates_store,
@@ -73,7 +78,8 @@ pub use crate::expr_text::expr_text;
 pub use crate::hit_veto::plan_has_bound_value_dependent_site;
 pub use crate::inline::{hit_is_inline_safe, plan_is_bounded_work, plan_references_auto_parameter};
 pub use crate::names::{
-    branch_arm_declared_columns, conditional_declared_columns, query_with_persistent_imports,
+    branch_arm_declared_columns, call_subquery_export_columns, clause_declared_names,
+    conditional_declared_columns, query_with_persistent_imports, scope_names_before_return,
 };
 pub use crate::namespaces::{
     admin_command_heads_statement, composed_show_current_user, composed_show_databases,
@@ -83,12 +89,12 @@ pub use crate::namespaces::{
 pub use crate::order::{
     apply_degree, apply_hop_bound, apply_path_degree, best_seek, can_reverse_path,
     can_reverse_varlen_leg, collect_fused_wcoj_run, detect_junction_split, endpoint_estimate,
-    evaluate_cross_clause_cost, junction_legs_have_cross_inline_refs, plan_value_buckets,
-    plan_wcoj, plan_wcoj_fused, reverse_path, reverse_varlen_leg, seed_on_rel_start, seed_rows,
-    split_junction_legs, walk_cost, where_conjuncts_of, Basis, Bound, CrossClauseCost,
-    CrossClauseSearchEnd, Estimate, FusedWcojRun, Hop, JunctionSplitPoint, MatchStrategy, SeekPick,
-    SelectivityBucket, WcojBackEdge, WcojEdgeRef, WcojPlan, WcojVertexPlan,
-    HASH_JOIN_MIN_SIDE_ROWS,
+    evaluate_cross_clause_cost, hop_extension, junction_legs_have_cross_inline_refs,
+    plan_value_buckets, plan_wcoj, plan_wcoj_fused, reverse_path, reverse_varlen_leg,
+    seed_on_rel_start, seed_rows, split_junction_legs, walk_cost, where_conjuncts_of, Basis, Bound,
+    CrossClauseCost, CrossClauseSearchEnd, Estimate, FusedWcojRun, Hop, HopExtension,
+    JunctionSplitPoint, MatchStrategy, SeekPick, SelectivityBucket, WcojBackEdge, WcojEdgeRef,
+    WcojPlan, WcojVertexPlan, HASH_JOIN_MIN_SIDE_ROWS,
 };
 /// ADR-0493's range-seek crossover policy — `pub` for the executor
 /// funnel, the policy's second consumer (the ladder is the first).
@@ -97,7 +103,8 @@ pub use crate::plan::{
     plan, plan_any_clause, plan_contains_dynamic_operands, plan_contains_in_transactions,
     plan_is_create_only, plan_missing_parameters, plan_output_names, plan_output_names_expect,
     plan_parameter_names, plan_with_stats, plan_with_tokens, query_any_clause, try_walk_plan_exprs,
-    walk_plan_clauses, walk_plan_parts, walk_query_parts, LogicalPlan,
+    walk_plan, walk_plan_clauses, walk_plan_parts, walk_query_parts, LogicalPlan, MatchStrategyMap,
+    PlanPart,
 };
 pub use crate::query_type::{query_type, QueryType};
 pub use crate::stats::{
@@ -133,7 +140,7 @@ pub(crate) fn part_error(query: &relate_ir::Query) -> String {
     };
     validate::validate_clauses_with_env(
         &part.clauses,
-        validate::chain::StageSeed::statement().stage_scope(),
+        validate::chain::StageSeed::statement().scope,
         validate::write::WriteHistory::empty(),
         &mut |_| false,
     )

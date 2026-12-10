@@ -29,7 +29,10 @@ const HTTP: ServeSurface = ServeSurface {
                        public GET / discovery document) on --host:PORT
   --origin ORIGIN  Allow a browser Origin on the HTTP surface (repeatable;
                    an exact URL or * for any). Default: loopback origins plus
-                   https://browser.neo4j.io and https://console.neo4j.io
+                   https://browser.neo4j.io and https://console.neo4j.io.
+                   Naming an origin only admits that page: serve has no TLS,
+                   and the hosted pages connect over https / bolt+s://, so
+                   they need a TLS-terminating proxy in front of serve
   --tx-idle-timeout-secs N
                    Expire an HTTP managed transaction after N seconds idle; the
                    next registry operation sweeps it. Default:
@@ -52,6 +55,32 @@ const MCP: ServeSurface = ServeSurface {
                    stdin — no auth challenge",
 };
 
+/// The one statement of why a Bolt deployment sets `--bolt-identity`: the
+/// official Java and Python drivers validate the HELLO `server` agent. A
+/// macro so `concat!` can splice the same literal into the help row and the
+/// `agent-context serve` example comment, which therefore cannot drift.
+#[cfg(feature = "bolt")]
+macro_rules! bolt_driver_note {
+    () => {
+        "the official Java and Python drivers reject a server agent not starting with `Neo4j/` (default Relate/<version>)"
+    };
+}
+
+/// The `serve` page's examples (the help page and `agent-context serve`
+/// both print this slice): the HTTP + MCP one, plus — in a Bolt build — the
+/// identity-shim one, its comment carrying [`bolt_driver_note`].
+pub(super) const EXAMPLES: &[crate::examples::Example] = &[
+    (
+        "Serve the HTTP Query API and MCP on one store",
+        "relate serve --database ./mydata --http 7474 --mcp 8000",
+    ),
+    #[cfg(feature = "bolt")]
+    (
+        concat!("Serve Bolt: ", bolt_driver_note!()),
+        "relate serve --database ./mydata --bolt 7687 --bolt-identity Neo4j/5.26.0",
+    ),
+];
+
 #[cfg(feature = "bolt")]
 const BOLT: ServeSurface = ServeSurface {
     usage: " [--bolt PORT [--bolt-identity STRING] [--ws-allow-origin ORIGIN] [--ws-max-connections N]]",
@@ -61,7 +90,7 @@ const BOLT: ServeSurface = ServeSurface {
         "--ws-allow-origin",
         "--ws-max-connections",
     ],
-    rows: "  --bolt PORT    Bolt server (Bolt + Bolt-over-WebSocket) on --host:PORT.
+    rows: concat!("  --bolt PORT    Bolt server (Bolt + Bolt-over-WebSocket) on --host:PORT.
                    WebSocket Origins default to loopback (any port) plus the
                    hosted Neo4j Browser and Neo4j Console; another Origin
                    needs --ws-allow-origin
@@ -70,18 +99,21 @@ const BOLT: ServeSurface = ServeSurface {
                    (repeatable; an exact http(s) URL or * for any). Overrides
                    the default: loopback plus https://browser.neo4j.io and
                    https://console.neo4j.io with auth on, loopback only with
-                   --auth none
+                   --auth none. An allowed Origin is not a working path: serve
+                   speaks plain ws:// (no TLS), so the https-only hosted pages
+                   need a TLS-terminating proxy in front of serve
   --bolt-identity STRING
                    HELLO `server` agent string for the Bolt surface.
                    Default: RELATE_IDENTITY, else
                    Relate/<version>. Sent verbatim — a Neo4j-shaped
                    value (Neo4j/5.26.0) admits strict tooling like
-                   cypher-shell without claiming feature parity
+                   cypher-shell without claiming feature parity. Needed
+                   because ", bolt_driver_note!(), "
   --ws-max-connections N
                    Opt-in cap on concurrent WebSocket sessions.
                    Default: RELATE_WS_MAX_CONNECTIONS, else unlimited —
                    bulk data transfers legitimately run many sessions. The
-                   process-wide --max-connections cap still applies",
+                   process-wide --max-connections cap still applies"),
 };
 
 /// The surfaces compiled into this build, in help order.
@@ -127,8 +159,8 @@ fn common_segments() -> Vec<CommonSegment> {
                    no writer lease, never creates it; every
                    write fails. FRESHNESS is snapshot (default: a frozen
                    snapshot at open) or live: tail the WAL and
-                   follow the writer's commits; refuses .rl and :memory:.
-                   Attach the value; once per run"
+                   follow the writer's commits; refuses .rl, :memory:, and
+                   unbootstrapped vaults. Attach the value; once per run"
             .to_string(),
     });
     segments.push(CommonSegment {
@@ -200,6 +232,25 @@ fn common_segments() -> Vec<CommonSegment> {
             relate_serve::DEFAULT_BODY_DEADLINE.as_secs()
         ),
     });
+    // The MCP tools' result cap (ADR-0880): meaningful only beside the MCP
+    // surface, so the row compiles with it.
+    #[cfg(feature = "mcp")]
+    segments.push(CommonSegment {
+        usage: " [--max-rows N] [--max-output-bytes N]",
+        flags: &["--max-rows", "--max-output-bytes"],
+        rows: format!(
+            "  --max-rows N     MCP tools return at most N rows per statement (the
+                   cut is marked truncated, with a rowCap record).
+                   Default: RELATE_MAX_ROWS, else {}. 0 lifts the bound.
+                   Needs --mcp
+  --max-output-bytes N
+                   MCP tools return at most N bytes of rendered rows.
+                   Default: RELATE_MAX_OUTPUT_BYTES, else {}. 0 lifts
+                   the bound. Needs --mcp",
+            relate_mcp::DEFAULT_MAX_ROWS,
+            relate_mcp::DEFAULT_MAX_BYTES
+        ),
+    });
     segments.push(CommonSegment {
         usage: " [--concurrent-logical-workspace-limit SIZE]",
         flags: &["--concurrent-logical-workspace-limit"],
@@ -256,7 +307,7 @@ fn common_segments() -> Vec<CommonSegment> {
         flags: &["--vortex-store"],
         rows: "  --vortex-store
                        Attach the experimental Vortex columnar property
-                       store (ADR-0665/0703) at the serve open: every
+                       store at the serve open: every
                        served surface reads through it, answers and the
                        dialect unchanged. Needs the vortex-store build
                        feature; the same opt-in is
@@ -383,6 +434,27 @@ have no defaults, and a taken port is a startup error.
 mod tests {
     use super::*;
     use crate::help::{command_help, HelpScope, HelpTopic};
+
+    /// The official-driver note is one source: the `--bolt-identity` help
+    /// row and the Bolt example's comment (what `agent-context serve`
+    /// prints) both carry it, and the example is the shimmed invocation.
+    #[cfg(feature = "bolt")]
+    #[test]
+    fn the_bolt_driver_note_is_in_the_help_row_and_the_agent_context_example() {
+        let note = bolt_driver_note!();
+        assert!(command_help(HelpTopic::Serve).contains(note));
+        let (comment, command) = EXAMPLES
+            .iter()
+            .find(|(_, command)| command.contains("--bolt-identity"))
+            .expect("a Bolt build lists the identity example");
+        assert!(comment.contains(note), "{comment}");
+        assert_eq!(
+            *command,
+            "relate serve --database ./mydata --bolt 7687 --bolt-identity Neo4j/5.26.0"
+        );
+        let spec = crate::help::find_command("serve").expect("serve is compiled in");
+        assert_eq!(spec.examples, EXAMPLES);
+    }
 
     #[test]
     fn serve_help_lists_the_shared_synopsis_and_its_flags() {

@@ -17,92 +17,16 @@ use detail::{
     CONSTRAINT_VALIDATION_FAILED,
 };
 pub use detail::{
-    expected_type_detail, invalid_argument_text, map_entity_mismatch_detail,
-    negate_mismatch_detail, negative_page_bound_text, number_out_of_range_text,
-    uniqueness_violation_detail, NEGATIVE_PAGE_BOUND_DETAIL, SUBSCRIPT_LIST_OR_MAP_DETAIL,
+    destination_exists_text, expected_type_detail, invalid_argument_text,
+    map_entity_mismatch_detail, negate_mismatch_detail, negative_page_bound_text,
+    number_out_of_range_text, uniqueness_violation_detail, NEGATIVE_PAGE_BOUND_DETAIL,
+    SUBSCRIPT_LIST_OR_MAP_DETAIL,
 };
 
-/// The typed condition of a temporal truncation unit-vs-kind rejection
-/// ([`Error::TruncationUnit`]): which side of the kind's reach the unit
-/// fell on — the [`ArgumentFault`] shape, one table row per condition
-/// ([`Self::kind`] selects the pinned detail token, the engine's one
-/// classification maps the live GQLSTATUS). Live Neo4j Enterprise
-/// 2026.10.1 (probed 2026-12-04) reports the too-small family (its
-/// `UnsupportedTemporalUnitException`) under GQLSTATUS `22G05` and the
-/// too-large one under `22000`, both the `TypeError` class.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TruncationCondition {
-    /// A truncation unit finer than the truncated kind carries: a
-    /// time-granularity unit on the date kind, and on a date-only value
-    /// under a datetime kind — live's `Unit too small for truncation:
-    /// <Unit>` and `Cannot truncate <value> to date time with a time
-    /// based unit.`
-    TooSmall,
-    /// A truncation unit coarser than a time-of-day kind carries: a
-    /// date-granularity unit other than `day` on `time`/`localtime` —
-    /// live's `Unit is too large to be used for truncation`.
-    TooLarge,
-}
-
-impl TruncationCondition {
-    /// The condition's pinned detail token — the [`ErrorKind`] row whose
-    /// spelling the Display renders ahead of the detail, as
-    /// [`ArgumentFault::kind`] does for the argument faults.
-    pub fn kind(self) -> ErrorKind {
-        match self {
-            TruncationCondition::TooSmall => ErrorKind::TruncationUnitTooSmall,
-            TruncationCondition::TooLarge => ErrorKind::TruncationUnitTooLarge,
-        }
-    }
-}
+mod faults;
+pub use faults::{ArgumentFault, TruncationCondition};
 
 pub type Result<T> = std::result::Result<T, Error>;
-
-/// The per-site fault of a run-time argument rejection
-/// ([`Error::ArgumentValue`]): either one of the sites whose live GQLSTATUS
-/// is its own, or [`Self::General`] for the kind-carrying sites that keep
-/// the general one. Live Neo4j (2026.09/2026.10) reports `point()`'s in-map
-/// rejections under one `ArgumentError` class but a code per rejection
-/// site; the classifier maps each variant to that code, so the code is
-/// data the site names, never recovered from the message text. The fault
-/// also fixes the detail token's [`ErrorKind`] ([`Self::kind`]), so the
-/// two cannot disagree, and the variant carries no second copy of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArgumentFault {
-    /// The srid does not match the coordinate dimension (22N20).
-    InvalidDimension,
-    /// An unknown srid code or crs name (22N21).
-    UnknownCrs,
-    /// A latitude outside `[-90, 90]` (22N23).
-    InvalidLatitude,
-    /// A NaN or infinite coordinate (22N24).
-    NonFiniteCoordinate,
-    /// A wrong-typed argument (22N27, classified under the type family's
-    /// 22G03).
-    WrongType,
-    /// A value past a stored range: a duration whose lanes cannot be
-    /// stored, or a combined or scaled lane past `long` (22N28 under the
-    /// `NumberOutOfRange` token).
-    Overflow,
-    /// A site with no GQLSTATUS of its own: the detail token names `kind`
-    /// and the classifier keeps the general status.
-    General(ErrorKind),
-}
-
-impl ArgumentFault {
-    /// The detail token's kind: a value domain, or a wrong type.
-    pub fn kind(self) -> ErrorKind {
-        match self {
-            Self::WrongType => ErrorKind::InvalidArgumentType,
-            Self::InvalidDimension
-            | Self::UnknownCrs
-            | Self::InvalidLatitude
-            | Self::NonFiniteCoordinate => ErrorKind::InvalidArgumentValue,
-            Self::Overflow => ErrorKind::NumberOutOfRange,
-            Self::General(kind) => kind,
-        }
-    }
-}
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -231,6 +155,23 @@ pub enum Error {
     /// The wrapped text preserves the executor's typed detail.
     #[error("{0}")]
     Execution(String),
+    /// A `SEARCH` (or fulltext/vector scan) named an index of the wrong
+    /// kind (ADR-0878). The index's kind, the kind the statement needed and
+    /// the constraint that owns the index (an index-backed constraint owns the
+    /// index under its own name) travel as data, so no consumer reads them
+    /// back out of the message. Display is byte-identical to the historical
+    /// `Execution("WrongIndexType: <index>")` rendering.
+    #[error("WrongIndexType: {index}")]
+    WrongIndexType {
+        index: String,
+        /// The existing index's kind, as `SHOW INDEXES` spells it.
+        existing_kind: &'static str,
+        /// The kind the statement needed, in the same spelling.
+        expected_kind: &'static str,
+        /// Whether an index-backed constraint owns the index (it does so
+        /// under its own name, which is `index`).
+        owned_by_constraint: bool,
+    },
     /// A statement stopped through its [`crate::CancelToken`] (ADR-0111,
     /// ADR-0307). The Display text is byte-identical to the historical
     /// `Execution("query cancelled")` rendering.
@@ -247,7 +188,7 @@ pub enum Error {
     #[error("write-write conflict")]
     Conflict,
     /// A capacity refusal. `kind` selects the user-facing detail: the
-    /// graph-cap contract line (`capacity exceeded: used=… limit=…`,
+    /// graph-cap contract line (`capacity exceeded: used=… limit=… requested=…`,
     /// ADR-0042/ADR-0307), the ADR-0463 expression-allocation line, or
     /// the ADR-0494 per-record WAL payload cap line, the last two in
     /// plain language. All three keep this variant so every surface's
@@ -271,6 +212,19 @@ pub enum Error {
     },
     #[error("storage error: {0}")]
     Storage(String),
+    /// The exclusive-create refusal (ADR-0161, ADR-0836): the destination
+    /// a publish was about to create already exists. The class travels
+    /// as data so the publish layers frame it with their verb without
+    /// scanning the rendered text for a prefix; Display keeps the
+    /// historical [`Self::Storage`] rendering of the same refusal, so
+    /// stored text and pinned messages do not move. The payload names
+    /// the existing destination where one is addressable — a host path —
+    /// and is `None` for a caller-supplied pool.
+    #[error("storage error: {}", destination_exists_text(detail.as_deref()))]
+    DestinationExists {
+        /// The existing destination, where addressable.
+        detail: Option<String>,
+    },
     /// A persistent database is already owned by another independent opener.
     #[error("storage locked: {0}")]
     Locked(String),
@@ -281,9 +235,103 @@ pub enum Error {
     /// Always recoverable by the caller; never an abort.
     #[error("internal error: {0}")]
     Internal(String),
+    /// An error with the source span it was raised at (ADR-0800). The span
+    /// is structured data only: `Display` is the inner error's, byte for
+    /// byte, and every classification reads through to the inner error
+    /// ([`Error::unlocated`]). A renderer — never this type — turns the span
+    /// into the `(line, column (offset))` text and caret display.
+    #[error("{error}")]
+    Located {
+        error: Box<Error>,
+        span: relate_model::Span,
+        /// The span start resolved against the statement, filled once at
+        /// the connection boundary by [`Error::resolve_position`]
+        /// (ADR-0824); `None` until then, and when the span does not fit.
+        position: Option<relate_model::Position>,
+    },
 }
 
 impl Error {
+    /// Attaches `span` to this error (ADR-0800). An already-located error
+    /// keeps its original, innermost span: the first position raised wins.
+    ///
+    /// ```
+    /// use relate_core::Error;
+    /// use relate_model::Span;
+    ///
+    /// let e = Error::semantic("bad").at(Span::new(7, 8));
+    /// assert_eq!(e.to_string(), Error::semantic("bad").to_string());
+    /// assert_eq!(e.span(), Some(Span::new(7, 8)));
+    /// assert_eq!(e.unlocated(), &Error::semantic("bad"));
+    /// ```
+    pub fn at(self, span: relate_model::Span) -> Self {
+        match self {
+            located @ Error::Located { .. } => located,
+            error => Error::Located {
+                error: Box::new(error),
+                span,
+                position: None,
+            },
+        }
+    }
+
+    /// The span this error was raised at, if any: the innermost one, the
+    /// same level [`Error::unlocated`] stops at, so the two accessors always
+    /// describe the same error. [`Error::at`] never nests, so a built
+    /// `Located` holds one span.
+    pub fn span(&self) -> Option<relate_model::Span> {
+        match self {
+            // `at` never nests, so this is the innermost span.
+            Error::Located { span, .. } => Some(*span),
+            _ => None,
+        }
+    }
+
+    /// This error without its span: the inner error of a [`Error::Located`],
+    /// else the error itself. Classification reads this.
+    pub fn unlocated(&self) -> &Error {
+        match self {
+            Error::Located { error, .. } => error.unlocated(),
+            other => other,
+        }
+    }
+
+    /// The resolved position of a located error (ADR-0824), once
+    /// [`Error::resolve_position`] has run and the span fit the statement.
+    pub fn position(&self) -> Option<&relate_model::Position> {
+        match self {
+            Error::Located { position, .. } => position.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Fills the position of a located error from the `statement` it was
+    /// raised in (ADR-0824). Idempotent; a no-op on an unlocated error; leaves
+    /// `None` when the span does not fit the text, never a fabricated
+    /// position.
+    ///
+    /// ```
+    /// use relate_core::{Error, Span};
+    ///
+    /// let e = Error::semantic("bad").at(Span::new(7, 8)).resolve_position("RETURN 1");
+    /// let p = e.position().unwrap();
+    /// assert_eq!((p.line, p.column, p.offset), (1, 8, 7));
+    /// ```
+    pub fn resolve_position(self, statement: &str) -> Self {
+        match self {
+            Error::Located {
+                error,
+                span,
+                position: None,
+            } => Error::Located {
+                position: span.position(statement),
+                error,
+                span,
+            },
+            other => other,
+        }
+    }
+
     /// `ResourceLimit::name` for the concurrent logical-workspace admission
     /// control. `limit` is the pool capacity in logical bytes.
     pub const CONCURRENT_LOGICAL_WORKSPACE_LIMIT: &'static str =
@@ -496,6 +544,17 @@ impl Error {
     /// helper can re-home.
     pub fn into_syntax(self) -> Self {
         match self {
+            // The re-class keeps the position (ADR-0800).
+            Error::Located {
+                error,
+                span,
+                position,
+            } => Error::Located {
+                // `at` never nests, so the inner error is not located.
+                error: Box::new(error.into_syntax()),
+                span,
+                position,
+            },
             Error::Type(detail) | Error::Semantic(detail) => Self::syntax(detail),
             other => match other.typed_detail_text() {
                 Some(text) => Self::syntax(text),
@@ -634,11 +693,14 @@ impl Error {
         Self::Conflict
     }
 
-    pub fn capacity(used: u64, limit: u64) -> Self {
+    /// The live graph + index refusal: the batch's refusable share,
+    /// `requested` bytes (GC-reclaimed spill excluded), on top of `used`
+    /// would cross `limit` (ADR-0817).
+    pub fn capacity(used: u64, limit: u64, requested: u64) -> Self {
         Self::Capacity {
             used,
             limit,
-            kind: CapacityKind::Graph,
+            kind: CapacityKind::Graph { requested },
         }
     }
 
@@ -742,7 +804,7 @@ impl Error {
     /// The token receipt attached to a resource-limit error, when the
     /// refusal came from token admission.
     pub fn receipt(&self) -> Option<&crate::tokens::ExecutionReceipt> {
-        match self {
+        match self.unlocated() {
             Self::ResourceLimit { receipt, .. } => receipt.as_ref(),
             _ => None,
         }
@@ -779,7 +841,7 @@ impl Error {
     /// engine's error classification instead.
     /// `None` for every other class.
     pub fn typed_detail(&self) -> Option<(&'static str, Cow<'_, str>)> {
-        match self {
+        match self.unlocated() {
             Error::UniquenessViolation { name } => Some((
                 CONSTRAINT_VALIDATION_FAILED,
                 Cow::Owned(uniqueness_detail(name)),

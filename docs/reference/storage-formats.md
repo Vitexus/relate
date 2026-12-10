@@ -17,7 +17,10 @@ store's recorded codec pick the form.
 ## Choosing
 
 - **Parquet** — the default. Id-window checkpoint shards keep rewrites
-  small; the columnar layout is the most compact and reloads fastest.
+  small; the wide-column layout promotes uniform scalar and fixed-size vector
+  property keys to typed Arrow/Parquet columns (`FixedSizeList` for vectors,
+  [ADR-0818](../adr/0818-promoted-vector-parquet-columns.md)), keeping stores
+  compact and fast to reload and directly readable by external Parquet tools.
   Requires the `parquet` Cargo feature (the `full` CLI bundle).
 - **JSON** — every committed value in one readable `graph.json`. The same
   directory layout, no feature flag: the fallback default in `agent` and
@@ -38,6 +41,11 @@ store's recorded codec pick the form.
 - **`.rl` bundle** — the whole store compressed into one file
   ([ADR-0074](../adr/0074-single-file-bundle-vfs.md)). Any path ending in
   `.rl` opens as a bundle; clone into one to ship a self-contained database.
+  A bundle admits **one process at a time** — a read-only open beside a
+  live writer fails `storage locked` — whereas a directory store admits one
+  writer plus any number of read-only readers
+  ([ADR-0136](../adr/0136-read-only-open.md)); choose a directory store
+  when a reader must run beside a long-lived writer.
   `.rl` is the extension Relate writes, and `.cl` bundles from v0.16 and
   earlier stay accepted as the legacy extension
   ([ADR-0517 §5](../adr/0517-rename-to-relate.md)).
@@ -59,7 +67,14 @@ relate clone --to-snapshot-format markdown ./friends ./friends-vault
 ```
 
 `--snapshot-format` (or `RELATE_SNAPSHOT_FORMAT`) selects the codec for
-an **empty** directory only; existing stores keep their recorded codec.
+an **empty** directory (or first-time writable bootstrap of a markdown
+vault); existing bootstrapped stores keep their recorded codec. For
+read-only (`--read-only` / `--read-only=snapshot`) and ephemeral
+(`--load`) opens, an unbootstrapped markdown vault auto-detects from
+`.md` files or a committed ontology and loads directly into memory with
+zero disk mutations, and explicit `--snapshot-format markdown` opens any
+existing unbootstrapped directory
+([ADR-0807](../adr/0807-read-only-unbootstrapped-markdown-vault-load.md)).
 `clone --to-snapshot-format json|parquet|markdown` transcodes into a fresh
 copy — the source is never written. `:memory:` keeps its in-process form
 either way.

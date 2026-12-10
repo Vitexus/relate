@@ -162,6 +162,7 @@ pub(crate) fn statement_notifications(
             part,
             &mut |clause, nested| group.push((clause, nested)),
             &mut |expr, role| exprs.push((expr, role)),
+            &mut |_| {},
         );
         staged.push((part, group));
     });
@@ -194,6 +195,34 @@ pub(crate) fn statement_notifications(
         ));
     }
     Ok(notifications)
+}
+
+/// The schema-DDL notifications of a **plain** run (ADR-0876): the
+/// `00NA0`-`00NA2` entries a `CREATE`/`DROP` of an index or constraint
+/// raises, derived from the same create-gate verdicts the `EXPLAIN` path
+/// reads — the one [`relate_executor::ddl_notifications`] entry — and
+/// nothing else: a plain run builds no plan tree, so no read-side kind
+/// is derived. The caller runs it only after a statement that applied no
+/// schema change, so the catalog still holds the state the gate decided on.
+pub(crate) fn schema_statement_notifications(
+    plan: &LogicalPlan,
+    view: &ExecGraph<'_>,
+    params: &BTreeMap<String, relate_core::Value>,
+) -> relate_core::Result<Vec<Notification>> {
+    let mut clauses = Vec::new();
+    relate_planner::walk_plan_parts(plan, &mut |part| {
+        relate_ir::walk_clauses_with_roles(
+            part,
+            &mut |clause, _| clauses.push(clause),
+            &mut |_, _| {},
+            &mut |_| {},
+        );
+    });
+    let mut notifications = Vec::new();
+    for clause in clauses {
+        notifications.extend(relate_executor::ddl_notifications(view, clause, params)?);
+    }
+    Ok(merge(Vec::new(), notifications))
 }
 
 /// The ADR-0363 decision 6 statement-scoped sort key: category rank,
@@ -388,7 +417,9 @@ impl Facts {
                 self.property_keys.insert(key.to_string());
             }
             Expr::Function { name, .. } => {
-                deprecation::push(&mut self.notifications, DeprecationSurface::Function, name);
+                name.with_str(|text| {
+                    deprecation::push(&mut self.notifications, DeprecationSurface::Function, text);
+                });
             }
             // `expr { .key }` is a property access the expression walker
             // does not flatten into `Expr::Property`.
@@ -424,7 +455,9 @@ impl Facts {
         if registered.is_some() {
             return;
         }
-        deprecation::push(&mut self.notifications, DeprecationSurface::Procedure, name);
+        name.with_str(|text| {
+            deprecation::push(&mut self.notifications, DeprecationSurface::Procedure, text);
+        });
     }
 
     /// One searching MATCH's decomposed filter call sites: the lowering
@@ -436,7 +469,9 @@ impl Facts {
     /// notification per call).
     fn observe_search_filter_callsites(&mut self, spec: &SearchSpec) {
         for call in spec.consumed_function_calls() {
-            deprecation::push(&mut self.notifications, DeprecationSurface::Function, call);
+            call.with_str(|text| {
+                deprecation::push(&mut self.notifications, DeprecationSurface::Function, text);
+            });
         }
     }
 

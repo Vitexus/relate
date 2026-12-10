@@ -6,13 +6,30 @@ procedure.
 
 ## Store embeddings
 
-Store embedding vectors as list properties on nodes:
+Build the embedding with the two-argument `vector()` constructor:
 
 ```cypher
 CREATE (:Article {
   title: 'Graph Theory',
-  embedding: [0.12, -0.34, 0.56, 0.78, -0.91]
+  embedding: vector([0.12, -0.34, 0.56, 0.78, -0.91], 5)
 });
+```
+
+The omitted coordinate type is the **default stored kind, FLOAT16**:
+2 B/coord, each coordinate rounded to the nearest binary16, out-of-range or
+non-finite refused. The importer header `vector{dimensions:N}` without
+`coordinateType`, and a legacy unkinded Arrow `vector-v1` marker over a float
+child, store the same kind. Declare `coordinateType` (`float`, `double`, ...)
+to keep FLOAT32/FLOAT64 exactly.
+
+A plain list is not a `VECTOR` and stays a list (~48 B/coord resident) — the
+shape for data used as a list. The engine never infers a stored type from a
+vector index or later DDL; convert an existing list explicitly:
+
+```cypher
+MATCH (a:Article)
+WHERE a.embedding IS :: LIST<FLOAT>
+SET a.embedding = vector(a.embedding, size(a.embedding));
 ```
 
 ## Similarity functions
@@ -48,12 +65,14 @@ RETURN vector_distance(vector([0, 0], 2, INT8), vector([3, 4], 2, INT8), EUCLIDE
 
 ## Vector constructor
 
-`vector(list, dimensions, coordinateType)` constructs a first-class
-`VECTOR<type>(dim)` value. All three arguments are required. `coordinateType`
-is a bare keyword: `INT8`/`INTEGER8`, `INT16`/`INTEGER16`, `INT32`/`INTEGER32`,
-`FLOAT32`, or `INT`/`INTEGER`/`FLOAT`.
+`vector(list, dimensions[, coordinateType])` constructs a first-class
+`VECTOR<type>(dim)` value. The coordinate type is optional: omitted, the vector
+is stored at the default FLOAT16 kind and each coordinate rounds at ingest.
+When declared, it is a bare keyword: `INT8`/`INTEGER8`, `INT16`/`INTEGER16`,
+`INT32`/`INTEGER32`, `FLOAT32`, or `INT`/`INTEGER`/`FLOAT`.
 
 ```cypher
+RETURN vector([1.0, 2.0, 3.0], 3) AS v;         -- FLOAT16 (the default)
 RETURN vector([1.0, 2.0, 3.0], 3, FLOAT32) AS v;
 ```
 
@@ -90,21 +109,27 @@ OPTIONS {indexConfig: {`vector.dimensions`: 384, `vector.similarity_function`: '
 The `indexConfig` map accepts:
 - `` `vector.dimensions` `` — the dimensionality of the indexed vectors (integer)
 - `` `vector.similarity_function` `` — `'cosine'` or `'euclidean'` (string)
+- `` `vector.default_search_expansion_factor` `` — the rerank-width multiplier:
+  the scan keeps the best `factor x LIMIT` rows by estimated score and reranks
+  those exactly. Higher is slower and more accurate. It is floored at 24 (the
+  stored Neo4j default 3.0 is raised to the floor) and capped at 1000.
 
 A vector index is schema metadata (name, label, property, dimensions,
 similarity function); Relate builds no ANN structure. Top-k search scans the
 indexed vectors with a bounded top-k heap, so cost grows linearly with the
 number of indexed vectors and every returned score is exact. A BINARY-quantized
 index (the DDL default) is served by a two-stage scan: a cheap RaBitQ prune
-keeps a rerank window, then the survivors are rescored exactly. Every returned
-score is exact, and the id set is the exact top-k up to the estimator's stated
-error — the closing pass rescored every row whose upper bound reaches the
-window, so recall does not depend on the rerank width; on data where the
-estimate cannot separate the top-k it rescored more rows, degrading toward the
-exact scan. On real embeddings (Cohere Embed v3) recall@10 measured 0.995–1.0.
-Indexes with `vector.quantization.type: 'NONE'` or `'SCALAR'` keep the exact
-scan, and `RELATE_VECTOR_COMPANION=off` turns the companion off for every index
-that would use it. The Neo4j HNSW tuning keys (`vector.hnsw.m`,
+keeps a rerank window of `factor x LIMIT` rows, then those survivors are
+rescored exactly — the standard overfetch design, nothing after (ADR-0801).
+Every returned score is exact; the returned ids are approximate, and recall is
+set by the expansion factor. On real embeddings (Cohere Embed v3, 200 held-out
+queries) recall@10 measured 1.000 at the floor at both 100,000 x 1024 and
+1,000,000 x 1024, and recall@20 1.000 at 100,000 and 0.9997 at 1,000,000
+(per-query minimum 0.95); unstructured and degenerate data recall is lower,
+so raise the factor when it matters. Indexes with
+`vector.quantization.type: 'NONE'` or `'SCALAR'` keep the exact scan, and
+`RELATE_VECTOR_COMPANION=off` turns the companion off for every index that
+would use it. The Neo4j HNSW tuning keys (`vector.hnsw.m`,
 `vector.hnsw.ef_construction`) are accepted and reported for compatibility but
 do not change the scan.
 

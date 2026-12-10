@@ -20,8 +20,8 @@ use crate::metrics::{ParkedRecord, PlanMetricsSite};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
-use super::match_clause::LadderFacts;
-use super::profile_chain::clause_record;
+use super::ladder_facts::LadderFacts;
+use super::profile_chain::{clause_record, ClauseOutputFacts};
 use super::{DeltaSnapshot, StageDelta};
 
 /// The PROFILE path's per-clause snapshot: the site's sink and its
@@ -47,6 +47,9 @@ pub(super) struct ProfileTick<'a> {
     /// arm and restored by the drop — a pre-armed thread (the test
     /// builds' default) is never disarmed by a profiled clause.
     store_profiling_was_armed: bool,
+    /// Owning working-set peak scope on the active `TokenLedger` (ADR-0871);
+    /// taken by `record`, or closed automatically on `Drop`.
+    working_set_scope: Cell<Option<relate_core::tokens::WorkingSetScope>>,
     /// The view whose expression-built meter the snapshot samples — kept
     /// beside it for `record`'s end-of-arm reading.
     graph: &'a ExecGraph<'a>,
@@ -73,7 +76,8 @@ pub(super) struct ProfileTick<'a> {
 /// the default delta: nothing to subtract.
 #[derive(Clone, Copy, Default)]
 pub(super) struct StreamedClause {
-    pub(super) rows: u64,
+    /// `None`: the clause's fold could not count the rows it matched.
+    pub(super) rows: Option<u64>,
     pub(super) downstream: StageDelta,
 }
 
@@ -107,10 +111,12 @@ pub(super) fn profile_tick<'a>(
     // keeping the flag's prior value for the drop's restore.
     crate::ctx::arm_phase_profiling();
     let store_profiling_was_armed = super::arm_store_profiling();
+    let working_set_scope = Cell::new(Some(relate_core::tokens::enter_working_set_scope()));
     ProfileTick {
         site,
         start: DeltaSnapshot::now(graph),
         store_profiling_was_armed,
+        working_set_scope,
         graph,
         excluded_ns: 0,
         streamed: None,
@@ -148,17 +154,61 @@ impl ProfileTick<'_> {
                 own = own.minus(downstream);
                 (rows, 0)
             }
-            None => (held_rows.len() as u64, rows_logical_bytes(held_rows)),
+            None => (Some(held_rows.len() as u64), rows_logical_bytes(held_rows)),
         };
         own.time_ns = own.time_ns.saturating_sub(self.excluded_ns);
+        let peak_working_set_bytes = self
+            .working_set_scope
+            .take()
+            .map_or(0, relate_core::tokens::WorkingSetScope::finish);
         self.site.sink.record_clause(clause_record(
             &self.site,
             clause,
             own,
-            rows,
-            memory_bytes,
+            ClauseOutputFacts {
+                rows,
+                memory_bytes,
+                peak_working_set_bytes,
+            },
             super::take_walk_start(),
             ladder,
+        ));
+    }
+}
+
+/// Record zero-work PROFILE entries for clauses `first..=last` that were
+/// folded or fused into the head clause's execution (the head clause itself
+/// carries the elapsed time, store reads, phase times, and ladder facts via
+/// its `ProfileTick`). Each swallowed clause reports `rows` — `None` when
+/// the engine did not count them, which PROFILE renders as an empty Rows
+/// (ADR-0866), never a fabricated zero — and only the
+/// terminal clause `last` carries `terminal_memory_bytes` so retained output
+/// memory is attributed once to the operator whose output enters the rest of
+/// the pipeline.
+pub(super) fn record_fused_clauses(
+    site: PlanMetricsSite<'_>,
+    first: usize,
+    last: usize,
+    rows: Option<u64>,
+    terminal_memory_bytes: u64,
+) {
+    for clause in first..=last {
+        let memory_bytes = if clause == last {
+            terminal_memory_bytes
+        } else {
+            0
+        };
+        site.sink.record_clause(clause_record(
+            &site,
+            clause,
+            StageDelta::default(),
+            ClauseOutputFacts {
+                rows,
+                memory_bytes,
+                peak_working_set_bytes: 0,
+            },
+            None,
+            None,
         ));
     }
 }
@@ -166,82 +216,59 @@ impl ProfileTick<'_> {
 /// What a streamed generator clause (`UNWIND`, `LOAD CSV`) reports to
 /// PROFILE once its consumer drained it. The feed yields one row at a
 /// time, so the memory it holds is one row: the row's size is recorded
-/// (batch of one × row size), not a retained total. The generation time is
-/// measured only when PROFILE asked for it, so the plain path never reads
-/// a clock per row.
+/// (batch of one × row size), not a retained total. The stats live inside a
+/// stream's [`ParkedFacts`], which exist only beside a PROFILE record, so an
+/// unprofiled stream never reads a clock, counts a row or walks one.
 #[derive(Default)]
-pub(crate) struct StreamedStats {
+struct StreamedStats {
     rows: Cell<u64>,
     /// Logical bytes of one generated row: the in-flight working set.
     row_bytes: Cell<u64>,
+    /// Nanoseconds spent generating rows.
     time_ns: Cell<u128>,
-    /// The clock policy alone: whether `timed_step` reads a clock per
-    /// step. The row count and the first row's size are recorded whatever
-    /// this says — one walk on the first row, never a per-row cost.
-    timed: bool,
 }
 
 impl StreamedStats {
-    /// `timed` is the PROFILE clock policy only — an untimed feed still
-    /// counts its rows and records the first row's size.
-    pub(crate) fn new(timed: bool) -> Self {
-        Self {
-            timed,
-            ..Self::default()
-        }
-    }
-
-    pub(super) fn rows(&self) -> u64 {
-        self.rows.get()
-    }
-
-    pub(super) fn row_bytes(&self) -> u64 {
-        self.row_bytes.get()
-    }
-
-    /// Nanoseconds spent generating rows (zero unless timed).
-    pub(super) fn time_ns(&self) -> u128 {
-        self.time_ns.get()
-    }
-
     /// Record one generated row: the count, and the first row's size as
     /// the feed's in-flight working set.
-    pub(super) fn note_row(&self, row: &Row) {
-        self.rows.set(self.rows.get() + 1);
-        if self.rows.get() == 1 {
+    fn note_row(&self, row: &Row) {
+        if self.rows.get() == 0 {
             self.row_bytes
                 .set(rows_logical_bytes(std::slice::from_ref(row)));
         }
+        self.rows.set(self.rows.get() + 1);
     }
 
-    /// Run one generator step under the PROFILE clock — the one timing
-    /// wrap every streamed producer shares. An untimed feed runs bare: the
-    /// clock is read per step only when PROFILE asked for the clause's
-    /// time.
-    pub(super) fn timed_step<T>(&self, step: impl FnOnce() -> T) -> T {
-        if !self.timed {
-            return step();
-        }
+    fn timed_step<T>(&self, step: impl FnOnce() -> T) -> T {
         let started = Instant::now();
         let out = step();
         self.time_ns
             .set(self.time_ns.get() + started.elapsed().as_nanos());
         out
     }
+}
 
-    /// Run one producer step under the PROFILE clock and record the row it
-    /// produced — the one counted-step wrap every timed producer shares,
-    /// the generator spine and the completing constructors alike.
-    pub(super) fn counted_step(
-        &self,
-        step: impl FnOnce() -> Result<Option<Row>>,
-    ) -> Result<Option<Row>> {
-        let out = self.timed_step(step);
-        if let Ok(Some(row)) = out.as_ref() {
-            self.note_row(row);
-        }
-        out
+/// Run one generator step under the PROFILE clock — the one timing wrap
+/// every streamed producer shares. An unprofiled stream (`None`) runs bare.
+pub(super) fn timed<T>(facts: Option<&ParkedFacts<'_>>, step: impl FnOnce() -> T) -> T {
+    match facts {
+        Some(facts) => facts.stats.timed_step(step),
+        None => step(),
     }
+}
+
+/// [`timed`], recording the row the step produced — the one counted-step
+/// wrap every producer shares, the generator spine and the completing and
+/// mapped streams alike.
+pub(super) fn counted(
+    facts: Option<&ParkedFacts<'_>>,
+    step: impl FnOnce() -> Result<Option<Row>>,
+) -> Result<Option<Row>> {
+    let out = timed(facts, step);
+    if let (Some(facts), Ok(Some(row))) = (facts, out.as_ref()) {
+        facts.note_row(row);
+    }
+    out
 }
 
 /// A streamed generator's PROFILE facts: the statistics its generator
@@ -250,7 +277,7 @@ impl StreamedStats {
 /// consumed, so the projection can exclude the generator's time from its
 /// own record.
 pub(super) struct ParkedFacts<'a> {
-    stats: Rc<StreamedStats>,
+    stats: StreamedStats,
     record: ParkedRecord<'a>,
     /// Reported once: the stream reports at drain, stop or error, and the
     /// consumer's close reports again only to read the time it excludes.
@@ -258,22 +285,24 @@ pub(super) struct ParkedFacts<'a> {
 }
 
 impl<'a> ParkedFacts<'a> {
-    /// The facts both parked forms carry — the stats handle the feed owns
-    /// plus the PROFILE record — reported once. `None` for a stream with
-    /// no record: the one spelling of "this stream reports nothing", so
-    /// the constructors store the answer directly and `facts.is_some()`
-    /// states "this stream has a clause record".
-    pub(super) fn new(
-        stats: Rc<StreamedStats>,
-        record: Option<ParkedRecord<'a>>,
-    ) -> Option<Rc<Self>> {
+    /// A stream's own facts: fresh stats beside its PROFILE record,
+    /// reported once. `None` for a stream with no record: the one spelling
+    /// of "this stream reports nothing", so the constructors store the
+    /// answer directly and `facts.is_some()` states "this stream has a
+    /// clause record".
+    pub(super) fn new(record: Option<ParkedRecord<'a>>) -> Option<Rc<Self>> {
         record.map(|record| {
             Rc::new(Self {
-                stats,
+                stats: StreamedStats::default(),
                 record,
                 reported: Cell::new(false),
             })
         })
+    }
+
+    /// Record one row the stream produced.
+    pub(super) fn note_row(&self, row: &Row) {
+        self.stats.note_row(row);
     }
 
     /// Report the generator's own clause record, once.
@@ -295,7 +324,7 @@ pub(super) fn finish_parked_feed(
         return;
     };
     if let Some(tick) = tick {
-        tick.excluded_ns = parked.stats.time_ns();
+        tick.excluded_ns = parked.stats.time_ns.get();
     }
     parked.report();
 }
@@ -316,11 +345,14 @@ fn record_streamed_clause(record: &ParkedRecord<'_>, stats: &StreamedStats) {
         // The generator's own facts are its time alone: it reads no store,
         // builds no expression bytes, walks nothing.
         StageDelta {
-            time_ns: stats.time_ns(),
+            time_ns: stats.time_ns.get(),
             ..StageDelta::default()
         },
-        stats.rows(),
-        stats.row_bytes(),
+        ClauseOutputFacts {
+            rows: Some(stats.rows.get()),
+            memory_bytes: stats.row_bytes.get(),
+            peak_working_set_bytes: 0,
+        },
         None,
         None,
     );
@@ -330,4 +362,40 @@ fn record_streamed_clause(record: &ParkedRecord<'_>, stats: &StreamedStats) {
     // zero.
     noted.intx = record.intx_facts();
     site.sink.record_clause(noted);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use relate_core::Value;
+
+    use super::StreamedStats;
+    use crate::exec::feed::RowStream;
+    use crate::row::Row;
+
+    fn list_row() -> Row {
+        let mut row = Row::new();
+        row.insert(
+            "ts".to_string(),
+            Value::List(Arc::new((0..64).map(Value::Int).collect())),
+        );
+        row
+    }
+
+    #[test]
+    fn stats_count_every_row_and_measure_the_first() {
+        let stats = StreamedStats::default();
+        stats.note_row(&list_row());
+        stats.note_row(&list_row());
+        assert_eq!(stats.rows.get(), 2);
+        assert!(stats.row_bytes.get() > 0);
+    }
+
+    #[test]
+    fn a_stream_without_a_record_carries_no_stats() {
+        let mut stream = RowStream::emitting_to_completion(std::iter::once(Ok(list_row())), None);
+        assert!(stream.facts().is_none());
+        assert_eq!(stream.drain().unwrap().len(), 1);
+    }
 }

@@ -1,23 +1,38 @@
 //! The builtin registry: the name-to-implementation table (the const rows
-//! plus the generated clock-access rows), the per-row argument contract, and
-//! the determinism classification. The parent module's `function()` is the
-//! dispatch that reads this table.
+//! plus the generated clock-access rows), the per-row argument contract,
+//! the determinism classification, and the expression-shape recognition
+//! shared by the compiler and scalar evaluator. The parent module's
+//! `function()` is the dispatch that reads this table.
 
-use std::collections::BTreeMap;
-
-use relate_core::temporal::{clock_spelling_rows, BetweenUnit, ClockKind, ClockMode};
+use relate_core::temporal::{clock_spelling_rows, BetweenUnit, ClockKind};
 use relate_core::{
-    ArityContract, Result, Value, CHAR_LENGTH_ARITY, FORMAT_ARITY, KEYS_ARITY, NULLIF_ARITY,
-    VECTOR_ARITY,
+    ArityContract, CHAR_LENGTH_ARITY, FORMAT_ARITY, KEYS_ARITY, NULLIF_ARITY, STRING_INDEXOF_ARITY,
+    STRING_JOIN_ARITY, STRING_REGEXREPLACE_ARITY, VECTOR_ARITY,
 };
 use relate_ir::Expr;
 
-use crate::overlay::ExecGraph;
-use crate::row::Row;
-
+use super::implementation::{Applied, Builtin, BuiltinImplementation, Form};
 use super::{
     bar, convert, entity, list, load_csv, math, property, scalar, spatial, string, temporal, vector,
 };
+use crate::eval::case_fold::CaseFold;
+
+/// Whether `name` is registered as one of the case-folding builtins
+/// (`lower`/`toLower` or `upper`/`toUpper`), looked up via [`lookup_builtin`].
+fn case_fold_for(name: &str) -> Option<CaseFold> {
+    match lookup_builtin(name)?.implementation {
+        BuiltinImplementation::Applied(Applied::CaseFold(fold)) => Some(fold),
+        _ => None,
+    }
+}
+
+/// If `expr` is a 1-arg non-distinct `toLower`/`lower`/`toUpper`/`upper`
+/// call (consulted via the one builtin registry), return `(fold, inner_arg)`.
+pub(crate) fn unwrap_case_fold_expr(expr: &Expr) -> Option<(CaseFold, &Expr)> {
+    let (name, arg) = crate::eval::unary_plain_call(expr)?;
+    let fold = name.with_str(case_fold_for)?;
+    Some((fold, arg))
+}
 
 /// Whether a builtin samples the clock or entropy on each call, so two
 /// evaluations in one statement can return different values. This is the
@@ -34,7 +49,7 @@ use super::{
 /// as "no fast path", never as an error.
 pub(crate) fn is_nondeterministic(name: &str) -> bool {
     relate_core::is_statement_volatile(name)
-        || lookup_builtin(&name.to_ascii_lowercase())
+        || lookup_builtin(name)
             .is_some_and(|row| row.nondeterministic || row.implementation.samples_clock())
 }
 
@@ -46,60 +61,6 @@ pub(crate) fn is_nondeterministic(name: &str) -> bool {
 pub(crate) fn is_row_unstable_node(expr: &Expr) -> bool {
     matches!(expr, Expr::Function { name, .. } if name.with_str(is_nondeterministic))
         || expr.is_scope_bearing()
-}
-
-/// A builtin implementation.
-pub(super) type Builtin = fn(&ExecGraph<'_>, &str, Vec<Value>) -> Result<Value>;
-
-/// A form-row implementation: like [`Builtin`], but the call's arguments
-/// arrive **unevaluated** — a form's trailing argument is syntax the form
-/// lowers itself (a property-name identifier, a distance-metric literal),
-/// never a value, so the dispatcher hands it the argument expressions.
-pub(super) type Form = fn(&ExecGraph<'_>, &Row, &BTreeMap<String, Value>, &[Expr]) -> Result<Value>;
-
-/// The implementation shape a builtin row carries, split on the one
-/// policy the dispatcher acts on: a form row takes its arguments
-/// unevaluated, and every value-taking shape wraps an [`Applied`] row —
-/// the dispatcher evaluates the arguments exactly once, in order, before
-/// any implementation runs.
-#[derive(Clone, Copy)]
-pub(super) enum BuiltinImplementation {
-    /// A form row: the implementation receives the call's unevaluated
-    /// argument expressions ([`Form`]).
-    Form(Form),
-    /// A value-taking row: the arguments are evaluated before the
-    /// implementation runs (the dispatcher's one evaluation site).
-    Applied(Applied),
-}
-
-/// The value-taking implementation shapes whose type is part of the
-/// registration: the plain form for every name, and the row shapes that
-/// carry their own data — the clock-access spelling names its kind and
-/// mode, the truncate spelling its kind, the `duration.between`/
-/// `duration.in*` family its [`BetweenUnit`] — so no implementation
-/// re-derives it from the call name.
-#[derive(Clone, Copy)]
-pub(super) enum Applied {
-    Plain(Builtin),
-    Clock(ClockKind, ClockMode),
-    Truncate(ClockKind),
-    /// A `duration.between`/`duration.in*` row: the unit is part of the
-    /// registration, so the implementation never re-derives it from the
-    /// call name.
-    Between(BetweenUnit),
-}
-
-impl BuiltinImplementation {
-    /// Whether the implementation reads the clock on every call: the clock
-    /// accessors do by definition, and the one-argument truncate truncates
-    /// the current value. Derived from the shape, so a row cannot mislabel
-    /// its own sampling.
-    fn samples_clock(self) -> bool {
-        matches!(
-            self,
-            BuiltinImplementation::Applied(Applied::Clock(..) | Applied::Truncate(_))
-        )
-    }
 }
 
 /// One builtin row: implementation plus its per-call determinism
@@ -115,6 +76,11 @@ pub(super) struct BuiltinRow {
     pub(super) implementation: BuiltinImplementation,
     pub(super) nondeterministic: bool,
     pub(super) arity: Arity,
+    /// Whether the call reads a bound entity's live state — its
+    /// properties, labels or endpoints — rather than only its arguments'
+    /// values: the eager clause boundary's entity-read fact (ADR-0859,
+    /// [`reads_entity_state`]).
+    pub(super) reads_entity: bool,
 }
 
 /// A builtin's argument contract (LABS-667) as data — the least and
@@ -277,6 +243,17 @@ pub(super) const ARITY_EXACTLY_FOUR_ENGINE_ONLY: Arity = Arity {
 
     verified: &[],
 };
+/// `string.interp`: the lowered interpolated string literal, whose parts
+/// may be empty (`s''` is the empty string). Engine-internal (users write the
+/// literal, never the call), so `verified` stays empty and the lockstep test
+/// pins the one registered name instead.
+pub(super) const ARITY_ANY_LOWERED_INTERP: Arity = Arity {
+    min: 0,
+    max: None,
+    requirement: "accepts any number of arguments",
+
+    verified: &[],
+};
 /// `property_exists` (CIP-247) and `vector_norm` (CIP-214): exactly two
 /// arguments, the second of which is the literal the form lowers itself
 /// (the property-name identifier, the distance metric).
@@ -343,8 +320,10 @@ const ARITY_NULLIF: Arity =
 const ARITY_FORMAT: Arity =
     shared_arity(FORMAT_ARITY, "requires one or two arguments", &["format"]);
 
-/// `vector()`: exactly three, from the shared contract.
-const ARITY_VECTOR: Arity = shared_arity(VECTOR_ARITY, "requires three arguments", &["vector"]);
+/// `vector()`: two or three (the coordinate kind is optional, ADR-0822),
+/// from the shared contract.
+const ARITY_VECTOR: Arity =
+    shared_arity(VECTOR_ARITY, "requires two or three arguments", &["vector"]);
 
 /// `char_length()`/`character_length()`: exactly one, from the shared contract.
 const ARITY_CHAR_LENGTH: Arity = shared_arity(
@@ -358,6 +337,27 @@ const ARITY_CHAR_LENGTH: Arity = shared_arity(
 /// count and the layer's 42I13 wording).
 const ARITY_KEYS: Arity = shared_arity(KEYS_ARITY, "requires exactly one argument", &["keys"]);
 
+/// `string.indexOf()`: exactly two, from the shared contract.
+const ARITY_STRING_INDEXOF: Arity = shared_arity(
+    STRING_INDEXOF_ARITY,
+    "requires exactly two arguments",
+    &["string.indexof"],
+);
+
+/// `string.join()`: exactly two, from the shared contract.
+const ARITY_STRING_JOIN: Arity = shared_arity(
+    STRING_JOIN_ARITY,
+    "requires exactly two arguments",
+    &["string.join"],
+);
+
+/// `string.regexReplace()`: exactly three, from the shared contract.
+const ARITY_STRING_REGEXREPLACE: Arity = shared_arity(
+    STRING_REGEXREPLACE_ARITY,
+    "requires exactly three arguments",
+    &["string.regexreplace"],
+);
+
 /// The one spelling of the row-driven arity rejection (LABS-667): it names
 /// the function, the requirement, and the count — the Neo4j 42I13 shape.
 pub(super) fn arity_rejection(name: &str, requirement: &str, got: usize) -> String {
@@ -369,7 +369,7 @@ pub(super) fn arity_rejection(name: &str, requirement: &str, got: usize) -> Stri
 /// The row constructor: every registration states its argument contract
 /// (LABS-667) — no defaulting, so a builtin cannot reach the table without
 /// the arity decision being made where its implementation is registered.
-pub(super) const fn row(
+const fn row(
     name: &'static str,
     implementation: Builtin,
     nondeterministic: bool,
@@ -380,6 +380,19 @@ pub(super) const fn row(
         implementation: BuiltinImplementation::Applied(Applied::Plain(implementation)),
         nondeterministic,
         arity,
+        reads_entity: false,
+    }
+}
+
+/// Row constructor for a `toLower`/`lower`/`toUpper`/`upper` spelling: the row
+/// carries its [`CaseFold`] direction, mirroring [`between_row`].
+const fn case_fold_row(name: &'static str, fold: CaseFold) -> BuiltinRow {
+    BuiltinRow {
+        name,
+        implementation: BuiltinImplementation::Applied(Applied::CaseFold(fold)),
+        nondeterministic: false,
+        arity: ARITY_AT_LEAST_ONE,
+        reads_entity: false,
     }
 }
 
@@ -391,6 +404,7 @@ pub(super) const fn between_row(name: &'static str, unit: BetweenUnit) -> Builti
         implementation: BuiltinImplementation::Applied(Applied::Between(unit)),
         nondeterministic: false,
         arity: ARITY_EXACTLY_TWO,
+        reads_entity: false,
     }
 }
 
@@ -404,6 +418,7 @@ pub(super) const fn form_row(name: &'static str, form: Form, arity: Arity) -> Bu
         implementation: BuiltinImplementation::Form(form),
         nondeterministic: false,
         arity,
+        reads_entity: false,
     }
 }
 
@@ -418,7 +433,38 @@ pub(super) const fn row_state_form_row(name: &'static str, form: Form, arity: Ar
         implementation: BuiltinImplementation::Form(form),
         nondeterministic: true,
         arity,
+        reads_entity: false,
     }
+}
+
+/// Row constructor for a builtin that reads a bound entity's live state
+/// (`properties()`, `keys()`, `labels()`, `point()` over an entity,
+/// `startNode()`/`endNode()`): the eager clause boundary orders it after
+/// every pending write to that state (ADR-0859).
+pub(super) const fn entity_row(
+    name: &'static str,
+    implementation: Builtin,
+    arity: Arity,
+) -> BuiltinRow {
+    BuiltinRow {
+        reads_entity: true,
+        ..row(name, implementation, false, arity)
+    }
+}
+
+/// [`entity_row`]'s form twin (`property_exists`).
+pub(super) const fn entity_form_row(name: &'static str, form: Form, arity: Arity) -> BuiltinRow {
+    BuiltinRow {
+        reads_entity: true,
+        ..form_row(name, form, arity)
+    }
+}
+
+/// Whether a call to `name` reads a bound entity's live state — the one
+/// classification site the eager clause boundary's footprint reads
+/// (ADR-0859), case-insensitive like [`is_nondeterministic`].
+pub(crate) fn reads_entity_state(name: &str) -> bool {
+    lookup_builtin(&name.to_ascii_lowercase()).is_some_and(|row| row.reads_entity)
 }
 
 /// Row constructor for a `<kind>.truncate` spelling: the row carries the
@@ -429,6 +475,7 @@ pub(super) const fn truncate_row(name: &'static str, kind: ClockKind) -> Builtin
         implementation: BuiltinImplementation::Applied(Applied::Truncate(kind)),
         nondeterministic: false,
         arity: ARITY_ONE_TO_THREE,
+        reads_entity: false,
     }
 }
 
@@ -463,7 +510,13 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
         false,
         ARITY_CHAR_LENGTH,
     ),
-    row("coalesce", scalar::bi_coalesce, false, ARITY_AT_LEAST_ONE),
+    BuiltinRow {
+        name: "coalesce",
+        implementation: BuiltinImplementation::FirstNonNull,
+        nondeterministic: false,
+        arity: ARITY_AT_LEAST_ONE,
+        reads_entity: false,
+    },
     row(
         "coll.distinct",
         list::bi_coll_distinct,
@@ -555,7 +608,7 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
     between_row("duration.inseconds", BetweenUnit::Seconds),
     row("e", math::bi_e, false, ARITY_EXACT_ZERO),
     row("elementid", entity::bi_elementid, false, ARITY_EXACTLY_ONE),
-    row("endnode", entity::bi_endnode, false, ARITY_AT_LEAST_ONE),
+    entity_row("endnode", entity::bi_endnode, ARITY_AT_LEAST_ONE),
     row("exists", scalar::bi_exists, false, ARITY_AT_LEAST_ONE),
     row("exp", math::bi_exp, false, ARITY_AT_LEAST_ONE),
     row_state_form_row("file", load_csv::file_form, ARITY_EXACT_ZERO_LOAD_CSV),
@@ -566,8 +619,8 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
     row("id", entity::bi_id, false, ARITY_AT_LEAST_ONE),
     row("isempty", list::bi_isempty, false, ARITY_AT_LEAST_ONE),
     row("isnan", math::bi_isnan, false, ARITY_EXACTLY_ONE),
-    row("keys", entity::bi_keys, false, ARITY_KEYS),
-    row("labels", entity::bi_labels, false, ARITY_AT_LEAST_ONE),
+    entity_row("keys", entity::bi_keys, ARITY_KEYS),
+    entity_row("labels", entity::bi_labels, ARITY_AT_LEAST_ONE),
     row("last", list::bi_last, false, ARITY_AT_LEAST_ONE),
     row("left", string::bi_left, false, ARITY_AT_LEAST_ONE),
     form_row("length", list::length_form, ARITY_AT_LEAST_ONE),
@@ -611,7 +664,7 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
     truncate_row("localtime.truncate", ClockKind::LocalTime),
     row("log", math::bi_ln, false, ARITY_AT_LEAST_ONE),
     row("log10", math::bi_log10, false, ARITY_AT_LEAST_ONE),
-    row("lower", string::bi_lower, false, ARITY_AT_LEAST_ONE),
+    case_fold_row("lower", CaseFold::Lower),
     row("ltrim", string::bi_ltrim, false, ARITY_AT_LEAST_ONE),
     row("nodes", entity::bi_nodes, false, ARITY_AT_LEAST_ONE),
     row("normalize", string::bi_normalize, false, ARITY_AT_LEAST_ONE),
@@ -623,7 +676,7 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
         ARITY_AT_LEAST_ONE,
     ),
     row("pi", math::bi_pi, false, ARITY_EXACT_ZERO),
-    row("point", spatial::bi_point, false, ARITY_AT_LEAST_ONE),
+    entity_row("point", spatial::bi_point, ARITY_AT_LEAST_ONE),
     row(
         "point.distance",
         spatial::bi_distance,
@@ -636,13 +689,8 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
         false,
         ARITY_AT_LEAST_ONE,
     ),
-    row(
-        "properties",
-        entity::bi_properties,
-        false,
-        ARITY_AT_LEAST_ONE,
-    ),
-    form_row(
+    entity_row("properties", entity::bi_properties, ARITY_AT_LEAST_ONE),
+    entity_form_row(
         "property_exists",
         property::property_exists,
         ARITY_EXACTLY_TWO_FORMS,
@@ -671,30 +719,30 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
     row("size", list::bi_size, false, ARITY_AT_LEAST_ONE),
     row("split", string::bi_split, false, ARITY_EXACTLY_TWO_STRINGS),
     row("sqrt", math::bi_sqrt, false, ARITY_AT_LEAST_ONE),
-    row("startnode", entity::bi_startnode, false, ARITY_AT_LEAST_ONE),
+    entity_row("startnode", entity::bi_startnode, ARITY_AT_LEAST_ONE),
     row(
         "string.indexof",
         string::bi_string_indexof,
         false,
-        ARITY_AT_LEAST_ONE,
+        ARITY_STRING_INDEXOF,
     ),
     row(
         "string.interp",
         string::bi_string_interp,
         false,
-        ARITY_AT_LEAST_ONE,
+        ARITY_ANY_LOWERED_INTERP,
     ),
     row(
         "string.join",
         string::bi_string_join,
         false,
-        ARITY_AT_LEAST_ONE,
+        ARITY_STRING_JOIN,
     ),
     row(
         "string.regexreplace",
         string::bi_string_regexreplace,
         false,
-        ARITY_AT_LEAST_ONE,
+        ARITY_STRING_REGEXREPLACE,
     ),
     row("substring", string::bi_substring, false, ARITY_AT_LEAST_ONE),
     row("tail", list::bi_tail, false, ARITY_AT_LEAST_ONE),
@@ -746,7 +794,7 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
         false,
         ARITY_AT_LEAST_ONE,
     ),
-    row("tolower", string::bi_lower, false, ARITY_AT_LEAST_ONE),
+    case_fold_row("tolower", CaseFold::Lower),
     row("tostring", convert::bi_tostring, false, ARITY_EXACTLY_ONE),
     row(
         "tostringlist",
@@ -760,7 +808,7 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
         false,
         ARITY_EXACTLY_ONE,
     ),
-    row("toupper", string::bi_upper, false, ARITY_AT_LEAST_ONE),
+    case_fold_row("toupper", CaseFold::Upper),
     row("trim", string::bi_trim, false, ARITY_AT_LEAST_ONE),
     row(
         "trim_leading",
@@ -776,7 +824,7 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
         ARITY_AT_LEAST_ONE,
     ),
     row("type", entity::bi_type, false, ARITY_AT_LEAST_ONE),
-    row("upper", string::bi_upper, false, ARITY_AT_LEAST_ONE),
+    case_fold_row("upper", CaseFold::Upper),
     row("uuid", entity::bi_uuid, false, ARITY_AT_MOST_TWO),
     row(
         "uuid.leastsignificantbits",
@@ -851,15 +899,30 @@ pub(super) fn builtins() -> &'static [BuiltinRow] {
             // ([`is_nondeterministic`]), like the truncate rows.
             nondeterministic: false,
             arity: ARITY_AT_MOST_ONE,
+            reads_entity: false,
         }));
-        rows.sort_by_key(|row| row.name);
+        rows.sort_by(|a, b| {
+            relate_names::FunctionName::folded_bytes(a.name)
+                .cmp(relate_names::FunctionName::folded_bytes(b.name))
+        });
+        debug_assert!(
+            rows.iter()
+                .all(|row| row.name.bytes().all(|b| !b.is_ascii_uppercase())),
+            "every builtin registry row name must be lowercase"
+        );
         rows
     })
 }
 
+/// Case-insensitive lookup over the sorted [`builtins`] table without
+/// allocating a lowercased `String`.
 pub(super) fn lookup_builtin(name: &str) -> Option<&'static BuiltinRow> {
-    builtins()
-        .binary_search_by_key(&name, |row| row.name)
+    let table = builtins();
+    table
+        .binary_search_by(|row| {
+            relate_names::FunctionName::folded_bytes(row.name)
+                .cmp(relate_names::FunctionName::folded_bytes(name))
+        })
         .ok()
-        .map(|i| &builtins()[i])
+        .map(|i| &table[i])
 }

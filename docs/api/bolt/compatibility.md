@@ -312,7 +312,7 @@ client, not the server.
   clearly distinguishable from Neo4j's `['5.26.32']`), `CALL
   db.info()`, `SHOW DATABASES`, `SHOW INDEXES`. The procedure shapes
   are pinned by `relate/relate/tests/integration/dbms_procedures.rs` and
-  `relate/relate/tests/namespace.rs`.
+  `relate/relate/tests/integration/namespace.rs`.
 - **The Bolt 5 handshake extras are harmless — no workaround
   (LABS-598).** None of neo4j-go-driver v5.28.5's Bolt 5 handshake
   extras break Relate's 4.4 path: the manifest-marker proposal
@@ -327,7 +327,8 @@ client, not the server.
 - **The official Java and Python drivers need the `--bolt-identity`
   shim (LABS-649).** The neo4j-java-driver (since 5.0, every 5.x/6.x;
   4.4.x predates the check) and the neo4j-python-driver (verified
-  5.23 through 5.28) both validate the HELLO SUCCESS `server` agent and
+  5.23 through 5.28; re-verified on Python 5.28.8 and Java 5.28.5 and 6.5.0:
+  each refuses the default identity and connects behind the shim) both validate the HELLO SUCCESS `server` agent and
   throw `UntrustedServerException` / `UnsupportedServerProduct` unless
   it starts with `Neo4j/` — the default `Relate/<version>` identity
   (ADR-0293) is rejected. The neo4j-go-driver does not gate, so it keeps

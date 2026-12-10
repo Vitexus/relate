@@ -9,20 +9,129 @@ use relate_ir::Direction;
 use crate::graph::HopBuf;
 use crate::hash_seed::IdMap;
 
+use super::dag::{CountOutcome, ShortestCount};
 use super::scratch::{BfsScratch, BidirBorrow, TreeView};
-use super::{unique_rels, Search};
+use super::{unique_rels, FrontierEdges, Search};
 
 impl Search<'_, '_> {
+    /// Stream the pair answer as trails: every shortest trail lazily for an
+    /// all-path search (`all`), or the one [`pair`] picks otherwise, stopping
+    /// immediately when `on_trail` returns `Ok(true)`. Order unspecified for
+    /// the all-path form. Same precondition as [`pair`].
+    pub(crate) fn for_each_pair_trail(
+        &self,
+        start: NodeId,
+        end: NodeId,
+        mut on_trail: impl FnMut(&[RelId]) -> Result<bool>,
+    ) -> Result<bool> {
+        if self.all {
+            self.for_each_all_shortest_trail(start, end, on_trail)
+        } else if let Some(trail) = pair(self, start, end)? {
+            on_trail(&trail)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// The pair answer as trails: every shortest trail for an all-path
     /// search (`all`), the one [`pair`] picks (or none) otherwise. Order
     /// unspecified for the all-path form. Same precondition as [`pair`].
+    #[cfg(test)]
     pub(crate) fn pair_trails(&self, start: NodeId, end: NodeId) -> Result<Vec<Vec<RelId>>> {
+        let mut out = Vec::new();
+        self.for_each_pair_trail(start, end, |trail| {
+            out.push(trail.to_vec());
+            Ok(false)
+        })?;
+        Ok(out)
+    }
+
+    /// The pair answer as `(depth, count)` without constructing any trail:
+    /// bidirectional DAG counting for an all-path search (`all`), or
+    /// distance-only search (`count = 1`) for a single-path search.
+    /// Same precondition as [`pair`].
+    pub(crate) fn pair_count(&self, start: NodeId, end: NodeId) -> Result<CountOutcome> {
         if self.all {
-            self.all_shortest_trails(start, end)
+            self.all_shortest_count(start, end)
         } else {
-            Ok(pair(self, start, end)?.into_iter().collect())
+            Ok(match pair_distance(self, start, end)? {
+                Some(depth) => CountOutcome::Some(ShortestCount { depth, count: 1 }),
+                None => CountOutcome::None,
+            })
         }
     }
+}
+
+/// Shortest trail length from `start` to `end` (1 to `max`) without
+/// allocating a `Vec<RelId>` trail; `None` when unreachable.
+fn pair_distance(s: &Search<'_, '_>, start: NodeId, end: NodeId) -> Result<Option<u32>> {
+    debug_assert!(
+        start != end && s.min <= 1,
+        "pair search needs distinct ends and min_hops <= 1"
+    );
+    if s.max == 0 {
+        return Ok(None);
+    }
+    if s.dir != Direction::Both && s.min >= 1 && s.max <= 3 {
+        shallow_distance(s, start, end)
+    } else {
+        bidir_distance(s, start, end)
+    }
+}
+
+/// Distance-only counterpart to [`shallow`]: returns `Some(1 | 2 | 3)`
+/// without constructing any `Vec<RelId>` trail.
+fn shallow_distance(s: &Search<'_, '_>, start: NodeId, end: NodeId) -> Result<Option<u32>> {
+    let s1 = s.hops(start)?;
+    if s1.iter().any(|&(n, _)| n == end) {
+        return Ok(Some(1));
+    }
+    if s.max < 2 {
+        return Ok(None);
+    }
+    let back = s.reversed();
+    let t1 = back.hops(end)?;
+    let s1 = filter_interior(s, s1)?;
+    let t1 = filter_interior(s, t1)?;
+    let t1_at: IdMap<NodeId, RelId> = t1.iter().copied().collect();
+    if s1
+        .iter()
+        .any(|&(mid, r1)| t1_at.get(&mid).is_some_and(|&r2| r1 != r2))
+    {
+        return Ok(Some(2));
+    }
+    if s.max < 3 {
+        return Ok(None);
+    }
+    let s1_at: IdMap<NodeId, RelId> = s1.iter().copied().collect();
+    let (near_search, near, far_at) = if s1.len() <= t1.len() {
+        (s.clone(), &s1, &t1_at)
+    } else {
+        (back, &t1, &s1_at)
+    };
+    let mut found = false;
+    for &(at, r_near) in near {
+        near_search.each_hop(at, |n, r2| {
+            if !found {
+                if let Some(&r_far) = far_at.get(&n) {
+                    if r_near != r2 && r2 != r_far && r_near != r_far {
+                        found = true;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if found {
+            return Ok(Some(3));
+        }
+    }
+    Ok(None)
+}
+
+/// Distance-only counterpart to [`bidir`]: finds the shortest meet length
+/// without calling [`meet_trail`] to materialize the winning trail.
+fn bidir_distance(s: &Search<'_, '_>, start: NodeId, end: NodeId) -> Result<Option<u32>> {
+    bidir_drive(s, start, end, |m, _, _| m.len)
 }
 
 /// One shortest trail from `start` to `end`, start first, of length 1 to
@@ -126,7 +235,7 @@ struct Side<'s, 'a, 'g> {
     search: Search<'a, 'g>,
     q: &'s mut VecDeque<(NodeId, u32)>,
     tree: TreeView<'s>,
-    frontier_edges: usize,
+    frontier_edges: FrontierEdges,
 }
 
 impl<'s, 'a, 'g> Side<'s, 'a, 'g> {
@@ -136,20 +245,95 @@ impl<'s, 'a, 'g> Side<'s, 'a, 'g> {
         q: &'s mut VecDeque<(NodeId, u32)>,
         mut tree: TreeView<'s>,
     ) -> Self {
-        let frontier_edges = search.node_degree(origin);
         q.push_back((origin, 0));
         tree.insert_root(origin);
         Self {
             search,
             q,
             tree,
-            frontier_edges,
+            frontier_edges: FrontierEdges::default(),
         }
     }
 
     /// Depth of the layer to expand next.
     fn depth(&self) -> Option<u32> {
         self.q.front().map(|&(_, d)| d)
+    }
+
+    /// Total edge degree of the front layer of `self.q`, computed once per
+    /// actually compared layer under a single held `AdjReadGuards`.
+    fn layer_edges(&mut self) -> usize {
+        let layer = self
+            .depth()
+            .expect("layer_edges called only while front layer is non-empty");
+        let search = &self.search;
+        let q = &*self.q;
+        self.frontier_edges.get(|| {
+            search.frontier_edges(
+                q.iter()
+                    .take_while(|&&(_, d)| d == layer)
+                    .map(|&(node, _)| node),
+            )
+        })
+    }
+
+    /// Expand the front layer of `self.q`, invalidating `frontier_edges` and
+    /// returning the best meet strictly shorter than `gate`, recorded
+    /// un-oriented.
+    fn expand_layer(
+        &mut self,
+        other: &Side<'_, '_, '_>,
+        hop_buf: &mut HopBuf,
+        mut gate: Option<u32>,
+    ) -> Result<Option<Meet>> {
+        let layer = self
+            .depth()
+            .expect("expand_layer called only while front layer is non-empty");
+        self.frontier_edges.clear();
+        let max = self.search.max;
+        let mut meet = None;
+        while let Some(&(cur, d)) = self.q.front() {
+            if d != layer {
+                break;
+            }
+            self.q.pop_front();
+            let cur_parent = parent_rel(&self.tree, cur);
+            let tree = &mut self.tree;
+            let q = &mut self.q;
+            self.search.each_hop_with_buf(hop_buf, cur, |next, rid| {
+                if cur_parent == Some(rid) {
+                    return Ok(());
+                }
+                if let Some((od, _)) = other.tree.get(next) {
+                    let len = layer.saturating_add(1).saturating_add(od);
+                    if parent_rel(&other.tree, next) != Some(rid)
+                        && len <= max
+                        && gate.is_none_or(|b| len < b)
+                    {
+                        // Reordering keeps a trail's relationships, so the
+                        // un-oriented halves settle uniqueness here.
+                        let trail =
+                            [trail_to(tree, cur), vec![rid], trail_to(&other.tree, next)].concat();
+                        if unique_rels(&trail) {
+                            gate = Some(len);
+                            meet = Some(Meet {
+                                len,
+                                front_at: cur,
+                                rid,
+                                back_at: next,
+                            });
+                        }
+                    }
+                }
+                if tree.try_insert_with(next, layer + 1, Some((cur, rid)), || {
+                    self.search.admits_interior(next)
+                })? {
+                    q.push_back((next, layer + 1));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(meet)
     }
 }
 
@@ -174,9 +358,15 @@ fn parent_rel(tree: &TreeView<'_>, at: NodeId) -> Option<RelId> {
     tree.get(at).and_then(|(_, p)| p).map(|(_, rid)| rid)
 }
 
-/// ADR-0034: BFS from both ends, always expanding the side with the
-/// smaller frontier layer.
-fn bidir(s: &Search<'_, '_>, start: NodeId, end: NodeId) -> Result<Option<Vec<RelId>>> {
+/// Shared bidirectional BFS driver (ADR-0034): borrows or allocates
+/// [`BfsScratch`], expands whichever side [`super::cheaper_frontier`] selects,
+/// and invokes `on_meet` once with the winning front-to-back [`Meet`].
+fn bidir_drive<T>(
+    s: &Search<'_, '_>,
+    start: NodeId,
+    end: NodeId,
+    on_meet: impl FnOnce(&Meet, &TreeView<'_>, &TreeView<'_>) -> T,
+) -> Result<Option<T>> {
     let mut borrowed = s.bfs.and_then(|c| c.try_borrow_mut().ok());
     let mut local = BfsScratch::default();
     let allow_dense = borrowed.is_some();
@@ -185,7 +375,7 @@ fn bidir(s: &Search<'_, '_>, start: NodeId, end: NodeId) -> Result<Option<Vec<Re
         None => &mut local,
     };
     let span = usize::try_from(s.graph.node_id_bound()).unwrap_or(usize::MAX);
-    let (meet, visited) = {
+    let (answer, visited) = {
         let BidirBorrow {
             hop_buf,
             front_q,
@@ -195,7 +385,7 @@ fn bidir(s: &Search<'_, '_>, start: NodeId, end: NodeId) -> Result<Option<Vec<Re
         } = scratch.prepare_bidir(span, allow_dense);
         let mut front = Side::new(s.clone(), start, front_q, front_tree);
         let mut back = Side::new(s.reversed(), end, back_q, back_tree);
-        let mut meet: Option<Vec<RelId>> = None;
+        let mut best: Option<Meet> = None;
         // Every layer below both heads is finished, so some split of every
         // trail of length ≤ df + db was already checked as a meet. With start
         // ≠ end and min_hops ≤ 1 the split of a shortest path is always
@@ -205,49 +395,57 @@ fn bidir(s: &Search<'_, '_>, start: NodeId, end: NodeId) -> Result<Option<Vec<Re
             // The next joining relationship makes a trail of df + db + 1. Past
             // max_hops it cannot be legal; do not walk the other max-hop ball.
             let next = u64::from(df) + u64::from(db) + 1;
-            if next > u64::from(s.max) || meet.as_ref().is_some_and(|m| next >= m.len() as u64) {
+            if next > u64::from(s.max) || best.as_ref().is_some_and(|m| next >= u64::from(m.len)) {
                 break;
             }
-            let best = meet.as_ref().map(Vec::len);
-            if (front.frontier_edges, front.q.len()) <= (back.frontier_edges, back.q.len()) {
-                // Front expanded: its tree holds the start half of the trail.
-                if let Some(m) = expand_layer(&mut front, &back, hop_buf, best)? {
-                    meet = Some(meet_trail(
-                        &front.tree,
-                        m.side_at,
-                        m.rid,
-                        &back.tree,
-                        m.other_at,
-                    ));
-                }
+            let gate = best.as_ref().map(|m| m.len);
+            let front_first = super::cheaper_frontier(
+                (front.layer_edges(), front.q.len(), df),
+                (back.layer_edges(), back.q.len(), db),
+            );
+            let found = if front_first {
+                front.expand_layer(&back, hop_buf, gate)?
             } else {
-                // Back expanded: its tree holds the end half of the trail.
-                if let Some(m) = expand_layer(&mut back, &front, hop_buf, best)? {
-                    meet = Some(meet_trail(
-                        &front.tree,
-                        m.other_at,
-                        m.rid,
-                        &back.tree,
-                        m.side_at,
-                    ));
-                }
+                back.expand_layer(&front, hop_buf, gate)?.map(Meet::flip)
+            };
+            if let Some(m) = found {
+                best = Some(m);
             }
         }
+        let answer = best.map(|m| on_meet(&m, &front.tree, &back.tree));
         let visited = front.tree.sparse_len() + back.tree.sparse_len();
-        (meet, visited)
+        (answer, visited)
     };
     scratch.finish_bidir(visited);
-    Ok(meet)
+    Ok(answer)
 }
 
-/// A meet of the two searches, recorded un-oriented by the expansion that
-/// found it: its length, the node of the expanded side it joins from, the
-/// joining relationship, and the node of the other side it joins at.
+/// ADR-0034: bidirectional BFS trail search via [`bidir_drive`].
+fn bidir(s: &Search<'_, '_>, start: NodeId, end: NodeId) -> Result<Option<Vec<RelId>>> {
+    bidir_drive(s, start, end, |m, front_tree, back_tree| {
+        meet_trail(front_tree, m.front_at, m.rid, back_tree, m.back_at)
+    })
+}
+
+/// A meet of the two searches, oriented front-to-back once returned from
+/// `bidir_drive`: its length, the front-tree node it joins from, the joining
+/// relationship, and the back-tree node it joins at.
 struct Meet {
-    len: usize,
-    side_at: NodeId,
+    len: u32,
+    front_at: NodeId,
     rid: RelId,
-    other_at: NodeId,
+    back_at: NodeId,
+}
+
+impl Meet {
+    fn flip(self) -> Self {
+        Self {
+            len: self.len,
+            front_at: self.back_at,
+            rid: self.rid,
+            back_at: self.front_at,
+        }
+    }
 }
 
 /// The start → end trail through a meet: the front tree's trail to
@@ -266,70 +464,4 @@ fn meet_trail(
     rest.reverse();
     trail.extend(rest);
     trail
-}
-
-/// Expand `side`'s next layer, returning the best meet it found: one
-/// strictly shorter than `best` (the current best meet's length), recorded
-/// un-oriented — the caller knows which side it expanded and assembles the
-/// trail.
-fn expand_layer(
-    side: &mut Side<'_, '_, '_>,
-    other: &Side<'_, '_, '_>,
-    hop_buf: &mut HopBuf,
-    best: Option<usize>,
-) -> Result<Option<Meet>> {
-    let Some(layer) = side.depth() else {
-        return Ok(None);
-    };
-    let max = side.search.max;
-    let mut next_edges: usize = 0;
-    let Side {
-        search,
-        q,
-        tree,
-        frontier_edges,
-    } = side;
-    let mut meet = None;
-    while let Some(&(cur, d)) = q.front() {
-        if d != layer {
-            break;
-        }
-        q.pop_front();
-        let cur_parent = parent_rel(tree, cur);
-        search.each_hop_with_buf(hop_buf, cur, |next, rid| {
-            if cur_parent == Some(rid) {
-                return Ok(());
-            }
-            if let Some((od, _)) = other.tree.get(next) {
-                let len = (layer + 1) as usize + od as usize;
-                let gate = meet.as_ref().map_or(best, |m: &Meet| Some(m.len));
-                if parent_rel(&other.tree, next) != Some(rid)
-                    && len <= max as usize
-                    && gate.is_none_or(|b| len < b)
-                {
-                    // Reordering keeps a trail's relationships, so the
-                    // un-oriented halves settle uniqueness here.
-                    let trail =
-                        [trail_to(tree, cur), vec![rid], trail_to(&other.tree, next)].concat();
-                    if unique_rels(&trail) {
-                        meet = Some(Meet {
-                            len,
-                            side_at: cur,
-                            rid,
-                            other_at: next,
-                        });
-                    }
-                }
-            }
-            if tree.try_insert_with(next, layer + 1, Some((cur, rid)), || {
-                search.admits_interior(next)
-            })? {
-                q.push_back((next, layer + 1));
-                next_edges = next_edges.saturating_add(search.node_degree(next));
-            }
-            Ok(())
-        })?;
-    }
-    *frontier_edges = next_edges;
-    Ok(meet)
 }

@@ -4,11 +4,13 @@
 //! Invoked directly inside `morsel_agg`, `morsel_pipeline`, and
 //! `kernels/chain_tally` — no separate top-level executor rung.
 
+mod head_hop;
 #[cfg(test)]
 mod label_or_tests;
 mod star;
 #[cfg(test)]
 mod star_tests;
+pub(super) use head_hop::{BothEndDegreePlan, HeadHopDegreePlan};
 pub(crate) use star::try_fold_star_degree_count;
 
 use relate_core::{Error, NodeId, Result};
@@ -21,9 +23,11 @@ use crate::overlay::ExecGraph;
 use crate::store::RelTypes;
 
 use super::kernels::matcher::{self, Chain, Hop};
-use super::kernels::program::{labels_servable, NodeTarget, Prog};
+use super::kernels::program::{NodeTarget, Prog};
 use super::kernels::scan_segment;
-use super::morsel_pipeline::{MorselChunk, MorselSink, PreparedNodeFilter};
+use super::morsel_node_filter::PreparedNodeFilter;
+use super::morsel_pipeline::MorselChunk;
+use super::morsel_pipeline_sink::MorselSink;
 use super::pushdown::Residual;
 use super::WalkTallies;
 
@@ -39,12 +43,14 @@ pub(crate) struct ProvenHop {
 
 /// Whether `target` constrains only static labels (no dynamic label expression,
 /// property map, inline `WHERE`, or compiled predicate) — read from the
-/// compiled vocabulary: `compile_node` declines an inline `WHERE` and a
-/// label requirement the retained list cannot serve, and leaves `prog`
-/// bare exactly when nothing else was compiled, so a bare program over a
-/// servable pattern is the one labels-only proof.
-pub(crate) fn is_labels_only(target: &NodeTarget<'_>) -> bool {
-    labels_servable(target.pattern) && matches!(target.prog, Prog::Bare)
+/// compiled vocabulary: `compile_node` declines an inline `WHERE`, and a
+/// label requirement outside the exact keyed shapes (`Exact`, a
+/// disjunction fold) the retained list cannot answer by name, and
+/// leaves `prog` bare exactly when nothing else was compiled, so a
+/// bare program over an exactly-answering pattern is the one
+/// labels-only proof.
+fn is_labels_only(target: &NodeTarget<'_>) -> bool {
+    target.pattern.scan_answers_exactly() && matches!(target.prog, Prog::Bare)
 }
 
 impl ProvenHop {
@@ -496,59 +502,6 @@ impl TerminalHopCount {
     }
 }
 
-/// Both-end degree-count plan for `k >= 3` chains: folds `hops[0]` into an
-/// `O(1)` per-node head weight on slot 1 and `hops[k - 1]` into an `O(1)`
-/// [`TerminalHopCount`] on slot `k - 1`, traversing only the `k - 2` middle
-/// hops in `MorselPipeline`.
-pub(crate) struct BothEndDegreePlan {
-    pub(crate) head: ProvenHop,
-    pub(crate) terminal: TerminalHopCount,
-}
-
-impl BothEndDegreePlan {
-    /// Prove that both `hops[0]` and `hops[k - 1]` can be folded into `O(1)`
-    /// degrees while `hops[1..(k - 1)]` run in `MorselPipeline`.
-    pub(crate) fn prove(ctx: ExecCtx<'_>, chain: &Chain<'_>) -> Option<Self> {
-        let k = chain.hops.len();
-        if k < 3 {
-            return None;
-        }
-        if chain.hops[0].expand_into.is_some()
-            || chain.hops[1..].iter().any(|h| h.expand_into == Some(0))
-            || chain.cross_filters.iter().any(|f| f.slots().contains(&0))
-        {
-            return None;
-        }
-        let terminal = TerminalHopCount::prove(ctx, chain)?;
-        let head = ProvenHop::prove(
-            ctx,
-            chain.hops[0].rel,
-            chain.hops[0].traverse.flip(),
-            &chain.start,
-        )?;
-        if head.write_epoch != terminal.write_epoch() {
-            return None;
-        }
-        // Hop 0's relationship types must be completely disjoint from all
-        // remaining hops so no head-hop edge can collide under
-        // `DifferentRelationships`.
-        for hop in &chain.hops[1..] {
-            let other = ctx.graph.rel_types_of(hop.rel);
-            let ids = other.ids()?;
-            if ids.into_iter().any(|id| head.type_ids.contains(&id)) {
-                return None;
-            }
-        }
-        Some(Self { head, terminal })
-    }
-
-    #[inline]
-    pub(crate) fn is_still_valid(&self, graph: &ExecGraph<'_>) -> bool {
-        debug_assert_eq!(self.head.write_epoch, self.terminal.write_epoch());
-        self.terminal.is_still_valid(graph)
-    }
-}
-
 /// Grouping mode of a `morsel_agg` sink, used to select which degree-count
 /// path can populate it directly (ADR-0739).
 #[derive(Clone, Copy)]
@@ -588,14 +541,28 @@ pub(crate) enum MorselAggDegreePlan<'a> {
 }
 
 impl<'a> MorselAggDegreePlan<'a> {
-    /// Prove the highest-leverage `O(1)` degree-count shortcut for a single
-    /// entering row: 1-hop degree count, 2-hop degree product, or terminal-hop
-    /// short-circuit.
+    /// Which `(slot, target)` this proved plan scans as its anchor stream.
+    pub(crate) fn anchor(&self, chain: &'a Chain<'a>) -> (usize, &'a NodeTarget<'a>) {
+        match self {
+            Self::OneHop {
+                anchor_slot,
+                anchor_target,
+                ..
+            } => (*anchor_slot, anchor_target),
+            Self::TwoHop { middle_target, .. } => (1, middle_target),
+            Self::Terminal { .. } => (0, &chain.start),
+        }
+    }
+
+    /// Prove the highest-leverage `O(1)` degree-count shortcut given which
+    /// pattern slots are already bound (`bound_slots[i] == true` when slot `i`
+    /// is restricted by the driving table): 1-hop degree count, 2-hop degree
+    /// product, or terminal-hop short-circuit.
     pub(crate) fn prove(
         ctx: ExecCtx<'_>,
         chain: &'a Chain<'a>,
         target: &impl DegreeAggTarget,
-        bound_nodes: &[Option<NodeId>],
+        bound_slots: &[bool],
     ) -> Option<Self> {
         let hops = chain.hops.len();
         let mode = target.group_mode();
@@ -610,7 +577,7 @@ impl<'a> MorselAggDegreePlan<'a> {
                 _ => &[],
             };
             for &slot in candidate_slots {
-                if bound_nodes[1 - slot].is_some() {
+                if bound_slots[1 - slot] {
                     continue;
                 }
                 let (anchor_target, dir, endpoint) = if slot == 0 {
@@ -619,6 +586,28 @@ impl<'a> MorselAggDegreePlan<'a> {
                     (&hop.target, hop.traverse.flip(), &chain.start)
                 };
                 if let Some(proven) = ProvenHop::prove(ctx, hop.rel, dir, endpoint) {
+                    // Reversing a 1-hop pattern to scan the target end (`slot == 1`)
+                    // only saves work when `|E| > |V_anchor|` (average degree > 1);
+                    // otherwise keep the written walk direction (preserving ADR-0203
+                    // newest-first tie order on small / sparse graphs).
+                    if slot == 1 && !bound_slots[1] {
+                        let est_edges: u64 = if proven.type_ids.is_empty() {
+                            ctx.graph.base().pattern_all_rel_rows()
+                        } else {
+                            proven
+                                .type_ids
+                                .iter()
+                                .map(|&tid| ctx.graph.base().pattern_rel_type_rows_by_id(tid))
+                                .sum()
+                        };
+                        let est_anchors = super::parallel_budget::seed_node_count(
+                            ctx.graph.base(),
+                            anchor_target.pattern,
+                        );
+                        if est_edges <= est_anchors {
+                            continue;
+                        }
+                    }
                     return Some(Self::OneHop {
                         anchor_slot: slot,
                         anchor_target,
@@ -631,8 +620,8 @@ impl<'a> MorselAggDegreePlan<'a> {
         // 2. 2-hop middle-grouped or ungrouped degree-product count.
         if hops == 2
             && matches!(mode, AggGroupMode::Ungrouped | AggGroupMode::SingleNode(1))
-            && bound_nodes[0].is_none()
-            && bound_nodes[2].is_none()
+            && !bound_slots[0]
+            && !bound_slots[2]
         {
             if let Some(plan) = TwoHopDegreePlan::prove(ctx, chain) {
                 return Some(Self::TwoHop {
@@ -643,7 +632,7 @@ impl<'a> MorselAggDegreePlan<'a> {
         }
 
         // 3. Terminal-hop degree short-circuit for k >= 2 chains.
-        if hops >= 2 && bound_nodes[hops].is_none() && !target.key_uses_slot(hops, hops - 1) {
+        if hops >= 2 && !bound_slots[hops] && !target.key_uses_slot(hops, hops - 1) {
             if let Some(terminal) = TerminalHopCount::prove(ctx, chain) {
                 return Some(Self::Terminal {
                     prefix_len: hops - 1,

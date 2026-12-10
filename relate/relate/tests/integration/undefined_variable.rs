@@ -6,14 +6,14 @@ use crate::common;
 
 use relate::{Error, Value};
 
-use common::connection;
+use common::fixtures::connection;
 
 #[test]
 fn show_where_with_an_unknown_name_fails() {
     let error = connection()
         .query("SHOW INDEXES WHERE nosuch = 1")
         .unwrap_err();
-    assert_eq!(error, Error::undefined_variable("nosuch"));
+    assert_eq!(error.unlocated(), &Error::undefined_variable("nosuch"));
     assert_eq!(
         error.to_string(),
         "syntax error: UndefinedVariable: variable 'nosuch' not defined"
@@ -45,7 +45,11 @@ fn an_unbound_variable_inside_a_short_circuited_boolean_fails_at_compile_time() 
         "MATCH (n:Person) RETURN true OR zz9.name = 1 AS x",
     ] {
         let error = connection().query(query).unwrap_err();
-        assert_eq!(error, Error::undefined_variable("zz9"), "{query}: {error}");
+        assert_eq!(
+            error.unlocated(),
+            &Error::undefined_variable("zz9"),
+            "{query}: {error}"
+        );
     }
 }
 
@@ -80,8 +84,8 @@ fn absorbing_boolean_constants_still_fold_but_resolve_the_dead_operand() {
     ] {
         let error = conn.query(query).unwrap_err();
         assert_eq!(
-            error,
-            Error::undefined_variable("undefinedVar"),
+            error.unlocated(),
+            &Error::undefined_variable("undefinedVar"),
             "{query}: {error}"
         );
     }
@@ -89,7 +93,11 @@ fn absorbing_boolean_constants_still_fold_but_resolve_the_dead_operand() {
     let error = conn
         .query("WITH 1 AS x WHERE undefinedVar IN [1] RETURN x")
         .unwrap_err();
-    assert_eq!(error, Error::undefined_variable("undefinedVar"), "{error}");
+    assert_eq!(
+        error.unlocated(),
+        &Error::undefined_variable("undefinedVar"),
+        "{error}"
+    );
 }
 
 /// The positions the planner's binder alone served — a projection's
@@ -116,8 +124,8 @@ fn the_positions_the_binder_alone_served_resolve_the_folded_operand_too() {
     ] {
         let error = connection().query(query).unwrap_err();
         assert_eq!(
-            error,
-            Error::undefined_variable("undefinedVar"),
+            error.unlocated(),
+            &Error::undefined_variable("undefinedVar"),
             "{query}: {error}"
         );
     }
@@ -211,4 +219,72 @@ fn a_later_declared_singleton_reads_as_null_inside_a_quantification_predicate() 
         result.rows,
         vec![vec![Value::String("v1".into()), Value::String("v3".into())]]
     );
+}
+
+/// A map comprehension's binders scope its key, value and `WHERE`: the
+/// post-projection `ORDER BY` / `WITH … WHERE` visibility rule never reads
+/// them as outer references, while an outer name inside still resolves
+/// against the projected row.
+#[test]
+fn a_map_comprehension_binder_is_not_an_outer_reference_in_a_post_projection_subclause() {
+    let mut conn = connection();
+    conn.query("CREATE (:Example)").unwrap();
+    for query in [
+        "MATCH (n) RETURN count(*) AS c ORDER BY { x IN ['a'] | x: x }",
+        "MATCH (n) RETURN count(*) AS c ORDER BY { x IN ['a'] WHERE x = 'a' | x: x }",
+        "MATCH (n) RETURN count(*) AS c ORDER BY { x IN ['a'] | x: c }",
+        "MATCH (n) RETURN DISTINCT n ORDER BY { x IN ['a'] | x: x }",
+        "MATCH (n) RETURN DISTINCT n.a AS a ORDER BY { k: v IN {a: 1} | k: v }",
+        "MATCH (n) RETURN DISTINCT n.a AS a ORDER BY { x IN ['a'] | x: a }",
+        "MATCH (n) WHERE size(keys({ x IN ['a'] | x: x })) = 1 RETURN n",
+        "MATCH (n) WITH n WHERE size(keys({ x IN ['a'] | x: x })) = 1 RETURN n",
+        "MATCH (n) WITH count(*) AS c WHERE size(keys({ x IN ['a'] | x: x })) = 1 RETURN c",
+    ] {
+        let result = conn.query(query);
+        assert!(result.is_ok(), "{query}: {:?}", result.err());
+    }
+    let report_shape = "MATCH (n) RETURN count(*) AS c ORDER BY { x IN ['a'] | x: x }";
+    let result = conn.query(report_shape).unwrap();
+    assert_eq!(result.rows, vec![vec![Value::Int(1)]]);
+}
+
+#[test]
+fn a_map_comprehension_outer_reference_is_still_checked_in_a_post_projection_subclause() {
+    for (query, name) in [
+        (
+            "MATCH (n) RETURN count(*) AS c ORDER BY { x IN ['a'] | x: y }",
+            "y",
+        ),
+        (
+            "MATCH (n) RETURN count(*) AS c ORDER BY { x IN ['a'] WHERE x = q | x: x }",
+            "q",
+        ),
+        (
+            "MATCH (n) RETURN DISTINCT n ORDER BY { x IN [m] | x: x }",
+            "m",
+        ),
+    ] {
+        let error = connection().query(query).unwrap_err();
+        assert_eq!(
+            error.unlocated(),
+            &Error::undefined_variable(name),
+            "{query}: {error}"
+        );
+    }
+    for query in [
+        "MATCH (n) RETURN count(*) AS c ORDER BY { x IN ['a'] | x: n }",
+        "MATCH (n) RETURN count(*) AS c ORDER BY { x IN ['a'] WHERE x = n | x: x }",
+        "MATCH (n) RETURN DISTINCT n.a AS a ORDER BY { k: v IN {a: 1} | k: n }",
+    ] {
+        let error = connection().query(query).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "syntax error: UndefinedVariable: ORDER BY refers to a non-projecting variable",
+            "{query}"
+        );
+    }
+    let error = connection()
+        .query("MATCH (n) WITH count(*) AS c WHERE { x IN ['a'] | x: n } = {} RETURN c")
+        .unwrap_err();
+    assert!(error.to_string().contains("UndefinedVariable"), "{error}");
 }

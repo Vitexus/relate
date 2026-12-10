@@ -8,25 +8,19 @@
 //! error naming the known names — never a silent ignore.
 //!
 //! Only syntax-extending features gate: a purely additive function name
-//! never needs the opt-in, so it never lands in this registry. Four
+//! never needs the opt-in, so it never lands in this registry. Three
 //! gate classes are recorded exceptions. (a) ADR-0378, widened by
-//! ADR-0593 and ADR-0741: a built-in surface whose contract tracks a
-//! non-final external spec — the `ontology` row gates the
-//! `db.ontology.*` procedure family, the `dbms.listCapabilities` row
-//! `ontology.supported.version`, and, through the namespace registry's
-//! one fixed-namespace → feature mapping, the `system_ontologies`
-//! namespace's visibility. (b) ADR-0497: a
+//! ADR-0741: a built-in surface whose contract tracks a non-final
+//! external spec — the `ontology` row gates the `db.ontology.*`
+//! procedure family and the `dbms.listCapabilities` row
+//! `ontology.supported_version`. (b) ADR-0497: a
 //! *name admission* gate — a function name an approved CIP adds that no
 //! reference release ships, or one the corpus records as unreachable
-//! (`coll-zip`, `coll-has`, `gql-stddev-aliases`). A name
+//! (`coll-zip`, `coll-has`). A name
 //! gate hides a name; it never widens grammar, and its disabled form is the
 //! registry's ordinary unknown-function rejection rather than the authored
 //! error below: a name that must not exist cannot be named in an error
-//! without advertising it. (c) ADR-0593: a fixed namespace's visibility —
-//! the name-gate rule in namespace form, so a hidden database is
-//! indistinguishable from an unknown one at every resolution site: listed
-//! by no catalog, rejected by the site's own unknown-database path, never
-//! the authored error. (d) ADR-0703: a *storage representation* — the
+//! without advertising it. (c) ADR-0703: a *storage representation* — the
 //! `vortex-store` row gates an experimental property store's attach at
 //! `Database::open` itself, so its disabled form is not an error at all:
 //! the default compact records answer unchanged, and no statement can ask
@@ -89,7 +83,7 @@ closed_vocabulary!(
         ObfuscatedLiterals,
         MixedLabelSyntax,
         CypherAnnotations,
-        PathConstruction
+        VarlenParamBounds
     ]
 );
 
@@ -104,6 +98,8 @@ closed_vocabulary!(
         Float16,
         PathConstruction,
         Chronological,
+        GqlValue,
+        SimplePathMode,
     ]
 );
 
@@ -126,8 +122,6 @@ pub enum GateSite {
     NameAdmission,
     /// Procedure dispatch gates a built-in procedure family.
     ProcedureDispatch,
-    /// The namespace registry hides a fixed namespace.
-    Namespace,
     /// A `dbms.listCapabilities` row lists only while the opt-in is set —
     /// a row-content gate, not a call gate: the procedure stays callable
     /// and its always-on rows are unchanged.
@@ -142,9 +136,8 @@ pub enum GateSite {
 /// the site is declared and no consumer re-lists the sites it does not
 /// own. The front owns the parse options, the AST detectors and the one
 /// graph-type walk; everything else belongs to a consumer outside the
-/// front (function admission, procedure dispatch, the namespace
-/// mapping, the capability-row producer, the evaluator, the open-time
-/// attach).
+/// front (function admission, procedure dispatch, the capability-row
+/// producer, the evaluator, the open-time attach).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GateOwner {
     /// [`GateSite::ParseOption`]'s owner.
@@ -169,7 +162,6 @@ impl GateSite {
             GateSite::GraphTypeMembership => GateOwner::GraphTypeWalk,
             GateSite::NameAdmission
             | GateSite::ProcedureDispatch
-            | GateSite::Namespace
             | GateSite::CapabilityListing
             | GateSite::GatedElsewhere => GateOwner::External,
         }
@@ -186,7 +178,6 @@ impl GateSite {
         GateSite::GraphTypeMembership,
         GateSite::NameAdmission,
         GateSite::ProcedureDispatch,
-        GateSite::Namespace,
         GateSite::CapabilityListing,
         GateSite::GatedElsewhere,
     ];
@@ -349,13 +340,10 @@ preview_feature_registry! {
     (
         HybridSearch,
         "Hybrid search `COMBINE`: the SEARCH clause's nestable combined \
-         source specification with weighted reciprocal rank fusion. \
-         Hidden (ADR-0756): the scope name resolves through no preview \
-         source, and a `COMBINE` statement fails closed with the row's \
-         own sentence.",
+         source specification with weighted reciprocal rank fusion \
+         (ADR-0379).",
         "hybrid-search",
-        [GateSite::AstDetector(DetectorKind::HybridSearch)],
-        hidden("the `COMBINE` search source is not supported"),
+        [GateSite::AstDetector(DetectorKind::HybridSearch)]
     ),
     (LocalCallables, "CIP-231 local callables: DEFINE PROCEDURE/FUNCTION, ADR-0382.", "local-callables", [GateSite::AstDetector(DetectorKind::LocalCallables)]),
     (
@@ -390,18 +378,16 @@ preview_feature_registry! {
     ),
     (
         Ontology,
-        "The ontology feature's whole dialect surface: the `db.ontology.*` procedures \
+        "The ontology feature's dialect surface: the `db.ontology.*` procedures \
          (ADR-0378: the first non-syntax extension of ADR-0371's scope policy — the \
-         family's contract tracks the non-final Ontology Graph Spec and CIP-287), the \
-         `system_ontologies` namespace's visibility through the namespace registry's \
-         mapping (ADR-0593 — the namespace exists to host this feature's stored \
-         document, so its listing advertises the same non-final surface the procedures \
-         do), and the `dbms.listCapabilities` row `ontology.supported.version` \
-         (ADR-0741 — the supported-spec-version fact ontology tooling reads, absent \
-         while the opt-in is off like every other surface of the feature). Row, \
-         mapping and gates are removed once the spec and CIP-287 are final.",
+         family's contract tracks the non-final Ontology Graph Spec and ontology-privileges \
+         proposal) and the \
+         `dbms.listCapabilities` row `ontology.supported_version` (ADR-0741 — the \
+         supported-spec-version fact ontology tooling reads, absent while the opt-in is \
+         off like every other surface of the feature). Row and gates are removed once \
+         the spec and the proposal are final.",
         "ontology",
-        [GateSite::ProcedureDispatch, GateSite::Namespace, GateSite::CapabilityListing]
+        [GateSite::ProcedureDispatch, GateSite::CapabilityListing]
     ),
     (
         ObfuscatedLiterals,
@@ -427,6 +413,17 @@ preview_feature_registry! {
         [GateSite::ParseOption(ParseOption::MixedLabelSyntax)]
     ),
     (
+        VarlenParamBounds,
+        "A query parameter as a variable-length relationship bound \
+         (`[:R*1..$n]`, `*$n`, `*$a..$b`, ADR-0869): a dialect extension, since \
+         Neo4j rejects every parameter-bound form. Gates at parse, threaded to the \
+         parser as `ParseOptions`; off, the parameter bound keeps its floor \
+         refusal. Each bound is resolved once per statement from the bound \
+         parameters, so the plan is the literal spelling's plan.",
+        "varlen-param-bounds",
+        [GateSite::ParseOption(ParseOption::VarlenParamBounds)]
+    ),
+    (
         Float16CoordinateTypes,
         "The FLOAT16/BFLOAT16 vector coordinate types (ADR-0464), mirroring \
          Neo4j's own configuration toggle: the types in a \
@@ -442,13 +439,9 @@ preview_feature_registry! {
         ChronologicalComparisons,
         "Cypher 25's four chronological comparison operators \
          (`a IS [NOT] BEFORE | AFTER | SAME INSTANT | SAME REPRESENTATION b`), mirroring \
-         Neo4j's own toggle. Detected on the \
-         parsed AST. Hidden (ADR-0756): the scope name resolves through no \
-         preview source, and the construct fails closed with the row's own \
-         sentence.",
+         Neo4j's own toggle. Detected on the parsed AST.",
         "chronological-comparisons",
-        [GateSite::AstDetector(DetectorKind::Chronological)],
-        hidden("the chronological comparison operators (`IS [NOT] BEFORE`, `AFTER`, `SAME INSTANT`, `SAME REPRESENTATION`) are not supported"),
+        [GateSite::AstDetector(DetectorKind::Chronological)]
     ),
     (
         CollectionZip,
@@ -487,18 +480,6 @@ preview_feature_registry! {
         hidden("clause-level `@name(params)` annotations are not supported"),
     ),
     (
-        GqlStddevAliases,
-        "The `stddev_samp`/`stddev_pop` aggregate spellings, admitted at \
-         name admission (ADR-0497; the canonical advertised pair is \
-         `stdev_samp`/`stdev_pop`). Hidden (ADR-0756): the scope name \
-         resolves through no preview source, so the spellings are never \
-         callable or listed — their disabled form is the ordinary \
-         unknown-function rejection, which advertises nothing.",
-        "gql-stddev-aliases",
-        [GateSite::NameAdmission],
-        hidden("the `stddev_samp`/`stddev_pop` function spellings are not available"),
-    ),
-    (
         GraphTypeShowVariants,
         "Graph-type display variants of SHOW CURRENT GRAPH TYPE: \
          consolidated and flattened (ADR-0638). Hidden (ADR-0756): the scope \
@@ -510,26 +491,20 @@ preview_feature_registry! {
     ),
     (
         PathConstruction,
-        "The `PATH [n1, r1, n2, ...]` path constructor: builds a path value from an \
-         alternating node, relationship, ... list. Detected at the parse point (the \
-         `PATH` word before `[`). Hidden (ADR-0756): the scope name resolves \
-         through no preview source, and the construct fails closed with the \
-         row's own sentence.",
+        "The `PATH [n1, r1, n2, ...]` path constructor (ADR-0637, ADR-0872): \
+         builds a path value from an alternating node, relationship, ..., node \
+         list of at least three elements. Detected on the parsed AST.",
         "path-construction",
-        [GateSite::ParseOption(ParseOption::PathConstruction), GateSite::AstDetector(DetectorKind::PathConstruction)],
-        hidden("the `PATH [ ... ]` path constructor is not supported"),
+        [GateSite::AstDetector(DetectorKind::PathConstruction)]
     ),
     (
         PathConcatenation,
         "The `p1 || p2` path concatenation: joins two paths that share a boundary \
-         node. Gates the `||` operator over path operands at evaluation; the disabled \
-         form is the existing `||` operand type error, not an authored error. Hidden \
-         (ADR-0756): the scope name resolves through no preview source; the closed \
-         form is already the operand type error, so the row's sentence below is \
-         never rendered.",
+         node (ADR-0637). Gates the `||` operator over path operands at evaluation; \
+         the disabled form is the existing `||` operand type error, never an \
+         authored error.",
         "path-concatenation",
-        [GateSite::GatedElsewhere],
-        hidden("`||` on path operands is not supported"),
+        [GateSite::GatedElsewhere]
     ),
     (
         VortexStore,
@@ -545,6 +520,22 @@ preview_feature_registry! {
          there is no authored disabled-error.",
         "vortex-store",
         [GateSite::GatedElsewhere]
+    ),
+    (
+        GqlValue,
+        "GQL `VALUE` definitions: leading `VALUE <binding> = <expr>` \
+         constant definitions at the head of a procedure specification. \
+         Detected on the parsed AST.",
+        "gql-value",
+        [GateSite::AstDetector(DetectorKind::GqlValue)]
+    ),
+    (
+        SimplePathMode,
+        "The GQL `SIMPLE` path mode (`MATCH SIMPLE (a)-->+(b)`): only a \
+         path's first and last node may repeat. Detected on the parsed AST; \
+         `WALK`, `TRAIL` and `ACYCLIC` stay ungated (ADR-0857).",
+        "simple-path-mode",
+        [GateSite::AstDetector(DetectorKind::SimplePathMode)]
     ),
 }
 

@@ -164,6 +164,22 @@ pub(crate) fn stage_output_names<'a>(
     Ok(expected.unwrap_or_default())
 }
 
+/// Whether a `*` over `names` with `excluded` in force expands to
+/// nothing — the star-expansion relation's emptiness half, stated once
+/// in this module beside [`part_output_names`], the fold that derives
+/// the same relation over a part's accumulated scope. The two star
+/// rules read the relation from this one home, never a second
+/// hand-derivation at the rule site: the planner's
+/// `RETURN *`-requires-variables-in-scope check through this predicate
+/// over the live scope's names, and the CALL-scope body's arm rule
+/// through [`part_output_names`]' export fold.
+pub(crate) fn star_expands_nothing<'a>(
+    names: impl IntoIterator<Item = &'a String>,
+    excluded: &HashSet<String>,
+) -> bool {
+    names.into_iter().all(|name| excluded.contains(name))
+}
+
 /// Output names of one UNION arm, given the scope it starts from: the
 /// per-clause scan [`stage_output_names`] folds over the arms. A `RETURN *`
 /// expands the running scope, so the result is the arm's *exported* names —
@@ -272,12 +288,92 @@ pub fn conditional_declared_columns(branches: &[(Expr, Query)]) -> Result<Vec<St
     conditional_output_names(branches, Vec::new(), &HashSet::new())
 }
 
+/// The one terminal-`RETURN` enumeration over a clause list: the last
+/// clause's `RETURN` items — the positions that are only output, never
+/// an operand of anything further — or, a part whose last clause is a
+/// conditional being a tail of arm bodies, every arm body's final
+/// stage's terminal `RETURN`s, recursively (the same arm-body descent
+/// [`conditional_output_names`] stands in for the output-name fold).
+/// The recursion set is the policy itself, never a listed variant arm:
+/// an arm body's own earlier `NEXT` boundaries are its body's own
+/// validation's, so only the arm's final stage projects into the
+/// enclosing stage's successor; a `CALL { … }` body, an expression
+/// subquery and a `FOREACH` body export through their own rules, never
+/// a terminal `RETURN` of the enclosing part. Shared by the validate
+/// layer's tail rules (the `NEXT` tail's alias and VALUE-rebind rules,
+/// [`terminal_query_return_items`]) and the planner's terminal-item
+/// derivation (`plan::plan_terminal_return_exprs`), so the one notion
+/// of "the statement's terminal `RETURN`" has one enumeration.
+pub(crate) fn terminal_clauses_return_items<'a>(
+    clauses: &'a [Clause],
+) -> Box<dyn Iterator<Item = (usize, &'a Projection)> + 'a> {
+    match clauses.last() {
+        Some(Clause::Return { items, .. }) => Box::new(items.iter().enumerate()),
+        Some(Clause::Conditional {
+            branches,
+            else_query,
+        }) => Box::new(
+            relate_ir::conditional_arm_queries(branches, else_query.as_deref())
+                .flat_map(|body| terminal_query_return_items(body.final_stage())),
+        ),
+        _ => Box::new(std::iter::empty()),
+    }
+}
+
+/// [`terminal_clauses_return_items`] over every part of `query`'s one
+/// stage — the validate layer's tail rules read this form.
+pub(crate) fn terminal_query_return_items<'a>(
+    query: &'a Query,
+) -> impl Iterator<Item = (usize, &'a Projection)> + 'a {
+    query
+        .parts
+        .iter()
+        .flat_map(|part| terminal_clauses_return_items(&part.clauses))
+}
+
 /// The declared output names of one UNION arm of a `WHEN` branch body: the
 /// same empty-seed derivation [`conditional_declared_columns`] runs for the
 /// whole clause, so a `RETURN *` expands only what the arm itself
 /// introduces, never the enclosing scope the branch shares.
 pub fn branch_arm_declared_columns(clauses: &[Clause]) -> Result<Vec<String>> {
     part_output_names(clauses, Vec::new(), &no_excluded_imports())
+}
+
+/// Running scope names at the end of `clauses` (stopping before any
+/// terminal `RETURN`), starting from `seed` (a `NEXT` stage's carried
+/// columns, or empty for a stage with no predecessor). Shares
+/// [`projected_scope`] and [`extend_scope`] with [`part_output_names`], so
+/// empty-table `RETURN *`/`WITH *` expansion and void `OPTIONAL CALL`
+/// null-padding see every clause kind validation sees — including nested
+/// `CALL { … }` exports, `REPORT STATUS AS`, and `SHOW … YIELD` columns.
+pub fn scope_names_before_return(
+    clauses: &[Clause],
+    mut names: Vec<String>,
+) -> Result<Vec<String>> {
+    for clause in clauses {
+        match clause {
+            Clause::With { items, .. } => names = projected_scope(items, names),
+            Clause::Return { .. } => break,
+            other => extend_scope(other, &mut names)?,
+        }
+    }
+    Ok(names)
+}
+
+/// Exported column names of a `CALL { … }` subquery body given the
+/// enclosing scope's visible names: the same derivation [`clause_bindings`]
+/// runs during validation ([`call_body_names`] +
+/// [`query_output_names_with_seed`]), so `OPTIONAL CALL` null-padding,
+/// concluding-`CALL` result columns, and semantic validation agree on one
+/// rule across `RETURN *`, `NEXT` chains, `WHEN`/`ELSE`, nested `CALL`,
+/// `SHOW … YIELD`, and `REPORT STATUS`.
+pub fn call_subquery_export_columns(
+    query: &Query,
+    scope: &relate_ir::CallScope,
+    incoming: &[String],
+) -> Result<Vec<String>> {
+    let (seed, excluded_imports) = call_body_names(scope, incoming);
+    query_output_names_with_seed(query, seed, &excluded_imports)
 }
 
 /// Apply a `WITH` projection to the running scope: a `*` item keeps the
@@ -300,13 +396,18 @@ pub(crate) fn projected_scope(items: &[Projection], names: Vec<String>) -> Vec<S
 /// The two name lists a `CALL { … }` body carries, derived once from its
 /// scope clause: `(seed, imports)`.
 ///
-/// `seed` is what the body's own scope sees, so it is what a body-level
-/// `RETURN *` expands: the whole incoming scope for a naked `CALL { … }` and
-/// for `CALL (*) { … }`, the named variables for `CALL (a, b) { … }`.
-/// `imports` is the scope-clause import exclusion set — the same names for a
-/// scope clause, empty for a naked body, which imports the whole row without
-/// one. The two coincide for a scope clause and differ for a naked body, so
-/// callers pass them on as separate values.
+/// The seed/exclusion pair behind a `CALL { … }` body's name lists, and
+/// the one home of its invariant. The seed is what the body's own scope
+/// sees — the caller-derived incoming names
+/// ([`relate_ir::CallScope::body_incoming_names`]: a naked body's
+/// leading-import names, `CALL (*)`'s whole row) or the declared
+/// variables for `CALL (a, b)` — so it is what a body-level `RETURN *`
+/// expands. The exclusion set is the scope clause's import exclusion: the
+/// same names as the seed under a scope clause (its imports round-trip
+/// without re-exporting), empty for a naked body — its leading-import
+/// pass-through is exactly what the post-CALL collision check rejects.
+/// The seed crosses as a `Vec` because the name fold takes it by value
+/// in order; every exclusion consumer takes a set.
 pub(crate) fn call_body_names(
     scope: &relate_ir::CallScope,
     incoming: &[String],
@@ -323,32 +424,18 @@ pub(crate) fn call_body_names(
     let imports = if scope.has_scope_clause() {
         seed.iter().cloned().collect()
     } else {
-        HashSet::new()
+        no_excluded_imports()
     };
     (seed, imports)
 }
 
-/// One clause's variable introductions — the single spelling of "what a
-/// clause binds" (`names.rs` owns it; every other consumer collects this
-/// enumerator instead of re-matching the `Clause` vocabulary): pattern
-/// variables and the CIP-224 score var, `UNWIND`/`LOAD CSV` aliases,
-/// `CALL … YIELD` names, subquery exports and reporting status, catalog
-/// output columns. Projections (`WITH`/`RETURN`) replace the scope
-/// instead of extending it — their drivers own that policy — so they
-/// introduce nothing here. The introduced names come back in enumeration
-/// order and a name may appear more than once (the pattern walk's
-/// path-names prefix and payload walk can both yield it) — dedup is the
-/// caller's own policy. `incoming` is the running scope as an ordered
-/// name list (the subquery seed consumes it in declaration order — a
-/// body-level `RETURN *` expands to exactly it), supplied lazily and
-/// materialized inside the subquery arm alone — no other clause pays for
-/// a snapshot.
-pub(crate) fn clause_bindings(
-    clause: &Clause,
-    incoming: impl FnOnce() -> Vec<String>,
-) -> Result<Vec<String>> {
-    let mut introduced = Vec::new();
-    let push = &mut |name: String| introduced.push(name);
+/// Shallow non-projecting bindings introduced directly by one clause — the
+/// one exhaustive walk over `Clause` shared by [`clause_bindings`] (which
+/// adds a `CALL { … }` subquery's recursive body exports) and
+/// [`clause_declared_names`] (which adds `WITH`/`RETURN` explicit output
+/// names; `walk_plan` visits subquery bodies separately). Raw pushes (a
+/// pattern name may repeat) — dedup is the caller's own policy.
+fn shallow_clause_bindings(clause: &Clause, push: &mut impl FnMut(String)) {
     match clause {
         Clause::Match {
             patterns, search, ..
@@ -379,24 +466,8 @@ pub(crate) fn clause_bindings(
             }
         }
         Clause::CallSubquery {
-            query,
-            scope,
-            in_transactions,
-            ..
+            in_transactions, ..
         } => {
-            // The body's two name lists, derived once (seed = what the body
-            // sees; imports = the scope-clause import exclusion set).
-            let (seed, excluded_imports) = call_body_names(scope, &incoming());
-            // The scope clause's import exclusion: the body's export set
-            // carries none of the names the scope clause imported, so the
-            // star exclusion is part of the UNION-arm agreement itself (a
-            // star arm must not disagree with a sibling explicit arm on
-            // the import columns).
-            // The exclusion is applied by the name computation, so the
-            // returned names are the export set verbatim.
-            for name in query_output_names_with_seed(query, seed, &excluded_imports)? {
-                push(name);
-            }
             if let Some(status) = in_transactions
                 .as_ref()
                 .and_then(|transaction| transaction.report_status.as_ref())
@@ -409,8 +480,8 @@ pub(crate) fn clause_bindings(
                 push(name);
             }
         }
-        // Projections replace the scope (handled by the drivers); the rest
-        // introduce no variable.
+        // Projections replace the scope (handled by their drivers); the
+        // rest introduce no variable directly.
         Clause::With { .. }
         | Clause::Return { .. }
         | Clause::Conditional { .. }
@@ -424,7 +495,52 @@ pub(crate) fn clause_bindings(
         | Clause::DropIndex { .. }
         | Clause::ShowIndexes => {}
     }
+}
+
+/// One clause's variable introductions — the single spelling of "what a
+/// clause binds" (`names.rs` owns it; every other consumer collects this
+/// enumerator instead of re-matching the `Clause` vocabulary): pattern
+/// variables and the `SEARCH` score var, `UNWIND`/`LOAD CSV` aliases,
+/// `CALL … YIELD` names, subquery exports and reporting status, catalog
+/// output columns. Projections (`WITH`/`RETURN`) replace the scope
+/// instead of extending it — their drivers own that policy — so they
+/// introduce nothing here. The introduced names come back in enumeration
+/// order and a name may appear more than once (the pattern walk's
+/// path-names prefix and payload walk can both yield it) — dedup is the
+/// caller's own policy. `incoming` is the running scope as an ordered
+/// name list (a `CALL (*)` body's seed consumes it in declaration order
+/// — its `RETURN *` expands to exactly it; a naked body's seed is
+/// whatever its arms' leading importing `WITH`s pull in, the caller's
+/// own derivation of that fact), supplied lazily and
+/// materialized inside the subquery arm alone — no other clause pays for
+/// a snapshot.
+pub(crate) fn clause_bindings(
+    clause: &Clause,
+    incoming: impl FnOnce() -> Vec<String>,
+) -> Result<Vec<String>> {
+    let mut introduced = Vec::new();
+    if let Clause::CallSubquery { query, scope, .. } = clause {
+        introduced.extend(call_subquery_export_columns(query, scope, &incoming())?);
+    }
+    shallow_clause_bindings(clause, &mut |name| introduced.push(name));
     Ok(introduced)
+}
+
+/// The names one clause directly declares, in declaration order (deduped):
+/// every shallow binding ([`shallow_clause_bindings`]) plus the non-`*`
+/// output names of `WITH`/`RETURN`. A `CALL { … }` subquery's nested
+/// clauses are not descended into here — statement-wide callers
+/// (`declare_plan_names`) walk the plan with [`crate::walk_plan`], which
+/// visits nested bodies separately.
+pub fn clause_declared_names(clause: &Clause) -> Vec<String> {
+    let mut names = Vec::new();
+    shallow_clause_bindings(clause, &mut |name| push_name(&mut names, name));
+    if let Clause::With { items, .. } | Clause::Return { items, .. } = clause {
+        for name in projected_scope(items, Vec::new()) {
+            push_name(&mut names, name);
+        }
+    }
+    names
 }
 
 /// Extend the running scope with the names one non-projecting clause
@@ -466,9 +582,7 @@ pub(crate) fn explicit_return_names(query: &Query) -> Vec<String> {
 }
 
 fn push_name(names: &mut Vec<String>, name: String) {
-    if !names.iter().any(|existing| existing == &name) {
-        names.push(name);
-    }
+    relate_ir::push_unique(names, name);
 }
 
 /// Names a catalog (`SHOW …`/`TERMINATE …`) clause introduces into scope.
@@ -489,3 +603,7 @@ fn pattern_names(path: &PathPattern, push: &mut impl FnMut(String)) {
         push(name.to_string());
     }
 }
+
+#[cfg(test)]
+#[path = "names_tests.rs"]
+mod tests;

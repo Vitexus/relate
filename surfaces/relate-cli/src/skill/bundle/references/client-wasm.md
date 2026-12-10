@@ -31,7 +31,10 @@ const result = JSON.parse(db.execute("RETURN 1 AS n", null));
 `execute(query, paramsJson)` runs one statement; `paramsJson` is a JSON
 object string, or `null`/blank for none. A statement that references a
 parameter missing from it fails with `ParameterMissing: Expected
-parameter(s): <names>` (no `null` binding). `executeScript(script, paramsJson)`
+parameter(s): <names>` (no `null` binding). `execute(query, paramsJson, { readOnly: true })` runs that one statement
+under the read access mode on a writable handle: a write is refused as an
+`error` in the envelope (no stats, data untouched) and the handle's mode is
+unchanged; an unknown option key is an error envelope too. `executeScript(script, paramsJson)`
 runs several and returns one envelope per statement. `begin()` /
 `commit()` / `rollback()` expose the connection's explicit transaction
 (ADR-0028, ADR-0775): statements between `begin()` and the end —
@@ -57,7 +60,9 @@ drop is the implicit rollback).
 - **Wire-JSON envelope** — `execute` returns a **string**; always
   `JSON.parse` it. Rows are column-keyed objects (`[{ n: 1 }]`), not
   positional arrays. Engine errors (parse, planning, execution) flow through
-  `error` in the envelope — they do not throw; check `result.error`.
+  `error` in the envelope — they do not throw; check `result.error`. A
+  statement rejected at a source position also carries `line`, `column`
+  and `offset` in the envelope (absent otherwise).
 - **`notifications` is always there** — the envelope carries an ADR-0363
   `notifications` array (`code`, `gql_status`, `severity`, `category`,
   `title`, `description`, `remedy`, plus `operator_id` on operator-scoped
@@ -69,6 +74,27 @@ drop is the implicit rollback).
   `[A-Za-z0-9_-]`) and only runs in a dedicated worker
   (`FileSystemSyncAccessHandle`); on the page thread it throws.
   `new RelateDb()` (`:memory:`) may run on the page thread.
+- **Fetched `.rl` bundles: `openBundle` / `cloneBundle`** — the host owns
+  the `fetch()`, the engine takes the bytes (ADR-0836).
+  `RelateDb.openBundle(bytes)` returns a read-only handle over the
+  bundle's bytes (writes and `reset` refuse; no OPFS involved, page
+  thread fine). `await RelateDb.cloneBundle(bytes, "opfs://name")`
+  materializes the bytes into a writable OPFS store and returns its
+  handle (worker only). The destination pool must be empty — a name that
+  already holds a store refuses `clone destination already exists`; wipe
+  it first (`reset()` on a handle there). Bundle bytes must be the exact
+  contents of a `.rl` file: `new Uint8Array(await (await
+  fetch(url)).arrayBuffer())`.
+- **Bundles for the browser carry a JSON checkpoint** — wasm32 has no
+  Parquet codec (ADR-0085, ADR-0105): a bundle whose checkpoint is
+  Parquet (the native default) refuses on both `openBundle` and
+  `cloneBundle` with
+  `storage error: parquet snapshot codec is not compiled into this build (the browser (wasm32) build reads JSON or Markdown checkpoints only — republish the bundle with \`relate clone --to-snapshot-format json SOURCE DEST.rl\`)`.
+  Republish browser-bound bundles with
+  `relate clone --to-snapshot-format json data.rl web.rl` (`relate info
+  data.rl` names the codec first); a bundle with no checkpoint yet
+  opens too. Malformed bytes throw the engine's typed storage error
+  (never an empty database).
 - **`isWasmTrap` for poisoned instances** — a Rust panic traps the module
   (JS sees a `WebAssembly.RuntimeError`), and so does stack exhaustion
   (`Maximum call stack size exceeded` in Chromium/WebKit, `too much
@@ -90,5 +116,5 @@ drop is the implicit rollback).
 
 Full contract: `docs/api/wasm/spec.md` (API, build pipeline, wire envelope).
 - **Classification without execution (ADR-0773):** `db.classify(query, paramsJson)` plans the statement **as sent** and never executes it; the envelope is `execute`'s shape plus `queryType` (`"r"`/`"w"`/`"rw"`/`"s"`), with `plan`/`notifications` populated and no rows — the access gate's classifier. A syntax error's `error` echoes the caller's own statement (no `EXPLAIN` prefix); `renderResult` renders the envelope like any other.
-- **No statement timeout (ADR-0692):** the browser build has no timer thread, so the engine's statement deadline never fires; run the engine in a Web Worker and terminate it to bound a statement.
+- **Statement deadline (ADR-0815):** `db.setStatementTimeout(ms)` bounds each following statement; past it the statement returns a `timed out` error envelope and the handle stays usable (`0`/`undefined` clears). The deadline is polled, not timer-driven, so a statement ends at its next poll. `db.setCancelSignal(new Int32Array(new SharedArrayBuffer(4)))` registers a host flag (ADR-0870): `Atomics.store(flag, 0, 1)` from another thread ends the running statement with `query cancelled`; the host clears it (`Atomics.store(flag, 0, 0)`) after `execute` settles. Needs a cross-origin-isolated page in a browser; the `RelateDb` lives in a worker.
 - **Transactions are methods, not Cypher (ADR-0028 §8, ADR-0775):** `BEGIN` / `COMMIT` / `ROLLBACK` as statements are parse errors — use `db.begin()` / `db.commit()` / `db.rollback()`. Nested `begin()` throws `already in a transaction`; `commit()` / `rollback()` without one throw `no transaction`; after a failed statement the transaction stays failed until `rollback()` (`transaction failed; rollback required`).

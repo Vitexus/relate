@@ -20,6 +20,8 @@ mod body_descent_tests;
 mod call;
 mod expr;
 mod label_expr;
+#[cfg(test)]
+mod label_expr_fixtures;
 mod pattern;
 pub use body_descent::*;
 pub use call::*;
@@ -27,8 +29,23 @@ pub use expr::*;
 pub use label_expr::*;
 pub use pattern::*;
 
+/// One `<value initializer>` (`<binding variable> = <value expression>`) inside
+/// a GQL `VALUE` definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueBinding {
+    pub name: SmallName,
+    pub expr: Expr,
+}
+
+/// One `VALUE <binding> = <expr> [, <binding> = <expr> ...]` definition clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueClause {
+    pub bindings: Vec<ValueBinding>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
+    pub value_defs: Vec<ValueClause>,
     pub parts: Vec<SingleQuery>,
     /// `union_all[i]` applies between `parts[i]` and `parts[i+1]`.
     pub union_all: Vec<bool>,
@@ -37,31 +54,45 @@ pub struct Query {
 }
 
 impl Query {
+    /// Every stage of this query's `NEXT` chain, this query first — the
+    /// one stage cursor the chain walks ride: [`Self::final_stage`] here
+    /// and the clause-tree walk's per-stage descent (`walk_query_at`), so
+    /// neither re-spells the `while let Some(next)` loop by hand. UNION
+    /// arms are `parts` *inside* one `Query`, so the chain walk needs no
+    /// union guard.
+    pub fn stages(&self) -> impl Iterator<Item = &Query> {
+        std::iter::successors(Some(self), |stage| stage.next.as_deref())
+    }
+
     /// The end of this query's `NEXT` chain — its true terminal stage
     /// (CIP-213), not its own first stage. UNION arms are `parts` *inside*
     /// one `Query`, so the chain walk needs no union guard. The one
     /// IR-level spelling of the cursor the planner's projection checks and
     /// the executor's stage handling mirror.
     pub fn final_stage(&self) -> &Query {
-        let mut tail = self;
-        while let Some(next) = tail.next.as_deref() {
-            tail = next;
+        let mut stage = self;
+        while let Some(next) = stage.next.as_deref() {
+            stage = next;
         }
-        tail
+        stage
     }
 
-    /// Whether this query is one flat part with no `NEXT` stage — no
-    /// UNION arms, no stage chain. The one IR spelling of the fact, read
-    /// by the subquery fast paths that need a single clause list (the
-    /// import-invariant shared execution, the `IN TRANSACTIONS` batch
-    /// pass, ADR-0669), so none re-spells the two conjuncts.
+    /// Whether this query is one flat part with no `NEXT` stage and no `VALUE`
+    /// definitions — no UNION arms, no stage chain, no scope-constant prelude.
+    /// The one IR spelling of the fact, read by the subquery fast paths that
+    /// need a single clause list (the import-invariant shared execution, the
+    /// `IN TRANSACTIONS` batch pass, ADR-0669), so none re-spells the conjuncts.
     pub fn is_single_flat_part(&self) -> bool {
-        self.next.is_none() && self.parts.len() == 1
+        self.value_defs.is_empty()
+            && self.next.is_none()
+            && self.parts.len() == 1
+            && self.parts[0].value_defs.is_empty()
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SingleQuery {
+    pub value_defs: Vec<ValueClause>,
     pub clauses: Vec<Clause>,
 }
 
@@ -112,6 +143,38 @@ impl SingleQuery {
         self.leading_importing_with()
             .map_or_else(Default::default, |with| with.imports(outer))
     }
+}
+
+/// Append `name` to `dst` if it is not already present, preserving
+/// first-seen order — the one spelling of order-preserving name dedup,
+/// shared by the IR's naked-import collector, the executor's star-column
+/// and pre-call scope collectors, and the planner's name folds.
+pub fn push_unique(dst: &mut Vec<String>, name: String) {
+    if !dst.contains(&name) {
+        dst.push(name);
+    }
+}
+
+/// The ordered, deduplicated names that naked `CALL { … }` arms pull in
+/// from `visible` through their leading importing `WITH` clauses — the
+/// union-over-arms spelling over [`SingleQuery::leading_imports`], the
+/// one per-arm import policy. Read by both consumers of the fact: the
+/// executor's naked-body seed row and the planner's export fold
+/// ([`CallScope::body_incoming_names`]), so a naked body's derived scope
+/// is the same names at both layers by construction.
+pub fn naked_leading_import_names<'q>(
+    parts: impl IntoIterator<Item = &'q SingleQuery>,
+    visible: &[String],
+) -> Vec<String> {
+    let outer: std::collections::BTreeSet<String> = visible.iter().cloned().collect();
+    let mut imported = Vec::new();
+    for name in parts
+        .into_iter()
+        .flat_map(|part| part.leading_imports(&outer))
+    {
+        push_unique(&mut imported, name);
+    }
+    imported
 }
 
 impl LeadingWith<'_> {
@@ -376,6 +439,40 @@ pub enum DropIndexTarget {
 }
 
 impl Clause {
+    /// The `UNWIND` source expression, mutable — the one seam the
+    /// hoist's apply step writes through (REL8-3263/REL8-3284).
+    pub fn unwind_source_mut(&mut self) -> Option<&mut Expr> {
+        match self {
+            Clause::Unwind { expression, .. } => Some(expression),
+            _ => None,
+        }
+    }
+
+    /// A `WITH` carrying no modifiers (distinct/group-by/order/skip/limit/
+    /// where) — the one statement of it; the passthrough-projection and the
+    /// unwind-hoist gates both read it (REL8-3263).
+    pub fn with_has_no_modifiers(&self) -> bool {
+        match self {
+            Clause::With {
+                distinct,
+                group_by,
+                order,
+                skip,
+                limit,
+                where_clause,
+                ..
+            } => {
+                !(*distinct)
+                    && group_by.is_none()
+                    && order.is_empty()
+                    && skip.is_none()
+                    && limit.is_none()
+                    && where_clause.is_none()
+            }
+            _ => false,
+        }
+    }
+
     /// The body of a `CALL { … } IN TRANSACTIONS` clause, `None` on every
     /// other clause — the one reading of the batched form's body, so the
     /// planner's in-transactions classifiers (`clause_is_in_transactions`)
@@ -409,6 +506,65 @@ impl Clause {
             Clause::Call { yield_items, .. } if !yield_items.has_yield()
         )
     }
+
+    /// Projected items of a `WITH` or `RETURN` clause, or `None` on every
+    /// other clause — projected from [`Self::projection_slots`] so projection
+    /// clause recognition stays in one place.
+    pub fn projection_items(&self) -> Option<&[Projection]> {
+        self.projection_slots().map(|slots| slots.items)
+    }
+
+    /// Borrowed expression slots shared by `WITH` and `RETURN` projection
+    /// clauses, or `None` on every other clause — the one projection-slot
+    /// view backing `walk_query`'s projection descent.
+    pub(crate) fn projection_slots(&self) -> Option<ProjectionSlots<'_>> {
+        match self {
+            Clause::With {
+                items,
+                group_by,
+                order,
+                skip,
+                limit,
+                where_clause,
+                ..
+            } => Some(ProjectionSlots {
+                items,
+                group_by: group_by.as_deref(),
+                order,
+                skip: skip.as_ref(),
+                limit: limit.as_ref(),
+                where_clause: where_clause.as_ref(),
+            }),
+            Clause::Return {
+                items,
+                group_by,
+                order,
+                skip,
+                limit,
+                ..
+            } => Some(ProjectionSlots {
+                items,
+                group_by: group_by.as_deref(),
+                order,
+                skip: skip.as_ref(),
+                limit: limit.as_ref(),
+                where_clause: None,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Borrowed expression slots of a `WITH` or `RETURN` projection clause,
+/// returned by [`Clause::projection_slots`].
+#[derive(Clone, Copy)]
+pub(crate) struct ProjectionSlots<'a> {
+    pub(crate) items: &'a [Projection],
+    pub(crate) group_by: Option<&'a [Expr]>,
+    pub(crate) order: &'a [OrderItem],
+    pub(crate) skip: Option<&'a Expr>,
+    pub(crate) limit: Option<&'a Expr>,
+    pub(crate) where_clause: Option<&'a Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -538,13 +694,10 @@ pub fn var_prop_owned(expr: &Expr) -> Option<(String, String)> {
 
 /// The four Cypher 25 chronological comparison operators, the one
 /// vocabulary shared by the lowering and the executor's evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChronoOp {
-    Before,
-    After,
-    SameInstant,
-    SameRepresentation,
-}
+/// Chronological comparison operator — the parser's [`relate_parser::ChronologicalOp`]
+/// re-exported as the single IR vocabulary so lowering and text rendering never
+/// mirror a second enum.
+pub use relate_parser::ChronologicalOp as ChronoOp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {

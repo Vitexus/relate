@@ -105,12 +105,11 @@ extension QueryType: CustomStringConvertible {
     }
 }
 
-/// The statement's resolved namespace (ADR-0117): one of the three fixed
-/// databases. Any other value is an ABI contract violation at decode.
+/// The statement's resolved namespace (ADR-0117): `neo4j` or `system`.
+/// Any other value is an ABI contract violation at decode.
 public enum DatabaseNamespace: String, Sendable, Hashable {
     case neo4j
     case system
-    case systemOntologies = "system_ontologies"
 }
 
 /// The statement's mutation counters (ADR-0216).
@@ -204,6 +203,8 @@ public struct PlanDocument: Sendable, Hashable, Decodable {
     public let schema: String
     public let profiled: Bool
     public let statement: String?
+    /// Peak live logical working set across the whole statement (ADR-0871); `nil` when zero or EXPLAIN.
+    public let statementPeakWorkingSetBytes: Int64?
     public let root: PlanNode
 }
 
@@ -219,10 +220,13 @@ public struct PlanNode: Sendable, Hashable, Decodable {
 }
 
 public struct PlanActual: Sendable, Hashable, Decodable {
-    public let rows: Int64
+    /// `nil` when the engine did not count the operator's rows (ADR-0866).
+    public let rows: Int64?
     public let timeMs: Double
     public let dbHits: Int64
     public let memoryBytes: Int64
+    /// Peak live logical working set retained by this operator (ADR-0871); `nil` when zero.
+    public let peakWorkingSetBytes: Int64?
     public let hops: Int64
     public let neighborWalks: Int64
     public let nodeReads: Int64

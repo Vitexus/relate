@@ -7,8 +7,10 @@ use std::sync::Arc;
 use relate_core::{Node, NodeId, RelId};
 
 use super::*;
+use crate::store::NameCache;
 
 pub(super) mod adjacency;
+pub(super) mod adjacency_sim;
 
 impl Graph {
     /// Live graph + index logical bytes (ADR-0042, ADR-0202).
@@ -28,29 +30,17 @@ impl Graph {
         let charge = self.index_charge();
         let mut n = 0u64;
         n = n.saturating_add(self.nodes.array_bytes());
-        self.nodes.for_each(|_id, vers| {
-            n = n.saturating_add(crate::memory::chain_bytes(
-                vers.shape(),
-                node_version_stride(),
-            ));
-            for v in vers.iter() {
-                n = n.saturating_add(crate::memory::live_node_account_live(
-                    v.live,
-                    &self.interner,
-                    &charge,
-                ));
-            }
-        });
+        n = n.saturating_add(shard::sum_slots(
+            &self.nodes,
+            NameCache::default,
+            |names, vers| self.node_slot_bytes(names, &charge, vers),
+        ));
         n = n.saturating_add(self.rels.array_bytes());
-        self.rels.for_each(|_id, vers| {
-            n = n.saturating_add(crate::memory::chain_bytes(
-                vers.shape(),
-                rel_version_stride(),
-            ));
-            for v in vers.iter() {
-                n = n.saturating_add(crate::memory::live_rel_account_live(v.live));
-            }
-        });
+        n = n.saturating_add(shard::sum_slots(
+            &self.rels,
+            || (),
+            |(), vers| Self::rel_slot_bytes(vers),
+        ));
         // Each side's slot arrays and retained delta entries, and the sealed
         // arenas (ADR-0551 / ADR-0599) — the arena bytes, the 12-byte
         // entries, the tombstones, and the dense span tables that index
@@ -75,6 +65,35 @@ impl Graph {
         // and the incremental charge cannot drift.
         n = n.saturating_add(self.constraint_keys_structure_bytes());
         n
+    }
+
+    /// One node slot's retained bytes: its version chain and every version's
+    /// record account, names resolved through the walk's `names` cache.
+    fn node_slot_bytes(
+        &self,
+        names: &mut NameCache,
+        charge: &crate::memory::IndexCharge,
+        vers: &Chain<LiveNode>,
+    ) -> u64 {
+        let mut bytes = crate::memory::chain_bytes(vers.shape(), node_version_stride());
+        for v in vers.iter() {
+            bytes = bytes.saturating_add(crate::memory::live_node_account_named(
+                v.live,
+                names,
+                &self.interner,
+                charge,
+            ));
+        }
+        bytes
+    }
+
+    /// One relationship slot's retained bytes.
+    fn rel_slot_bytes(vers: &Chain<LiveRel>) -> u64 {
+        let mut bytes = crate::memory::chain_bytes(vers.shape(), rel_version_stride());
+        for v in vers.iter() {
+            bytes = bytes.saturating_add(crate::memory::live_rel_account_live(v.live));
+        }
+        bytes
     }
 
     pub fn recompute_used(&self) {
@@ -270,6 +289,24 @@ impl Graph {
         drop(theater);
         crate::redo::project_index_details(&mut details, ops);
         crate::memory::IndexCharge::from_details(details.values())
+    }
+
+    /// The two-sided adjacency-floor delta of an out/in mutation — the
+    /// one before/after frame the delete path's charges share (ADR-0850):
+    /// the commit-time reclaim's hop prune and `delete_rel`'s tombstone
+    /// pair. Callers with interleaved terms (a create's array and
+    /// histogram reads) keep their own.
+    pub(super) fn adj_floor_delta(
+        &self,
+        start: NodeId,
+        end: NodeId,
+        edit: impl FnOnce(&crate::graph::adjacency::AdjSide<'_>, &crate::graph::adjacency::AdjSide<'_>),
+    ) -> i64 {
+        let (out_side, in_side) = (self.out_side(), self.in_side());
+        let before = out_side.floor(start) + in_side.floor(end);
+        edit(&out_side, &in_side);
+        let after = out_side.floor(start) + in_side.floor(end);
+        after as i64 - before as i64
     }
 
     pub(super) fn charge(&self, delta: i64) {

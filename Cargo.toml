@@ -60,7 +60,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "1.6.0"
+version = "1.6.1"
 edition = "2021"
 repository = "https://github.com/relatedb/relate"
 rust-version = "1.99"
@@ -68,52 +68,52 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 # Relate crates
-relate-model = { path = "relate/relate-model", version = "1.6.0" }
-relate-names = { path = "relate/relate-names", version = "1.6.0" }
-relate-markdown = { path = "relate/relate-markdown", version = "1.6.0" }
-relate-parser = { path = "relate/relate-parser", version = "1.6.0" }
-relate-error = { path = "relate/relate-error", version = "1.6.0" }
-relate-formatter = { path = "surfaces/relate-formatter", version = "1.6.0" }
-relate-splitter = { path = "relate/relate-splitter", version = "1.6.0" }
-relate-arrow = { path = "surfaces/relate-arrow", version = "1.6.0" }
-relate-eggs = { path = "surfaces/relate-eggs", version = "1.6.0" }
-relate-feedback = { path = "surfaces/relate-feedback", version = "1.6.0" }
+relate-model = { path = "relate/relate-model", version = "1.6.1" }
+relate-names = { path = "relate/relate-names", version = "1.6.1" }
+relate-markdown = { path = "relate/relate-markdown", version = "1.6.1" }
+relate-parser = { path = "relate/relate-parser", version = "1.6.1" }
+relate-error = { path = "relate/relate-error", version = "1.6.1" }
+relate-formatter = { path = "surfaces/relate-formatter", version = "1.6.1" }
+relate-splitter = { path = "relate/relate-splitter", version = "1.6.1" }
+relate-arrow = { path = "surfaces/relate-arrow", version = "1.6.1" }
+relate-eggs = { path = "surfaces/relate-eggs", version = "1.6.1" }
+relate-feedback = { path = "surfaces/relate-feedback", version = "1.6.1" }
 
 # Runtime crates
-relate-core = { path = "relate/relate-core", version = "1.6.0" }
-relate-catalog = { path = "relate/relate-catalog", version = "1.6.0" }
-relate-ir = { path = "relate/relate-ir", version = "1.6.0" }
-relate-front = { path = "relate/relate-front", version = "1.6.0" }
-relate-planner = { path = "relate/relate-planner", version = "1.6.0" }
-relate-engine-api = { path = "relate/relate-engine-api", version = "1.6.0" }
-relate-executor = { path = "relate/relate-executor", version = "1.6.0" }
-relate-ontology = { path = "relate/relate-ontology", version = "1.6.0" }
-relate-storage = { path = "relate/relate-storage", default-features = false, version = "1.6.0" }
-relate-write-local = { path = "relate/relate-write-local", version = "1.6.0" }
-relate = { path = "relate/relate", default-features = false, version = "1.6.0" }
-relate-import = { path = "surfaces/relate-import", version = "1.6.0" }
-relate-load = { path = "surfaces/relate-load", version = "1.6.0" }
-relate-auth = { path = "surfaces/relate-auth", version = "1.6.0" }
-relate-bolt = { path = "surfaces/relate-bolt", version = "1.6.0" }
-relate-http = { path = "surfaces/relate-http", version = "1.6.0" }
-relate-mcp = { path = "surfaces/relate-mcp", version = "1.6.0" }
-relate-serve = { path = "surfaces/relate-serve", version = "1.6.0" }
-relate-datasets = { path = "testing/relate-datasets", version = "1.6.0" }
+relate-core = { path = "relate/relate-core", version = "1.6.1" }
+relate-catalog = { path = "relate/relate-catalog", version = "1.6.1" }
+relate-ir = { path = "relate/relate-ir", version = "1.6.1" }
+relate-front = { path = "relate/relate-front", version = "1.6.1" }
+relate-planner = { path = "relate/relate-planner", version = "1.6.1" }
+relate-engine-api = { path = "relate/relate-engine-api", version = "1.6.1" }
+relate-executor = { path = "relate/relate-executor", version = "1.6.1" }
+relate-ontology = { path = "relate/relate-ontology", version = "1.6.1" }
+relate-storage = { path = "relate/relate-storage", default-features = false, version = "1.6.1" }
+relate-write-local = { path = "relate/relate-write-local", version = "1.6.1" }
+relate = { path = "relate/relate", default-features = false, version = "1.6.1" }
+relate-import = { path = "surfaces/relate-import", version = "1.6.1" }
+relate-load = { path = "surfaces/relate-load", version = "1.6.1" }
+relate-auth = { path = "surfaces/relate-auth", version = "1.6.1" }
+relate-bolt = { path = "surfaces/relate-bolt", version = "1.6.1" }
+relate-http = { path = "surfaces/relate-http", version = "1.6.1" }
+relate-mcp = { path = "surfaces/relate-mcp", version = "1.6.1" }
+relate-serve = { path = "surfaces/relate-serve", version = "1.6.1" }
+relate-datasets = { path = "testing/relate-datasets", version = "1.6.1" }
 # Path-only on purpose: it is a dev-dependency of publishable crates, and a
 # version pin would survive packaging and make crates.io reject the publish
 # (the crate itself is never published).
 relate-test-support = { path = "testing/relate-test-support" }
-relate-query-latency = { path = "testing/relate-query-latency", version = "1.6.0" }
+relate-query-latency = { path = "testing/relate-query-latency", version = "1.6.1" }
 # First-party extension children (ADR-0431 §11, ADR-0430 §6): the wire
 # kit both sides of a mount share (the CLI host consumes it; the
 # children link it), the importer children, and the game child — none
 # of them links a `Database`; their only power is the MCP calls they
 # make.
-relate-wire = { path = "extensions/relate-wire", version = "1.6.0" }
-relate-fs-to-graph = { path = "extensions/relate-fs-to-graph", version = "1.6.0" }
-relate-dungeon = { path = "extensions/relate-dungeon", version = "1.6.0" }
-relate-ideas = { path = "extensions/relate-ideas", version = "1.6.0" }
-relate-git-to-graph = { path = "extensions/relate-git-to-graph", version = "1.6.0" }
+relate-wire = { path = "extensions/relate-wire", version = "1.6.1" }
+relate-fs-to-graph = { path = "extensions/relate-fs-to-graph", version = "1.6.1" }
+relate-dungeon = { path = "extensions/relate-dungeon", version = "1.6.1" }
+relate-ideas = { path = "extensions/relate-ideas", version = "1.6.1" }
+relate-git-to-graph = { path = "extensions/relate-git-to-graph", version = "1.6.1" }
 
 # Property-testing harness (ADR-0268): dev-only, never compiled into the
 # library or the released artifact; one version workspace-wide.
@@ -128,9 +128,9 @@ regex = "1"
 # The Java-dialect lookaround/backreference engine behind `=~` (ADR-0763):
 # a bounded backtracking VM over the same regex-automata machinery the
 # `regex` crate uses. The tree already carried fancy-regex 0.14 (a dev
-# closure's dependency) with bit-set; this adds the 0.20 copy the
+# closure's dependency) with bit-set; this adds the 0.21 copy the
 # engine links, for its variable-length lookbehind and capture APIs.
-fancy-regex = "0.20"
+fancy-regex = "0.21"
 thiserror = "2"
 
 # Spatial
@@ -145,21 +145,21 @@ quick-xml = "0.37"
 # YAML 1.2 for the ontology document format (ADR-0227 §5, the R6 record).
 # Pure safe Rust, no build script, small tree; `encoding` (non-UTF-8 input
 # decoding) is unused — documents arrive as UTF-8 text.
-saphyr = { version = "0.2", default-features = false }
+saphyr = { version = "0.4", default-features = false }
 # The event-stream parser saphyr builds on (same crate release): used
 # directly for the ontology depth screen.
-saphyr-parser = { version = "0.2", default-features = false }
+saphyr-parser = { version = "0.4", default-features = false }
 # The published Ontology Graph Spec document engine (ADR-0744 §4, the
 # R6 record): the decode/validate/encode semantics the database's own
 # ontology procedures run. Pure safe Rust on serde/indexmap; the
 # `schema-validation` feature adds jsonschema with default features off
 # (no HTTP resolver) for the structural gate against the crate's own
 # embedded published schema.
-ontology-graph-spec = { version = "0.14.4", features = ["schema-validation"] }
+ontology-graph-spec = { version = "2.0.0", features = ["schema-validation"] }
 
 # REPL
-rustyline = "14"
-crossterm = "0.28"
+rustyline = "19"
+crossterm = "0.29"
 
 # Python bindings
 pyo3 = { version = "0.30", features = ["extension-module"] }
@@ -183,13 +183,16 @@ httparse = "1.10"
 # compiles: no C toolchain, no libz-sys, no new lockfile package.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 ureq = "3.4"
-sha2 = "0.10"
+sha2 = "0.11"
 # SSHSIG verification for release `SHA256SUMS` (ADR-0115). Pure Rust, no
 # native build; `alloc` is needed for `PublicKey::verify`/`SshSig`.
 ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ed25519"] }
 
 # Relate storage / Bolt / CLI
-parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
+# The codecs `relate import` reads from the Parquet files people have: snappy
+# (pyarrow, DuckDB, pandas), zstd (polars), gzip and lz4 (ADR-0868). gzip and lz4
+# are pure Rust (miniz_oxide, lz4_flex); zstd builds one C library.
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd", "lz4", "flate2", "flate2-rust_backend"] }
 clap = { version = "4", features = ["derive", "env"] }
 # Bolt TLS (ADR-0109/ADR-0226): sync rustls over the peeked TcpStream. Keep
 # rustls on the pure-Rust `ring` provider: the tree already resolves
@@ -222,7 +225,7 @@ xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
 rstar = "0.13"
 # Advisory file locks: relate-storage's bundle locks and the
 # query-latency per-dataset ensure lock (single pin for both consumers).
-fs4 = "=1.1.0"
+fs4 = "=1.1.1"
 # Native uses std::time::Instant; wasm32 has no monotonic clock in std. `web-time`
 # is a drop-in that maps to `performance.now()` on wasm32 (ADR-0085).
 web-time = "1"

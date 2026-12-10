@@ -26,6 +26,8 @@ fn declared_gate_sites_behave_as_named() {
             DetectorKind::Float16 => "RETURN vector([1.0], 1, FLOAT16)",
             DetectorKind::PathConstruction => PATH_CONSTRUCT_QUERY,
             DetectorKind::Chronological => "RETURN date() IS BEFORE date()",
+            DetectorKind::GqlValue => GQL_VALUE_QUERY,
+            DetectorKind::SimplePathMode => SIMPLE_PATH_MODE_QUERY,
         }
     }
     fn graph_type_probe(feature: PreviewFeature) -> &'static str {
@@ -126,7 +128,7 @@ fn oversized_query_is_rejected() {
     );
 }
 
-/// The CIP-278 showcase query, shared by the two preview-gate tests.
+/// The hybrid-search showcase query, shared by the two preview-gate tests.
 const COMBINE_QUERY: &str = "MATCH (node) \
     SEARCH node IN ( \
       COMBINE ( \
@@ -138,19 +140,16 @@ const COMBINE_QUERY: &str = "MATCH (node) \
 
 #[test]
 fn hybrid_search_gate_fails_closed_without_the_opt_in() {
-    // ADR-0756: the closed form is the row's own authored sentence —
-    // never the opt-in error, which would teach a scope no source can
-    // name — before anything of it lowers.
+    // ADR-0371: a COMBINE query behind a preview set that does not
+    // include `hybrid-search` fails with the authored opt-in error —
+    // a listed row's closed form teaches the opt-in by design — before
+    // anything of it lowers.
     assert_preview_gate_closed(COMBINE_QUERY, relate_core::PreviewFeature::HybridSearch);
 }
 
 #[test]
 fn hybrid_search_gate_admits_the_opt_in() {
-    // ADR-0756: the scope name resolves through no source, so the
-    // enabled set is the registry's own fixture constructor — the
-    // enabled path stays tested for the reopening.
-    let enabled = relate_core::PreviewFeatures::none()
-        .with_feature(relate_core::PreviewFeature::HybridSearch);
+    let enabled = relate_core::PreviewFeatures::parse("hybrid-search").unwrap();
     let lowered = parse_and_lower_statement_with_preview(COMBINE_QUERY, enabled)
         .expect("the gated entry lowers a COMBINE under the opt-in");
     assert_eq!(lowered.preamble, relate_parser::PreambleMode::Execute);
@@ -328,10 +327,8 @@ fn path_construction_gate_fails_closed_without_the_opt_in() {
 
 #[test]
 fn path_construction_gate_admits_the_opt_in() {
-    // ADR-0756: the scope name resolves through no source, so the enabled
-    // set is the registry's own fixture constructor.
-    let enabled = relate_core::PreviewFeatures::none()
-        .with_feature(relate_core::PreviewFeature::PathConstruction);
+    let enabled = relate_core::PreviewFeatures::parse("path-construction")
+        .expect("path-construction is a listed preview feature");
     let lowered = parse_and_lower_statement_with_preview(PATH_CONSTRUCT_QUERY, enabled)
         .expect("the gated entry lowers a path constructor under the opt-in");
     let Clause::Return { items, .. } = &lowered.query.parts[0].clauses[1] else {
@@ -370,6 +367,183 @@ fn complex_search_patterns_lower_under_the_default_dialect() {
         graduated.to_string().contains("unknown preview feature"),
         "{graduated}"
     );
+}
+
+const GQL_VALUE_QUERY: &str = "VALUE x = 1 RETURN x";
+
+const SIMPLE_PATH_MODE_QUERY: &str = "MATCH SIMPLE (a)-[:R]-{1,3}(b) RETURN count(*) AS c";
+
+#[test]
+fn simple_path_mode_gate_fails_closed_in_every_pattern_position() {
+    for query in [
+        SIMPLE_PATH_MODE_QUERY,
+        "MATCH p = SIMPLE (a)-->(b) RETURN p",
+        "MATCH SIMPLE PATHS (a)-->(b) RETURN a",
+        "MATCH p = ANY SHORTEST SIMPLE (a)-[*]->(b) RETURN p",
+        "MATCH (a) WHERE EXISTS { MATCH SIMPLE (a)-->+(b) } RETURN a",
+        "MATCH (a) CALL (a) { MATCH SIMPLE (a)-->(b) RETURN b } RETURN b",
+        "MATCH (a) RETURN COUNT { MATCH p = SIMPLE (a)-->{2}(a) RETURN p } AS c",
+    ] {
+        assert_preview_gate_closed(query, relate_core::PreviewFeature::SimplePathMode);
+    }
+}
+
+#[test]
+fn simple_path_mode_gate_admits_the_opt_in_and_spares_the_other_modes() {
+    let enabled = relate_core::PreviewFeatures::none()
+        .with_feature(relate_core::PreviewFeature::SimplePathMode);
+    parse_and_lower_statement_with_preview(SIMPLE_PATH_MODE_QUERY, enabled)
+        .expect("SIMPLE lowers under the opt-in");
+    for mode in
+        relate_parser::PathMode::modes().filter(|mode| *mode != relate_parser::PathMode::Simple)
+    {
+        let query = format!(
+            "MATCH {} (a)-[:R]-{{1,3}}(b) RETURN count(*) AS c",
+            mode.keyword()
+        );
+        assert!(
+            parse_and_lower_statement_with_preview(&query, relate_core::PreviewFeatures::none())
+                .is_ok(),
+            "{mode:?} stays ungated"
+        );
+    }
+    assert!(parse_and_lower_statement_with_preview(
+        "MATCH (simple)-->(b) RETURN simple",
+        relate_core::PreviewFeatures::none()
+    )
+    .is_ok());
+}
+
+#[test]
+fn gql_value_gate_fails_closed_without_the_opt_in() {
+    assert_preview_gate_closed(GQL_VALUE_QUERY, relate_core::PreviewFeature::GqlValue);
+}
+
+#[test]
+fn gql_value_gate_admits_the_opt_in() {
+    let enabled = relate_core::PreviewFeatures::parse("gql-value").unwrap();
+    let lowered = parse_and_lower_statement_with_preview(GQL_VALUE_QUERY, enabled)
+        .expect("the gated entry lowers VALUE under the opt-in");
+    assert_eq!(lowered.query.value_defs.len(), 1);
+    assert_eq!(lowered.query.value_defs[0].bindings.len(), 1);
+    assert_eq!(lowered.query.value_defs[0].bindings[0].name, "x");
+}
+
+#[test]
+fn gql_value_gate_detects_nested_value_definitions() {
+    for query in [
+        "{ VALUE x = 1 RETURN x }",
+        "CALL () { VALUE x = 1 RETURN x } RETURN x",
+        "RETURN EXISTS { VALUE x = 1 RETURN x } AS res",
+        "WHEN true THEN { VALUE x = 1 RETURN x }",
+    ] {
+        assert_preview_gate_closed(query, relate_core::PreviewFeature::GqlValue);
+    }
+}
+
+#[test]
+fn gql_value_local_callables_resolve_and_lower() {
+    let enabled = relate_core::PreviewFeatures::parse("local-callables,gql-value").unwrap();
+    for query in [
+        "DEFINE FUNCTION func(a) = a + 1 VALUE x = 1 VALUE y = func(x) RETURN y",
+        "DEFINE FUNCTION func(a) { RETURN a + 1 AS b LIMIT 1 } VALUE x = 1 VALUE y = func(x) RETURN y",
+        "DEFINE FUNCTION func(a) { VALUE k = a + 1 RETURN k LIMIT 1 } RETURN func(5)",
+        "DEFINE PROCEDURE p(a) { VALUE k = a + 1 RETURN k AS a } CALL p(5) YIELD a RETURN a",
+        "DEFINE PROCEDURE p(a) { VALUE k = a + 1 RETURN k AS b } CALL p(5) YIELD b AS a RETURN a",
+    ] {
+        parse_and_lower_statement_with_preview(query, enabled)
+            .unwrap_or_else(|e| panic!("failed to lower `{query}`: {e}"));
+    }
+}
+
+#[test]
+fn gql_value_unions_isolate_their_definitions() {
+    let union = parse_and_lower("{ VALUE x = 1 RETURN x } UNION { VALUE x = 1 RETURN x }").unwrap();
+    assert!(union.value_defs.is_empty());
+    assert_eq!(union.parts.len(), 2);
+    assert_eq!(union.parts[0].value_defs.len(), 1);
+    assert_eq!(union.parts[1].value_defs.len(), 1);
+}
+
+#[test]
+fn gql_value_front_rules_accept_the_valid_shapes() {
+    for ok_query in [
+        "VALUE x = 1 VALUE y = x + 1 RETURN x + y AS z",
+        "VALUE x = 1 UNWIND [1, 2, 3] AS n WITH count(*) AS cnt RETURN cnt + x AS total",
+        "VALUE x = 1 UNWIND [1, 2, 3] AS n RETURN count(*) + x AS total",
+        "VALUE x = 1 UNWIND [1, 2] AS n RETURN count(*) AS c ORDER BY c + x",
+        "VALUE x = 1 CALL (x) { RETURN x + 1 AS y } RETURN x + y AS z",
+        "UNWIND [1, 2] AS r CALL (r) { VALUE x = r + 1 RETURN x } RETURN r, x",
+        "VALUE x = COUNT { MATCH (n) RETURN count(n) } RETURN x",
+        "VALUE x = EXISTS { MATCH (n) RETURN n } RETURN x",
+        "VALUE x = 1 USE neo4j RETURN x",
+        "CALL () { RETURN 1 AS a NEXT { VALUE y = 2 RETURN a + y AS b NEXT RETURN EXISTS { RETURN y } AS c } } RETURN c",
+        "RETURN EXISTS { RETURN 1 AS a NEXT { VALUE y = 2 RETURN a + y AS b NEXT RETURN b + y AS c } } AS res",
+        "RETURN EXISTS { { VALUE x = 1 RETURN x } NEXT RETURN x } AS res",
+        "RETURN EXISTS { { VALUE x = 1 WITH x RETURN * } NEXT RETURN x } AS res",
+        "CALL () { { VALUE x = 1 WITH x RETURN * } NEXT RETURN x } RETURN x",
+        "WITH 1 AS x CALL { VALUE x = 2 RETURN x AS y } RETURN x, y",
+        "VALUE x = 1 CALL { VALUE x = 2 RETURN x AS y } RETURN x, y",
+        "MATCH (n) CALL () { VALUE n = 'hello' RETURN left(n, 1) AS x } RETURN n, x",
+        "MATCH (n) CALL () { VALUE n = true RETURN n AND true AS x } RETURN n, x",
+        "WITH 1 AS k CALL () { VALUE k = 'prop' MATCH (n) SET n[k] = 1 RETURN n } RETURN n",
+    ] {
+        parse_and_lower(ok_query).unwrap_or_else(|e| panic!("expected ok for `{ok_query}`: {e}"));
+    }
+}
+
+#[test]
+fn gql_value_front_rules_reject_the_invalid_shapes() {
+    for (bad_query, expected) in [
+        ("VALUE x = count(*) RETURN x", "InvalidAggregation"),
+        (
+            "VALUE x = 1 VALUE y = count(x) RETURN x, y",
+            "InvalidAggregation",
+        ),
+        ("VALUE x = unk RETURN x", "UndefinedVariable"),
+        ("VALUE x = 1, y = x RETURN x, y", "UndefinedVariable"),
+        (
+            "VALUE x = 1 CALL () { RETURN x + 1 AS y } RETURN y",
+            "UndefinedVariable",
+        ),
+        ("VALUE x = 1 VALUE x = 2 RETURN x", "VariableAlreadyBound"),
+        ("VALUE x = 1, x = 2 RETURN x", "VariableAlreadyBound"),
+        ("VALUE x = 1 MATCH (x) RETURN x", "VariableTypeConflict"),
+        (
+            "VALUE x = 1 UNWIND [1] AS x RETURN x",
+            "VariableAlreadyBound",
+        ),
+        (
+            "CALL () { VALUE x = true RETURN * } RETURN x",
+            "NoVariablesInScope",
+        ),
+        ("VALUE x = ()-->() RETURN x", "pattern"),
+        ("VALUE x = coll.zip([1], [2]) RETURN x", "UnknownFunction"),
+        (
+            "CALL () { RETURN 1 AS a NEXT { VALUE x = ()-->() RETURN x UNION RETURN 2 AS x } } RETURN x",
+            "pattern",
+        ),
+        (
+            "CALL () { { VALUE x = 1 RETURN 2 AS a } NEXT MATCH (n) WHERE n.p = x RETURN a } RETURN a",
+            "UndefinedVariable",
+        ),
+        (
+            "RETURN EXISTS { { VALUE x = 1 RETURN 2 AS a } NEXT RETURN x } AS res",
+            "UndefinedVariable",
+        ),
+        (
+            "WITH 1 AS x CALL { VALUE y = x RETURN y } RETURN x, y",
+            "UndefinedVariable",
+        ),
+    ] {
+        let err = parse_and_lower(bad_query)
+            .expect_err(&format!("expected error for `{bad_query}`"))
+            .to_string();
+        assert!(
+            err.to_lowercase().contains(&expected.to_lowercase()),
+            "wrong error for `{bad_query}` (expected `{expected}`): {err}"
+        );
+    }
 }
 
 #[test]

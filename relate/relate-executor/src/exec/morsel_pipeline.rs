@@ -5,6 +5,10 @@
 //!
 //! `Scan → Filter(NodeBytecode::eval_batch) → (Expand / ExpandInto → Filter)* → Sink(Count / Rows / Exists)`
 //!
+//! This module holds the expansion stages and the runner; the terminal
+//! sink contract, its rows/exists mode, and the chain entry live in
+//! `morsel_pipeline_sink.rs`, the count folds in `morsel_pipeline_count.rs`.
+//!
 //! # Invariants
 //! - **Bounded morsels (ADR-0555)**: Every stage processes morsels of at most
 //!   [`BATCH_ROWS`] (= 1024) rows. Intermediate buffers never accumulate unbounded
@@ -21,26 +25,22 @@
 //! - **Unconstrained hop count**: Arbitrary fixed hop count `k >= 1`, lifting legacy
 //!   `MAX_CHAIN_HOPS = 4` limitations.
 
-use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use relate_core::tokens::WorkspaceCharge;
-use relate_core::{Error, NodeId, RelId, Result, Value};
-use relate_ir::{var_prop_named, Direction};
-use relate_names::NamedToken;
+use relate_core::{Error, NodeId, RelId, Result};
+use relate_ir::Direction;
 
 use crate::ctx::ExecCtx;
-use crate::eval::bytecode::{PreparedBytecode, SelectionMask, BATCH_ROWS};
-use crate::exec::chunk::{Chunk, Column};
+use crate::eval::bytecode::{SelectionMask, BATCH_ROWS};
 use crate::exec::kernels::matcher::Chain;
-use crate::exec::kernels::memo::MemoState;
-use crate::exec::kernels::program::{InternedLabels, NodeTarget};
-use crate::exec::kernels::{KernelMode, KernelOutput};
+use crate::exec::kernels::program::NodeTarget;
 use crate::exec::morsel_cross_filter::StageCrossFilters;
+use crate::exec::morsel_node_filter::PreparedNodeFilter;
+use crate::exec::morsel_pipeline_sink::MorselSink;
 use crate::exec::WalkTallies;
 use crate::graph::AdjReadGuards;
-use crate::pattern_walk::{bind_node_stub, bind_rel_stub, CandidateStream};
-use crate::row::Row;
+use crate::pattern_walk::CandidateStream;
 use crate::store::RelTypes;
 
 /// One columnar morsel chunk with fixed primitive ID vectors.
@@ -172,256 +172,21 @@ fn lineage_contains(chunk: &MorselChunk, r: usize, j: usize, rid: RelId) -> bool
     (0..j).any(|slot| chunk.rels[slot][r] == rid)
 }
 
-/// Prepared node filter checking static labels and compiled [`PreparedBytecode`].
-pub(crate) struct PreparedNodeFilter<'a> {
-    pub(crate) labels: InternedLabels<'a>,
-    pub(crate) bytecode: Option<PreparedBytecode<'a>>,
-    memo: Option<MemoState<()>>,
-}
-
-impl<'a> PreparedNodeFilter<'a> {
-    /// Prepare a filter for unique start/hub streams (no memoization: each
-    /// candidate id is visited once, so batched `nodes.read_guard()` filtering
-    /// avoids `MemoLive` atomic contention).
-    pub(crate) fn prepare(ctx: ExecCtx<'_>, target: &'a NodeTarget<'a>) -> Result<Self> {
-        Self::prepare_inner(ctx, target, false)
-    }
-
-    /// Prepare a filter for converging hop targets, enabling `NodeMemo` when
-    /// `target` has no compiled bytecode so repeated arrivals hit the local
-    /// memo and report PROFILE memo counters.
-    fn prepare_hop(ctx: ExecCtx<'_>, target: &'a NodeTarget<'a>) -> Result<Self> {
-        Self::prepare_inner(ctx, target, true)
-    }
-
-    fn prepare_inner(
-        ctx: ExecCtx<'_>,
-        target: &'a NodeTarget<'a>,
-        allow_memo: bool,
-    ) -> Result<Self> {
-        let labels = InternedLabels::resolve(ctx, target.pattern);
-        let bytecode = target
-            .bytecode
-            .as_ref()
-            .map(|code| code.prepare(ctx))
-            .transpose()?;
-        let memo = if allow_memo && target.bytecode.is_none() && !target.unfiltered() {
-            Some(MemoState::new((), ctx.graph))
-        } else {
-            None
-        };
-        Ok(Self {
-            labels,
-            bytecode,
-            memo,
-        })
-    }
-
-    #[inline]
-    pub(crate) fn filter_batch(
-        &mut self,
-        ctx: ExecCtx<'_>,
-        nodes: &[NodeId],
-        mask: &mut SelectionMask,
-    ) -> Result<()> {
-        if let Some(memo) = &mut self.memo {
-            let graph = ctx.graph;
-            for (i, &node) in nodes.iter().enumerate() {
-                if mask.is_set(i) {
-                    let admits =
-                        memo.answer(graph, node, || Ok(self.labels.admits(graph, node)))?;
-                    if !admits {
-                        mask.clear(i);
-                    }
-                }
-            }
-            return Ok(());
-        }
-        self.labels.filter_batch(ctx.graph, nodes, mask);
-        if let Some(bc) = &mut self.bytecode {
-            if mask.count_ones(nodes.len()) > 0 {
-                bc.eval_batch(ctx, nodes, mask)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Which chunk element a named binding reads.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Binding {
-    Start,
-    Rel(usize),
-    Node(usize),
-}
-
-fn binding_value(ctx: ExecCtx<'_>, chunk: &MorselChunk, r: usize, binding: Binding) -> Value {
-    let graph = ctx.graph;
-    match binding {
-        Binding::Start => bind_node_stub(graph, chunk.nodes[0][r]),
-        Binding::Rel(j) => bind_rel_stub(graph, chunk.rels[j][r]),
-        Binding::Node(j) => bind_node_stub(graph, chunk.nodes[j + 1][r]),
-    }
-}
-
-/// Extract unique named variable bindings in pattern order.
-fn named_bindings(chain: &Chain<'_>) -> Vec<(String, Binding)> {
-    let mut named = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(var) = chain.start.pattern.variable.as_ref() {
-        let name = var.to_string();
-        if seen.insert(name.clone()) {
-            named.push((name, Binding::Start));
-        }
-    }
-    for (j, hop) in chain.hops.iter().enumerate() {
-        if let Some(var) = hop.rel.variable.as_ref() {
-            let name = var.to_string();
-            if seen.insert(name.clone()) {
-                named.push((name, Binding::Rel(j)));
-            }
-        }
-        if let Some(var) = hop.target.pattern.variable.as_ref() {
-            let name = var.to_string();
-            if seen.insert(name.clone()) {
-                named.push((name, Binding::Node(j)));
-            }
-        }
-    }
-    named
-}
-
-/// Pipeline terminal sink trait for consuming chunks.
-pub(crate) trait MorselSink {
-    fn halted(&self) -> bool {
-        false
-    }
-
-    fn remaining_want(&self) -> Option<usize> {
-        None
-    }
-
-    fn consume(&mut self, ctx: ExecCtx<'_>, chunk: &MorselChunk) -> Result<()>;
-}
-
-/// Pipeline terminal sink mode.
-pub(crate) enum SinkMode {
-    Count {
-        tally: u128,
-    },
-    Rows {
-        halt: Option<usize>,
-        names: Vec<String>,
-        bindings: Vec<Binding>,
-        rows: Vec<Row>,
-    },
-    Exists {
-        counted: Option<(usize, NamedToken)>,
-        hit: bool,
-    },
-}
-
-impl MorselSink for SinkMode {
-    #[inline]
-    fn halted(&self) -> bool {
-        match self {
-            Self::Count { .. } => false,
-            Self::Rows { halt, rows, .. } => halt.is_some_and(|want| rows.len() >= want),
-            Self::Exists { hit, .. } => *hit,
-        }
-    }
-
-    #[inline]
-    fn remaining_want(&self) -> Option<usize> {
-        match self {
-            Self::Rows {
-                halt: Some(want),
-                rows,
-                ..
-            } => Some(want.saturating_sub(rows.len())),
-            Self::Exists { hit: false, .. } => Some(1),
-            _ => None,
-        }
-    }
-
-    fn consume(&mut self, ctx: ExecCtx<'_>, chunk: &MorselChunk) -> Result<()> {
-        let chunk_len = chunk.len();
-        match self {
-            Self::Count { tally } => {
-                *tally += chunk_len as u128;
-            }
-            Self::Rows {
-                halt,
-                names,
-                bindings,
-                rows,
-            } => {
-                if names.is_empty() {
-                    let to_add = if let Some(want) = *halt {
-                        (want - rows.len()).min(chunk_len)
-                    } else {
-                        chunk_len
-                    };
-                    for _ in 0..to_add {
-                        ctx.graph.cancel_tick()?;
-                        rows.push(Row::new());
-                    }
-                } else {
-                    let mut chunk_cols: Vec<Vec<Value>> =
-                        vec![Vec::with_capacity(chunk_len); names.len()];
-                    for r in 0..chunk_len {
-                        ctx.graph.cancel_tick()?;
-                        if halt.is_some_and(|want| rows.len() + chunk_cols[0].len() >= want) {
-                            break;
-                        }
-                        for (col_idx, binding) in bindings.iter().enumerate() {
-                            chunk_cols[col_idx].push(binding_value(ctx, chunk, r, *binding));
-                        }
-                    }
-                    if !chunk_cols[0].is_empty() {
-                        let cols: Vec<Column> =
-                            chunk_cols.iter().map(|c| Column::from_values(c)).collect();
-                        let decoded = Chunk::from_columns(names, cols).to_rows();
-                        rows.extend(decoded);
-                    }
-                }
-            }
-            Self::Exists { counted, hit } => {
-                if let Some((slot, key)) = counted {
-                    for r in 0..chunk_len {
-                        ctx.graph.cancel_tick()?;
-                        let node = chunk.nodes[*slot][r];
-                        if matches!(
-                            ctx.graph.node_prop_resolved(node, key),
-                            Some(v) if !v.is_null()
-                        ) {
-                            *hit = true;
-                            break;
-                        }
-                    }
-                } else if chunk_len > 0 {
-                    *hit = true;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 /// One hop stage prepared for morsel traversal.
-struct PreparedHop<'a> {
-    types: RelTypes,
-    traverse: Direction,
-    expand_into: Option<usize>,
+pub(super) struct PreparedHop<'a> {
+    pub(super) types: RelTypes,
+    pub(super) traverse: Direction,
+    pub(super) expand_into: Option<usize>,
     both_seen: crate::UsedSet,
-    filter: PreparedNodeFilter<'a>,
+    pub(super) filter: PreparedNodeFilter<'a>,
+    pub(super) pattern: &'a relate_ir::NodePattern,
 }
 
 /// Pipeline core state without chunks.
-struct PipelineCore<'a> {
+pub(super) struct PipelineCore<'a> {
     k: usize,
-    hops: Vec<PreparedHop<'a>>,
-    cross_filters: StageCrossFilters<'a>,
+    pub(super) hops: Vec<PreparedHop<'a>>,
+    pub(super) cross_filters: StageCrossFilters<'a>,
     tallies: WalkTallies,
 }
 
@@ -542,7 +307,10 @@ impl<'a> PipelineCore<'a> {
         sink: &mut dyn MorselSink,
     ) -> Result<()> {
         if j == self.k {
-            sink.consume(ctx, &chunks[0])?;
+            // The sink contract: `consume` never sees an empty chunk.
+            if !chunks[0].is_empty() {
+                sink.consume(ctx, &chunks[0])?;
+            }
             return Ok(());
         }
 
@@ -699,9 +467,9 @@ impl<'a> PipelineCore<'a> {
 
 /// Internal pipeline runner state holding pre-allocated stage buffers.
 pub(crate) struct PipelineRunner<'a> {
-    ctx: ExecCtx<'a>,
-    core: PipelineCore<'a>,
-    stage_chunks: Vec<MorselChunk>,
+    pub(super) ctx: ExecCtx<'a>,
+    pub(super) core: PipelineCore<'a>,
+    pub(super) stage_chunks: Vec<MorselChunk>,
     _charge: WorkspaceCharge,
 }
 
@@ -781,6 +549,7 @@ impl<'a> PipelineRunner<'a> {
                 expand_into,
                 both_seen: crate::UsedSet::default(),
                 filter: PreparedNodeFilter::prepare_hop(ctx, &hop.target)?,
+                pattern: hop.target.pattern,
             });
         }
         let cross_filters = StageCrossFilters::prepare(ctx, &chain.cross_filters, k, start_hop)?;
@@ -833,6 +602,9 @@ impl<'a> PipelineRunner<'a> {
             return Ok(());
         }
         let mut start_filter = PreparedNodeFilter::prepare(self.ctx, start_target)?;
+        if self.try_two_hop_intersect(starts, &mut start_filter, sink)? {
+            return Ok(());
+        }
         for batch in starts.chunks(BATCH_ROWS) {
             self.ctx.graph.cancel_tick()?;
             if sink.halted() {
@@ -897,6 +669,11 @@ impl<'a> PipelineRunner<'a> {
             return Ok(());
         }
         let mut start_filter = PreparedNodeFilter::prepare(self.ctx, start_target)?;
+        if let (None, CandidateStream::Ids(ids)) = (start_weight, starts) {
+            if self.try_two_hop_intersect(ids, &mut start_filter, sink)? {
+                return Ok(());
+            }
+        }
         starts.for_each_batch(self.ctx.graph, BATCH_ROWS, |batch| {
             self.ctx.graph.cancel_tick()?;
             if sink.halted() {
@@ -909,67 +686,6 @@ impl<'a> PipelineRunner<'a> {
                 Ok(ControlFlow::Continue(()))
             }
         })
-    }
-}
-
-/// Execute a chain contract via the morsel pipeline in rows or exists mode (subsuming `chain.rs`).
-pub(crate) fn try_morsel_match(
-    ctx: ExecCtx<'_>,
-    chain: &Chain<'_>,
-    starts: CandidateStream,
-    mode: KernelMode<'_>,
-) -> Result<KernelOutput> {
-    let mut runner = PipelineRunner::new(ctx, chain)?;
-
-    match mode {
-        KernelMode::Rows { want } => {
-            let (names, bindings) = named_bindings(chain).into_iter().unzip();
-            let mut sink = SinkMode::Rows {
-                halt: want,
-                names,
-                bindings,
-                rows: Vec::new(),
-            };
-            runner.execute_stream(&starts, &chain.start, None, &mut sink)?;
-            if let SinkMode::Rows { rows, .. } = sink {
-                Ok(KernelOutput::Rows(rows))
-            } else {
-                unreachable!()
-            }
-        }
-        KernelMode::Exists { counted } => {
-            let counted_slot = match counted {
-                Some(expr) => {
-                    let (var, key) = var_prop_named(expr)
-                        .ok_or_else(|| Error::semantic("counted expression must be var.prop"))?;
-                    let slot = if chain.start.pattern.variable.as_ref() == Some(var) {
-                        0
-                    } else {
-                        let mut found = None;
-                        for (j, hop) in chain.hops.iter().enumerate() {
-                            if hop.target.pattern.variable.as_ref() == Some(var) {
-                                found = Some(j + 1);
-                                break;
-                            }
-                        }
-                        found
-                            .ok_or_else(|| Error::semantic("counted variable not bound in chain"))?
-                    };
-                    Some((slot, key))
-                }
-                None => None,
-            };
-            let mut sink = SinkMode::Exists {
-                counted: counted_slot,
-                hit: false,
-            };
-            runner.execute_stream(&starts, &chain.start, None, &mut sink)?;
-            if let SinkMode::Exists { hit, .. } = sink {
-                Ok(KernelOutput::Exists(hit))
-            } else {
-                unreachable!()
-            }
-        }
     }
 }
 

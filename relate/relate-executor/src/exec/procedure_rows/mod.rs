@@ -6,22 +6,27 @@
 //! fulltext/vector query executors live in `exec::procedures`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use relate_core::{Error, Result, Value};
 
+use crate::exec::default_lookup::is_default_lookup_index;
 use crate::graph::Procedure;
 use crate::overlay::ExecGraph;
 use crate::procedure_registry::ProcSignature;
 
 mod dbms;
 pub(crate) use dbms::DBMS_INFO_ID;
+mod dijkstra;
 mod graph_counts;
 mod schema;
 mod stats;
 #[cfg(test)]
 mod test_helpers;
 
-use schema::{schema_node_type_rows, schema_rel_type_rows, schema_visualization_rows};
+use schema::{
+    apoc_meta_schema_rows, schema_node_type_rows, schema_rel_type_rows, schema_visualization_rows,
+};
 
 /// The executable signature of a built-in name, `None` when the registry does
 /// not list it as callable (a catalog-only `SHOW PROCEDURES` row). `CALL`
@@ -102,8 +107,10 @@ pub(crate) fn builtin_procedure_rows(
     }
     // A void procedure — the signature declares no return columns
     // (`tx.setMetaData`, `db.createLabel`, `db.awaitIndexes`) — is a unit
-    // operation with no rows.
-    if signature.is_void() {
+    // operation with no rows, unless its row declares a producer for the
+    // call's own contract errors (`db.awaitIndex`) or its effect
+    // (`tx.setMetaData`).
+    if signature.is_void() && signature.rows.is_none() {
         return Ok(Vec::new());
     }
     // The registry row owns which producer answers it, so a row-declaring
@@ -127,14 +134,17 @@ impl crate::procedure_registry::RowProducer {
         principal: Option<&str>,
         args: &BTreeMap<String, Value>,
     ) -> Result<Vec<BTreeMap<String, Value>>> {
-        // Every producer but `db.stats.retrieve` is infallible; that one arm
-        // ends in `?` (its own section contract), so the match yields the rows
-        // and the single trailing `Ok` wraps them. A per-arm `Ok` would hide
-        // which arm is the fallible one.
+        // The fallible arms end in `?`, so the match yields the rows and the
+        // single trailing `Ok` wraps them. A per-arm `Ok` would hide which
+        // arms are the fallible ones.
         let rows = match self {
-            Self::TxGetMetaData => tx_get_metadata_rows(),
+            Self::ApocAlgoDijkstra => dijkstra::dijkstra_rows(graph, args)?,
+            Self::TxGetMetaData => tx_get_metadata_rows(graph),
+            Self::TxSetMetaData => tx_set_metadata(graph, args)?,
             Self::DbmsComponents => dbms::dbms_components_rows(),
             Self::DbPing => ping_rows(),
+            Self::DbCheckpoint => checkpoint_rows(),
+            Self::DbAwaitIndex => await_index_rows(graph, args)?,
             Self::DbLabels => label_rows(graph),
             Self::DbRelationshipTypes => relationship_type_rows(graph),
             Self::DbPropertyKeys => property_key_rows(graph),
@@ -154,21 +164,61 @@ impl crate::procedure_registry::RowProducer {
             Self::SchemaNodeTypeProperties => schema_node_type_rows(graph),
             Self::SchemaRelTypeProperties => schema_rel_type_rows(graph),
             Self::SchemaVisualization => schema_visualization_rows(graph, args.get("options")),
+            Self::ApocMetaSchema => apoc_meta_schema_rows(graph)?,
         };
         Ok(rows)
     }
 }
 
-/// Row for `tx.getMetaData` (CIP-230): the fixed `source: 'cip230'`
-/// metadata map.
-fn tx_get_metadata_rows() -> Vec<BTreeMap<String, Value>> {
+/// `db.awaitIndex(indexName, timeOutSeconds)`: indexes build synchronously
+/// with the statement that creates them, so every index that exists is
+/// already online and the wait returns at once with no rows. A name no index
+/// carries (the stored catalog rows and the synthesized default lookup
+/// indexes `SHOW INDEXES` lists) is refused with the same `NoSuchIndex`
+/// class `DROP INDEX` raises, never answered as a silent success.
+fn await_index_rows(
+    graph: &ExecGraph<'_>,
+    args: &BTreeMap<String, Value>,
+) -> Result<Vec<BTreeMap<String, Value>>> {
+    let name = args
+        .get("indexName")
+        .expect("db.awaitIndex binds its required indexName before its rows")
+        .as_string()
+        .ok_or_else(|| Error::ty("db.awaitIndex requires a STRING indexName"))?;
+    // A by-name catalog probe plus the default-name check: no schema capture
+    // per driving row.
+    if graph.named_index(name).is_some() || is_default_lookup_index(name) {
+        Ok(Vec::new())
+    } else {
+        Err(Error::semantic(crate::exec::ddl::no_such_index_text(name)))
+    }
+}
+
+/// Row for `tx.getMetaData`: the map the transaction's `tx.setMetaData`
+/// attached, the empty map when none was.
+fn tx_get_metadata_rows(graph: &ExecGraph<'_>) -> Vec<BTreeMap<String, Value>> {
     vec![BTreeMap::from([(
         "metadata".into(),
-        Value::map(BTreeMap::from([(
-            "source".into(),
-            Value::String("cip230".into()),
-        )])),
+        graph.tx_metadata().current(),
     )])]
+}
+
+/// `tx.setMetaData`: replace the transaction's attached map (never a
+/// merge). NULL passes the CALL type check, so it is rejected here with a
+/// typed error, never stored.
+fn tx_set_metadata(
+    graph: &ExecGraph<'_>,
+    args: &BTreeMap<String, Value>,
+) -> Result<Vec<BTreeMap<String, Value>>> {
+    match args.get("metadata") {
+        Some(Value::Map(map)) => {
+            graph.tx_metadata().replace(Arc::clone(map));
+            Ok(Vec::new())
+        }
+        _ => Err(Error::invalid_argument_value(
+            "tx.setMetaData expects a MAP, got NULL",
+        )),
+    }
 }
 
 /// Shared producer for the single-column distinct-string procedures
@@ -190,6 +240,20 @@ fn distinct_string_rows(
 /// code means the database answered, so the row is a constant `true`.
 fn ping_rows() -> Vec<BTreeMap<String, Value>> {
     vec![BTreeMap::from([("success".into(), Value::Bool(true))])]
+}
+
+/// Row for `db.checkpoint` (ADR-0839): the facade runs the checkpoint before
+/// the statement executes and refuses the call anywhere it cannot (an
+/// explicit transaction, an in-query position, a read-only handle), so
+/// reaching this code means the checkpoint completed.
+fn checkpoint_rows() -> Vec<BTreeMap<String, Value>> {
+    vec![BTreeMap::from([
+        ("success".into(), Value::Bool(true)),
+        (
+            "message".into(),
+            Value::String("Checkpoint completed".into()),
+        ),
+    ])]
 }
 
 /// Rows for `db.index.fulltext.listAvailableAnalyzers`: one per analyzer the

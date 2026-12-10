@@ -37,6 +37,18 @@ The cursor adds the Neo4j driver's `single()`,
 resolved namespace, query type, bookmark, timings, notifications, plan)
 and `graph()`.
 
+`.rl` bundle **bytes** open without a filesystem round-trip (ADR-0835) —
+`relate.Database.open_bytes(data)` (`bytes`/`bytearray`, the exact
+contents of a `.rl` file) is the ephemeral grammar: a read-only view, no
+host file, no lock; writes refuse `WriteOnReadOnlyAccessDatabase`,
+`reset()` raises `NotSupportedError` (the bytes are released once
+loaded), and malformed bytes raise the engine's storage error (`not a
+Relate .rl bundle`), never an empty database. The durable grammar,
+`relate.Database.clone_from_bytes(data, dest, to_snapshot_format=None)`,
+publishes the bytes into a new store at `dest` (`.rl` suffix = bundle,
+else directory; refuse-if-exists; source codec kept unless transcoded) —
+then `relate.connect(dest)` opens it writable.
+
 Each `plan` node carries `estimated_rows` and `estimate_provenance`
 (`measured`, `sampled`, `statistic` or `defaulted`; ADR-0708) — a `defaulted` estimate is
 the planner's guess, not a measurement.
@@ -59,12 +71,17 @@ exact sweep; `companion: 1` is the binary companion, ADR-0424);
 
 ## Gotchas
 
+- **PROFILE `actual["rows"]` can be `None`:** the engine did not count the operator's rows (a fold with no tally, ADR-0866).
+
 - **Errors carry the engine's classification** — every `relate.Error`
   (and the native `RelateNativeError`) has `neo4j_code`, `gql_status`,
   `stage` (`compile`/`runtime`/`internal`) and `retryable`, from the
   engine's one source. Retry a transaction only when `e.retryable` is true
   (a write-write conflict); all four are `None` on a binding-level misuse
-  (closed connection, wrong thread).
+  (closed connection, wrong thread). A statement rejected at a source
+  position also sets `line`, `column` and `offset` (1-based line and
+  column, byte offset; `None` otherwise) — read them, never parse the
+  message.
 - **Durations are `relate.Duration`, never `timedelta`** — months,
   days, seconds and nanoseconds as Cypher keeps them, so `PT36H !=
   P1DT12H`; `.to_timedelta()` is the explicit lossy projection. Bind
@@ -74,7 +91,8 @@ exact sweep; `companion: 1` is the binary companion, ADR-0424);
   `datetime`; it crosses as the engine's ISO text (`"+10000-01-01"`).
 - **Vectors are `relate.Vector`** at every depth (`.coordinate_type`,
   `.dimension`, `.values`), never a dict; build new ones in Cypher with
-  `vector($list, 3, FLOAT32)`.
+  `vector($list, 3)` (default FLOAT16, coordinates round at ingest) or
+  `vector($list, 3, FLOAT32)` (exact).
 - **Element ids are Cypher's `elementId()`** — `4:rl-id:n<id>` /
   `5:rl-id:r<id>`; relationships add `start_node_element_id` /
   `end_node_element_id`. Integer ids stay on `.id` / `.start_node` /
@@ -82,7 +100,9 @@ exact sweep; `companion: 1` is the binary companion, ADR-0424);
 - **Thread-affine connections** (`threadsafety` 1) — use a connection only
   on the thread that opened it; others get `ProgrammingError`.
 - **One writer process per database**; `read_only=True` opens are
-  unlimited. `:memory:` vanishes on close.
+  unlimited beside a writer for a **directory** store only — a `.rl`
+  bundle admits one process at a time, so a reader beside a live writer
+  fails `storage locked: <path>`. `:memory:` vanishes on close.
 - **Experimental Vortex store (ADR-0703)** — set
   `os.environ["RELATE_PREVIEW"] = "vortex-store"` before the **first**
   open: the variable is process-global, so every `relate.connect` /
@@ -104,3 +124,4 @@ error classification, bookmarks, threading).
 - **Statement timeout (ADR-0692):** `conn.statement_timeout = seconds` bounds each statement on the connection (`None`/`0` clears; the default is none). A statement past it raises `OperationalError` (`query timed out after …`); the connection stays usable.
 - **Classification without execution (ADR-0773):** `conn.classify(statement, parameters)` returns a `ResultSummary` (query_type, plan, notifications; no rows) for the statement planned **as sent** and never executed — `classify("PROFILE CREATE (n)")` answers `"w"` and creates nothing; a syntax error raises the same text `execute` reports (no `EXPLAIN` prefix). Never opens a transaction. Native twin: `relate.Database.classify(query, params)`.
 - **Memory charge (ADR-0042):** `conn.memory_usage()` returns `relate.MemoryUsage(used, limit)` — the logical graph+index bytes the `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` cap is enforced on (a vector is `16 + 2|4|8·dim`), not RSS; `limit` is `None` when unlimited.
+- **Safety limits (env, read at `connect()`):** there are no kwargs; set `RELATE_EXPRESSION_MEMORY_LIMIT` (default 256 MiB; `none`/`0` = no cap) or `RELATE_MAX_TRAVERSAL_DEPTH` (default 500, 1–10000) in `os.environ` **before** `relate.connect(...)`. Refusals say `--expression-memory-limit` / `--max-traversal-depth` (the CLI spelling) and raise `DataError` / `ProgrammingError`; the 1 000 000-pass nested-evaluation budget raises `OperationalError` and has no setting. An unbounded `*` is exempt from the traversal cap; only an explicit bound above it is refused.

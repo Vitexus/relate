@@ -14,35 +14,80 @@ use crate::overlay::{ExecGraph, MaterializeCache};
 use crate::row::Row;
 
 use super::aggregate::{aggregate_ex, Aggregation};
-use super::classification::{ProjectionClass, ProjectionShape};
-use super::feed::RowStream;
+use super::classification::{ProjectionClass, ProjectionFields, ProjectionShape};
+use super::feed::{RowStream, Settle};
 use super::order::{page, PageBounds};
 use super::pattern_policies::MatchFold;
 use super::post_merge::{adopt_rows, land_feed, Landed, LandedTail};
-use super::scope::{return_columns, star_scope_names, visible_keys, ProjectionFields};
+use super::scope::{
+    return_columns, star_keeps_binding, star_scope_names_seeded, visible_keys_excluding, Scope,
+};
 use super::{materialize_rows_strict, QueryResult, RowFeed};
 use crate::consumer::{BatchFlow, StreamSink};
 use crate::csv::carry_position_keys;
 
+/// The one class construction over a clause's fields and the scope it
+/// runs under — the scope's star exclusion becomes the class's own fact
+/// here, the single seam that reads it off the scope: the row table
+/// ([`project_rows`]), the streaming `WITH` ([`stream_with`]), the
+/// streaming terminal ([`stream_terminal_return`]), the grouped
+/// finishes (`shortcut_common::finish_grouped_rows`) and the streaming
+/// chain's stage classification (`match_chain`) classify through this
+/// call, and the two entries that already decided the shape — the
+/// `MATCH` fold ([`open_match_fold`]) and the `MATCH` sink
+/// (`match_consumer::open_sink`, over no scope: its landing facts are
+/// the named-projection family) — ride [`classed_with_shape`] beside
+/// it — so a new class input lands here once instead of at every entry.
+pub(crate) fn classed<'a>(
+    graph: &ExecGraph<'_>,
+    fields: &ProjectionFields<'a>,
+    scope: Scope<'_>,
+) -> Result<ProjectionClass<'a>> {
+    Ok(classed_with_shape(
+        graph,
+        fields,
+        ProjectionShape::decide(fields)?,
+        scope,
+    ))
+}
+
+/// [`classed`] over a shape the caller already decided — the sink's and
+/// the `MATCH` fold's twin, threading the decision ([`folding_shape`],
+/// the sink's own gate) instead of re-deciding it inside the
+/// construction and discarding it at the caller.
+pub(crate) fn classed_with_shape<'a>(
+    graph: &ExecGraph<'_>,
+    fields: &ProjectionFields<'a>,
+    shape: ProjectionShape,
+    scope: Scope<'_>,
+) -> ProjectionClass<'a> {
+    ProjectionClass::new(graph, fields, shape, scope.star_excluded())
+}
+
 /// The statement's result columns for a `RETURN`/`WITH`: the shared
 /// [`return_columns`] item set, with a `RETURN *`/`WITH *` item expanded
 /// from the first row's visible keys — or, when the table is empty, from
-/// the declared scope `star_scope_names` walks. This answers the *result*
-/// shape the dispatcher materializes; the front's compile-time admission
-/// set for the following clause is a different question, asked by
+/// the declared scope `star_scope_names_seeded` walks. This answers the
+/// *result* shape the dispatcher materializes; the front's compile-time
+/// admission set for the following clause is a different question, asked by
 /// `clause_introduced_names` / `call_subquery_exports` in `relate-front`.
+/// Both the `NEXT` seed columns and the star exclusion are read from `scope`
+/// here so every caller passes a [`Scope`] once.
 pub(crate) fn projection_result_columns(
     graph: &ExecGraph<'_>,
     items: &[Projection],
     rows: &[Row],
     clauses: &[Clause],
-) -> Vec<String> {
+    scope: Scope<'_>,
+) -> Result<Vec<String>> {
+    let seed_columns = scope.seed_columns();
+    let star_excluded = scope.star_excluded();
     return_columns(items, || match rows.first() {
-        None => star_scope_names(clauses),
+        None => star_scope_names_seeded(clauses, seed_columns, star_excluded),
         Some(row) => {
-            let mut keys = visible_keys(graph, row);
+            let mut keys = visible_keys_excluding(graph, row, star_excluded);
             keys.sort();
-            keys
+            Ok(keys)
         }
     })
 }
@@ -56,35 +101,28 @@ pub(crate) fn return_result(
     items: &[Projection],
     clauses: &[Clause],
     rows: &mut [Row],
+    scope: Scope<'_>,
 ) -> Result<QueryResult> {
-    let columns = projection_result_columns(graph, items, rows, clauses);
-    // Projection rows are rectangular by contract (ADR-0339): every result
-    // column is bound, so a miss is an engine contract break. Move the cells
-    // out instead of cloning.
+    let columns = projection_result_columns(graph, items, rows, clauses, scope)?;
     let data = materialize_rows_strict(rows, &columns)?;
-    // The view's own stats: a read view carries no scratch, so its stats are
-    // already the default, and the read path's wrapper (`execute_read_at`)
-    // resets them on the way out regardless — one policy, not a per-arm mode
-    // branch.
     Ok(QueryResult::intermediate(columns, data, graph.stats()))
 }
 
 /// Whether a `WITH` runs as [`stream_with`]: it only maps rows
 /// ([`maps_each_row`]), its input is a produced stream (a held input is
-/// already in memory, and keeps its PROFILE probe), the rows are plain
-/// bindings (no pre-projected sink input, no folded `MATCH` aggregation),
-/// and no importing-subquery scope needs its bindings re-attached on held
-/// rows. The one predicate the dispatcher reads.
+/// already in memory, and keeps its PROFILE probe), and the rows are plain
+/// bindings (no pre-projected sink input, no folded `MATCH` aggregation).
+/// A `WITH` under an importing scope or VALUE definitions no longer
+/// disqualifies — [`stream_with`] carries both per batch. The one
+/// predicate the dispatcher reads.
 pub(crate) fn streams_mapping_with(
     rows_from: RowSource,
     folded: bool,
-    in_scope: bool,
     stream: &RowStream<'_>,
     fields: &ProjectionFields<'_>,
 ) -> bool {
     matches!(rows_from, RowSource::Bindings)
         && !folded
-        && !in_scope
         && !stream.is_held()
         && maps_each_row(fields)
 }
@@ -95,23 +133,39 @@ pub(crate) fn streams_mapping_with(
 /// generator never lands its whole output in one container. Only the
 /// [`maps_each_row`] shapes reach here (the dispatcher's gate), so each
 /// batch projects independently of every other, exactly as the streaming
-/// terminal `RETURN` does.
+/// terminal `RETURN` does. The whole [`super::scope::ExecScope`] the clause runs under
+/// rides the stream instead of landing it: each batch re-pushes the VALUE
+/// scope guard for its own projection (the class carries the star
+/// exclusion) and re-attaches the scope's bindings afterwards
+/// (`carry_scope_bindings`), so a scoped or VALUE-carrying `WITH` streams
+/// too.
 pub(crate) fn stream_with<'a>(
     ctx: ExecCtx<'a>,
     stream: RowStream<'a>,
     fields: &ProjectionFields<'a>,
+    scope: Scope<'_>,
     record: Option<ParkedRecord<'a>>,
 ) -> Result<RowStream<'a>> {
-    // The clause's one classification for the whole stream: its closed
-    // items evaluate once per run, not once per batch (ADR-0768).
-    let class = ProjectionClass::new(ctx.graph, fields, ProjectionShape::decide(fields)?);
+    let class = classed(ctx.graph, fields, scope)?;
+    // The stream owns its scope: a mapped stream outlives the clause that
+    // built it (its consumer may be clauses away), so a borrow would pin
+    // the clause loop's working scope against the WITH-boundary advance.
+    let scope = scope.to_owned_scope();
     Ok(stream.map_batches(
-        move |batch| {
-            let input = ProjectionInput::Feed(RowFeed::Held(RowStream::held(batch)));
-            project_classed(ctx, &class, input, false, None)
-        },
+        move |batch| project_scoped_batch(ctx, &class, Scope::from(scope.as_ref()), batch),
         record,
     ))
+}
+
+/// The terminal `RETURN`'s own projection facts as one borrowed bundle —
+/// the classification ([`classed`]'s one construction, its item list the
+/// class's own), the scope it runs under, and the clause list its
+/// column announcement reads — so the streaming terminal's signature
+/// names the facts instead of carrying eight positionals.
+pub(crate) struct TerminalProjection<'a> {
+    pub(crate) class: ProjectionClass<'a>,
+    pub(crate) scope: Scope<'a>,
+    pub(crate) clauses: &'a [Clause],
 }
 
 /// The terminal `RETURN`'s streaming form (ADR-0682): pull the input one
@@ -124,37 +178,35 @@ pub(crate) fn stream_with<'a>(
 /// Only the map-each-row shape reaches here (the dispatcher's gate): no
 /// aggregation, `DISTINCT`, `ORDER BY`, `SKIP` or `LIMIT`, so each batch
 /// projects independently of every other. The columns are announced once,
-/// with the first batch — a `RETURN *` learns them from its first row, so
-/// they cannot go out earlier — or alone when the answer is empty. The
-/// returned result carries the columns and the view's own stats but no
-/// rows: the consumer has them.
+/// with the first batch — a `RETURN *` learns them from its first row (the
+/// star-excluded VALUE bindings never join them), so they cannot go out
+/// earlier — or alone when the answer is empty. The returned result
+/// carries the columns and the view's own stats but no rows: the consumer
+/// has them.
 pub(crate) fn stream_terminal_return(
     ctx: ExecCtx<'_>,
     mut stream: RowStream<'_>,
     sink: &mut StreamSink<'_>,
-    fields: &ProjectionFields<'_>,
-    items: &[Projection],
-    clauses: &[Clause],
+    terminal: &TerminalProjection<'_>,
     rows_from: RowSource,
 ) -> Result<QueryResult> {
     let graph = ctx.graph;
-    // The one announce step: the statement's result columns, read off the
-    // first batch's rows (or none, for an empty answer), handed over once.
+    let TerminalProjection {
+        class,
+        scope,
+        clauses,
+    } = terminal;
     let announce = |sink: &mut StreamSink<'_>, rows: &[Row]| -> Result<Vec<String>> {
-        let announced = projection_result_columns(graph, items, rows, clauses);
+        let announced =
+            projection_result_columns(graph, class.fields.items, rows, clauses, *scope)?;
         sink.columns(&announced)?;
         Ok(announced)
     };
-    // The clause's one classification for the whole stream: its closed
-    // items evaluate once per run, not once per batch (ADR-0768).
-    let class = ProjectionClass::new(graph, fields, ProjectionShape::decide(fields)?);
     let mut columns: Option<Vec<String>> = None;
     while let Some(batch) = stream.next_batch()? {
         let batch = batch.into_vec();
         let input = match rows_from {
             RowSource::Bindings => ProjectionInput::Feed(RowFeed::Held(RowStream::held(batch))),
-            // The sink already evaluated this clause's items on every row;
-            // per batch, only the column extraction is left.
             RowSource::SinkProjected => ProjectionInput::SinkProjected(batch),
             RowSource::SinkLanded(_) => {
                 return Err(Error::internal(
@@ -162,7 +214,7 @@ pub(crate) fn stream_terminal_return(
                 ))
             }
         };
-        let mut rows = project_classed(ctx, &class, input, true, None)?;
+        let mut rows = project_classed(ctx, class, input, true, scope.import_row())?;
         let announced = match columns.take() {
             Some(announced) => announced,
             None => announce(sink, &rows)?,
@@ -240,12 +292,17 @@ pub(crate) fn streams_into_projection(next: Option<&Clause>) -> bool {
 /// `WITH`/`RETURN` whose shape [`ProjectionShape::streams`] accepts: the
 /// plan [`project_rows`] would have built from the collected rows, minus
 /// the rows. The parked-key plan is the class's own
-/// ([`ProjectionClass::order_keys`]) — one construction, read here.
+/// ([`ProjectionClass::order_keys`]) — one construction, read here. The
+/// import scope is an owned snapshot of the clause loop's working scope:
+/// the fold outlives the loop iteration, so a borrow would pin the scope
+/// the loop's WITH-boundary advance mutates. The whole subclause bundle
+/// is the class's own derivation ([`ProjectionClass::group_subclauses`]),
+/// never a hand-built literal beside it.
 fn open_fold<'a>(
     graph: &ExecGraph<'_>,
     class: &'a ProjectionClass<'a>,
     params: &'a BTreeMap<String, Value>,
-    scope: Option<&'a Row>,
+    import_scope: Option<std::borrow::Cow<'a, Row>>,
 ) -> Result<Aggregation<'a>> {
     Aggregation::open(
         graph,
@@ -253,7 +310,7 @@ fn open_fold<'a>(
         class.fields.items,
         class.fields.group_by,
         params,
-        class.group_subclauses(scope),
+        class.group_subclauses(import_scope),
     )
 }
 
@@ -266,46 +323,91 @@ pub(crate) fn open_match_fold<'a>(
     next: Option<&'a Clause>,
     class_slot: &'a OnceCell<ProjectionClass<'a>>,
     params: &'a BTreeMap<String, Value>,
-    scope: Option<&'a Row>,
+    scope: Scope<'_>,
 ) -> Result<Option<MatchFold<'a>>> {
     let Some((fields, shape)) = folding_shape(next) else {
         return Ok(None);
     };
-    let class = class_slot.get_or_init(|| ProjectionClass::new(graph, &fields, shape));
-    open_fold(graph, class, params, scope).map(|aggregation| Some(MatchFold::new(aggregation)))
+    // The shape `folding_shape` decided rides the class construction —
+    // the one decision, never re-decided (and never re-failed) inside.
+    let class = class_slot.get_or_init(|| classed_with_shape(graph, &fields, shape, scope));
+    let import_scope = scope
+        .import_row()
+        .map(|row| std::borrow::Cow::Owned(row.clone()));
+    open_fold(graph, class, params, import_scope)
+        .map(|aggregation| Some(MatchFold::new(aggregation)))
 }
 
-/// The projection's payload-inflation policy: identity, or a materializing
-/// refresh through the projection's one cache. One value carries both the
-/// per-value policy and whether the post-projection row sweep runs, so the
-/// two cannot disagree.
+/// The projection's payload-inflation policy: identity, a materializing
+/// refresh through the projection's one cache, or — over a feed that still
+/// writes entity state (ADR-0859) — the deferral of either until the feed
+/// is spent. One value carries both the per-value policy and what the
+/// post-projection row sweep does, so the two cannot disagree.
 enum Refresh<'a> {
     Identity,
     Materialize(&'a mut MaterializeCache),
+    /// Values land as they are; the sweep settles the rows once every
+    /// pending write has run, then inflates them when the deferred policy
+    /// materializes.
+    Deferred {
+        settle: Settle<'a>,
+        cache: Option<&'a mut MaterializeCache>,
+    },
 }
 
-impl Refresh<'_> {
+impl<'a> Refresh<'a> {
+    /// Defer the policy when the feed owes its rows a settle
+    /// ([`RowStream::settle_due`]): the values a pending write still
+    /// changes are refreshed once, after the feed is spent.
+    fn defer_for(&mut self, settle: Settle<'a>) {
+        if !settle.is_due() {
+            return;
+        }
+        let cache = match std::mem::replace(self, Refresh::Identity) {
+            Refresh::Identity => None,
+            Refresh::Materialize(cache) => Some(cache),
+            Refresh::Deferred { cache, .. } => cache,
+        };
+        *self = Refresh::Deferred { settle, cache };
+    }
+
     /// The policy applied to one value.
     fn apply(&mut self, graph: &ExecGraph<'_>, value: Value) -> Value {
         match self {
-            Refresh::Identity => value,
+            Refresh::Identity | Refresh::Deferred { .. } => value,
             Refresh::Materialize(cache) => graph.materialize_cached(value, cache),
+        }
+    }
+
+    /// What a landing still owes its rows once the feed is spent: the
+    /// deferred sweep, nothing for a policy applied per value.
+    fn after_landing(&mut self, graph: &ExecGraph<'_>, rows: &mut [Row]) {
+        if matches!(self, Refresh::Deferred { .. }) {
+            self.rows(graph, rows);
         }
     }
 
     /// The post-projection sweep: refresh every visible column of every row.
     /// The parked `__ord*` sort keys keep the values the group or sink
     /// produced — they are compared, not returned, so they are not inflation
-    /// surface.
+    /// surface. A deferred policy first re-reads the rows' bound entities.
     fn rows(&mut self, graph: &ExecGraph<'_>, rows: &mut [Row]) {
-        if matches!(self, Refresh::Identity) {
-            return;
-        }
+        let cache = match self {
+            Refresh::Identity => return,
+            Refresh::Materialize(cache) => cache,
+            Refresh::Deferred { settle, cache } => {
+                settle.rows(rows);
+                match cache {
+                    Some(cache) => cache,
+                    None => return,
+                }
+            }
+        };
         for row in rows {
             for (key, value) in row.iter_mut() {
                 if !graph.is_internal_key(key) {
                     let taken = std::mem::replace(value, Value::Null);
-                    *value = self.apply(graph, taken);
+                    *value = graph.materialize_cached(taken, cache);
                 }
             }
         }
@@ -416,14 +518,27 @@ pub(crate) fn project_rows(
     input: ProjectionInput<'_>,
     fields: &ProjectionFields<'_>,
     inflate: bool,
-    scope: Option<&Row>,
+    scope: Scope<'_>,
 ) -> Result<Vec<Row>> {
     let ExecCtx { graph, .. } = ctx;
-    // The clause's one classification: every decision below reads it, so
-    // the paths cannot disagree on the shape — and the shape's decision
-    // ([`ProjectionShape::decide`]) owns the DISTINCT-* rejection.
-    let class = ProjectionClass::new(graph, fields, ProjectionShape::decide(fields)?);
-    project_classed(ctx, &class, input, inflate, scope)
+    let class = classed(graph, fields, scope)?;
+    project_classed(ctx, &class, input, inflate, scope.import_row())
+}
+
+/// One projection's borrowed runtime facts — the runtime twin of
+/// [`ProjectionFields`]: the graph view, the parameters, the
+/// classification, the scope row the subclause policies read, the
+/// refresh policy, and the resolved page bounds, opened once per
+/// projection ([`project_classed`]) and handed whole to the merge seams
+/// so each names what it reads instead of taking the same six facts
+/// positionally.
+struct ProjectionRun<'a> {
+    graph: &'a ExecGraph<'a>,
+    params: &'a BTreeMap<String, Value>,
+    class: &'a ProjectionClass<'a>,
+    scope: Option<&'a Row>,
+    refresh: Refresh<'a>,
+    bounds: PageBounds,
 }
 
 /// [`project_rows`] over the caller's already-built classification — for
@@ -431,6 +546,8 @@ pub(crate) fn project_rows(
 /// own parked-key plan ([`ProjectionClass::order_keys`]) before handing
 /// them over, so one plan both writes and reads the parked columns and no
 /// caller re-derives the plan the projection is about to build anyway.
+/// The scope here is the bindings row the subclause policies read (the
+/// star exclusion is the class's own).
 pub(super) fn project_classed(
     ctx: ExecCtx<'_>,
     class: &ProjectionClass<'_>,
@@ -439,39 +556,26 @@ pub(super) fn project_classed(
     scope: Option<&Row>,
 ) -> Result<Vec<Row>> {
     let ExecCtx { graph, params, .. } = ctx;
-    // The clause's paging bounds, resolved once, and the bounded window of
-    // the ordered `LIMIT` shape (ADR-0555 §3) derived from them — the one
-    // pair of facts the feed, the non-aggregating merge paths and the
-    // finish tail all read, so a nondeterministic bound cannot size the
-    // window differently from the page it feeds. `aggregate_rows` takes no
-    // bounds: the aggregating shape's group table is its own declared
-    // breaker, which is exactly what `window_keep` masks.
-    let bounds = class.page_bounds(graph, params)?;
-    // An empty page answers nothing, decided here before any container is
-    // opened or any row is built: a `LIMIT 0` costs O(1) whatever the
-    // input, and no merge path ever carries a zero-capacity container.
-    if bounds.answers_nothing() {
-        // The empty page stops the rows, never the input's own work (the
-        // input type owns that rule).
+    let mut cache = MaterializeCache::default();
+    let mut run = ProjectionRun {
+        graph,
+        params,
+        class,
+        scope,
+        refresh: if inflate {
+            Refresh::Materialize(&mut cache)
+        } else {
+            Refresh::Identity
+        },
+        bounds: class.page_bounds(graph, params)?,
+    };
+    if run.bounds.answers_nothing() {
         input.complete()?;
         return Ok(Vec::new());
     }
-    // The prepared input carries its own reservation: whatever container it
-    // hands back is priced for as long as this projection holds it — the
-    // charge's owner is the handoff, never a caller that happens to know the
-    // shape (the windowed shape's live feed was the one case priced here
-    // before; a held table is the same fact).
-    let (input, _input_charge) = prepare_input(input, class, bounds)?;
-    // One cache for the whole projection: its expressions never write, so
-    // the graph state, and with it each payload's refresh, is fixed here.
-    let mut cache = MaterializeCache::default();
-    let mut refresh = if inflate {
-        Refresh::Materialize(&mut cache)
-    } else {
-        Refresh::Identity
-    };
-    let landed = merge_rows(graph, params, class, input, scope, &mut refresh, bounds)?;
-    landed.finish(graph, params, class, bounds)
+    let (input, _input_charge) = prepare_input(input, run.class, run.bounds)?;
+    let landed = merge_rows(&mut run, input)?;
+    landed.finish(run.graph, run.params, run.class, run.bounds)
 }
 
 /// The merge dispatch: which path turns the prepared input into the
@@ -479,59 +583,31 @@ pub(super) fn project_classed(
 /// kind and the clause's shape — so a pre-projected input has to say what
 /// it means for every shape, and a shape added later cannot inherit the
 /// pass-through by accident.
-fn merge_rows(
-    graph: &ExecGraph<'_>,
-    params: &BTreeMap<String, Value>,
-    class: &ProjectionClass<'_>,
-    input: ProjectionInput<'_>,
-    scope: Option<&Row>,
-    refresh: &mut Refresh<'_>,
-    bounds: PageBounds,
+fn merge_rows<'r, 'f: 'r>(
+    run: &mut ProjectionRun<'r>,
+    input: ProjectionInput<'f>,
 ) -> Result<Landed> {
-    match (input, class.shape) {
-        // The sink already projected these rows, so the pass-through's only
-        // mutation is the inflate refresh, in place, and the landing owns
-        // the container (ADR-0463's retaining `Vec`, or the ordered
-        // window's bounded heap).
+    match (input, run.class.shape) {
         (ProjectionInput::SinkProjected(mut rows), ProjectionShape::Plain) => {
-            refresh.rows(graph, &mut rows);
-            adopt_rows(graph, class, bounds, rows)
+            run.refresh.rows(run.graph, &mut rows);
+            adopt_rows(run.graph, run.class, run.bounds, rows)
         }
-        // A bounded sink already ran the clause's container; the carried
-        // landing's facts say so, and the only mutation is the in-place
-        // inflate refresh.
         (ProjectionInput::SinkLanded(mut landed), ProjectionShape::Plain) => {
-            refresh.rows(graph, &mut landed.rows);
+            run.refresh.rows(run.graph, &mut landed.rows);
             Ok(landed)
         }
-        // `sinkable_projection` declines every aggregating and `*` shape, so
-        // a pre-projected feed never arrives with one — and neither form has
-        // a pre-projected policy to fall back on.
         (ProjectionInput::SinkProjected(_) | ProjectionInput::SinkLanded(_), _) => Err(
             Error::internal("a pre-projected feed reached a shape the sink never projects"),
         ),
-        // The star and plain shapes consume the batch stream itself —
-        // their row assembly lands each pulled row — so the arm hands
-        // them the one input they can take, never a conversion that
-        // refuses a variant at runtime.
         (ProjectionInput::Feed(RowFeed::Held(stream)), ProjectionShape::Star) => {
-            star_rows(graph, params, stream, class, refresh, bounds)
+            star_rows(run, stream)
         }
-        // The aggregating path lands no container: its charge lives in
-        // the aggregation's own emission loop, and its rows are an
-        // unordered table the tail still sorts. It is also the one shape
-        // that finishes a folded feed.
         (ProjectionInput::Feed(feed), ProjectionShape::Aggregate { .. }) => {
-            Ok(LandedTail::untouched()
-                .into_landed(aggregate_rows(graph, params, feed, class, scope, refresh)?))
+            Ok(LandedTail::untouched().into_landed(aggregate_rows(run, feed)?))
         }
         (ProjectionInput::Feed(RowFeed::Held(stream)), ProjectionShape::Plain) => {
-            plain_rows(graph, params, stream, class, refresh, bounds)
+            plain_rows(run, stream)
         }
-        // The impossible pairing, stated once where the pairing is
-        // decided: a folded feed is finished by the aggregating shape
-        // alone (the streaming match sink builds one only for a folding
-        // consumer).
         (
             ProjectionInput::Feed(RowFeed::Folded(_)),
             ProjectionShape::Star | ProjectionShape::Plain,
@@ -618,38 +694,63 @@ fn held_input(rows: Vec<Row>) -> ProjectionInput<'static> {
     ProjectionInput::Feed(RowFeed::Held(RowStream::held(rows)))
 }
 
-/// The `RETURN *` mode: the visible incoming bindings plus the explicit
-/// items, with every output row charged as it lands.
-fn star_rows(
-    graph: &ExecGraph<'_>,
-    params: &BTreeMap<String, Value>,
-    stream: RowStream<'_>,
+/// Project one batch of a `WITH` under its scope — the one spelling the
+/// streaming `WITH` ([`stream_with`]) and the streaming chain's `WITH`
+/// stage (`match_chain`) share: publish the scope's VALUE frame for the
+/// batch's projection, project the held batch under the scope's
+/// bindings row, then re-attach the scope's bindings
+/// ([`super::scope::carry_scope_bindings`]). The class carries the star exclusion;
+/// the frame publishes from the scope the caller hands — the one
+/// authority — never the class's classification-time snapshot of it.
+pub(super) fn project_scoped_batch(
+    ctx: ExecCtx<'_>,
     class: &ProjectionClass<'_>,
-    refresh: &mut Refresh<'_>,
-    bounds: PageBounds,
-) -> Result<Landed> {
-    // ADR-0463 (LABS-781): the star branch's output rows are as retaining
-    // as the plain branch's — same guard, same landing policy — after the
-    // spent source row is dropped so `owned_heap` sees the output
-    // container's real ownership. The ordered-window shape lands the same
-    // built row into the bounded heap instead.
-    let built = |row| star_output_row(graph, params, class, refresh, row);
-    land_feed(graph, params, class, bounds, stream, built)
+    scope: Scope<'_>,
+    batch: Vec<Row>,
+) -> Result<Vec<Row>> {
+    let _guard = scope.publish(ctx.graph);
+    let mut rows = project_classed(
+        ctx,
+        class,
+        ProjectionInput::Feed(RowFeed::Held(RowStream::held(batch))),
+        false,
+        scope.import_row(),
+    )?;
+    scope.carry_into(&mut rows);
+    Ok(rows)
+}
+
+/// The `RETURN *` mode: the visible incoming bindings plus the explicit
+/// items, with every output row charged as it lands. The kept set is
+/// [`keep_bindings`]'s walk — unused when the class's exclusion is
+/// empty, which [`star_keeps_binding`]'s first disjunct already answers
+/// (an unexcluded binding survives `*` unconditionally), the one home
+/// of that fact.
+fn star_rows<'r, 'f: 'r>(run: &mut ProjectionRun<'r>, stream: RowStream<'f>) -> Result<Landed> {
+    land_projected(
+        run,
+        stream,
+        keep_bindings(run.class, run.scope),
+        star_output_row,
+    )
 }
 
 /// The `*` shape's row assembly: the visible incoming bindings plus the
-/// explicit items. Shared by the collected landing ([`star_rows`]) and the
+/// explicit items — a star-excluded VALUE binding stays only when the kept
+/// set still names it ([`star_keeps_binding`], the one star-row keep
+/// relation). Shared by the collected landing ([`star_rows`]) and the
 /// pass-through page fold ([`land_feed`]).
 fn star_output_row(
     graph: &ExecGraph<'_>,
     params: &BTreeMap<String, Value>,
     class: &ProjectionClass<'_>,
+    keep: &HashSet<String>,
     refresh: &mut Refresh<'_>,
     r: Row,
 ) -> Result<Row> {
     let mut n = Row::new();
     for (k, v) in &r {
-        if !graph.is_internal_key(k) {
+        if !graph.is_internal_key(k) && star_keeps_binding(k, &class.star_excluded, keep) {
             n.insert(k.clone(), refresh.apply(graph, v.clone()));
         }
     }
@@ -667,40 +768,73 @@ fn star_output_row(
 /// emission loop. The clause's items, grouping keys, parked-key plan and
 /// HAVING predicate are the classification's own — read from it, never
 /// handed back as loose parameters.
-fn aggregate_rows(
-    graph: &ExecGraph<'_>,
-    params: &BTreeMap<String, Value>,
-    feed: RowFeed<'_>,
-    class: &ProjectionClass<'_>,
-    scope: Option<&Row>,
-    refresh: &mut Refresh<'_>,
-) -> Result<Vec<Row>> {
-    // ADR-0453: the caller routed the aggregate-call WHERE here as HAVING —
-    // the aggregation path evaluates it per group (aggregate calls fold the
-    // group, non-aggregate leaves read the projected row) and filters
-    // there; the plain filter would evaluate the aggregates against the
-    // aggregated row and fail.
+fn aggregate_rows<'r, 'f: 'r>(run: &mut ProjectionRun<'r>, feed: RowFeed<'f>) -> Result<Vec<Row>> {
     let mut agg = match feed {
-        RowFeed::Folded(aggregation) => aggregation.finish(graph)?,
-        // The breaker answers its own batch stream (ADR-0660); the inflate
-        // refresh below rewrites each answered row in place.
-        RowFeed::Held(stream) => aggregate_ex(
-            graph,
-            stream,
-            class.fields.items,
-            class.fields.group_by,
-            params,
-            class.group_subclauses(scope),
-        )?,
+        RowFeed::Folded(aggregation) => aggregation.finish(run.graph)?,
+        RowFeed::Held(stream) => {
+            // The fold drains the feed, so every pending write has landed
+            // by the time the sweep below runs.
+            run.refresh.defer_for(stream.settle_due());
+            aggregate_ex(
+                run.graph,
+                stream,
+                run.class.fields.items,
+                run.class.fields.group_by,
+                run.params,
+                run.class
+                    .group_subclauses(run.scope.map(std::borrow::Cow::Borrowed)),
+            )?
+        }
     };
-    refresh.rows(graph, &mut agg);
-    // The rows were charged inside aggregate_ex's emission loop, as each
-    // group row landed; the inflate refresh above materializes graph-cached
-    // payloads into row-owned copies whose delta rides uncharged (a bounded
-    // approximation: the subquery-scope materialization path, its payloads
-    // already counted once at their construction or borrowed from the
-    // store).
+    run.refresh.rows(run.graph, &mut agg);
     Ok(agg)
+}
+
+/// The row-assembly builder the landing shapes delegate to — the shared
+/// signature of [`star_output_row`] and [`plain_output_row`], named once
+/// as the type [`land_projected`]'s builder parameter carries.
+type RowBuilder = fn(
+    &ExecGraph<'_>,
+    &BTreeMap<String, Value>,
+    &ProjectionClass<'_>,
+    &HashSet<String>,
+    &mut Refresh<'_>,
+    Row,
+) -> Result<Row>;
+
+/// The one landing for the row-assembly shapes — the exact body the
+/// `*` ([`star_rows`]) and plain ([`plain_rows`]) modes shared, now
+/// stated once: the run's facts unpacked into [`land_feed`] over a
+/// builder closure that delegates to the shape's own row assembly
+/// ([`star_output_row`], [`plain_output_row`]) with the kept-binding
+/// set it reads. The two shapes differ only in that assembly and their
+/// keep derivation, never in how the landing runs.
+///
+/// A feed whose pulls still write entity state (ADR-0859: a `SET`'s
+/// barrier the projection streams over) lands its rows under the deferred
+/// policy ([`Refresh::Deferred`]) and, once the feed is spent or stopped —
+/// every remaining write batch has run by then — re-reads their bound
+/// entities and only then inflates them, so a returned or carried entity
+/// is the state serial clause order leaves, not the one its own batch
+/// left, while the feed keeps streaming into the page.
+fn land_projected<'r, 'f: 'r>(
+    run: &mut ProjectionRun<'r>,
+    stream: RowStream<'f>,
+    keep: HashSet<String>,
+    build: RowBuilder,
+) -> Result<Landed> {
+    let graph = run.graph;
+    let params = run.params;
+    let class = run.class;
+    let bounds = run.bounds;
+    // A feed that owes a settle defers the refresh past its last write
+    // batch ([`Refresh::defer_for`]).
+    run.refresh.defer_for(stream.settle_due());
+    let refresh = &mut run.refresh;
+    let built = move |row| build(graph, params, class, &keep, refresh, row);
+    let mut landed = land_feed(graph, params, class, bounds, stream, built)?;
+    run.refresh.after_landing(graph, &mut landed.rows);
+    Ok(landed)
 }
 
 /// The plain projection mode: each item over the incoming row, the kept
@@ -708,53 +842,50 @@ fn aggregate_rows(
 /// landing policy per output row. The items, the parked-key plan and the
 /// plain WHERE are the classification's own — read from it, never handed
 /// back as loose parameters.
-fn plain_rows(
-    graph: &ExecGraph<'_>,
-    params: &BTreeMap<String, Value>,
-    stream: RowStream<'_>,
-    class: &ProjectionClass<'_>,
-    refresh: &mut Refresh<'_>,
-    bounds: PageBounds,
-) -> Result<Landed> {
-    let keep = keep_bindings(class);
-    // ADR-0463: the projected rows are one retaining container. Each output
-    // row's payloads plus its buffers grow the running total; the
-    // per-allocation checks alone cannot see a many-row result whose rows
-    // each build a large but under-cap value. The ordered-window shape
-    // (ADR-0555 §3) lands the same built row into the bounded top-k heap
-    // instead; its trailing WHERE filters the window's page in the finish
-    // tail.
-    let built = |row| plain_output_row(graph, params, class, &keep, refresh, row);
-    land_feed(graph, params, class, bounds, stream, built)
+fn plain_rows<'r, 'f: 'r>(run: &mut ProjectionRun<'r>, stream: RowStream<'f>) -> Result<Landed> {
+    land_projected(
+        run,
+        stream,
+        keep_bindings(run.class, run.scope),
+        plain_output_row,
+    )
 }
 
 /// The bindings a plain projection keeps from its incoming row: the ones a
 /// `WITH` filter or an `ORDER BY` key may name though the projection does
-/// not produce them. The one derivation, read by [`plain_rows`] and the
-/// pass-through page fold ([`land_feed`]).
-fn keep_bindings(class: &ProjectionClass<'_>) -> HashSet<String> {
-    // Which names the WHERE / `ORDER BY` keys read from the *input* row —
-    // one walker for the whole clause. A plain projection keeps its input
-    // names in scope for them (`WITH n.g AS g WHERE n.v > 4` still reads
-    // `n`); a `DISTINCT` projection ends them, so a subquery body in the
-    // WHERE that re-uses a dropped name binds it fresh (Neo4j-verified;
-    // REL8-2023 issue 64) and only the subclause's own row-scope reads are
-    // carried into the built row. The aggregating shapes take their own
-    // seed derivation ([`super::aggregate::SeedStore`]), narrowed the same
-    // way.
-    let input_names: fn(&relate_ir::Expr, &mut HashSet<String>) = if class.fields.distinct {
-        expr_row_vars
+/// not produce them — and, for a `DISTINCT` under a scope, the scope's own
+/// bindings those expressions name. The `distinct` fact selects the
+/// accumulation policy once, before the single pass over the subclause
+/// expressions — never re-tested inside it.
+fn keep_bindings(class: &ProjectionClass<'_>, scope: Option<&Row>) -> HashSet<String> {
+    if class.fields.distinct {
+        let mut keep = HashSet::new();
+        let mut all_vars = HashSet::new();
+        for expr in class
+            .plain_where()
+            .into_iter()
+            .chain(class.order_keys.exprs())
+        {
+            expr_row_vars(expr, &mut keep);
+            expr_vars(expr, &mut all_vars);
+        }
+        keep.extend(
+            all_vars
+                .into_iter()
+                .filter(|name| scope.is_some_and(|s| s.contains_key(name))),
+        );
+        keep
     } else {
-        expr_vars
-    };
-    let mut keep = HashSet::new();
-    if let Some(w) = class.plain_where() {
-        input_names(w, &mut keep);
+        let mut keep = HashSet::new();
+        for expr in class
+            .plain_where()
+            .into_iter()
+            .chain(class.order_keys.exprs())
+        {
+            expr_vars(expr, &mut keep);
+        }
+        keep
     }
-    for expr in class.order_keys.exprs() {
-        input_names(expr, &mut keep);
-    }
-    keep
 }
 
 /// The plain shape's row assembly: the item values first, against the
@@ -798,74 +929,9 @@ fn plain_output_row(
 }
 
 #[cfg(test)]
-mod refresh_tests {
-    use super::*;
-    use crate::graph::Graph;
-    use crate::row::{interned_schema_calls, RowNames};
-
-    /// The inflate sweep updates each visible column in place: the row keeps
-    /// its schema, so a sweep over wide rows interns no schema (a
-    /// remove-and-reinsert rebuilt and re-interned one per column per row —
-    /// quadratic in the column count), and the column order and the parked
-    /// `__ord*` key survive untouched.
-    #[test]
-    fn the_inflate_sweep_keeps_each_rows_schema() {
-        let names: Vec<String> = ["a", "b", "c", "d", "e", "f", "g", "h", "__ord0"]
-            .map(String::from)
-            .to_vec();
-        let schema = RowNames::new(&names);
-        let mut rows: Vec<Row> = (0..1000)
-            .map(|i| Row::from_names(&schema, (0..9).map(|c| Value::Int(i + c)).collect()))
-            .collect();
-        let graph = Graph::default();
-        let view = ExecGraph::read(&graph);
-        let mut cache = MaterializeCache::default();
-        let before = interned_schema_calls();
-        let snapshot = rows.clone();
-        let ptrs: Vec<_> = rows.iter().map(Row::schema_ptr).collect();
-        Refresh::Materialize(&mut cache).rows(&view, &mut rows);
-        assert_eq!(interned_schema_calls() - before, 0);
-        // `Row` equality compares schema names by value; the pointers pin
-        // that no row swapped its shared schema for an equal copy.
-        assert_eq!(
-            rows.iter().map(Row::schema_ptr).collect::<Vec<_>>(),
-            ptrs,
-            "the sweep replaced a row's shared schema"
-        );
-        assert_eq!(rows, snapshot);
-    }
-}
+#[path = "project_refresh_tests.rs"]
+mod refresh_tests;
 
 #[cfg(test)]
-mod maps_each_row_tests {
-    use super::*;
-    use crate::exec::test_support::clauses_of;
-
-    /// Whether the first projection (`WITH`/`RETURN`) of `cypher` only maps rows.
-    fn maps(cypher: &str) -> bool {
-        let clauses = clauses_of(cypher);
-        let fields = clauses
-            .iter()
-            .find_map(ProjectionFields::from_clause)
-            .expect("a projection");
-        maps_each_row(&fields)
-    }
-
-    /// The predicate pins each breaker: every one keeps the held path, and
-    /// the plain map (with a per-row `WHERE`) streams.
-    #[test]
-    fn only_a_pure_map_streams() {
-        assert!(maps("MATCH (n) WITH n.x AS x WHERE x > 1 RETURN x"));
-        assert!(maps("MATCH (n) RETURN n.x AS x"));
-        for breaker in [
-            "MATCH (n) RETURN DISTINCT n.x AS x",
-            "MATCH (n) RETURN count(n) AS c",
-            "MATCH (n) RETURN n.x AS x ORDER BY x",
-            "MATCH (n) RETURN n.x AS x SKIP 1",
-            "MATCH (n) RETURN n.x AS x LIMIT 1",
-            "MATCH (n) WITH n.x AS x WHERE count(x) > 1 RETURN x",
-        ] {
-            assert!(!maps(breaker), "{breaker}");
-        }
-    }
-}
+#[path = "project_maps_each_row_tests.rs"]
+mod maps_each_row_tests;

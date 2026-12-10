@@ -20,8 +20,8 @@ use crate::vfs::{NativeLease, NativeVfs};
 use identity::{
     accept_readonly_marker, check_locked_role, direct_wal, is_same_dir, markdown_root_shape,
     preflight_manual_wal, preflight_role, resolve_identity_path, root_holds_no_store_data,
-    scan_nested_databases, write_locked_role, write_shared_lease_role, DirectoryRole, RoleCheck,
-    RootShape, WalExemption,
+    scan_nested_databases, write_locked_role, write_shared_lease_role, DirectoryRole, NestedScanOp,
+    RoleCheck, RootShape, WalExemption,
 };
 pub(crate) use identity::{reject_nested, reject_reset_alias, verify_reset_identity};
 pub use identity::{LEGACY_ROOT_ROLE, LEGACY_WAL_ROLE, ROOT_ROLE, WAL_ROLE};
@@ -70,6 +70,18 @@ pub(crate) struct MarkerFamily {
     pub(crate) adopted: &'static str,
 }
 
+impl MarkerFamily {
+    /// Every ownership marker family a store directory may carry (ADR-0738),
+    /// in canonical order (lock, then writer) — the single table shared by
+    /// `marker_adoption::classify_families` and [`has_bootstrap_markers`].
+    pub(crate) const ALL: [Self; 2] = [LOCK_FAMILY, WRITER_FAMILY];
+
+    /// Both spellings of this family's filename — legacy first, then adopted.
+    pub(crate) const fn spellings(self) -> [&'static str; 2] {
+        [self.legacy, self.adopted]
+    }
+}
+
 /// The lock-marker family: [`LOCK_MARKER`] / [`LEGACY_LOCK_MARKER`].
 pub(crate) const LOCK_FAMILY: MarkerFamily = MarkerFamily {
     legacy: LEGACY_LOCK_MARKER,
@@ -87,7 +99,7 @@ pub(crate) const WRITER_FAMILY: MarkerFamily = MarkerFamily {
 /// the empty-root admission. A child store not opened since the rename
 /// must stay visible to the nested-owner and reset-overlap refusals, so
 /// these sites never read the adopted spelling only.
-pub(crate) const LOCK_SPELLINGS: [&str; 2] = [LOCK_FAMILY.legacy, LOCK_FAMILY.adopted];
+pub(crate) const LOCK_SPELLINGS: [&str; 2] = LOCK_FAMILY.spellings();
 
 /// ADR-0738 + ADR-0623's writable **root** leg, one entry owning the
 /// root's sequence (the open path's WAL leg — after the WAL path is
@@ -338,22 +350,32 @@ fn preflight_open_roles(root: &Path, wal: &Path) -> Result<PreflightedOpen> {
             },
         )?;
     }
-    match fs::metadata(&resolved_root) {
-        Ok(meta) if meta.is_dir() => {
-            scan_nested_databases(
-                &resolved_root,
-                WalExemption::VerifyByPreflight(&resolved_wal),
-            )?;
-        }
-        Ok(_) => (), // lock_directory reports the invalid root type
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
-    }
+    scan_dir_if_present(
+        &resolved_root,
+        || Ok(WalExemption::VerifyByPreflight(&resolved_wal)),
+        NestedScanOp::Open,
+    )?;
     Ok(PreflightedOpen {
         same,
         root_shape,
         root_was_empty,
     })
+}
+
+/// Scan `path` for nested databases when it currently exists as a directory;
+/// missing paths and non-directory entries pass through so `lock_directory`
+/// reports the invalid type in one place.
+fn scan_dir_if_present<'a>(
+    path: &Path,
+    exemption: impl FnOnce() -> Result<WalExemption<'a>>,
+    op: NestedScanOp,
+) -> Result<()> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => scan_nested_databases(path, exemption()?, op),
+        Ok(_) => Ok(()), // lock_directory reports the invalid directory type
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The post-root-lease WAL inspection: every existing WAL tree is
@@ -362,28 +384,22 @@ fn preflight_open_roles(root: &Path, wal: &Path) -> Result<PreflightedOpen> {
 /// root may actually be a separate directory.
 fn inspect_wal_trees(wal: &Path, root: &Path) -> Result<()> {
     let resolved_wal = resolve_identity_path(wal)?;
-    match fs::metadata(&resolved_wal) {
-        Ok(meta) if meta.is_dir() => {
+    scan_dir_if_present(
+        &resolved_wal,
+        || {
             // When the WAL aliases the root, its own default
             // wal/.relate.lock belongs to this root. Other WAL scans
             // exempt only their own marker; the first-root scan above handles
             // a markerless root with an ambiguous pre-existing direct
             // wal/.relate.lock.
-            let same_root = is_same_dir(&resolved_wal, root)?;
-            scan_nested_databases(
-                &resolved_wal,
-                if same_root {
-                    WalExemption::VerifyByPreflight(&resolved_wal)
-                } else {
-                    WalExemption::Unset
-                },
-            )?;
-        }
-        Ok(_) => (), // lock_directory reports the invalid WAL type
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
-    }
-    Ok(())
+            if is_same_dir(&resolved_wal, root)? {
+                Ok(WalExemption::VerifyByPreflight(&resolved_wal))
+            } else {
+                Ok(WalExemption::Unset)
+            }
+        },
+        NestedScanOp::Open,
+    )
 }
 
 // The callback exercises a raced-in WAL between the last inspection and
@@ -458,23 +474,18 @@ fn lease_with(
         } else {
             WalExemption::VerifyByPreflight(&wal)
         },
+        NestedScanOp::Open,
     )?;
     // A child can appear between the pre-lock scan and lock acquisition.
     // Recheck under the lease before accessing database contents. If this
     // race is detected after creating a new marker, leave the stable lock
     // inode in place: unlinking it can admit two concurrent WAL owners.
-    // `wal_is_root` is the one derivation of the WAL-aliases-root fact:
-    // between it and here `wal` is only rebound to `root.clone()` or to
-    // `lock_directory_shared`'s canonicalization of the same path, so it
-    // still names the same directory.
-    scan_nested_databases(
-        &wal,
-        if wal_is_root {
-            WalExemption::VerifyByPreflight(&wal)
-        } else {
-            WalExemption::Unset
-        },
-    )?;
+    // When `wal_is_root` holds, `wal` is `root.clone()`, `held.wal` is None,
+    // and `created_wal` is false, so the root scan above already ran with
+    // `WalExemption::VerifyByPreflight(&wal)` on the same directory.
+    if !wal_is_root {
+        scan_nested_databases(&wal, WalExemption::Unset, NestedScanOp::Open)?;
+    }
     reject_nested(&root)?;
     NativeVfs::check_identity(held.root_file(), &root.join(LOCK_MARKER))?;
     // A recognizable store opens without replacing its lock inode: the
@@ -560,6 +571,32 @@ impl Drop for LeaseBuild {
     }
 }
 
+/// Whether `root` carries any engine-owned bootstrap or ownership marker
+/// (either spelling of each marker family, the current or legacy engine
+/// directory, or an incomplete-reset sentinel). Checked by lstat so a
+/// symlinked marker still counts as present.
+pub(crate) fn has_bootstrap_markers(root: &Path) -> Result<bool> {
+    use crate::codec::markdown::{ENGINE_DIR, LEGACY_ENGINE_DIR};
+    for name in MarkerFamily::ALL
+        .into_iter()
+        .flat_map(MarkerFamily::spellings)
+        .chain([ENGINE_DIR, LEGACY_ENGINE_DIR, RESET_INCOMPLETE])
+    {
+        if identity::lstat_exists(&root.join(name))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Validate ancestor nesting and resolve the canonical identity path for a
+/// read-only root — shared by [`crate::open_uri`] (unbootstrapped vault
+/// admission) and [`lease_readonly`].
+pub(crate) fn resolve_readonly_root(path: &Path) -> Result<PathBuf> {
+    reject_nested(path)?;
+    resolve_identity_path(path)
+}
+
 /// Shared identity locks for an existing native database (ADR-0136).
 ///
 /// Creates nothing: a missing root, marker, or WAL marker is `Error::Storage`.
@@ -569,8 +606,7 @@ pub(crate) fn lease_readonly(
     root: &Path,
     wal: &Path,
 ) -> Result<(PathBuf, PathBuf, Arc<NativeLease>)> {
-    reject_nested(root)?;
-    let root = resolve_identity_path(root)?;
+    let root = resolve_readonly_root(root)?;
     if !root.is_dir() || !root.join(LOCK_MARKER).is_file() {
         return Err(Error::storage(format!(
             "read-only open requires an existing database at {}",
@@ -669,7 +705,7 @@ fn adopt_default_wal_at(root: &Path) -> Result<()> {
     preflight_role(root, RoleCheck::reset_ordinary_root())?;
     preflight_manual_wal(&wal, None)?;
     reject_incomplete_reset(root)?;
-    scan_nested_databases(root, WalExemption::Owned(&wal))?;
+    scan_nested_databases(root, WalExemption::Owned(&wal), NestedScanOp::Adopt)?;
     // ADR-0738, after every read-only preflight has spoken and
     // immediately before the first marker is created: adopt the legacy
     // marker spelling — this offline adoption creates markers, and
@@ -703,7 +739,11 @@ fn adopt_default_wal_at(root: &Path) -> Result<()> {
         return Err(Error::storage("WAL changed during offline adoption"));
     }
     let wal_new_role = preflight_manual_wal(&locked_wal, Some(&wal_file))?;
-    scan_nested_databases(&locked_root, WalExemption::Owned(&locked_wal))?;
+    scan_nested_databases(
+        &locked_root,
+        WalExemption::Owned(&locked_wal),
+        NestedScanOp::Adopt,
+    )?;
     // Write WAL first: if the root sync fails, a typed direct WAL is still
     // recognizable by a markerless root. Neither data tree is moved.
     if wal_new_role {

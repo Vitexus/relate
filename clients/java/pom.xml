@@ -4,7 +4,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>ai.relatedb</groupId>
   <artifactId>relate</artifactId>
-  <version>1.6.0</version>
+  <version>1.6.1</version>
   <name>relate</name>
   <description>Java client for Relate, the embedded openCypher graph engine, over its typed C ABI (ADR-0502).</description>
   <url>https://github.com/relatedb/relate</url>
@@ -110,6 +110,21 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-resources-plugin</artifactId>
         <version>3.5.0</version>
+      </plugin>
+      <!-- Declared here, outside every profile, so every invocation of the
+           source goal (the central-publish profile, the Android smoke lane's
+           direct call) writes the same jar. The staged natives are build
+           resources, not sources: left in, they put ~160 MB of desktop
+           libraries into -sources.jar (the v1.6.0 jars carried them). The
+           plugin's `excludes` filter source roots only, so resources are
+           dropped wholesale: a sources jar carries the Java. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-source-plugin</artifactId>
+        <version>3.4.0</version>
+        <configuration>
+          <excludeResources>true</excludeResources>
+        </configuration>
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
@@ -481,7 +496,6 @@
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-source-plugin</artifactId>
-            <version>3.4.0</version>
             <executions>
               <execution>
                 <id>attach-sources</id>

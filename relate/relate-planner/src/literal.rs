@@ -46,7 +46,7 @@ pub(crate) enum LiteralKind {
 /// pure-constant subset (`const_expr_size` — a `WITH` it can elide
 /// must carry no parameter), and the aggregation walks state their
 /// policy directly over row variables instead — whether a property's
-/// target mentions any row variable (`agg::mentions_row_var`) — so they
+/// target mentions any row variable (`relate_ir::mentions_any_variable`) — so they
 /// consume nothing from here: neither client parameters nor volatile
 /// call sites are row/grouping inputs there.
 pub(crate) fn is_statement_constant(expr: &Expr) -> bool {
@@ -107,6 +107,24 @@ pub(crate) fn static_arg_value(expr: &Expr) -> Option<Value> {
         } => relate_core::negate_number(&static_arg_value(expr)?),
         _ => None,
     }
+}
+
+/// The scalar-literal value an expression spells — [`static_arg_value`]
+/// over the scalar shapes only: a plain literal, a folded eager value,
+/// and every scalar shape `static_arg_value` later grows; never a list
+/// or map literal, a sign, or a parameter — those are the callers' own
+/// arms (the hit-veto folds read a list's items through the pin model
+/// and a parameter through the value-decision ladder's rung). The one
+/// statement of the scalar-literal shape set, so the two folds reading
+/// it cannot drift apart or miss a shape.
+pub(crate) fn scalar_value(expr: &Expr) -> Option<Value> {
+    if matches!(
+        expr,
+        Expr::List(_) | Expr::Map(_) | Expr::Unary { .. } | Expr::Parameter(_)
+    ) {
+        return None;
+    }
+    static_arg_value(expr)
 }
 
 /// The literal an expression spells, bucketed by the kind each caller tests

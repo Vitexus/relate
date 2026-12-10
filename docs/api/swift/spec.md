@@ -24,12 +24,17 @@ public final class Database: Sendable {
     public init(path: String, options: Options = Options()) throws(RelateError)            // ":memory:", a single-file `.rl` store, or a store directory (created if missing)
     public init(readOnlyPath path: String, options: Options = Options()) throws(RelateError) // existing store, loaded once; writes/checkpoint refused (ADR-0136)
     public init(url: URL, readOnly: Bool = false, options: Options = Options()) throws(RelateError) // a local file URL; another scheme, or a host other than localhost, is .invalidParameter
+    public init(bundleBytes: Data, options: Options = Options()) throws(RelateError)   // a `.rl` bundle's exact bytes as a read-only view (ADR-0835); no host file, no lock, no filesystem touch on the source side
+    public init(bundleBytes: [UInt8], options: Options = Options()) throws(RelateError) // the same ephemeral open over an array's storage
+    public static func clone(bundleBytes: Data, to path: String) throws(RelateError)    // the durable-target grammar (ADR-0835): publish the bytes' store at path; open the result with init(path:)/init(url:)
+    public static func clone(bundleBytes: [UInt8], to path: String) throws(RelateError) // the same clone over an array's storage
+    public static let bundleBytesPath: String                                           // "<bundle-bytes>", the path of a bytes-opened store — a label, not a path
     public static func inMemory(options: Options = Options()) throws(RelateError) -> Database
     public struct Options: Sendable, Hashable { public var maxReaders: Int /* = 2; below 1 is .invalidParameter at open */ }
-    public let path: String
+    public let path: String                                                               // ":memory:" for inMemory(); Database.bundleBytesPath for init(bundleBytes:)
     public let isReadOnly: Bool
     public func connect() throws(RelateError) -> Connection                              // namespace "neo4j"
-    public func connect(namespace: DatabaseNamespace) throws(RelateError) -> Connection  // .neo4j | .system | .systemOntologies (ADR-0117)
+    public func connect(namespace: DatabaseNamespace) throws(RelateError) -> Connection  // .neo4j | .system (ADR-0117)
     @available(*, deprecated) public func connect(namespace: String?) throws(RelateError) -> Connection  // by name; use the typed form
     public func checkpoint() throws(RelateError)
 
@@ -81,7 +86,7 @@ public struct QueryResult: Sendable {
                                                  // nil for a read, an empty write pipeline, EXPLAIN, a statement
                                                  // inside an explicit transaction, or an error result
     public let queryType: QueryType              // ADR-0162: .read "r" | .write "w" | .readWrite "rw" | .schema "s"
-    public let namespace: DatabaseNamespace      // ADR-0117: .neo4j | .system | .systemOntologies (USE target, else session)
+    public let namespace: DatabaseNamespace      // ADR-0117: .neo4j | .system (USE target, else session)
     public let stats: QueryStats                 // ADR-0216: the canonical 11 counters
     public let notifications: [QueryNotification] // ADR-0363: [] on a plain run
     public let plan: PlanDocument?               // ADR-0381: relate.plan/v1; nil on a plain run
@@ -132,6 +137,7 @@ public struct EngineError: Sendable, Hashable {
     public let stage: Stage        // .compile | .runtime | .internal (the engine's internal class, or a boundary failure)
     public let retryable: Bool     // the drivers' transient test: retry exactly when true
     public let kind: String        // the binding kind (ADR-0745): "StorageError", "SyntaxError", "WriteConflict" — the class to branch on
+    public let position: Position? // where a located error points in the statement (ADR-0824): line, column (1-based), offset (bytes); nil otherwise
     public let message: String     // the engine's own text for every engine error but the engine-internal variant (ADR-0745); "internal error" for engine-internal failures and caught panics
     public enum Stage: String, Sendable, Hashable { case compile, runtime, internal }
 
@@ -189,7 +195,7 @@ keeps no zone id — the ABI's contract); `DateTime` adds `offsetSeconds` and
 (`PT36H` stays 36 hours, not 1½ days). `Vector` is
 `case floats(dtype:values:)` / `case ints(dtype:values:)` with the eight
 canonical dtype names (`INTEGER8`…`FLOAT`) as a closed `DType` enum.
-`QueryStats`, `QueryNotification`, `PlanDocument`, `PlanNode`, `PlanActual` and
+`QueryStats`, `QueryNotification`, `PlanDocument` (`statementPeakWorkingSetBytes` is an `Int64?`, `nil` when zero or `EXPLAIN`, ADR-0871), `PlanNode`, `PlanActual` (`rows` is an `Int64?`, `nil` when the engine did not count the operator's rows, ADR-0866; `peakWorkingSetBytes` is an `Int64?`, `nil` when zero, ADR-0871) and
 `PlanStart` carry the same fields as the Go client's types, in camelCase.
 
 ## Value decoding
@@ -201,7 +207,7 @@ depth: a map that merely looks like a node stays `.map`, a path nested in a
 list stays `.path`, and `value.kind` (``CypherValueKind``) reads it back. An
 enumerator this client does not know (a later, additive ABI) is a defined
 `.decoding` error, never a silent null. The result metadata is closed the same
-way: a `query_type` outside `r`/`w`/`rw`/`s` or a `namespace` outside the three
+way: a `query_type` outside `r`/`w`/`rw`/`s` or a `namespace` outside the
 fixed names is a `.decoding` error reading `ABI contract violated: ...`, and so
 is a notification `severity` outside the closed `NotificationSeverity` enum
 (`.information`, `.warning`) or a `category` outside the closed `NotificationCategory` enum
@@ -489,6 +495,47 @@ public struct Migrator: Sendable {
   `migrate(_ database:)`). `versionLabel` changes the label, for an app
   whose own labels would collide. Several version nodes, or one without an
   integer version, are `.unexpectedResult`, never read as version zero.
+
+## Bundle bytes
+
+A `.rl` bundle is the portable form of a store, and the form that moves
+over the wire — a downloaded artifact, a mail or AirDrop attachment, a
+buffer another library hands over. Both grammars of ADR-0835 wrap the C
+ABI's `relate_database_open_bytes` / `relate_database_clone_from_bytes`:
+
+```swift
+let bytes = try Data(contentsOf: downloadedURL)          // the exact contents of a .rl bundle
+let view = try Database(bundleBytes: bytes)              // read-only: reads answer, writes refuse
+try Database.clone(bundleBytes: bytes, to: storeURL.path) // a new writable store from the same bytes
+let store = try Database(url: storeURL)                  // open what the clone published
+```
+
+- **The ephemeral open** (`init(bundleBytes:)`) loads the bundle's
+  snapshot and replays any in-bundle WAL past the checkpoint, with no
+  host file, no lock and no filesystem touch on the source side. It is
+  read-only by construction: `isReadOnly` is `true`, writes and
+  checkpoints refuse exactly like `init(readOnlyPath:)`, and there is no
+  writable form of it — the clone grammar is the writable story. `path`
+  is `Database.bundleBytesPath` (`"<bundle-bytes>"`): a label, not a
+  path, because the bytes never receive a host file. The bytes are
+  read-only input, released once the
+  load completes — the `Database` holds nothing of the caller's buffer,
+  which it never copies or mutates.
+- **Both input kinds** cross under their own storage — `Data` and
+  `[UInt8]`, no copy — with the C ABI's trusted-length contract: what
+  the engine reads is exactly the buffer's contents and length. An empty
+  buffer and bytes that are not a bundle are refused as typed engine
+  errors — never an empty database.
+- **The durable-target clone** (`clone(bundleBytes:to:)`) publishes the
+  same bytes through the engine's clone machinery. `path` follows the
+  suffix rule of every store destination: `.rl` (or the legacy `.cl`) is
+  a single-file bundle, anything else a Native directory. The
+  destination must not already exist — an existing one is refused, not
+  adopted — and the source bytes validate before it is created, so a
+  refused source never leaves a destination behind; a failure after it
+  is created removes it. The clone is a writable store whose next commit
+  is the loaded sequence plus one; open it with `init(path:)` /
+  `init(url:)`. `:memory:` is refused as a destination.
 
 ## Records
 

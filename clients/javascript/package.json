@@ -1,6 +1,6 @@
 {
   "name": "@relate/relate",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "Relate Node.js client (C ABI via koffi)",
   "main": "index.js",
   "license": "Apache-2.0",
@@ -39,6 +39,6 @@
     "test": "node test.js && node loadtest/test.js"
   },
   "allowScripts": {
-    "koffi@3.3.8": true
+    "koffi@3.4.1": true
   }
 }

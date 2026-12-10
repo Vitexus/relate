@@ -35,6 +35,7 @@ use std::io::Write;
 
 use indexmap::IndexMap;
 use relate_model::wire::Notification;
+pub use relate_model::wire::RowCapBy;
 use relate_model::CypherValue;
 
 /// One row of the mode vocabulary table ([`Mode::ALL`]): the variant,
@@ -134,6 +135,13 @@ impl Mode {
         },
     ];
 
+    /// Every mode in table order — the typed enumeration consumers
+    /// iterate directly instead of round-tripping through
+    /// [`Mode::names_in_order`] and [`Mode::parse`].
+    pub fn all() -> impl Iterator<Item = Self> {
+        Self::ALL.iter().map(|row| row.mode.clone())
+    }
+
     /// The canonical mode names in table order — the enumeration
     /// consumers iterate (tests included) and [`Mode::names`] joins:
     /// derived from the one table, so there is no second literal to
@@ -213,13 +221,15 @@ pub struct Formatter {
 pub struct RowCap {
     /// The rows the statement returned.
     pub total: usize,
+    /// What made the cut: the row cap, or the byte budget (ADR-0880).
+    pub by: RowCapBy,
 }
 
 impl RowCap {
     /// The record's wire key (ADR-0403) — the `envelope` key, the `jsonl`
     /// terminal line's, the `json` wrapper's, toon's entry header: one
     /// spelling beside the value it names, consulted at every emit site.
-    pub(crate) const WIRE_KEY: &str = "rowCap";
+    pub(crate) const WIRE_KEY: &str = relate_model::wire::ROW_CAP_KEY;
     /// The record's one wire shape (ADR-0403): `{"kept": N, "total": M}`,
     /// built from the cut's own total and the caller's kept count (its
     /// rendered rows) — one spelling for the `envelope` mode's
@@ -227,7 +237,7 @@ impl RowCap {
     /// total rides the receiver, so a call site cannot transpose the two
     /// counts it renders.
     pub(crate) fn to_wire_json(self, kept: usize) -> serde_json::Value {
-        serde_json::json!({ "kept": kept, "total": self.total })
+        relate_model::wire::row_cap_wire_json(kept, self.total, self.by)
     }
 }
 
@@ -295,11 +305,17 @@ pub struct StatementMeta<'a> {
     /// result behind it changes nothing. The strict row formats (`csv`,
     /// `cypher`) and the human `table`/`markdown` modes never render it.
     pub timings: Option<relate_model::wire::TimingStampMs>,
+    /// The notifications a **plain** run carries (ADR-0876): the schema-DDL
+    /// notes of a skipped or blocked `CREATE`/`DROP`, read from
+    /// [`relate::QueryResult::notifications`] on a result with no plan.
+    /// Ignored when [`Self::plan`] is set — the plan bundle owns its list.
+    pub run_notifications: &'a [Notification],
 }
 
 impl<'a> StatementMeta<'a> {
     /// The statement's notification list (ADR-0363): the plan bundle's
-    /// list, or the empty slice on a plain run. The list lives inside
+    /// list, or on a plain run the schema notes of ADR-0876
+    /// ([`Self::run_notifications`], empty for every other statement). The list lives inside
     /// [`PlanPresentation`] because the engine derives it with the plan
     /// tree, so the one place a list can come from is the bundle that owns
     /// it — no mode can be handed a list without the plan it belongs to,
@@ -308,7 +324,19 @@ impl<'a> StatementMeta<'a> {
     /// the statement's own result list ([`relate::QueryResult::notifications`])
     /// and hands the bundle to [`StatementMeta::plan`].
     pub(crate) fn notifications(&self) -> &'a [Notification] {
-        self.plan.map_or(&[], |p| p.notifications)
+        self.plan
+            .map_or(self.run_notifications, |p| p.notifications)
+    }
+
+    /// The plain-run schema notes alone (ADR-0876): empty when a plan
+    /// bundle is present — it owns its list — so the renderers that add a
+    /// plain-run entry beside the plan arm test this one fact.
+    pub(crate) fn plain_run_notifications(&self) -> &'a [Notification] {
+        if self.plan.is_some() {
+            &[]
+        } else {
+            self.run_notifications
+        }
     }
 }
 

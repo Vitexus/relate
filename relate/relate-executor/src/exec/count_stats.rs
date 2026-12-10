@@ -14,10 +14,12 @@ use crate::row::Row;
 
 use super::label_expr_ok;
 use super::project::return_result;
+use super::scope::Scope;
 use super::shortcut_common::{
-    count_of, count_value, match_return_pattern, node_population, node_vars_unique, Count, Pop,
+    count_of, match_return_pattern, node_population, node_vars_unique, Count, Pop,
 };
 use super::QueryResult;
+use crate::exec::catalog::count_value;
 
 /// LABS-370 (v1): the count-only shape recognizer (LABS-425, the round-6
 /// decomposition of the round-1 F-1-4 finding — the recognizer, the
@@ -74,16 +76,7 @@ fn recognize_count_shape(clauses: &[Clause]) -> Option<(CountProbe, &Projection)
         let [node] = &pattern.nodes[..] else {
             return None;
         };
-        match node_population(node) {
-            // The exact per-label live count — the label index's rows are a
-            // plan-time upper bound (deleted ids stay until checkpoint GC),
-            // this map follows every mutation seam exactly.
-            Pop::Label(label) => Some(CountProbe::Label(label.to_string())),
-            // LABS-851: the whole node population, the label-less nodes
-            // included (the per-label map never sees them).
-            Pop::Any => Some(CountProbe::AllNodes),
-            Pop::No => None,
-        }
+        single_node_count_probe(node)
     } else if pattern.rels.len() == 1 && pattern.nodes.len() == 2 {
         let rp = &pattern.rels[0];
         // Round 3, F-1-3: the rel-side predicate fields — a dynamic or
@@ -163,6 +156,28 @@ fn recognize_count_shape(clauses: &[Clause]) -> Option<(CountProbe, &Projection)
     Some((probe, item))
 }
 
+/// The canonical `Pop -> CountProbe` mapping for an unfiltered single node
+/// (either a single plain label or all live nodes).
+pub(super) fn population_count_probe(pop: Pop<'_>) -> Option<CountProbe> {
+    match pop {
+        Pop::Label(label) => Some(CountProbe::Label(label.to_string())),
+        Pop::Any => Some(CountProbe::AllNodes),
+        Pop::No => None,
+    }
+}
+
+fn single_node_count_probe(node: &relate_ir::NodePattern) -> Option<CountProbe> {
+    population_count_probe(node_population(node))
+}
+
+/// Read an exact base-store count under the stats lock window, returning
+/// `None` whenever an active write overlay makes base-store counts stale.
+pub(super) fn exact_stats_count(graph: &ExecGraph<'_>, probe: CountProbe) -> Option<u64> {
+    graph
+        .base()
+        .windowed_stats_count(|| graph.sees_exact_base_stats(), probe)
+}
+
 /// LABS-370 (v1): recognize the count-only shape and answer it from the
 /// statistics. The answer lives here; the exactness and seed gate is
 /// [`stats_view_serves`](super::stats_short_circuit::stats_view_serves),
@@ -178,26 +193,26 @@ fn recognize_count_shape(clauses: &[Clause]) -> Option<(CountProbe, &Projection)
 pub(super) fn count_only_stats_result(
     graph: &ExecGraph<'_>,
     clauses: &[Clause],
-) -> Result<Option<(Vec<Row>, QueryResult)>> {
+) -> Result<Option<QueryResult>> {
     let Some((probe, item)) = recognize_count_shape(clauses) else {
         return Ok(None);
     };
-    // Round 3, F-1-5: the consistency window — the exactness check and
-    // the count read under BOTH count-map locks (the pre-check above
-    // only filters; a writer that opens between it and here is closed by
-    // the under-lock re-check). The None≡0-by-exactness boundary lives
-    // inside the stats family (a drained entry leaves the map).
-    let Some(count) = graph
-        .base()
-        .windowed_stats_count(|| graph.sees_exact_base_stats(), probe)
-    else {
+    let Some(count) = exact_stats_count(graph, probe) else {
         return Ok(None);
     };
     // Round 3, F-1-18: the value is constructed once.
     let value = count_value(count);
     // The same result boundary the ladder's other two rungs finish
     // through — columns, the strict cell move, the view's own stats.
+    // `return_result` moves each cell out of `rows`, leaving them drained,
+    // so only the built `QueryResult` leaves this function.
     let mut rows = vec![Row::from([(item.output_name(0), value)])];
-    let result = return_result(graph, std::slice::from_ref(item), clauses, &mut rows)?;
-    Ok(Some((rows, result)))
+    let result = return_result(
+        graph,
+        std::slice::from_ref(item),
+        clauses,
+        &mut rows,
+        Scope::None,
+    )?;
+    Ok(Some(result))
 }

@@ -16,8 +16,11 @@ use crate::row::Row;
 mod budget;
 mod idlists;
 mod spelled;
+mod tx_metadata;
+mod value_frame;
 
 pub(crate) use spelled::is_internal_column;
+pub use tx_metadata::TxMetadata;
 
 #[cfg(test)]
 pub(crate) use budget::memo_table_ceiling;
@@ -27,6 +30,8 @@ pub(crate) use budget::{
 };
 pub(crate) use idlists::{intersect_ids, union_ids};
 use spelled::SpelledNames;
+use value_frame::ActiveValueStack;
+pub(crate) use value_frame::{ActiveValueFrame, ValueScopeGuard};
 
 /// The distinct labels of `labels`, in first-occurrence order — the one
 /// dedup every label-accounting walk rides (live-label bumps, net
@@ -58,11 +63,12 @@ pub struct ExecGraph<'a> {
     /// executor access is single-threaded (the query worker thread), and the
     /// `&RefCell<WriteScratch>` overlay already makes this view `!Sync`.
     cancel_ticks: Cell<usize>,
-    /// The per-statement nested-evaluation counter (ADR-0395): one shared
-    /// cell per top-level statement. The view owns it beside
-    /// `cancel_ticks` — every nested entry ticks [`Self::nested_evals`],
-    /// so nesting compounds on one counter and no nested context can
-    /// reset it.
+    /// The nested-evaluation counter (ADR-0395): one shared cell per
+    /// budget window — a top-level statement, or one `IN TRANSACTIONS`
+    /// batch (ADR-0845). The view owns it beside `cancel_ticks` — every
+    /// nested entry ticks [`Self::nested_evals`], so nesting compounds on
+    /// one counter and no nested context can reset it; only
+    /// [`Self::open_budget_window`] does.
     nested_evals: NestedEvalCounter,
     /// The per-statement expression allocation meter (ADR-0463): one
     /// shared counter per top-level statement, reset at statement entry
@@ -93,11 +99,18 @@ pub struct ExecGraph<'a> {
     /// statement's clock pin reads one `<kind>.transaction()` instant
     /// ([`Self::with_transaction_clock`]); `None` = autocommit.
     transaction_clock: Option<TransactionClock>,
+    /// The metadata of the explicit transaction this statement runs in
+    /// ([`Self::with_transaction_metadata`]); `None` = autocommit, whose
+    /// statement is its own transaction and uses `statement_metadata`.
+    transaction_metadata: Option<&'a TxMetadata>,
+    /// The autocommit statement's own metadata slot, dropped with the view.
+    statement_metadata: TxMetadata,
     pub(crate) csv: CsvReader<'a>,
     /// The `__`-prefixed names this statement declares itself, so the
     /// executor's synthetic columns can be told from a user's binding
     /// that spells the same prefix (REL8-1732).
     spelled: SpelledNames,
+    active_values: ActiveValueStack,
     /// The attached property store resolved for this statement (ADR-0665
     /// A/B, the per-read chain's one resolution): filled by the first
     /// property read and reused for the statement's lifetime — the
@@ -156,7 +169,7 @@ impl<'a> ExecGraph<'a> {
     pub(crate) fn sees_exact_base_stats(&self) -> bool {
         self.has_no_pending_writes()
             && !self.base.in_write_window()
-            && self.pinned_ts == self.base.commit_ts()
+            && self.snapshot_ts() == self.base.commit_ts()
     }
 
     /// Consistency-windowed proof that `typed_adj_len` is exact and endpoint-label
@@ -225,19 +238,6 @@ impl<'a> ExecGraph<'a> {
     /// stored-state half of the graph-type trio's gates.
     pub(crate) fn preview(&self) -> relate_core::PreviewFeatures {
         self.base.preview()
-    }
-
-    /// The store's advertised serving address (ADR-0729), `None` when
-    /// embedded.
-    pub(crate) fn advertised_address(&self) -> Option<&str> {
-        self.base.advertised_address()
-    }
-
-    /// The store's resolved preview sources (ADR-0719) — the parts
-    /// behind the derived union, for the provenance `SHOW SETTINGS`
-    /// reports.
-    pub(crate) fn preview_sources(&self) -> relate_core::PreviewSources {
-        self.base.preview_sources()
     }
 
     /// Whether `name`'s index was created inside the current write
@@ -336,8 +336,11 @@ impl<'a> ExecGraph<'a> {
             memo_live,
             ontology_document: None,
             transaction_clock: None,
+            transaction_metadata: None,
+            statement_metadata: TxMetadata::default(),
             csv: CsvReader::new(base.csv_policy()),
             spelled: SpelledNames::default(),
+            active_values: ActiveValueStack::default(),
             serving_store: std::cell::OnceCell::new(),
         }
     }
@@ -377,6 +380,21 @@ impl<'a> ExecGraph<'a> {
     pub fn with_transaction_clock(mut self, clock: TransactionClock) -> Self {
         self.transaction_clock = Some(clock);
         self
+    }
+
+    /// Attach the explicit transaction's metadata slot: per-admission state
+    /// like [`Self::with_transaction_clock`]. The slot lives as long as the
+    /// transaction, so `tx.setMetaData` in one statement is read by
+    /// `tx.getMetaData` in a later one, and a commit or rollback ends it.
+    pub fn with_transaction_metadata(mut self, metadata: &'a TxMetadata) -> Self {
+        self.transaction_metadata = Some(metadata);
+        self
+    }
+
+    /// The metadata slot of the transaction this view runs in.
+    pub(crate) fn tx_metadata(&self) -> &TxMetadata {
+        self.transaction_metadata
+            .unwrap_or(&self.statement_metadata)
     }
 
     /// The transaction clock attached by [`Self::with_transaction_clock`].
@@ -522,6 +540,17 @@ impl<'a> ExecGraph<'a> {
         }
     }
 
+    /// Open a nested-evaluation budget window on `floor` passes (ADR-0395,
+    /// ADR-0845): the one place the counter restarts. Statement entry
+    /// ([`Self::begin_statement`]) opens it on zero; every
+    /// `CALL … IN TRANSACTIONS` batch opens it on the count its call
+    /// started with, so a loop of batches does not spend one shared
+    /// allowance while a batched call inside an enclosing body (a
+    /// `WHEN`/`ELSE` arm) never erases the enclosing count.
+    pub(crate) fn open_budget_window(&self, floor: u64) {
+        self.nested_evals.restart_at(floor);
+    }
+
     /// One statement's entry: the CSV memo, the statement-spanning scratch
     /// state (the ADR-0309 counters and the ADR-0402 applied count in one
     /// scratch reset), the ADR-0395 nested-evaluation budget, the
@@ -531,15 +560,25 @@ impl<'a> ExecGraph<'a> {
     /// statement. Every statement entry calls this and nothing else; the
     /// budget tests call it with an empty plan for the reset alone.
     ///
+    /// The active VALUE stack is NOT reset here: every publication of it
+    /// is an RAII guard that pops in `Drop`, so the stack is empty at
+    /// every statement entry by construction — stated as the entry's own
+    /// assertion, so a leaked guard fails at its source instead of being
+    /// papered over by the next statement's cleanup.
+    ///
     /// The returned row is the statement's single root seed — the row its
     /// driving operator starts from, minted here so both entries take it from
     /// one home instead of fabricating it inline. A statement root drives
     /// exactly one row (ADR-0687 decision 6), which is why the plan grade
     /// measures store reads per execution and divides by no input count.
     pub(crate) fn begin_statement(&self, plan: &LogicalPlan) -> Row {
+        debug_assert!(
+            self.active_values.is_empty(),
+            "the active VALUE stack is empty at statement entry — a publication leaked its guard"
+        );
         self.csv.begin_statement();
         self.reset_statement();
-        self.nested_evals().reset();
+        self.open_budget_window(0);
         self.expression_budget.reset();
         self.spelled.reset();
         crate::exec::declare_plan_names(self, plan);
@@ -577,6 +616,12 @@ impl<'a> ExecGraph<'a> {
         names: impl IntoIterator<Item = &'n str>,
     ) -> String {
         self.spelled.uncolliding_prefix(base, names)
+    }
+
+    /// The statement's hidden CASE-operand row column (see
+    /// [`SpelledNames::case_operand_slot`]), resolved once per statement.
+    pub(crate) fn case_operand_slot(&self) -> std::sync::Arc<str> {
+        self.spelled.case_operand_slot()
     }
 
     pub fn stats(&self) -> QueryStats {
@@ -694,27 +739,6 @@ impl<'a> ExecGraph<'a> {
             .unwrap_or(false)
     }
 
-    /// One past the largest node id this view can show: committed ids are
-    /// below the graph's counter, and a write view's scratch-created ids
-    /// come from the scratch's own counter (seeded from the graph's, then
-    /// advanced independently), so the bound is the larger of the two. A
-    /// dense per-node table sized to it never misses a node.
-    pub(crate) fn node_id_bound(&self) -> NodeId {
-        let committed = self.base.next_node_id();
-        match self.scratch {
-            None => committed,
-            Some(cell) => {
-                let scratch = cell
-                    .borrow()
-                    .node_id_alloc
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                committed.max(
-                    NodeId::try_from(scratch).expect("the scratch id counter stops at i64::MAX"),
-                )
-            }
-        }
-    }
-
     /// Every live node id, ascending: the snapshot's ids minus the scratch's
     /// deletions plus its creations (ADR-0173). A copy-on-write entry was
     /// read from the snapshot, so it is a snapshot id already, and a delete
@@ -744,6 +768,16 @@ impl<'a> ExecGraph<'a> {
             ids.dedup();
         }
         ids
+    }
+
+    /// O(1) one-sided upper bound on live relationships (base `approx_rel_count`
+    /// plus overlay-created relationships), never scanning or allocating.
+    pub(crate) fn rel_count_upper_bound(&self) -> usize {
+        let base = self.base.approx_rel_count();
+        match self.scratch {
+            Some(cell) => base.saturating_add(cell.borrow().batch.created_rels.len()),
+            None => base,
+        }
     }
 
     /// Split the base node store's dense span into up to `num_partitions`
@@ -893,6 +927,7 @@ mod redo_log;
 mod rel_seek;
 mod scratch;
 mod seek;
+mod store_config;
 mod unique;
 mod validation;
 mod virtual_nodes;
@@ -900,6 +935,7 @@ mod virtual_nodes;
 mod worker_view;
 mod writes;
 
+pub(crate) use catalog::CapturedSchema;
 pub(crate) use materialize::MaterializeCache;
 pub(crate) use reads::ScanNode;
 pub(crate) use redo_log::ValidatedCatalog;

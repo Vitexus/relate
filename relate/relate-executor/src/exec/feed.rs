@@ -1,7 +1,6 @@
 //! The streamed-generator feed spine (ADR-0555): the one copy of the
 //! protocol every generator clause (`UNWIND`, `LOAD CSV`) shares — the
-//! input iteration, the PROFILE stats, the `Iterator` timing wrap, the
-//! ADR-0463 materializing charge — over a per-producer [`FeedSource`]
+//! input iteration, the PROFILE stats, the ADR-0463 materializing charge — over a per-producer [`FeedSource`]
 //! that owns exactly its own facts: how a source opens and how a row is
 //! pulled.
 //!
@@ -23,7 +22,10 @@ use crate::metrics::ParkedRecord;
 use crate::row::Row;
 
 use super::batch_tail::BATCH_ROWS;
-use super::profile_tick::{ParkedFacts, StreamedStats};
+use super::footprint::Footprint;
+use super::profile_tick::{counted, timed, ParkedFacts};
+use super::scope::refresh_rows;
+use crate::overlay::ExecGraph;
 
 /// The batch-construction stride between `retained_rows_of` repricings: the
 /// walk is O(batch), so it is amortized over this many rows instead of per
@@ -68,6 +70,10 @@ enum Source<'a> {
     /// A generator clause's own spine: a produced sequence that also
     /// carries the materializing charge its collecting consumer pays.
     Generator(StreamedFeed<'a>),
+    /// A generator spine no consumer materializes — the expanding form. It
+    /// is its own variant, not a boxed iterator, so a consumer's early stop
+    /// reaches the upstream stream the spine pulls its outer rows from.
+    Expanding(StreamedFeed<'a>),
     /// Another stream transformed one bounded batch at a time — the
     /// `pass` disposition of a row-mapping clause ([`RowStream::map_batches`]).
     Mapped(MappedBatches<'a>),
@@ -83,7 +89,6 @@ struct MappedBatches<'a> {
     /// The batch the transform last handed back, charged for as long as the
     /// consumer holds it.
     retained: WorkspaceCharge,
-    stats: Rc<StreamedStats>,
 }
 
 impl MappedBatches<'_> {
@@ -119,6 +124,60 @@ pub(crate) struct RowStream<'a> {
     /// it produced, never a projected population. Shared, so a consumer
     /// that kept a handle reports the same fact once.
     facts: Option<Rc<ParkedFacts<'a>>>,
+    /// What pulling this stream still does to the graph: the footprint of
+    /// every clause whose work runs as the consumer pulls — this stream's
+    /// own clause and the lazy inputs it wraps (ADR-0859). Read through
+    /// [`Self::pending`], which answers nothing for a settled stream.
+    /// Boxed and absent until a clause names some: most streams carry
+    /// none, and the footprint's name sets would triple the stream.
+    pending: Option<Box<Pending<'a>>>,
+}
+
+/// A stream's pending work (ADR-0859): the footprint of the clauses its
+/// pulls still run, and the graph view they run over — the view a drain
+/// re-reads the drained rows' bound entities from when that work writes
+/// entity state ([`Self::settle`]), so a row pulled in an early batch never
+/// leaves a drain with a snapshot a later batch made stale.
+pub(crate) struct Pending<'a> {
+    footprint: Footprint,
+    graph: &'a ExecGraph<'a>,
+}
+
+/// The re-read a stream's rows owe once its pending work is spent
+/// (ADR-0859, [`RowStream::settle_due`]): re-read every bound entity when
+/// that work wrote entity state, nothing otherwise.
+#[derive(Clone, Copy)]
+pub(crate) struct Settle<'a>(Option<&'a ExecGraph<'a>>);
+
+impl Settle<'_> {
+    /// Nothing owed: rows no pending write touched.
+    pub(crate) const NONE: Settle<'static> = Settle(None);
+
+    /// Whether the rows owe the re-read.
+    pub(crate) fn is_due(self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Re-read the rows' bound entities when the re-read is owed.
+    pub(crate) fn rows(self, rows: &mut [Row]) {
+        if let Some(graph) = self.0 {
+            refresh_rows(graph, rows);
+        }
+    }
+}
+
+impl<'a> Pending<'a> {
+    /// The re-read this work owes its rows: due exactly when it writes
+    /// entity state — the footprint's one answer, never a second field.
+    fn settle(&self) -> Settle<'a> {
+        Settle(self.footprint.writes_entities().then_some(self.graph))
+    }
+
+    /// Fold `other` in. One statement runs over one graph view, so the
+    /// carried view stands for both.
+    fn union(&mut self, other: &Pending<'a>) {
+        self.footprint.union(&other.footprint);
+    }
 }
 
 impl<'a> RowStream<'a> {
@@ -130,7 +189,13 @@ impl<'a> RowStream<'a> {
             rows,
             stopped: false,
             facts,
+            pending: None,
         }
+    }
+
+    /// An empty held stream — zero rows, zero allocation.
+    pub(crate) fn empty() -> Self {
+        Self::held(Vec::new())
     }
 
     /// Wrap the rows a clause arm already holds — the held path.
@@ -145,14 +210,13 @@ impl<'a> RowStream<'a> {
     /// forms'. The rows are in hand, so the count is known up front; the
     /// clause's own time is the arm's, not this stream's.
     pub(crate) fn held_profiled(rows: Vec<Row>, record: Option<ParkedRecord<'a>>) -> Self {
-        let stats = Rc::new(StreamedStats::new(record.is_some()));
-        for row in &rows {
-            stats.note_row(row);
+        let facts = ParkedFacts::new(record);
+        if let Some(facts) = &facts {
+            for row in &rows {
+                facts.note_row(row);
+            }
         }
-        Self::from_source(
-            Source::Held(rows.into_iter()),
-            ParkedFacts::new(stats, record),
-        )
+        Self::from_source(Source::Held(rows.into_iter()), facts)
     }
 
     /// Wrap a sequence produced one row at a time — a breaker emitting
@@ -181,35 +245,36 @@ impl<'a> RowStream<'a> {
         rows: impl Iterator<Item = Result<Row>> + 'a,
         record: Option<ParkedRecord<'a>>,
     ) -> Self {
-        let stats = Rc::new(StreamedStats::new(record.is_some()));
-        let facts = ParkedFacts::new(Rc::clone(&stats), record);
-        let mut inner = rows;
-        let counted = std::iter::from_fn(move || {
-            iterator_item(stats.counted_step(|| inner.next().transpose()))
-        });
-        Self::from_source(Source::Completing(Box::new(counted)), facts)
+        Self::from_source(Source::Completing(Box::new(rows)), ParkedFacts::new(record))
     }
 
     /// Wrap a generator clause's spine as the stream — the parked form,
     /// whose projection consumer may materialize it under the generator's
     /// own charge — carrying its PROFILE position so the clause reports the
     /// rows it generated once the consumer is done.
-    pub(crate) fn profiled(feed: StreamedFeed<'a>, record: Option<ParkedRecord<'a>>) -> Self {
+    pub(crate) fn profiled(feed: StreamedFeed<'a>) -> Self {
         // The stats handle is derived from the feed that owns it, never
         // carried beside it — read before the feed moves into the source.
-        let facts = ParkedFacts::new(feed.stats(), record);
-        Self::from_source(Source::Generator(feed), facts)
+        let facts = feed.facts();
+        let mut feed = feed;
+        // A feed over a live upstream carries that upstream's pending work
+        // (ADR-0859): the stream inherits it, so the next clause's boundary
+        // reads what pulling this stream still runs.
+        let inherited = feed.take_pending();
+        Self::from_source(Source::Generator(feed), facts).inheriting(inherited)
     }
 
     /// Wrap a generated sequence that no consumer materializes — the
     /// expanding form, drained or stopped by the clause that follows —
     /// carrying the generator's PROFILE facts.
-    pub(crate) fn expanding(feed: StreamedFeed<'a>, record: Option<ParkedRecord<'a>>) -> Self {
+    pub(crate) fn expanding(feed: StreamedFeed<'a>) -> Self {
         // The stats handle is read before the feed moves into the source,
         // as `profiled` does — the expanding twin states its whole value
         // in one construction, the unprofiled `emitting` never patched.
-        let facts = ParkedFacts::new(feed.stats(), record);
-        Self::from_source(Source::Produced(Box::new(feed)), facts)
+        let facts = feed.facts();
+        let mut feed = feed;
+        let inherited = feed.take_pending();
+        Self::from_source(Source::Expanding(feed), facts).inheriting(inherited)
     }
 
     /// Transform this stream one bounded batch at a time (ADR-0660's
@@ -228,18 +293,20 @@ impl<'a> RowStream<'a> {
     where
         'a: 'b,
     {
-        let stats = Rc::new(StreamedStats::new(record.is_some()));
-        let facts = ParkedFacts::new(Rc::clone(&stats), record);
+        // The mapping pulls its input as the consumer pulls it, so the
+        // input's pending work stays pending through this layer.
+        let mut input = self;
+        let inherited = input.take_pending();
         RowStream::from_source(
             Source::Mapped(MappedBatches {
-                input: Box::new(self),
+                input: Box::new(input),
                 map: Box::new(map),
                 pending: Vec::new().into_iter(),
                 retained: WorkspaceCharge::empty(),
-                stats,
             }),
-            facts,
+            ParkedFacts::new(record),
         )
+        .inheriting(inherited)
     }
 
     /// The next batch, `None` once the stream is spent. An error ends the
@@ -292,23 +359,23 @@ impl<'a> RowStream<'a> {
         if self.stopped {
             return Ok(None);
         }
+        let facts = self.facts.as_deref();
         let next = match &mut self.rows {
-            Source::Held(rows) => rows.next().map(Ok),
-            Source::Produced(rows) | Source::Completing(rows) => rows.next(),
-            Source::Generator(feed) => feed.next(),
-            Source::Mapped(mapped) => {
-                let stats = Rc::clone(&mapped.stats);
-                stats.counted_step(|| mapped.pull()).transpose()
+            Source::Held(rows) => Ok(rows.next()),
+            Source::Produced(rows) | Source::Completing(rows) => {
+                counted(facts, || rows.next().transpose())
             }
+            Source::Generator(feed) | Source::Expanding(feed) => counted(facts, || feed.generate()),
+            Source::Mapped(mapped) => counted(facts, || mapped.pull()),
         };
         match next {
-            Some(Ok(row)) => Ok(Some(row)),
-            Some(Err(error)) => {
+            Ok(Some(row)) => Ok(Some(row)),
+            Err(error) => {
                 self.stopped = true;
                 self.report_facts();
                 Err(error)
             }
-            None => {
+            Ok(None) => {
                 self.report_facts();
                 Ok(None)
             }
@@ -325,12 +392,23 @@ impl<'a> RowStream<'a> {
         if self.stopped {
             return Ok(());
         }
-        // A mapped stream's input is stopped with it, so a generator below
-        // generates nothing further and reports its facts.
-        if let Source::Mapped(mapped) = &mut self.rows {
-            mapped.input.stop()?;
-        }
-        if !matches!(self.rows, Source::Completing(_)) {
+        // One exhaustive match owns the stop policy of every source: a
+        // mapped stream's input, and a feed's upstream, are stopped with it
+        // (so a generator below generates nothing further and reports its
+        // facts); a completing source runs out its remaining work below.
+        let completes = match &mut self.rows {
+            Source::Mapped(mapped) => {
+                mapped.input.stop()?;
+                false
+            }
+            Source::Generator(feed) | Source::Expanding(feed) => {
+                feed.stop_inputs()?;
+                false
+            }
+            Source::Completing(_) => true,
+            Source::Held(_) | Source::Produced(_) => false,
+        };
+        if !completes {
             self.stopped = true;
             self.report_facts();
             return Ok(());
@@ -348,6 +426,7 @@ impl<'a> RowStream<'a> {
             Source::Produced(_)
             | Source::Completing(_)
             | Source::Generator(_)
+            | Source::Expanding(_)
             | Source::Mapped(_) => &[],
         }
     }
@@ -368,35 +447,91 @@ impl<'a> RowStream<'a> {
         matches!(self.rows, Source::Held(_))
     }
 
-    /// Whether pulling the stream still lands writes earlier clauses
-    /// queued — true exactly for the completing source that has not been
-    /// stopped ([`Self::emitting_to_completion`]: the write barrier's
-    /// transformed batches, the `IN TRANSACTIONS` arm's committed ones; a
-    /// stop runs the remaining work first, so a stopped stream is
-    /// settled), and for a mapped stream over one ([`Self::map_batches`]:
-    /// the mapping pulls its input as the consumer pulls it, so a
-    /// row-mapping `WITH` never settles the writes it wraps — the eager
-    /// clause boundary reads through the layer, recursively, never a
-    /// cached copy of the inner fact). The settled sources are named by
-    /// their own arms, never a catch-all: a held container's writes have
-    /// landed, and a generator spine or a plain produced sequence
-    /// produces rows without writes. The enumeration is the rule's teeth
-    /// — a future `Source` variant fails compilation here until its
-    /// pending-writes state is decided; the `Mapped` arm is the proof:
-    /// the mapping layer was this match's own addition, deciding then
-    /// that a mapping pulls — never settles — the writes it wraps.
-    /// The eager clause boundary reads it — a graph-reading clause drains
-    /// a stream that answers `true` before it runs, so every clause sees
-    /// the fully-written graph of all preceding clauses.
-    pub(crate) fn has_pending_writes(&self) -> bool {
-        if self.stopped {
-            return false;
+    /// What pulling the stream still does to the graph (ADR-0859): the
+    /// footprint of every clause whose work runs as the consumer pulls —
+    /// a write barrier's writes and the reads its batches evaluate, a
+    /// mapping `WITH`'s or a generator's per-row reads, an `IN
+    /// TRANSACTIONS` body's — carried through every layer that wraps a
+    /// lazy input ([`Self::map_batches`], [`Self::write_barrier`]).
+    /// `None` for a settled stream: a held container's clauses ran when it
+    /// was filled, and a stopped stream ran out its remaining work at the
+    /// stop. The eager clause boundary reads it — a clause whose footprint
+    /// conflicts with it drains the stream first, so every clause sees
+    /// the graph serial clause order fixes.
+    pub(crate) fn pending(&self) -> Option<&Footprint> {
+        self.live_pending().map(|pending| &pending.footprint)
+    }
+
+    /// The re-read the stream's rows owe once its pending work is spent
+    /// (ADR-0859) — due exactly when pulling it still writes entity state.
+    /// [`Self::drain`] and [`Self::materialize`] settle themselves; a
+    /// consumer that pulls batch by batch and holds the rows (a
+    /// projection's landing, an aggregation) takes this before the pulls
+    /// and settles its rows after the stream is spent.
+    pub(crate) fn settle_due(&self) -> Settle<'a> {
+        self.live_pending().map_or(Settle::NONE, Pending::settle)
+    }
+
+    /// The pending work, `None` for a settled stream — the one home of the
+    /// rule that a held or stopped stream's pending facts are void. A
+    /// stream that is spent but neither held nor stopped still answers
+    /// it, so the drain that spent it can settle its rows.
+    fn live_pending(&self) -> Option<&Pending<'a>> {
+        self.pending.as_deref().filter(|_| self.is_unsettled())
+    }
+
+    /// Whether the stream's pending facts still apply: neither held nor
+    /// stopped (a produced stream already spent still answers yes, for
+    /// the drain that spent it).
+    fn is_unsettled(&self) -> bool {
+        !self.stopped && !self.is_held()
+    }
+
+    /// Record that pulling this stream runs the work of a clause with
+    /// `footprint` over `graph` — the dispatcher's note on the stream a
+    /// clause arm produced. A settled stream runs nothing more, so the
+    /// footprint is never folded for it.
+    pub(crate) fn note_pending<'f>(
+        &mut self,
+        footprint: impl FnOnce() -> &'f Footprint,
+        graph: &'a ExecGraph<'a>,
+    ) {
+        if !self.is_unsettled() {
+            return;
         }
-        match &self.rows {
-            Source::Completing(_) => true,
-            Source::Mapped(mapped) => mapped.input.has_pending_writes(),
-            Source::Held(_) | Source::Produced(_) | Source::Generator(_) => false,
+        let footprint = footprint();
+        if footprint.is_empty() {
+            return;
         }
+        self.add_pending(Box::new(Pending {
+            footprint: footprint.clone(),
+            graph,
+        }));
+    }
+
+    fn add_pending(&mut self, pending: Box<Pending<'a>>) {
+        match &mut self.pending {
+            Some(carried) => carried.union(&pending),
+            None => self.pending = Some(pending),
+        }
+    }
+
+    /// Move this stream's pending footprint out — the wrapping layer's
+    /// half of the handoff ([`Self::inheriting`]); a settled stream hands
+    /// over none.
+    pub(crate) fn take_pending(&mut self) -> Option<Box<Pending<'a>>> {
+        let live = self.live_pending().is_some();
+        self.pending.take().filter(|_| live)
+    }
+
+    /// This stream carrying the pending work of the lazy input it wraps —
+    /// the construction-time half of [`Self::pending`], for the layers
+    /// that pull an input as they are pulled.
+    pub(crate) fn inheriting(mut self, pending: Option<Box<Pending<'a>>>) -> Self {
+        if let Some(pending) = pending {
+            self.add_pending(pending);
+        }
+        self
     }
 
     /// The fused generator's facts, for the consumer that reads the time
@@ -422,6 +557,7 @@ impl<'a> RowStream<'a> {
             Source::Produced(_)
             | Source::Completing(_)
             | Source::Generator(_)
+            | Source::Expanding(_)
             | Source::Mapped(_) => Err(relate_core::Error::internal(
                 "a sink-projected feed arrived as a generated feed",
             )),
@@ -442,21 +578,28 @@ impl<'a> RowStream<'a> {
         if self.stopped {
             return Ok(Vec::new());
         }
-        let Self { rows, facts, .. } = self;
+        let settle = self.settle_due();
+        let Self {
+            rows,
+            stopped: _,
+            facts,
+            pending,
+        } = self;
         match rows {
-            Source::Generator(feed) => feed.materialize(),
+            Source::Generator(feed) => {
+                let mut rows = feed.materialize()?;
+                settle.rows(&mut rows);
+                Ok(rows)
+            }
             Source::Held(rows) => {
                 if let Some(facts) = &facts {
                     facts.report();
                 }
                 Ok(rows.collect())
             }
-            produced => RowStream {
-                rows: produced,
-                stopped: false,
-                facts,
-            }
-            .drain(),
+            produced => RowStream::from_source(produced, facts)
+                .inheriting(pending)
+                .drain(),
         }
     }
 
@@ -482,6 +625,9 @@ impl<'a> RowStream<'a> {
             rows.extend(batch);
             retained.resize_with(|| crate::workspace::retained_rows_of(&rows))?;
         }
+        // Every pending batch has run: a row pulled before a later batch
+        // wrote its bound entity re-reads it (ADR-0859).
+        self.settle_due().rows(&mut rows);
         Ok(rows)
     }
 
@@ -504,7 +650,10 @@ impl<'a> RowStream<'a> {
     where
         'a: 'b,
     {
+        // The barrier pulls its input batch by batch, so the input's
+        // pending work stays pending through the barrier.
         let mut stream = self;
+        let inherited = stream.take_pending();
         let mut pending: std::vec::IntoIter<Row> = Vec::new().into_iter();
         // The one batch in flight as this stream's state: the rows the last
         // write handed back, charged for as long as the consumer holds them.
@@ -539,7 +688,7 @@ impl<'a> RowStream<'a> {
             }
             pending = written.into_iter();
         });
-        Ok(RowStream::<'b>::emitting_to_completion(rows, record))
+        Ok(RowStream::<'b>::emitting_to_completion(rows, record).inheriting(inherited))
     }
 }
 
@@ -575,11 +724,11 @@ pub(crate) trait FeedSource {
 
     /// The next row of the open source, `Ok(None)` once it is spent, an
     /// error when the source fails (the producer's natural answer: next
-    /// row, done, or error — the one reshape into the `Iterator` item
-    /// lives in [`StreamedFeed`]). The implementation samples
-    /// `cancel_tick` once per loop iteration — including the iterations
-    /// that skip a non-row (a blank record, a spent element) — and the
-    /// spine notes every yielded row's PROFILE stats itself.
+    /// row, done, or error). The implementation samples `cancel_tick` once
+    /// per loop iteration — including the iterations that skip a non-row (a
+    /// blank record, a spent element). The PROFILE timing and row note are
+    /// the stream's: [`RowStream::next_row`]'s `counted` wrap on the
+    /// streamed path, `held_rows` on the materializing drain.
     fn pull(&mut self, ctx: ExecCtx<'_>) -> Result<Option<Row>>;
 }
 
@@ -589,36 +738,76 @@ pub(crate) trait FeedSource {
 /// source is, and a consumer that stops early never generates the rest.
 pub(crate) struct StreamedFeed<'a> {
     ctx: ExecCtx<'a>,
-    inputs: std::vec::IntoIter<Row>,
+    /// The outer rows, a stream: a held vector (`new`) or the upstream
+    /// itself (`over_stream`). Boxed: a stream may itself be a feed.
+    inputs: Box<RowStream<'a>>,
     source: Box<dyn FeedSource + 'a>,
     /// Shared with the dispatcher so the PROFILE record of this clause can
-    /// report after a consumer drained the feed.
-    stats: Rc<StreamedStats>,
+    /// report after a consumer drained the feed. `None` when unprofiled.
+    facts: Option<Rc<ParkedFacts<'a>>>,
 }
 
 impl<'a> StreamedFeed<'a> {
-    /// The feed owns its own stats handle — built here from whether a
-    /// PROFILE sink is attached, never carried beside the feed by every
-    /// producer that parks one.
+    /// The feed owns its PROFILE facts — built here from the clause's
+    /// record, never carried beside the feed by every producer that parks
+    /// one.
     pub(crate) fn new(
         ctx: ExecCtx<'a>,
         rows: Vec<Row>,
         source: Box<dyn FeedSource + 'a>,
-        profiled: bool,
+        record: Option<ParkedRecord<'a>>,
+    ) -> Self {
+        Self::with_inputs(ctx, RowStream::held(rows), source, record)
+    }
+
+    /// A feed over an upstream stream: the outer rows are pulled one at a
+    /// time as the consumer pulls, never drained into a vector first, so a
+    /// long upstream expansion is never held.
+    /// Only a source whose opening cannot write what the upstream reads
+    /// may take this form — the caller owns that admission (the `CALL`
+    /// product's park admission is the precedent), and the eager clause
+    /// boundary has already drained any upstream work that conflicts with
+    /// the clause (ADR-0859).
+    pub(crate) fn over_stream(
+        ctx: ExecCtx<'a>,
+        upstream: RowStream<'a>,
+        source: Box<dyn FeedSource + 'a>,
+        record: Option<ParkedRecord<'a>>,
+    ) -> Self {
+        Self::with_inputs(ctx, upstream, source, record)
+    }
+
+    fn with_inputs(
+        ctx: ExecCtx<'a>,
+        inputs: RowStream<'a>,
+        source: Box<dyn FeedSource + 'a>,
+        record: Option<ParkedRecord<'a>>,
     ) -> Self {
         Self {
             ctx,
-            inputs: rows.into_iter(),
+            inputs: Box::new(inputs),
             source,
-            stats: Rc::new(StreamedStats::new(profiled)),
+            facts: ParkedFacts::new(record),
         }
     }
 
-    /// The feed's own stats handle — the parked form's PROFILE facts,
-    /// cloned off the feed by [`RowStream::profiled`] before a consumer
-    /// takes it.
-    pub(super) fn stats(&self) -> Rc<StreamedStats> {
-        Rc::clone(&self.stats)
+    /// Move the upstream's pending work out (ADR-0859): the product's
+    /// stream inherits it, so a later clause's boundary sees what pulling
+    /// the product still runs. `None` for a held input.
+    pub(crate) fn take_pending(&mut self) -> Option<Box<Pending<'a>>> {
+        self.inputs.take_pending()
+    }
+
+    /// The consumer's early exit reaches the upstream: its generator
+    /// generates nothing further and reports its facts.
+    fn stop_inputs(&mut self) -> Result<()> {
+        self.inputs.stop()
+    }
+
+    /// The feed's own PROFILE facts, shared with [`RowStream::profiled`]
+    /// before a consumer takes the feed.
+    pub(super) fn facts(&self) -> Option<Rc<ParkedFacts<'a>>> {
+        self.facts.clone()
     }
 
     /// The next generated row: the open source's next row, or — once it is
@@ -631,7 +820,7 @@ impl<'a> StreamedFeed<'a> {
             if let Some(row) = self.source.pull(self.ctx)? {
                 return Ok(Some(row));
             }
-            let Some(row) = self.inputs.next() else {
+            let Some(row) = self.inputs.next_row()? else {
                 return Ok(None);
             };
             // An `Ok(false)` row contributes nothing: the next pull on the
@@ -652,29 +841,33 @@ impl<'a> StreamedFeed<'a> {
     pub(crate) fn materialize(self) -> Result<Vec<Row>> {
         let Self {
             ctx,
-            inputs,
+            mut inputs,
             source,
-            stats,
+            facts,
         } = self;
-        stats.timed_step(|| held_rows(ctx, inputs, source, Some(&stats)))
+        timed(facts.as_deref(), || {
+            let rows = std::iter::from_fn(|| inputs.next_row().transpose());
+            held_rows(ctx, rows, source, facts.as_deref())
+        })
     }
 }
 
 /// The materializing drain: open each input row's source, charge its output
-/// before its first row is built, pull the rows. `stats` is the PROFILE
+/// before its first row is built, pull the rows. `facts` is the PROFILE
 /// facts of a feed whose rows are being collected; a source drained alone
 /// (the `CALL` composition's materializing form, which has no streamed
 /// clause to report) passes none, so nothing is fabricated for the rows a
 /// consumer holds.
 pub(super) fn held_rows(
     ctx: ExecCtx<'_>,
-    inputs: impl IntoIterator<Item = Row>,
+    inputs: impl IntoIterator<Item = Result<Row>>,
     mut source: Box<dyn FeedSource + '_>,
-    stats: Option<&StreamedStats>,
+    facts: Option<&ParkedFacts<'_>>,
 ) -> Result<Vec<Row>> {
     let mut retained = ctx.graph.retain_bytes(0)?;
     let mut rows = Vec::new();
     for row in inputs {
+        let row = row?;
         // A row that contributes nothing is skipped, never billed.
         if !source.open(ctx, row)? {
             continue;
@@ -682,8 +875,8 @@ pub(super) fn held_rows(
         let (count, width) = source.charge_facts()?;
         retained.add_rows(ctx.graph, count, width)?;
         while let Some(row) = source.pull(ctx)? {
-            if let Some(stats) = stats {
-                stats.note_row(&row);
+            if let Some(facts) = facts {
+                facts.note_row(&row);
             }
             rows.push(row);
         }
@@ -695,222 +888,10 @@ impl Iterator for StreamedFeed<'_> {
     type Item = Result<Row>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        iterator_item(Rc::clone(&self.stats).counted_step(|| self.generate()))
-    }
-}
-
-/// The Iterator protocol's one reshape of a producer step's answer:
-/// `Ok(None)` is exhaustion, every error an item.
-fn iterator_item(generated: Result<Option<Row>>) -> Option<Result<Row>> {
-    match generated {
-        Ok(Some(row)) => Some(Ok(row)),
-        Ok(None) => None,
-        Err(error) => Some(Err(error)),
+        self.generate().transpose()
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::exec::test_support::batches_ledger;
-    use crate::test_support::assert_pool_refusal;
-
-    #[test]
-    fn batches_are_bounded_by_batch_rows() {
-        let rows = (0..=BATCH_ROWS).map(|_| Row::new()).collect();
-        let mut stream = RowStream::held(rows);
-        let first = stream
-            .next_batch()
-            .expect("the held stream is infallible")
-            .expect("a first batch");
-        assert_eq!(first.into_iter().count(), BATCH_ROWS);
-        let tail = stream
-            .next_batch()
-            .expect("the held stream is infallible")
-            .expect("a tail batch");
-        assert_eq!(tail.into_iter().count(), 1);
-        assert!(stream
-            .next_batch()
-            .expect("the held stream is infallible")
-            .is_none());
-    }
-
-    /// ADR-0660's write barrier: a write over an input longer than one
-    /// batch is handed one bounded batch at a time — never the whole
-    /// input — and its transformed rows are emitted as the stream's own
-    /// rows, one batch in flight on the ledger.
-    #[test]
-    fn the_write_barrier_holds_one_batch_not_the_whole_input() {
-        let batches = 4;
-        let rows: Vec<Row> = (0..batches * BATCH_ROWS).map(|_| Row::new()).collect();
-        let mut ledger = crate::test_support::roomy_ledger();
-        let guard = relate_core::tokens::LedgerGuard::install(&mut ledger);
-        let stream = RowStream::held(rows);
-        let mut widths = Vec::new();
-        let mut out = stream
-            .write_barrier(
-                |batch| {
-                    widths.push(batch.len());
-                    Ok(batch)
-                },
-                None,
-            )
-            .expect("the held stream is infallible");
-        let mut emitted = 0usize;
-        while let Some(batch) = out.next_batch().expect("the held stream is infallible") {
-            emitted += batch.into_vec().len();
-        }
-        drop(out);
-        assert_eq!(widths, vec![BATCH_ROWS; batches]);
-        assert_eq!(emitted, batches * BATCH_ROWS);
-        let one_batch = crate::workspace::retained_rows_bytes(BATCH_ROWS, 0);
-        let (_, peak, _) = relate_core::tokens::workspace_meter().expect("a ledger is installed");
-        // The input batch is in flight while the write runs; the emitted
-        // batch is the stream's one row container. Both are one batch —
-        // never the whole input beside the whole answer.
-        assert!(
-            peak <= 2 * one_batch,
-            "the barrier billed {peak} bytes, more than one batch in flight plus one emitted"
-        );
-        drop(guard);
-    }
-
-    /// The write's transformed output streams: a write over more answer
-    /// than the pool holds answers under it, because only one batch is ever
-    /// in flight — the collected form is what refuses (the sibling
-    /// `materialize` pin).
-    #[test]
-    fn the_write_barrier_streams_an_answer_past_the_pool() {
-        let mut ledger = batches_ledger(3, 0);
-        let guard = relate_core::tokens::LedgerGuard::install(&mut ledger);
-        let rows: Vec<Row> = (0..4 * BATCH_ROWS).map(|_| Row::new()).collect();
-        let mut stream = RowStream::held(rows)
-            .write_barrier(Ok, None)
-            .expect("the held stream is infallible");
-        let mut emitted = 0usize;
-        while let Some(batch) = stream
-            .next_batch()
-            .expect("a streamed answer never crosses the pool")
-        {
-            emitted += batch.into_vec().len();
-        }
-        assert_eq!(emitted, 4 * BATCH_ROWS);
-        drop(guard);
-    }
-
-    /// A produced sequence materializes through the charged batch loop:
-    /// the collecting consumer's container refuses at the crossing batch,
-    /// never after the whole result is already in hand.
-    #[test]
-    fn materialize_refuses_a_produced_answer_past_the_pool() {
-        let mut ledger = batches_ledger(3, 0);
-        let guard = relate_core::tokens::LedgerGuard::install(&mut ledger);
-        let rows = (0..4 * BATCH_ROWS).map(|_| Ok::<Row, relate_core::Error>(Row::new()));
-        assert_pool_refusal(
-            RowStream::emitting(rows)
-                .materialize()
-                .expect_err("an answer past the pool must refuse"),
-        );
-        drop(guard);
-    }
-
-    #[test]
-    fn stop_generates_nothing_further() {
-        let mut stream = RowStream::held(vec![Row::new()]);
-        stream.stop().expect("the held stream is infallible");
-        assert!(stream
-            .next_batch()
-            .expect("the held stream is infallible")
-            .is_none());
-        assert!(stream
-            .drain()
-            .expect("the held stream is infallible")
-            .is_empty());
-    }
-
-    /// A completing source runs out its remaining work when the consumer
-    /// stops (ADR-0660: a page stops the rows, not the transactions); the
-    /// rows past the page are discarded, never emitted.
-    #[test]
-    fn a_stop_finishes_a_completing_source() {
-        let pulls = std::rc::Rc::new(std::cell::Cell::new(0));
-        let counter = std::rc::Rc::clone(&pulls);
-        let rows = (0..3 * BATCH_ROWS).map(move |_| {
-            counter.set(counter.get() + 1);
-            Ok(Row::new())
-        });
-        let mut stream = RowStream::emitting_to_completion(rows, None);
-        assert_eq!(
-            stream
-                .next_batch()
-                .expect("the produced stream is infallible")
-                .expect("a first batch")
-                .into_iter()
-                .count(),
-            BATCH_ROWS
-        );
-        stream.stop().expect("the produced stream is infallible");
-        assert_eq!(
-            pulls.get(),
-            3 * BATCH_ROWS,
-            "every remaining row was pulled"
-        );
-        assert!(stream
-            .next_batch()
-            .expect("the stopped stream yields nothing")
-            .is_none());
-    }
-
-    /// A produced source batches exactly like a held one: the same batch
-    /// bound, the same exhaustion, and no rows in hand to probe.
-    #[test]
-    fn a_produced_source_batches_like_a_held_one() {
-        assert!(RowStream::emitting(std::iter::empty()).probe().is_empty());
-        let mut stream = RowStream::emitting(
-            (0..=BATCH_ROWS).map(|_| Ok::<Row, relate_core::Error>(Row::new())),
-        );
-        let first = stream
-            .next_batch()
-            .expect("the produced stream is infallible")
-            .expect("a first batch");
-        assert_eq!(first.into_iter().count(), BATCH_ROWS);
-        assert_eq!(
-            stream
-                .next_batch()
-                .expect("the produced stream is infallible")
-                .expect("a tail batch")
-                .into_iter()
-                .count(),
-            1
-        );
-        assert!(stream
-            .next_batch()
-            .expect("the produced stream is infallible")
-            .is_none());
-    }
-
-    /// A producer's error ends the stream at the pull that produced it; a
-    /// batch already delivered is not retracted.
-    #[test]
-    fn a_producer_error_ends_the_stream() {
-        let rows: Vec<Result<Row>> = (0..=BATCH_ROWS)
-            .map(|_| Ok(Row::new()))
-            .chain([Err(relate_core::Error::internal("boom"))])
-            .collect();
-        let mut stream = RowStream::emitting(rows.into_iter());
-        assert_eq!(
-            stream
-                .next_batch()
-                .expect("the first batch is fine")
-                .expect("a batch")
-                .into_iter()
-                .count(),
-            BATCH_ROWS
-        );
-        assert!(stream.next_batch().is_err());
-        assert!(stream
-            .next_batch()
-            .expect("the ended stream yields nothing")
-            .is_none());
-    }
-}
+#[path = "feed_tests.rs"]
+mod tests;

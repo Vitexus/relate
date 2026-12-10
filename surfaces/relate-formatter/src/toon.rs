@@ -13,7 +13,7 @@ impl Formatter {
     /// TOON tabular-array rendering (ADR-0239): one header line
     /// `rows[N]{col1,col2,…}:` then N two-space-indented lines of
     /// comma-separated values. Scalars print bare (strings only when they
-    /// are TOON-safe; non-finite floats as their `"NaN"`/`"Inf"`/`"-Inf"`
+    /// are TOON-safe; non-finite floats as their `"NaN"`/`"Infinity"`/`"-Infinity"`
     /// JSON strings, like the other machine modes); nested values print as
     /// inline compact JSON — the same projection `jsonl` uses. The column
     /// list is structural, so `headers` does not apply.
@@ -64,6 +64,16 @@ impl Formatter {
                 w,
                 crate::QUERY_TYPE_KEY,
                 toon_token(view.query_type.as_str()),
+            )?;
+        }
+        // ADR-0876: a plain run's schema notes, the plan arm's entry.
+        let plain_notes = meta.plain_run_notifications();
+        if !plain_notes.is_empty() {
+            entry(
+                w,
+                wire::notification_keys::NOTIFICATIONS,
+                serde_json::to_string(&wire::notifications_to_wire_json(plain_notes))
+                    .map_err(io::Error::other),
             )?;
         }
         // ADR-0403: the cut's terminal entry — `rowCap:` with the counts

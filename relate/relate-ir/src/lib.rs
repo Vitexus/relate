@@ -14,17 +14,23 @@ pub use ast::*;
 // above: they are pure `Expr`-shape recognizers and live in `ast`
 // beside the type they recognize (one-way dependency, `recognize` ->
 // `ast`).
-pub use recognize::{flip_cmp, key_of, orient, orient_side, var_key_side};
+pub use recognize::{flip_cmp, key_of, orient, orient_side, rejects_null_property, var_key_side};
 pub use search::*;
 pub use walk::{
-    all_vars_satisfy, correlated_reads, each_element_binding_name, each_group_binding_name,
-    exists_outer_vars, expr_row_vars, expr_vars, label_expr_vars, map_projection_shorthand_names,
-    path_defers_qpp_predicates, path_pattern_vars, qpp_predicate_split, qpp_predicates,
-    references_any, root_variable, single_var_of, try_map_scope_children, walk_scope_children,
-    ChildScope, QppPredicateSplit,
+    all_correlated_vars_satisfy, all_vars_satisfy, control_to_result, each_element_binding_name,
+    each_group_binding_name, expr_row_vars, expr_vars, label_expr_vars,
+    map_projection_shorthand_names, mentions_any_variable, path_defers_qpp_predicates,
+    path_pattern_mentions, path_pattern_vars, qpp_predicate_split, qpp_predicates, references_any,
+    result_to_control, root_variable, single_var_of, single_var_of_besides,
+    try_for_each_scope_child, try_map_scope_children, walk_scope_children, ChildScope,
+    QppPredicateSplit,
 };
 pub use walk_query::{
-    any_pattern_payload, clause_read_vars, path_pattern_mentions, pattern_anchor_variables,
-    pattern_node_anchor_variables, patterns_share_an_anchor, walk_clauses, walk_clauses_with_roles,
-    walk_pattern_elements, walk_pattern_payloads, walk_query, ExprRole, PatternPayload,
+    any_pattern_payload, call_scope_imports, clause_patterns, clause_read_vars, correlated_reads,
+    exists_outer_vars, for_each_payload_field, pattern_anchor_variables,
+    pattern_node_anchor_variables, patterns_share_an_anchor, query_any_value_def,
+    try_for_each_pattern_expr, walk_clauses, walk_clauses_value_defs, walk_clauses_with,
+    walk_clauses_with_roles, walk_pattern_elements, walk_pattern_payloads, walk_query,
+    walk_query_with, walk_value_clauses, ClausePhase, ClauseVisitor, ExprRole, PatternPayload,
+    QueryPhase, WalkDescent,
 };

@@ -27,6 +27,9 @@ pub const FUSED_INTO: &str = "FusedInto";
 /// The plan's peak logical workspace bytes (ADR-0463's receipt): the
 /// root's one admission figure, emitted when admission is on.
 pub const PEAK_LOGICAL_BYTES: &str = "PeakLogicalBytes";
+/// Statement-wide peak working-set logical bytes across all operators
+/// (ADR-0871): emitted on the root PROFILE node when nonzero.
+pub const STATEMENT_PEAK_WORKING_SET_BYTES: &str = "StatementPeakWorkingSetBytes";
 /// The batched `CALL { … } IN TRANSACTIONS` body role marker
 /// (REL8-2047): the `CallSubquery` parent operator's non-negative id on
 /// the root of a body subtree the plan renders as children, so a walk can
@@ -39,12 +42,26 @@ pub const BODY_OF: &str = "BodyOf";
 /// parent's. The fused-child parser rejects these together with
 /// [`METRIC_BLOCK_KEYS`] at one site — never a hand-listed subset there.
 pub const FUSED_CHILD_NEVER: [&str; 3] = [HOPS, NEIGHBOR_WALKS, WALK_TIME_NS];
-/// The PROFILE metric block's five scalar keys (ADR-0344 phase 2) — one
-/// table for the accessor's scalar read, the fused-child parser's
-/// rejection set and the fixtures, so a sixth scalar metric extends one
-/// list instead of every hand-listed copy.
-pub const METRIC_BLOCK_KEYS: [&str; 5] =
-    [ROWS, TIME_NS, DB_HITS, MEMORY_BYTES, EXPRESSION_BUILT_BYTES];
+/// The block's keys every profiled operator carries: all of
+/// [`METRIC_BLOCK_KEYS`] but [`ROWS`], which is absent when the engine did
+/// not count the operator's rows (ADR-0866). The one list the block is
+/// derived from.
+pub const METRIC_BLOCK_REQUIRED: [&str; 4] =
+    [TIME_NS, DB_HITS, MEMORY_BYTES, EXPRESSION_BUILT_BYTES];
+/// The PROFILE metric block's five scalar keys (ADR-0344 phase 2): [`ROWS`]
+/// then [`METRIC_BLOCK_REQUIRED`], derived from it — one table for the
+/// accessor's scalar read, the fused-child parser's rejection set and the
+/// fixtures, so a sixth scalar metric extends one list instead of every
+/// hand-listed copy.
+pub const METRIC_BLOCK_KEYS: [&str; 5] = {
+    let mut keys = [ROWS; 5];
+    let mut at = 0;
+    while at < METRIC_BLOCK_REQUIRED.len() {
+        keys[at + 1] = METRIC_BLOCK_REQUIRED[at];
+        at += 1;
+    }
+    keys
+};
 /// PROFILE metrics (ADR-0344 phase 2).
 pub const ROWS: &str = "Rows";
 pub const TIME_NS: &str = "TimeNs";
@@ -54,6 +71,9 @@ pub const MEMORY_BYTES: &str = "MemoryBytes";
 /// The expression allocation bytes a profiled clause charged against the
 /// ADR-0463 statement budget, emitted with the metric block.
 pub const EXPRESSION_BUILT_BYTES: &str = "ExpressionBuiltBytes";
+/// Per-operator peak working-set logical bytes charged above clause entry
+/// baseline (ADR-0871), emitted on a PROFILE node only when nonzero.
+pub const PEAK_WORKING_SET_BYTES: &str = "PeakWorkingSetBytes";
 /// The store-read mix behind `DbHits` (LABS-369): the kinds the one
 /// total blends — relationship hops, neighbor walks, node-store reads.
 pub const HOPS: &str = "Hops";
@@ -91,7 +111,7 @@ pub const PATTERN_ENGINE: &str = "PatternEngine";
 /// constants, and the mapping is pinned by `relate`'s
 /// `decline_and_start_reason_names_match_the_wire_tables`, like the start
 /// reasons and the run-time declines.
-pub const KERNEL_RUNGS: [&str; 3] = KernelRungWire::NAMES;
+pub const KERNEL_RUNGS: [&str; 4] = KernelRungWire::NAMES;
 /// Whether the clause ran ADR-0468's batch scan/filter/project chain
 /// over `Chunk` (LABS-359) — emitted only when true (like the start
 /// trio's presence-only-when-walked), with the metric set.
@@ -334,3 +354,17 @@ pub const VERSION: &str = "version";
 /// See [`PLANNER_IMPL`]: Neo4j's `Memory` arg — the root mirrors this
 /// engine's row-materialization bytes under it (ADR-0357).
 pub const MEMORY: &str = "Memory";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The block is `Rows` then the required keys, derived from one list
+    /// (ADR-0866: `Rows` alone may be absent on a profiled operator).
+    #[test]
+    fn metric_block_keys_are_rows_then_the_required_keys() {
+        let mut expected = vec![ROWS];
+        expected.extend(METRIC_BLOCK_REQUIRED);
+        assert_eq!(METRIC_BLOCK_KEYS.to_vec(), expected);
+    }
+}

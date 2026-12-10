@@ -27,16 +27,18 @@ fn manifest_classification() {
         manifest::classify(manifest::ONTOLOGY_VERSION, false),
         Classification::Legacy(manifest::ONTOLOGY_VERSION)
     );
-    // Both write pairs are current (ADR-0534): legacy and wide, with and
-    // without ontology.
+    // Both write pairs are current (ADR-0534, ADR-0818): legacy and wide,
+    // with and without ontology.
     assert_eq!(manifest::classify(3, false), Classification::Current);
     assert_eq!(manifest::classify(4, true), Classification::Current);
-    assert_eq!(manifest::classify(7, false), Classification::Current);
-    assert_eq!(manifest::classify(8, true), Classification::Current);
-    // The wide pair before ADR-0735 (element-wise vectors) stays readable;
-    // migrate-on-open rewrites it.
+    assert_eq!(manifest::classify(9, false), Classification::Current);
+    assert_eq!(manifest::classify(10, true), Classification::Current);
+    // Earlier wide pairs (5/6 before ADR-0735, 7/8 before ADR-0818) stay
+    // readable; migrate-on-open rewrites them.
     assert_eq!(manifest::classify(5, false), Classification::Legacy(5));
     assert_eq!(manifest::classify(6, true), Classification::Legacy(6));
+    assert_eq!(manifest::classify(7, false), Classification::Legacy(7));
+    assert_eq!(manifest::classify(8, true), Classification::Legacy(8));
     // Content-mismatched pairs are readable legacy: a wide manifest
     // selecting no ontology, an ontology-less wide one, and the crossed
     // pairs.
@@ -44,8 +46,13 @@ fn manifest_classification() {
     assert_eq!(manifest::classify(6, false), Classification::Legacy(6));
     assert_eq!(manifest::classify(7, true), Classification::Legacy(7));
     assert_eq!(manifest::classify(8, false), Classification::Legacy(8));
-    assert_eq!(manifest::classify(9, false), Classification::Unreadable(9));
-    assert_eq!(manifest::classify(9, true), Classification::Unreadable(9));
+    assert_eq!(manifest::classify(9, true), Classification::Legacy(9));
+    assert_eq!(manifest::classify(10, false), Classification::Legacy(10));
+    assert_eq!(
+        manifest::classify(11, false),
+        Classification::Unreadable(11)
+    );
+    assert_eq!(manifest::classify(11, true), Classification::Unreadable(11));
     assert_eq!(
         manifest::classify(99, false),
         Classification::Unreadable(99)
@@ -128,27 +135,44 @@ fn value_encoding_gate_hands_back_the_open_report_marker() {
     }
 }
 
+/// The typed segment magic: the four byte strings decode to their
+/// variants and no others, the ontology and written predicates are the
+/// registry's (ADR-0120 §4, ADR-0735, ADR-0854 §2), and the on-disk bytes
+/// stay `MDBWAL01`..`MDBWAL04`.
 #[test]
-fn wal_magic_classification() {
-    assert_eq!(wal::classify(wal::CURRENT_MAGIC), Classification::Current);
-    assert!(wal::is_readable(wal::CURRENT_MAGIC));
-    // ADR-0120 §4: the ontology magic (segments written while the store
-    // holds an ontology) is the second write magic.
+fn segment_magic_is_the_one_typed_vocabulary() {
+    use wal::SegmentMagic as M;
     assert_eq!(
-        wal::classify(wal::ONTOLOGY_MAGIC),
-        Classification::Legacy(*wal::ONTOLOGY_MAGIC)
+        M::ALL.map(|magic| magic.bytes()),
+        [b"MDBWAL01", b"MDBWAL02", b"MDBWAL03", b"MDBWAL04"]
     );
-    assert!(wal::is_readable(wal::ONTOLOGY_MAGIC));
-    // The pre-ADR-0735 magics stay readable; they are never written.
-    for old in [b"MDBWAL01", b"MDBWAL02"] {
-        assert_eq!(wal::classify(old), Classification::Legacy(*old));
-        assert!(wal::is_readable(old));
+    for magic in M::ALL {
+        assert_eq!(M::decode(magic.bytes()), Some(magic));
     }
-    // `MDBWAL05` is the still-future magic that fails closed.
+    assert_eq!(M::decode(b"MDBWAL05"), None);
+    // Ontology-holding: the pre-ADR-0735 magic keeps its meaning.
+    assert_eq!(M::ALL.map(M::holds_ontology), [false, true, false, true]);
+    // Written by this binary: only the two ADR-0735 write magics.
+    assert_eq!(M::ALL.map(M::is_written), [false, false, true, true]);
+    // The admission rule: a write magic admits any record, an ontology
+    // op needs an ontology-holding one, an older binary's admits nothing.
     assert_eq!(
-        wal::classify(b"MDBWAL05"),
-        Classification::Unreadable(*b"MDBWAL05")
+        M::ALL.map(|magic| (magic.admits(false), magic.admits(true))),
+        [(false, false), (false, false), (true, false), (true, true)]
     );
+    // The public byte constants are the variants' own bytes.
+    assert_eq!(wal::CURRENT_MAGIC, M::Current.bytes());
+    assert_eq!(wal::ONTOLOGY_MAGIC, M::Ontology.bytes());
+}
+
+#[test]
+fn wal_magic_readability_is_the_typed_decode() {
+    // Every typed magic is readable (the current pair, and the pre-ADR-0735
+    // pair that is never written); `MDBWAL05` is the still-future magic
+    // that fails closed.
+    for magic in wal::SegmentMagic::ALL {
+        assert!(wal::is_readable(magic.bytes()));
+    }
     assert!(!wal::is_readable(b"MDBWAL05"));
 }
 
@@ -243,7 +267,7 @@ fn migration_report_records_the_one_migration() {
                 u64::from(manifest::WIDE_ONTOLOGY_VERSION)
             ))
         );
-        assert_eq!(report.to_string(), "manifest 1→8");
+        assert_eq!(report.to_string(), "manifest 1→10");
     }
 }
 

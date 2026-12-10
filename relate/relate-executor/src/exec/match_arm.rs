@@ -11,24 +11,26 @@ use relate_ir::Clause;
 use relate_planner::{collect_fused_wcoj_run, MatchStrategy};
 
 use crate::ctx::ExecCtx;
+use crate::eval::rows_logical_bytes;
 use crate::metrics::{ParkedRecord, PlanMetricsSite};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
+use super::agg_fold::FoldedResult;
 use super::aggregate::Aggregation;
 use super::graph_stats::GraphStats;
+use super::ladder_facts::{LadderFacts, MatchClauseInputs, MatchOperator};
 use super::match_chain::{open_match_consumer, ClassSlots, Landing, LandingKind, MatchConsumer};
-use super::match_clause::{
-    charge_finished_container, run_match_operator_ladder, LadderFacts, LadderRun, MatchClauseInputs,
-};
+use super::match_clause::{charge_finished_container, run_match_operator_ladder, LadderRun};
 use super::match_folds::try_match_folds;
 use super::pattern_policies::{MatchReduce, ReduceSink};
-use super::profile_tick::StreamedClause;
+use super::profile_tick::{record_fused_clauses, StreamedClause};
 use super::project::RowSource;
 use super::pushdown::{live_from, match_limit_cap, trim_rows};
+use super::scope::Scope;
 use super::search::search_match_clause;
 use super::sink::sinkable_projection;
-use super::QueryResult;
+use super::{QueryResult, StageDelta};
 
 /// What one `MATCH` clause leaves the dispatch loop: its output rows and the
 /// loop-carried facts the clause decided.
@@ -66,9 +68,10 @@ pub(super) fn exec_match_arm<'a>(
     clauses: &'a [Clause],
     i: usize,
     slots: &'a ClassSlots<'a>,
-    scope: Option<&'a Row>,
+    scope: Scope<'_>,
     profile: Option<PlanMetricsSite<'a>>,
 ) -> Result<MatchArm<'a>> {
+    let value_scope = ctx.value_scope();
     let planned_strategy = ctx.strategy(i);
     let ExecCtx { graph, params, .. } = ctx;
     let Clause::Match {
@@ -84,6 +87,13 @@ pub(super) fn exec_match_arm<'a>(
         unreachable!("exec_match_arm is dispatched on a MATCH clause")
     };
     let (optional, match_mode) = (*optional, *match_mode);
+    // Pre-dispatch static and parameter-only pattern validation (51N23
+    // self-endpoint shortest-path rejection and selector count parameter
+    // validation) — per entering row, matching `dispatch::zero_row`'s one
+    // validation entry point.
+    if !rows.is_empty() {
+        super::validate_match_patterns(patterns, params)?;
+    }
     let mut out = MatchArm {
         rows: Vec::new(),
         last_result: None,
@@ -141,7 +151,7 @@ pub(super) fn exec_match_arm<'a>(
             ) = consumer.finish(graph)?;
             out.skip = consumed;
             out.streamed = Some(StreamedClause {
-                rows: offered,
+                rows: Some(offered),
                 downstream: observed.unwrap_or_default(),
             });
             match kind {
@@ -190,20 +200,48 @@ pub(super) fn exec_match_arm<'a>(
         let folded = if let Some(folded) = wcoj_folded {
             Some((folded, None))
         } else if !optional && !skip_folds_for_join {
-            try_match_folds(graph, &rows, &clauses[i..], params)?
+            try_match_folds(graph, &rows, &clauses[i..], params, value_scope)?
         } else {
             None
         };
         match folded {
             Some((folded, rung)) => {
                 rows = folded.rows;
-                out.last_result = Some(folded.result);
+                match folded.result {
+                    FoldedResult::Returned(result) => {
+                        out.last_result = Some(result);
+                    }
+                    FoldedResult::IntermediateWith => {
+                        scope.carry_into(&mut rows);
+                    }
+                }
                 out.skip = folded.consumed_after;
-                if let Some(rung) = rung {
+                let operator = rung.map(MatchOperator::Rung).or(folded.operator);
+                if let Some(operator) = operator {
                     out.ladder = Some(LadderFacts {
-                        operator: super::match_clause::MatchOperator::Rung(rung),
+                        operator,
                         frontier_decline: None,
                     });
+                }
+                if folded.consumed_after > 0 {
+                    let row_count = rows.len() as u64;
+                    // The fold never materialized intermediate MATCH rows:
+                    // only the terminal folded clause retains the output rows.
+                    // The MATCH itself streamed what the fold counted, when
+                    // the fold knows it (#1580), not the folded row count.
+                    out.streamed = Some(StreamedClause {
+                        rows: folded.matched_rows,
+                        downstream: StageDelta::default(),
+                    });
+                    if let Some(site) = profile {
+                        record_fused_clauses(
+                            site,
+                            i + 1,
+                            i + folded.consumed_after,
+                            Some(row_count),
+                            rows_logical_bytes(&rows),
+                        );
+                    }
                 }
             }
             None => {
@@ -320,7 +358,7 @@ fn open_match_tail<'a>(
     where_clause: Option<&'a relate_ir::Expr>,
     entering_len: usize,
     slots: &'a ClassSlots<'a>,
-    scope: Option<&'a Row>,
+    scope: Scope<'_>,
     profile: Option<PlanMetricsSite<'a>>,
 ) -> Result<MatchTailPlan<'a>> {
     let ExecCtx { graph, params, .. } = ctx;
@@ -387,7 +425,7 @@ fn finish_match_landing<'a>(
         ) = consumer.finish(graph)?;
         out.skip = skip_base + consumed;
         out.streamed = Some(StreamedClause {
-            rows: offered,
+            rows: Some(offered),
             // No chain evidence — a directly fed fold — is the
             // default delta: nothing to subtract.
             downstream: observed.unwrap_or_default(),
@@ -422,7 +460,7 @@ fn try_fused_wcoj_arm<'a>(
     clauses: &'a [Clause],
     i: usize,
     slots: &'a ClassSlots<'a>,
-    scope: Option<&'a Row>,
+    scope: Scope<'_>,
     profile: Option<PlanMetricsSite<'a>>,
 ) -> Result<Option<MatchArm<'a>>> {
     let [entering] = rows else {
@@ -510,6 +548,28 @@ fn try_fused_wcoj_arm<'a>(
         tail_clauses,
         k - 1,
     )?;
+    // Clauses `i + 1 ..= last_idx` ran fused inside the head clause's WCOJ
+    // traversal: record their PROFILE metrics beside any downstream chain
+    // stages that `finish_match_landing` already reported.
+    let (fused_rows, fused_memory_bytes) = match out.streamed {
+        Some(StreamedClause { rows, .. }) => (rows, 0),
+        None => {
+            let row_count = out_rows.len() as u64;
+            out.streamed = Some(StreamedClause {
+                rows: Some(row_count),
+                downstream: StageDelta::default(),
+            });
+            let mem = if profile.is_some() {
+                rows_logical_bytes(&out_rows)
+            } else {
+                0
+            };
+            (Some(row_count), mem)
+        }
+    };
+    if let Some(site) = profile {
+        record_fused_clauses(site, i + 1, last_idx, fused_rows, fused_memory_bytes);
+    }
     out.rows = out_rows;
     Ok(Some(out))
 }

@@ -19,7 +19,7 @@ fn apply_parse_option(option: ParseOption, options: &mut ParseOptions) {
         ParseOption::ObfuscatedLiterals => options.obfuscated_literals = true,
         ParseOption::MixedLabelSyntax => options.mixed_label_syntax = true,
         ParseOption::CypherAnnotations => options.cypher_annotations = true,
-        ParseOption::PathConstruction => options.path_construction = true,
+        ParseOption::VarlenParamBounds => options.varlen_param_bounds = true,
     }
 }
 
@@ -35,6 +35,8 @@ pub(crate) fn detector_uses(
         DetectorKind::Float16 => validate::statement_uses_float16_coordinate_types(stmt),
         DetectorKind::PathConstruction => validate::statement_uses_path_construction(stmt),
         DetectorKind::Chronological => validate::statement_uses_chronological_comparisons(stmt),
+        DetectorKind::GqlValue => validate::statement_uses_gql_value(stmt),
+        DetectorKind::SimplePathMode => validate::statement_uses_simple_path_mode(stmt),
     }
 }
 

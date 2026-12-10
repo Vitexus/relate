@@ -4,13 +4,40 @@ This guide covers practical patterns for using vector embeddings with Relate.
 
 ## Store embeddings on nodes
 
-Store embedding vectors as list properties:
+Build the embedding with the two-argument `vector()` constructor:
+
+```cypher
+CREATE (:Article {
+  title: 'Graph Theory',
+  embedding: vector([0.12, -0.34, 0.56, 0.78, -0.91], 5)
+});
+```
+
+The omitted coordinate type is the **default stored kind, FLOAT16**: two bytes
+per coordinate, each coordinate rounded to the nearest binary16 (`0.1` reads
+back `0.0999755859375`), with a non-finite or out-of-range coordinate refused
+rather than clamped. The importer's `vector{dimensions:N}` header without
+`coordinateType`, and a legacy unkinded Arrow `vector-v1` marker over a float
+child, store the same kind. Declare `coordinateType` when exact FLOAT32/FLOAT64
+storage matters: `vector([0.12, -0.34, 0.56, 0.78, -0.91], 5, FLOAT32)`.
+
+A plain list property is **not** a vector: it stays a list (about 48 bytes per
+coordinate resident), so a list is the shape for data used as a list:
 
 ```cypher
 CREATE (:Article {
   title: 'Graph Theory',
   embedding: [0.12, -0.34, 0.56, 0.78, -0.91]
 });
+```
+
+The engine never infers a stored type from a vector index or a later DDL. To
+convert an existing list property, rewrite it explicitly:
+
+```cypher
+MATCH (a:Article)
+WHERE a.embedding IS :: LIST<FLOAT>
+SET a.embedding = vector(a.embedding, size(a.embedding));
 ```
 
 ## Find top-K similar items
@@ -179,12 +206,27 @@ RETURN vector_dimension_count(v) AS dims, vector_norm(v, EUCLIDEAN) AS len;
 // Returns 2 and 5.0
 ```
 
-Use `vector()` to construct a first-class vector value from a list, its dimensionality, and a coordinate type (`FLOAT32`, `INT8`, `INT16`, or `INT32`):
+Use `vector()` to construct a first-class vector value from a list and its
+dimensionality; the coordinate type is optional and defaults to FLOAT16.
+Declared kinds are `FLOAT32`, `FLOAT64`, `INT8`, `INT16`, `INT32` and `INT64`:
 
 ```cypher
+RETURN vector([0.1, 0.2, 0.3], 3) AS v;         // FLOAT16 (the default)
 RETURN vector([0.1, 0.2, 0.3], 3, FLOAT32) AS v;
 ```
 
 :::tip
-A vector index is schema metadata, not an ANN structure: top-k search is an exact scan over the indexed vectors (bounded top-k heap), so results are exact with no recall trade-off, and cost grows linearly with the number of indexed vectors (ADR-0256). The Neo4j HNSW tuning keys are accepted for compatibility but do not change the scan. The index is configured via `OPTIONS` on `CREATE VECTOR INDEX` — set `` `vector.dimensions` `` and `` `vector.similarity_function` `` (`cosine` or `euclidean`) inside `indexConfig`.
+A vector index is schema metadata, not an ANN structure: top-k search is a
+full scan over the indexed vectors (bounded top-k heap), so there is no
+approximate-recall trade-off, and cost grows linearly with the number of
+indexed vectors (ADR-0256). The scan accumulates in 32-bit floats and
+rounds the score to `f32`, so a score is within a bounded error of the
+exactly computed one (ADR-0842); the default binary-companion search
+rescoring keeps the exact `f64` score, and a host with ARM FEAT_FHM may
+narrow a FLOAT16 cosine query to 16 bits, which can reorder candidates
+whose scores differ by less than the bound. The Neo4j HNSW tuning keys are
+accepted for compatibility but do not change the scan. The index is
+configured via `OPTIONS` on `CREATE VECTOR INDEX` — set
+`` `vector.dimensions` `` and `` `vector.similarity_function` ``
+(`cosine` or `euclidean`) inside `indexConfig`.
 :::

@@ -292,13 +292,21 @@ impl Value {
         Value::Map(Arc::new(entries.into()))
     }
 
+    /// Construct a `Value::Vector`, checking the family/kind pairing and
+    /// per-coordinate invariant once. Returns `Err` for untrusted inputs
+    /// (such as durable storage decode) rather than panicking.
+    pub fn try_vector(
+        coord: VectorCoordKind,
+        coords: VectorCoords,
+    ) -> std::result::Result<Self, String> {
+        coords.invariant_violation(coord)?;
+        Ok(Value::Vector { coord, coords })
+    }
+
     /// The one way a `Vector` is built (ADR-0706) — the core twin of
-    /// `CypherValue::vector`, sharing the one invariant spelling
-    /// ([`VectorCoords::assert_conforms`]). No site constructs the
-    /// variant by hand.
+    /// `CypherValue::vector`. No site constructs the variant by hand.
     pub fn vector(coord: VectorCoordKind, coords: VectorCoords) -> Self {
-        coords.assert_conforms(coord);
-        Value::Vector { coord, coords }
+        Self::try_vector(coord, coords).unwrap_or_else(|message| panic!("{message}"))
     }
 
     /// Share one node across every row that clones this value.
@@ -486,7 +494,7 @@ impl Value {
                 // Packed coordinates render through the one vector
                 // rendering (ADR-0706) — identical output, no child walk,
                 // so no depth guard to thread.
-                vector_text(coords, *coord)
+                coords.value_text(*coord)
             }
         }
     }
@@ -549,34 +557,10 @@ impl Value {
             Value::Vector { coord, coords } => {
                 // No depth: like the Path arm above, a packed vector has
                 // no child Values to render — nothing recurses.
-                vector_text(coords, *coord)
+                coords.value_text(*coord)
             }
         }
     }
-}
-
-/// The `vector([…], N, COORD)` text shape shared by the literal and
-/// display renderers; `joined` is the already-rendered, `, `-joined
-/// coordinate list ([`guarded_container`] made the join — this wrap keeps
-/// the whole value-constructor form, CIP-271: a vector VALUE renders as
-/// `vector([1, 2], 2, INTEGER8)` — the coordinate type is the third
-/// argument, not a `NOT NULL`-suffixed type expression (that is the
-/// TYPE rendering's own path, e.g. `valueType()`).
-/// The one vector rendering (ADR-0706): a packed vector's coordinates in
-/// their scalar text, the family's canonical name, and the derived
-/// dimension — the literal and display walks both call this, so the two
-/// cannot drift.
-fn vector_text(coords: &VectorCoords, coord: VectorCoordKind) -> String {
-    let joined = coords
-        .iter()
-        .map(|c| c.text())
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "vector([{joined}], {}, {})",
-        coords.len(),
-        coord.canonical_name()
-    )
 }
 
 impl Node {
@@ -802,7 +786,7 @@ fn guarded_container(
 /// (`relate::uuid_hyphenated`) stable.
 pub use relate_model::uuid::uuid_hyphenated;
 
-/// Parse an RFC-4122-shaped UUID string (case-insensitive, hyphens
+/// Parse an RFC-9562-shaped UUID string (case-insensitive, hyphens
 /// required, 8-4-4-4-12 groups) into its 128-bit value. `None` on any
 /// non-conforming input, mirroring Java's `UUID.fromString` strictness.
 /// Lives in the model crate (ADR-0747); re-exported for path stability.

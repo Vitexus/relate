@@ -87,13 +87,18 @@ pub struct PlanNode {
     /// admission is on. `None` when admission is off, including every
     /// hand-built tree.
     pub token_estimate: Option<TokenEstimate>,
+    /// Statement-wide peak working-set logical bytes across all operators
+    /// (ADR-0871), stamped on the root PROFILE node when nonzero. `None` on
+    /// EXPLAIN trees, non-root nodes, and statements that held zero charged
+    /// workspace.
+    pub statement_peak_working_set_bytes: Option<u64>,
     /// The store's active pattern-engine rung (LABS-1117):
     /// `RELATE_PATTERN_ENGINE`'s `auto`/`nfa`/`walk`, stamped on every
     /// `MATCH` operator at tree construction — the one static fact
     /// EXPLAIN can state about which rung governs the clause's gates.
     /// `None` on every other operator and on a hand-built tree; the wire
     /// emits the `PatternEngine` arg when present. The *executed* rung
-    /// (chain/hub-star/frontier/walker) is a runtime fact and lives on
+    /// (chain/hub-star/frontier/shortest-route/walker) is a runtime fact and lives on
     /// [`ClauseMetrics::kernel`].
     pub pattern_engine: Option<relate_executor::PatternEngine>,
     /// The node's child role, when it is not the pipeline's data-flow
@@ -218,6 +223,15 @@ impl PlanTree {
         self
     }
 
+    /// Stamp the statement-wide peak working set (ADR-0871) on the root node
+    /// when nonzero (`0` remains `None` so it is omitted on the wire).
+    pub(crate) fn with_statement_peak(mut self, peak_bytes: u64) -> Self {
+        if peak_bytes > 0 {
+            self.root.statement_peak_working_set_bytes = Some(peak_bytes);
+        }
+        self
+    }
+
     /// The operator-scoped notifications staged on `operator_id` — empty
     /// when the node derived none.
     pub(crate) fn staged(&self, operator_id: usize) -> &[Notification] {
@@ -241,8 +255,10 @@ impl PlanTree {
 /// node the plan tree builds from the same clause.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ClauseMetrics {
-    /// Rows the operator produced (the rows flowing out of the clause).
-    pub rows: u64,
+    /// Rows the operator produced (the rows flowing out of the clause);
+    /// `None` when the engine did not count them, which `PROFILE` leaves
+    /// empty (ADR-0866).
+    pub rows: Option<u64>,
     /// Store accesses the clause's arm performed: the delta of the
     /// executor's three graph-access counters (hop expansions, neighbor
     /// walks and node-store reads) across the clause — the engine's
@@ -256,6 +272,9 @@ pub struct ClauseMetrics {
     /// the ADR-0463 statement budget — the `Expression Built (Bytes)` column,
     /// reported separately from the row-materialization bytes above.
     pub expression_built_bytes: u64,
+    /// Per-operator peak working-set logical bytes charged above clause entry
+    /// baseline while this operator executed (ADR-0871).
+    pub peak_working_set_bytes: u64,
     /// The operator's elapsed time, nanoseconds.
     pub time_ns: u128,
     /// The store-read mix behind [`ClauseMetrics::db_hits`] (LABS-369):
@@ -267,8 +286,10 @@ pub struct ClauseMetrics {
     /// large `Db Hits` total.
     pub start: Option<relate_executor::WalkStart>,
     /// Which rung served the clause's `MATCH` walk (LABS-1117): the chain
-    /// kernel, the hub-star kernel, the frontier-NFA rung, or the per-row
-    /// walker. `None` exactly when no `MATCH` operator ran: a non-`MATCH`
+    /// kernel, the hub-star kernel, the frontier-NFA rung, the
+    /// shortest-path route (ADR-0814: it answered at least one of the
+    /// clause's `SHORTEST` evaluations), or the per-row walker. `None`
+    /// exactly when no `MATCH` operator ran: a non-`MATCH`
     /// clause; a `MATCH` a fold answered; a `MATCH` inside a nested
     /// evaluation; and a `MATCH` the ADR-0468 batch chain answered
     /// ([`ClauseMetrics::batched`]). A `SEARCH` `MATCH` reports `Walker`
@@ -356,6 +377,7 @@ impl From<relate_executor::ClauseMetricsRecord> for ClauseMetrics {
             rows,
             memory_bytes,
             expression_built_bytes,
+            peak_working_set_bytes,
             time_ns,
             reads,
             phases,
@@ -375,6 +397,7 @@ impl From<relate_executor::ClauseMetricsRecord> for ClauseMetrics {
             db_hits: reads.total(),
             memory_bytes,
             expression_built_bytes,
+            peak_working_set_bytes,
             time_ns,
             reads,
             start,
@@ -416,6 +439,7 @@ impl PlanNode {
             warnings: Vec::new(),
             statement_echo: String::new(),
             token_estimate: None,
+            statement_peak_working_set_bytes: None,
             pattern_engine: None,
             role: None,
         }

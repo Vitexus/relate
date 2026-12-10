@@ -7,15 +7,17 @@ mod envelope;
 #[cfg(test)]
 mod fixtures;
 mod load;
+mod monolith;
 mod rules;
 mod span;
 mod wide;
-use envelope::invalid;
+fn invalid(what: &str) -> Error {
+    Error::storage(format!("invalid or out-of-bounds {what}"))
+}
 pub(crate) use envelope::{preflight, VfsChunkReader};
 pub(crate) use load::{load_nodes, load_rels, Loader, Origin};
 use load::{Decoded, RowLoader};
 use rules::{IdWindow, ShardRules};
-pub(crate) use span::SpanReaders;
 
 #[cfg(test)]
 use crate::codec::with_test_override;
@@ -31,7 +33,14 @@ pub(crate) use encode::{
 pub(crate) use encode::{take_encoded_rows, with_wide_shard_writer};
 #[cfg(test)]
 pub(crate) use fixtures::{write_bare_table, write_int_label_table, write_rel_table, write_table};
-pub(crate) use wide::{ColumnType, MAX_PROMOTED_COLUMNS};
+#[cfg(test)]
+pub(crate) use wide::VectorColumn;
+#[cfg(test)]
+pub(crate) use wide::MAX_PROMOTED_KEY_BYTES;
+pub(crate) use wide::{
+    count_rows, decide_columns, merge_columns, ColumnType, COLUMN_CEILING,
+    MAX_PROMOTED_KEY_TOTAL_BYTES, MIN_COLUMN_CAP,
+};
 
 use relate_core::{Error, Result};
 
@@ -72,6 +81,15 @@ pub(crate) const ROW_GROUP_CAP: usize = 1024;
 /// the public bound on decode batches (`docs/api/rust/spec.md`).
 pub(crate) const DECODE_BATCH_ROWS: usize = 1024;
 
+/// Compute decode batch rows given a row's declared vector bytes.
+/// Parts with vector width <= 64 KiB/row use [`DECODE_BATCH_ROWS`] (1024).
+/// Parts exceeding 64 KiB/row (e.g. from v1.6.0) scale down rows per batch so
+/// total decoded vector bytes remain bounded by [`wide::MAX_VECTOR_DECODE_BATCH_BYTES`] (64 MiB).
+pub(crate) fn decode_batch_rows(vector_row_bytes: u64) -> usize {
+    (wide::MAX_VECTOR_DECODE_BATCH_BYTES / vector_row_bytes.max(1))
+        .clamp(1, DECODE_BATCH_ROWS as u64) as usize
+}
+
 /// A row group must not outgrow a decode batch, or a copied batch would
 /// exceed the public decode bound. Raising the cap past it is a contract
 /// change, not a constant edit.
@@ -81,23 +99,50 @@ const _: () = assert!(ROW_GROUP_CAP <= DECODE_BATCH_ROWS);
 /// page: a dictionary page and a data page.
 const PAGES_PER_LEAF: u64 = 2;
 
+/// The rows of a kind below which a file is not worth sizing a column cap
+/// for (ADR-0864): a kind with at least this many rows derives its cap for
+/// files this long, a smaller kind (one file) for all its rows.
+const FILE_ROWS_FLOOR: usize = 250_000;
+
+/// The page budget split between a file's two factors (ADR-0086): a file of
+/// `factor` row groups carries at most this many leaf columns, and a file of
+/// `factor` leaf columns at most this many row groups — one product bound,
+/// so one helper divides it.
+fn within_page_budget(factor: u64) -> u64 {
+    MAX_PAGES / (PAGES_PER_LEAF * factor)
+}
+
 impl Kind {
-    /// The most rows of this kind one file holds within ADR-0086's
-    /// `MAX_PAGES` (ADR-0183, Page envelope): row groups of `ROW_GROUP_CAP`
-    /// rows, each writing `PAGES_PER_LEAF` pages per leaf column. Every
-    /// written part is wide (ADR-0553): the leaf count adds at most
-    /// [`MAX_PROMOTED_COLUMNS`] promoted columns and the residual
-    /// (ADR-0534) — 958,464 node rows and 906,240 relationship rows at
-    /// the cap (ADR-0563). A file holds fewer when its part promotes
-    /// fewer columns or a large value spills into more pages.
-    pub(crate) fn page_envelope_rows(self) -> usize {
+    /// The most rows of this kind one file with `columns` promoted columns
+    /// holds within ADR-0086's `MAX_PAGES` (ADR-0183, Page envelope): row
+    /// groups of `ROW_GROUP_CAP` rows, each writing `PAGES_PER_LEAF` pages
+    /// per leaf column, and within the reader's `MAX_ROWS`. Every written
+    /// part is wide (ADR-0553): the leaf count adds the promoted columns and
+    /// the residual (ADR-0534) — 958,464 node rows and 906,240 relationship
+    /// rows at 32 columns (ADR-0563). A file holds fewer when a large value
+    /// spills into more pages.
+    pub(crate) fn page_envelope_rows(self, columns: usize) -> usize {
         #[cfg(test)]
         if let Some(rows) = TEST_PAGE_ENVELOPE_ROWS.get() {
             return rows;
         }
-        let leaves = self.leaf_columns() + MAX_PROMOTED_COLUMNS as u64;
-        let groups = MAX_PAGES / (PAGES_PER_LEAF * leaves);
-        groups as usize * ROW_GROUP_CAP
+        let groups = within_page_budget(self.leaf_columns() + columns as u64);
+        (groups as usize * ROW_GROUP_CAP).min(MAX_ROWS as usize / ROW_GROUP_CAP * ROW_GROUP_CAP)
+    }
+
+    /// The most promoted columns a part of a kind with `rows` live rows may
+    /// take as new promotions (ADR-0864): as many as keep a file of the
+    /// smaller of the kind's rows and [`FILE_ROWS_FLOOR`] rows within the
+    /// page envelope, between [`MIN_COLUMN_CAP`] and [`COLUMN_CEILING`]. A
+    /// small kind, which fits one file, may promote far more keys than a
+    /// large one: about 131 columns for nodes at the floor, 512 for a kind
+    /// under ~63k rows.
+    pub(crate) fn column_cap(self, rows: usize) -> usize {
+        let groups = rows
+            .div_ceil(ROW_GROUP_CAP)
+            .clamp(1, FILE_ROWS_FLOOR / ROW_GROUP_CAP);
+        let leaves = within_page_budget(groups as u64);
+        (leaves.saturating_sub(self.leaf_columns()) as usize).clamp(MIN_COLUMN_CAP, COLUMN_CEILING)
     }
 
     /// The row noun errors name: `node` or `relationship`.
@@ -266,23 +311,6 @@ fn encode_ids(
 /// naming the shard.
 pub(super) fn source_error(path: &str, error: Error) -> Error {
     storage_context(error, format_args!("previous Parquet shard {path}"))
-}
-
-/// One new part's promoted columns (ADR-0534): the unit's `carried`
-/// columns plus the keys the rows it encodes — `ids`, its dirty and new
-/// ids — promote and the carried set does not already hold.
-pub(crate) fn part_columns(
-    kind: Kind,
-    graph: &dyn relate_engine_api::GraphExport,
-    ts: u64,
-    ids: &[i64],
-    carried: &[(String, ColumnType)],
-) -> Vec<(String, ColumnType)> {
-    let derived = match kind {
-        Kind::Node => wide::derive_columns(ids, |id| graph.node_at(id, ts).map(|n| n.properties)),
-        Kind::Rel => wide::derive_columns(ids, |id| graph.rel_at(id, ts).map(|r| r.properties)),
-    };
-    wide::merge_columns(carried, derived)
 }
 
 #[cfg(test)]

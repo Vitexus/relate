@@ -8,7 +8,7 @@ use relate_core::{temporal, ElementIdRef, Error, Result, Value};
 
 use crate::overlay::ExecGraph;
 
-use super::super::expr::reject_deleted_access;
+use super::super::entity_access::EntityAccess;
 use super::super::map_source::MapOperand;
 
 /// A `Value::List` of property keys, in map order, shared by the node,
@@ -71,7 +71,7 @@ pub(super) fn bi_uuid_leastsignificantbits(
 }
 pub(super) fn bi_randomuuid(_graph: &ExecGraph<'_>, _n: &str, _vals: Vec<Value>) -> Result<Value> {
     Ok(Value::String(
-        relate_core::uuid_hyphenated(generate_uuid_v7()).into(),
+        relate_core::uuid_hyphenated(generate_uuid_v4()).into(),
     ))
 }
 pub(super) fn bi_id(_graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
@@ -134,22 +134,30 @@ pub(super) fn bi_db_namefromelementid(
 pub(super) fn bi_labels(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
     Ok(match vals.first() {
         Some(v @ Value::Node(x)) => {
-            reject_deleted_access(graph, v)?;
-            Value::List(
-                x.labels
-                    .iter()
-                    .map(|l| Value::String(l.as_str().into()))
-                    .collect::<Vec<_>>()
-                    .into(),
-            )
+            EntityAccess::read(graph, v, Value::List(Vec::new().into()), || {
+                Value::List(
+                    x.labels
+                        .iter()
+                        .map(|l| Value::String(l.as_str().into()))
+                        .collect::<Vec<_>>()
+                        .into(),
+                )
+            })?
         }
         Some(Value::Null) | None => Value::Null,
         _ => return Err(Error::ty("InvalidArgumentValue: labels() needs a node")),
     })
 }
-pub(super) fn bi_type(_graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
+pub(super) fn bi_type(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
     Ok(match vals.first() {
-        Some(Value::Relationship(x)) => Value::String(x.rel_type.as_str().into()),
+        // Neo4j keeps answering the type of a relationship its own
+        // transaction deleted, so only a committed deletion reads `null`.
+        Some(v @ Value::Relationship(x)) => match EntityAccess::of(graph, v) {
+            EntityAccess::CommittedDeleted => Value::Null,
+            EntityAccess::Live | EntityAccess::DeletedInBatch(_) => {
+                Value::String(x.rel_type.as_str().into())
+            }
+        },
         Some(Value::Null) | None => Value::Null,
         _ => {
             return Err(Error::ty(
@@ -242,25 +250,28 @@ fn next_entropy() -> u64 {
     rand::random()
 }
 
-/// Generate a UUIDv7-shaped value: 48-bit unix-milliseconds timestamp in
-/// the high bits, version nibble 7, RFC-4122 variant bits, and 74 random
-/// bits drawn from [`next_entropy`] *per call* -- no thread-local PRNG state
+/// Generate a random UUIDv4 value (RFC 9562 §5.4): 122 random bits drawn
+/// from [`next_entropy`] *per call* with version nibble 4 and RFC 9562 §4.1
+/// variant bits (`10`).
+fn generate_uuid_v4() -> u128 {
+    relate_model::uuid::compose_v4(next_entropy(), next_entropy())
+}
+
+/// Generate a UUIDv7-shaped value (RFC 9562 §5.7): 48-bit unix-milliseconds
+/// timestamp in the high bits, version nibble 7, RFC 9562 variant bits
+/// (§4.1), and 74 random bits drawn from [`next_entropy`] *per call* -- no thread-local PRNG state
 /// survives, so consecutive calls are unrelated. The 12 version-field
 /// (`rand_a`) bits and the 62 `rand_b` bits come from two independent
 /// entropy samples, so they carry 74 distinct random bits rather than
 /// overlapping one u64. The version is an implementation detail, not a
 /// guarantee (CIP-246).
 fn generate_uuid_v7() -> u128 {
-    // `next_entropy` is already uniform, so mask directly.
-    let rand_a = (next_entropy() & 0x0fff) as u128;
-    let rand_b = (next_entropy() & 0x3fff_ffff_ffff_ffff) as u128;
     // The statement-pinned instant `timestamp()` reads: engine-owned clock
     // (JS `Date.now()` on wasm32, where `std::time::SystemTime::now`
     // panics), so one statement's UUIDs share one timestamp prefix.
-    let ms = u128::try_from(temporal::now_epoch_millis())
-        .expect("the statement clock reads after the unix epoch")
-        & 0xffff_ffff_ffff;
-    (ms << 80) | (0x7 << 76) | (rand_a << 64) | (0b10 << 62) | rand_b
+    let ms = u64::try_from(temporal::now_epoch_millis())
+        .expect("the statement clock reads after the unix epoch");
+    relate_model::uuid::compose_v7(ms, next_entropy(), next_entropy())
 }
 
 #[cfg(test)]
@@ -273,6 +284,54 @@ mod tests {
     use relate_ir::Expr;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    #[test]
+    fn uuid_v4_has_version_4_and_rfc9562_variant() {
+        for _ in 0..100 {
+            let u = generate_uuid_v4();
+            assert_eq!(
+                relate_model::uuid::version(u),
+                Some(relate_model::uuid::UuidVersion::V4),
+                "version nibble must be 4"
+            );
+            assert!(
+                relate_model::uuid::is_rfc9562_variant(u),
+                "variant bits must be RFC 9562 (10)"
+            );
+        }
+    }
+
+    #[test]
+    fn randomuuid_returns_lowercase_hyphenated_v4_strings() {
+        use std::collections::HashSet;
+
+        let g = Graph::default();
+        let graph = ExecGraph::read(&g);
+        let mut seen = HashSet::new();
+        for _ in 0..100 {
+            let Value::String(s) = bi_randomuuid(&graph, "randomuuid", vec![]).unwrap() else {
+                panic!("randomUUID() must return a STRING");
+            };
+            let parsed = relate_test_support::values::assert_uuid_v4_string(&s);
+            assert!(seen.insert(parsed), "randomUUID() repeated a value");
+        }
+    }
+
+    #[test]
+    fn uuid_v4_concurrent_threads_do_not_collide() {
+        use std::collections::HashSet;
+
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                std::thread::spawn(|| (0..500).map(|_| generate_uuid_v4()).collect::<Vec<_>>())
+            })
+            .collect();
+        let seen: HashSet<u128> = handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
+        assert_eq!(seen.len(), 1000, "concurrent uuid_v4 calls collided");
+    }
 
     #[test]
     fn uuid_v7_carries_the_statement_clock_reading() {
@@ -442,6 +501,45 @@ mod tests {
         );
     }
 
+    /// A node a committed write deleted reads as the empty entity, while an
+    /// id no write ever issued stays the internal broken-payload error.
+    #[test]
+    fn a_committed_deleted_node_reads_empty_and_an_unissued_id_errors() {
+        let g = Graph::default();
+        let id = g
+            .create_node(
+                vec!["L".to_string()],
+                BTreeMap::from([("p".to_string(), Value::Int(1))]),
+            )
+            .unwrap();
+        let stale = Value::from_node(g.node(id).unwrap());
+        g.delete_node(id, true).unwrap();
+        let graph = ExecGraph::read(&g);
+        assert_eq!(
+            bi_properties(&graph, "properties", vec![stale.clone()]).unwrap(),
+            Value::map(BTreeMap::new())
+        );
+        assert_eq!(
+            bi_keys(&graph, "keys", vec![stale.clone()]).unwrap(),
+            Value::List(Vec::new().into())
+        );
+        assert_eq!(
+            bi_labels(&graph, "labels", vec![stale]).unwrap(),
+            Value::List(Vec::new().into())
+        );
+        let unissued = Value::from_node(relate_core::Node {
+            id: id + 1,
+            labels: Arc::new(vec![]),
+            properties: relate_core::PropertyMap::share(BTreeMap::new()),
+        });
+        let err = bi_properties(&graph, "properties", vec![unissued]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("properties() node has no store entry"),
+            "{err}"
+        );
+    }
+
     /// The row shared by the elementId tests — node 7 and relationship 9
     /// under the variables `n` and `r`. The tests differ only in the
     /// graph's namespace and the expected strings.
@@ -553,12 +651,12 @@ mod tests {
     #[test]
     fn element_id_uses_the_graphs_namespace_segment() {
         let mut g = Graph::default();
-        g.set_namespace(Namespace::SystemOntologies);
+        g.set_namespace(Namespace::Neo4j);
         let graph = ExecGraph::read(&g);
         let row = element_id_row();
         let params = BTreeMap::new();
 
-        // Nodes and relationships carry the system_ontologies segment, keep
+        // Nodes and relationships carry the namespace's segment, keep
         // the 4/5 kind prefix, and stay exactly three colon-separated parts
         // (ADR-0116 §7).
         let node_id = element_id_fn(
@@ -569,7 +667,7 @@ mod tests {
             Expr::Variable("n".into()),
         )
         .unwrap();
-        assert_eq!(node_id, Value::String("4:rl-onto:n7".into()));
+        assert_eq!(node_id, Value::String("4:rl-id:n7".into()));
         let rel_id = element_id_fn(
             &graph,
             &row,
@@ -578,7 +676,7 @@ mod tests {
             Expr::Variable("r".into()),
         )
         .unwrap();
-        assert_eq!(rel_id, Value::String("5:rl-onto:r9".into()));
+        assert_eq!(rel_id, Value::String("5:rl-id:r9".into()));
         for id in [node_id, rel_id] {
             let Value::String(id) = id else {
                 unreachable!()
@@ -586,16 +684,38 @@ mod tests {
             assert_eq!(id.split(':').count(), 3, "{id}");
         }
 
-        // db.nameFromElementId maps the system_ontologies segment back.
+        // db.nameFromElementId maps the segment back.
         let name = element_id_fn(
             &graph,
             &row,
             &params,
             "db.nameFromElementId",
-            Expr::String("5:rl-onto:r9".to_string()),
+            Expr::String("5:rl-id:r9".to_string()),
         )
         .unwrap();
-        assert_eq!(name, Value::String("system_ontologies".into()));
+        assert_eq!(name, Value::String("neo4j".into()));
+    }
+
+    #[test]
+    fn name_from_element_id_never_names_a_hidden_namespace() {
+        // ADR-0830: the retired `rl-onto` segment names no database, so
+        // the id reads like any other well-formed id naming none.
+        let g = Graph::default();
+        let graph = ExecGraph::read(&g);
+        let err = element_id_fn(
+            &graph,
+            &element_id_row(),
+            &BTreeMap::new(),
+            "db.nameFromElementId",
+            Expr::String("5:rl-onto:r9".to_string()),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "EntityNotFound: Database corresponding to element id not found: 5:rl-onto:r9"
+            ),
+            "{err}"
+        );
     }
 
     #[test]

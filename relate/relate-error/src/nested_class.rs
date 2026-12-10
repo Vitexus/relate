@@ -212,8 +212,11 @@ nested_error_classes! {
     // documented GQLSTATUS differs from its openCypher class; unlike the
     // eleven class tokens above they are not part of the bindings' class
     // vocabulary (see [`Self::binding_class`]).
-    /// A constraint with the same name already exists (`22N67`).
+    /// A constraint under another name already covers the same schema
+    /// (`22N65`, ADR-0878).
     ConstraintAlreadyExists,
+    /// A constraint holds the name a create asked for (`22N67`, ADR-0878).
+    ConstraintWithNameAlreadyExists,
     /// An equivalent constraint already exists (`22N65`).
     EquivalentConstraintAlreadyExists,
     /// A conflicting constraint already exists (`22N66`).
@@ -224,8 +227,11 @@ nested_error_classes! {
     DependentConstraintManagedIndividually,
     /// An index with the same name already exists (`22N71`).
     DuplicatedIndexName,
-    /// An index with the same name already exists (`22N71`).
+    /// An index under another name already covers the same schema
+    /// (`22N70`, ADR-0878).
     IndexAlreadyExists,
+    /// An index holds the name a create asked for (`22N71`, ADR-0878).
+    IndexWithNameAlreadyExists,
     /// An equivalent index already exists (`22N70`).
     EquivalentSchemaRuleAlreadyExists,
     /// A constraint's graph-type dependence is incompatible (`22NB2`).
@@ -246,6 +252,11 @@ nested_error_classes! {
     /// A temporal truncation unit outside the reference vocabulary
     /// (`50N00`, live's `Unsupported unit: <name>`).
     UnsupportedTemporalUnit,
+    /// The per-statement nested-evaluation budget was exceeded
+    /// (ADR-0395): a statement-level refusal, so a batch failure policy
+    /// never absorbs it (REL8-2692). Its code and GQLSTATUS stay the
+    /// `Execution` family's.
+    NestedEvaluationBudgetExceeded,
 }
 
 /// One nested class's wire-code row — the one per-class table every
@@ -269,13 +280,19 @@ enum ClassRow {
     /// class they had before the condition had a token), no own code, the
     /// condition's documented GQLSTATUS.
     Condition(&'static str),
+    /// A **statement-level condition**: like [`ClassRow::Condition`], and
+    /// the failure belongs to the whole statement rather than one batch of
+    /// it (see [`NestedErrorClass::ends_the_statement`]).
+    StatementCondition(&'static str),
 }
 
 impl ClassRow {
     /// The row's GQLSTATUS — one projection, shared by every row shape.
     fn gql_status(&self) -> &'static str {
         match self {
-            ClassRow::Token(gql_status) | ClassRow::Condition(gql_status) => gql_status,
+            ClassRow::Token(gql_status)
+            | ClassRow::Condition(gql_status)
+            | ClassRow::StatementCondition(gql_status) => gql_status,
             ClassRow::Coded { gql_status, .. } => gql_status,
         }
     }
@@ -309,18 +326,22 @@ impl NestedErrorClass {
             DatabaseNotFound => ClassRow::Token(GQLSTATUS_DATABASE_NOT_FOUND),
             TransactionError => ClassRow::Token(GQLSTATUS_GENERAL),
             // The condition tokens, each with its documented GQLSTATUS.
-            ConstraintAlreadyExists => ClassRow::Condition(GQLSTATUS_CONSTRAINT_DUPLICATED_NAME),
-            EquivalentConstraintAlreadyExists => {
+            ConstraintWithNameAlreadyExists => {
+                ClassRow::Condition(GQLSTATUS_CONSTRAINT_DUPLICATED_NAME)
+            }
+            ConstraintAlreadyExists | EquivalentConstraintAlreadyExists => {
                 ClassRow::Condition(GQLSTATUS_CONSTRAINT_EQUIVALENT)
             }
             ConstraintConflict => ClassRow::Condition(GQLSTATUS_CONSTRAINT_CONFLICTING),
             ConstraintNotFound | DependentConstraintManagedIndividually => {
                 ClassRow::Condition(GQLSTATUS_CONSTRAINT_DROP_FAILED)
             }
-            DuplicatedIndexName | IndexAlreadyExists => {
+            DuplicatedIndexName | IndexWithNameAlreadyExists => {
                 ClassRow::Condition(GQLSTATUS_INDEX_DUPLICATED_NAME)
             }
-            EquivalentSchemaRuleAlreadyExists => ClassRow::Condition(GQLSTATUS_INDEX_EQUIVALENT),
+            EquivalentSchemaRuleAlreadyExists | IndexAlreadyExists => {
+                ClassRow::Condition(GQLSTATUS_INDEX_EQUIVALENT)
+            }
             IncompatibleGraphTypeDependence => {
                 ClassRow::Condition(GQLSTATUS_INCOMPATIBLE_GRAPH_TYPE_DEPENDENCE)
             }
@@ -328,10 +349,22 @@ impl NestedErrorClass {
             IndexStillPopulating => ClassRow::Condition(GQLSTATUS_INDEX_STILL_POPULATING),
             SystemDatabaseRequired => ClassRow::Condition(GQLSTATUS_NOT_SYSTEM_DATABASE),
             IncompatibleConditionalQuery => ClassRow::Condition(GQLSTATUS_INCOMPATIBLE_CONDITIONAL),
+            // Unchanged from before it had a token: the `Execution`
+            // family's general status.
+            NestedEvaluationBudgetExceeded => ClassRow::StatementCondition(GQLSTATUS_GENERAL),
             ElementIdUnexpectedFormat | UnsupportedTemporalUnit => {
                 ClassRow::Condition(GQLSTATUS_EXECUTION_FAILED)
             }
         }
+    }
+
+    /// Whether a failure of this class belongs to the whole statement
+    /// rather than one batch of it, so no `ON ERROR` policy of a
+    /// `CALL … IN TRANSACTIONS` may absorb it (REL8-2692): the
+    /// per-statement budget never resets between batches, so every later
+    /// batch would meet the same refusal.
+    pub fn ends_the_statement(self) -> bool {
+        matches!(self.row(), ClassRow::StatementCondition(_))
     }
 
     /// The openCypher class the language bindings report for this token, or
@@ -342,7 +375,7 @@ impl NestedErrorClass {
     pub fn binding_class(self) -> Option<&'static str> {
         match self.row() {
             ClassRow::Token(_) | ClassRow::Coded { .. } => Some(self.as_str()),
-            ClassRow::Condition(_) => None,
+            ClassRow::Condition(_) | ClassRow::StatementCondition(_) => None,
         }
     }
 }
@@ -407,7 +440,7 @@ pub(crate) fn stringly_gql_status(
 pub(crate) fn nested_own_code(nested: NestedErrorClass) -> Option<&'static str> {
     match nested.row() {
         ClassRow::Coded { own_code, .. } => Some(own_code),
-        ClassRow::Token(_) | ClassRow::Condition(_) => None,
+        ClassRow::Token(_) | ClassRow::Condition(_) | ClassRow::StatementCondition(_) => None,
     }
 }
 

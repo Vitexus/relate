@@ -11,7 +11,7 @@ use crate::common;
 
 use relate::Value;
 
-use common::connection;
+use common::fixtures::connection;
 use common::plan::plan;
 
 /// The hops of a whole plan tree — [`common::plan::tree_metric`] over the
@@ -40,13 +40,14 @@ fn tree_walks(node: &relate::PlanNode) -> u64 {
 /// operator's node ([`common::plan::find_node`], ADR-0359's shared lookup), read
 /// its `metrics.rows`.
 fn clause_rows(conn: &mut relate::Connection, query: &str, operator: &str) -> u64 {
-    let result = common::run(conn, query);
+    let result = common::rows::run(conn, query);
     let tree = plan(&result);
     let node = common::plan::find_node(tree, operator)
         .unwrap_or_else(|| panic!("the {operator} clause node"));
     common::plan::metrics(node)
         .unwrap_or_else(|| panic!("the {operator}'s metrics"))
         .rows
+        .unwrap_or_else(|| panic!("the {operator} counted its rows"))
 }
 
 #[test]
@@ -64,16 +65,30 @@ fn profile_of_a_next_chain_carries_each_stages_own_metrics() {
         .unwrap();
     let tree = plan(&result);
     let stage1 = tree.metrics.expect("stage 1 root metrics");
-    assert_eq!(stage1.rows, 2, "stage 1 produced the two UNWIND rows");
+    assert_eq!(stage1.rows, Some(2), "stage 1 produced the two UNWIND rows");
     assert!(stage1.time_ns > 0, "{stage1:?}");
     let next = tree
         .children
         .iter()
         .find(|c| c.operator == "Next")
         .expect("the Next stage link");
-    let stage2 = next.children[0].metrics.expect("stage 2 root metrics");
-    assert_eq!(stage2.rows, 1, "stage 2 produced the single count row");
-    assert!(stage2.time_ns > 0, "{stage2:?}");
+    let stage2_node = &next.children[0];
+    let stage2 = stage2_node.metrics.expect("stage 2 root metrics");
+    assert_eq!(
+        stage2.rows,
+        Some(1),
+        "stage 2 produced the single count row"
+    );
+    // Stage 2's `MATCH (p:P) RETURN count(p)` may fold into its scan child,
+    // placing the elapsed time on the scan while the fused EagerAggregation
+    // reports 0 own time.
+    let stage2_total_ns = stage2.time_ns
+        + stage2_node
+            .children
+            .iter()
+            .filter_map(|c| c.metrics.map(|m| m.time_ns))
+            .sum::<u128>();
+    assert!(stage2_total_ns > 0, "{stage2_node:?}");
 }
 
 /// An `UNWIND` whose follower is not a projection emits its rows as the
@@ -153,7 +168,7 @@ fn a_node_scan_reports_its_store_reads() {
         .find(|c| c.operator == "NodeByLabelScan" || c.operator == "AllNodesScan")
         .expect("the scan operator");
     let metrics = scan.metrics.expect("the scan's metrics");
-    assert_eq!(metrics.rows, 2, "{metrics:?}");
+    assert_eq!(metrics.rows, Some(2), "{metrics:?}");
     assert!(
         metrics.db_hits >= 2,
         "one store read per candidate examined: {metrics:?}"
@@ -190,7 +205,11 @@ fn profile_metrics_carry_db_hits_and_memory_bytes() {
     let expand = &tree.children[0];
     assert_eq!(expand.operator, "Expand");
     let expand_metrics = expand.metrics.expect("the expand operator's metrics");
-    assert_eq!(expand_metrics.rows, 1, "the traversal produced one row");
+    assert_eq!(
+        expand_metrics.rows,
+        Some(1),
+        "the traversal produced one row"
+    );
     assert!(
         expand_metrics.db_hits > 0,
         "the traversal walked relationships: {expand_metrics:?}"
@@ -199,7 +218,7 @@ fn profile_metrics_carry_db_hits_and_memory_bytes() {
     // one binding `b.name`, an ADR-0042 string ('Bob': 16 + 3) beside the
     // key's own string bytes ('b.name': 16 + 6) — the deterministic sum.
     let root = tree.metrics.expect("the projection's metrics");
-    assert_eq!(root.rows, 1);
+    assert_eq!(root.rows, Some(1));
     assert_eq!(root.memory_bytes, 16 + 6 + 16 + 3, "{root:?}");
     // The projection touches no store — an honestly counted zero.
     assert_eq!(root.db_hits, 0, "{root:?}");
@@ -238,10 +257,10 @@ fn profile_marks_a_starved_operator_with_zero_metrics() {
     let starved = &tree.children[0].children[0];
     assert_eq!(starved.operator, "NodeByLabelScan");
     let metrics = starved.metrics.expect("the starved MATCH's metrics");
-    assert_eq!(metrics.rows, 0, "{metrics:?}");
+    assert_eq!(metrics.rows, Some(0), "{metrics:?}");
     // The root always executes — the projection that produced the answer.
     let root = tree.metrics.expect("the projection's metrics");
-    assert_eq!(root.rows, 0, "{root:?}");
+    assert_eq!(root.rows, Some(0), "{root:?}");
     assert!(root.time_ns > 0, "the root executed: {root:?}");
 }
 
@@ -265,7 +284,7 @@ fn profile_flags_a_ten_x_estimate_skew_with_the_typed_warning() {
     let scan = common::plan::find_node(tree, "NodeByLabelScan").expect("the scan");
     assert_eq!(scan.estimated_rows(), Some(25), "{tree:?}");
     let scan_metrics = scan.metrics.expect("the scan's metrics");
-    assert_eq!(scan_metrics.rows, 1, "{scan_metrics:?}");
+    assert_eq!(scan_metrics.rows, Some(1), "{scan_metrics:?}");
     assert_eq!(
         scan.warnings,
         [relate::PlanWarning::EstimationMiss],
@@ -554,11 +573,11 @@ fn profile_marks_the_batch_scan_filter_chain() {
     assert!(!root.batched, "the projection never batches: {root:?}");
     // The wire emits the fact with the metric set, only when true.
     assert_eq!(
-        common::wire_arg(scan, plan_keys::BATCHED),
+        common::plan::wire_arg(scan, plan_keys::BATCHED),
         Some(Value::Bool(true))
     );
     assert!(
-        common::wire_arg(tree, plan_keys::BATCHED).is_none(),
+        common::plan::wire_arg(tree, plan_keys::BATCHED).is_none(),
         "a declined operator emits no {} key",
         plan_keys::BATCHED
     );
@@ -598,11 +617,11 @@ fn profile_counts_the_batch_filters_zone_skips() {
     assert_eq!(root.zone_skips, 0, "the projection never skips: {root:?}");
     // The wire emits the count with the metric set, only when nonzero.
     assert_eq!(
-        common::wire_arg(scan, plan_keys::ZONE_SKIPS),
+        common::plan::wire_arg(scan, plan_keys::ZONE_SKIPS),
         Some(Value::Int(2))
     );
     assert!(
-        common::wire_arg(tree, plan_keys::ZONE_SKIPS).is_none(),
+        common::plan::wire_arg(tree, plan_keys::ZONE_SKIPS).is_none(),
         "an operator that skipped nothing emits no {} key",
         plan_keys::ZONE_SKIPS
     );
@@ -777,11 +796,13 @@ fn profile_reports_expand_into_probes_and_reversed() {
         .unwrap();
     let tree = plan(&result);
     let target = common::plan::find_node(tree, "Expand").expect("the expand operator");
-    let Some(Value::Int(probes)) = common::wire_arg(target, plan_keys::EXPAND_INTO_PROBES) else {
+    let Some(Value::Int(probes)) = common::plan::wire_arg(target, plan_keys::EXPAND_INTO_PROBES)
+    else {
         panic!("ExpandIntoProbes is integer");
     };
     assert!(probes > 0);
-    let Some(Value::Int(reversed)) = common::wire_arg(target, plan_keys::EXPAND_INTO_REVERSED)
+    let Some(Value::Int(reversed)) =
+        common::plan::wire_arg(target, plan_keys::EXPAND_INTO_REVERSED)
     else {
         panic!("ExpandIntoReversed is integer");
     };
@@ -809,16 +830,105 @@ fn profile_reports_hash_join_build_probe_and_semi_mask_rejected() {
         .unwrap();
     let tree = plan(&result);
     let target = common::plan::find_node(tree, "Expand").expect("the expand operator");
-    let Some(Value::Int(build)) = common::wire_arg(target, plan_keys::HASH_JOIN_BUILD_ROWS) else {
+    let Some(Value::Int(build)) = common::plan::wire_arg(target, plan_keys::HASH_JOIN_BUILD_ROWS)
+    else {
         panic!("HashJoinBuildRows is integer");
     };
     assert!(build >= 200);
-    let Some(Value::Int(probe)) = common::wire_arg(target, plan_keys::HASH_JOIN_PROBE_ROWS) else {
+    let Some(Value::Int(probe)) = common::plan::wire_arg(target, plan_keys::HASH_JOIN_PROBE_ROWS)
+    else {
         panic!("HashJoinProbeRows is integer");
     };
     assert!(probe > 0);
-    let Some(Value::Int(rejected)) = common::wire_arg(target, plan_keys::SEMI_MASK_REJECTED) else {
+    let Some(Value::Int(rejected)) = common::plan::wire_arg(target, plan_keys::SEMI_MASK_REJECTED)
+    else {
         panic!("SemiMaskRejected is integer");
     };
     assert!(rejected > 0);
+}
+
+/// Promoted and multi-variable QPP-level `WHERE` over every anchor (a bound
+/// pair, the same-node pair, a fan and a loop) land on the shortest-route plan
+/// with non-zero seek metrics and exact results.
+#[test]
+fn profile_qpp_where_anchors_use_shortest_route() {
+    let mut conn = connection();
+    conn.query(
+        "CREATE (n0:N {id: 0, ok: true, v: 1}),
+                (n1:N {id: 1, ok: false, v: 5}),
+                (n2:N {id: 2, ok: true, v: 2}),
+                (n3:N {id: 3, ok: true, v: 3}),
+                (n0)-[:R]->(n1)-[:R]->(n3),
+                (n0)-[:R]->(n2)-[:R]->(n3),
+                (n3)-[:R]->(n0)",
+    )
+    .unwrap();
+
+    let cases = [
+        (
+            "promoted QPP WHERE pair",
+            "PROFILE MATCH p = ALL SHORTEST (a:N {id: 0}) \
+             ((u:N)-[r:R]->(v:N) WHERE u.ok = true AND v.ok = true){1,4} (b:N {id: 3}) \
+             RETURN b.id AS bid, length(p) AS len",
+            vec![vec![Value::Int(3), Value::Int(2)]],
+        ),
+        (
+            "multi-var QPP WHERE pair",
+            "PROFILE MATCH p = ANY SHORTEST (a:N {id: 0}) \
+             ((u:N)-[r:R]->(v:N) WHERE u.v < v.v){1,4} (b:N {id: 3}) \
+             RETURN b.id AS bid, length(p) AS len",
+            vec![vec![Value::Int(3), Value::Int(2)]],
+        ),
+        (
+            "same-node QPP pair",
+            "PROFILE MATCH p = ALL SHORTEST (a:N {id: 0}) \
+             ((u:N)-[r:R]->(v:N) WHERE u.ok = true AND v.ok = true){1,4} (b:N {id: 0}) \
+             RETURN b.id AS bid, length(p) AS len",
+            vec![vec![Value::Int(0), Value::Int(3)]],
+        ),
+        (
+            "promoted QPP WHERE fan",
+            "PROFILE MATCH p = ALL SHORTEST (a:N {id: 0}) \
+             ((u:N)-[r:R]->(v:N) WHERE u.ok = true AND v.ok = true){1,4} (b:N) \
+             RETURN b.id AS bid, length(p) AS len ORDER BY bid",
+            vec![
+                vec![Value::Int(0), Value::Int(3)],
+                vec![Value::Int(2), Value::Int(1)],
+                vec![Value::Int(3), Value::Int(2)],
+            ],
+        ),
+        (
+            "QPP loop anchor",
+            "PROFILE MATCH p = ALL SHORTEST (a:N) \
+             ((u:N)-[r:R]->(v:N) WHERE u.ok = true AND v.ok = true){1,4} (a) \
+             RETURN a.id AS aid, length(p) AS len ORDER BY aid",
+            vec![
+                vec![Value::Int(0), Value::Int(3)],
+                vec![Value::Int(2), Value::Int(3)],
+                vec![Value::Int(3), Value::Int(3)],
+            ],
+        ),
+    ];
+
+    let mut ops = Vec::new();
+    for (label, query, expected_rows) in cases {
+        let result = conn.query(query).unwrap();
+        assert_eq!(result.rows, expected_rows, "{label}: rows mismatch");
+        let tree = plan(&result);
+        let shortest = common::plan::find_node(tree, "Expand").expect("the expand operator");
+        let metrics = shortest.metrics.expect("the PROFILE metrics");
+        assert!(
+            metrics.reads.node_reads > 0,
+            "{label}: expected node reads on shortest operator: {metrics:?}"
+        );
+        assert!(
+            metrics.phases.seek_ns > 0,
+            "{label}: expected seek time on shortest operator: {metrics:?}"
+        );
+        ops.push(shortest.operator.clone());
+    }
+    assert!(
+        ops.windows(2).all(|w| w[0] == w[1]),
+        "all three QPP perturbations should land on the same operator shape: {ops:?}"
+    );
 }

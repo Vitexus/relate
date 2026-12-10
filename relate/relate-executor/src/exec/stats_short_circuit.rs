@@ -14,6 +14,7 @@ use crate::row::Row;
 use super::count_stats::count_only_stats_result;
 use super::index_aggregates::index_aggregates_result;
 use super::label_set_groups::label_set_groups_result;
+use super::scope::Scope;
 use super::seeded_count::seeded_count_result;
 use super::QueryResult;
 
@@ -58,6 +59,13 @@ impl<'a> SeedShape<'a> {
     }
 }
 
+/// The statistics short-circuits, one ladder: the count-only operator
+/// (LABS-370), the label-set groups (ADR-0589), and the index-backed
+/// aggregates over one labeled property (ADR-0611) — tried in order behind
+/// one eligibility gate. Only invoked without a PROFILE site attached, and
+/// only over a whole-population seed (one unbound row) or a single bound
+/// `CALL (x) { … }` seed row (ADR-0689).
+///
 /// `Ok(None)` = no rung took the statement (or the view or seed is not
 /// eligible, [`stats_view_serves`], checked once here), the clause loop's
 /// scan answers.
@@ -65,8 +73,8 @@ pub(super) fn stats_short_circuit(
     ctx: ExecCtx<'_>,
     clauses: &[Clause],
     seed_rows: &[Row],
-    scope: Option<&Row>,
-) -> Result<Option<(Vec<Row>, QueryResult)>> {
+    scope: Scope<'_>,
+) -> Result<Option<QueryResult>> {
     // ADR-0689: one bound seed row (a `CALL (x) { … }` body invocation)
     // answers only the count-only rung (its dynamic names were resolved
     // before the call, `resolve_seed_names`).

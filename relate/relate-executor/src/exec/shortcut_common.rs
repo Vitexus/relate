@@ -16,12 +16,13 @@ use crate::group_key::{row_key, GroupKey};
 use crate::overlay::{ExecGraph, RetainedTotal};
 use crate::row::Row;
 
-use super::classification::{ProjectionClass, ProjectionShape};
+use super::classification::ProjectionFields;
 use super::order::park_order_keys;
 use super::pattern_policies::node_occurrence_counts;
-use super::project::{project_classed, return_result, ProjectionInput};
-use super::scope::ProjectionFields;
+use super::project::{classed, project_classed, return_result, ProjectionInput};
+use super::scope::Scope;
 use super::QueryResult;
+use crate::exec::catalog::count_value;
 
 /// The population a pattern node's own shape can answer a whole-count
 /// for — the one classification both node arms share (LABS-851's
@@ -165,9 +166,14 @@ pub(crate) fn count_of(expr: &Expr) -> Option<Count<'_>> {
 /// row, so equal to `count(*)`) — the grouped recognizers' count arm,
 /// derived from the one [`count_of`] grammar.
 pub(super) fn is_node_count(expr: &Expr, var: &SmallName) -> bool {
+    is_pattern_count(expr, Some(var))
+}
+
+/// Whether `expr` is `count(*)` or `count(var)` for an optional node binding.
+pub(super) fn is_pattern_count(expr: &Expr, var: Option<&SmallName>) -> bool {
     match count_of(expr) {
         Some(Count::Star) => true,
-        Some(Count::Of(v)) => v == var,
+        Some(Count::Of(v)) => var == Some(v),
         None => false,
     }
 }
@@ -191,15 +197,18 @@ pub(super) struct GroupedPage<'a> {
 /// the source instead of fabricating projections it can evaluate) — with
 /// an identity projection of the output columns declaring the column
 /// shape the projector's class reads, the ORDER BY already rewritten
-/// onto them.
+/// onto them. The scope is the importing scope the clause runs under,
+/// like every sibling entry: the classification and the result columns
+/// both read it through the one seam — never a fabricated empty
+/// exclusion beside a scope-less column walk.
 pub(super) fn finish_grouped_rows(
     ctx: ExecCtx<'_>,
     clauses: &[Clause],
     items: &[Projection],
     page: GroupedPage<'_>,
     mut grouped: Vec<Row>,
-    scope: Option<&Row>,
-) -> Result<(Vec<Row>, QueryResult)> {
+    scope: Scope<'_>,
+) -> Result<QueryResult> {
     // The identity projection is a column declaration only — one
     // `Variable` per output name, never evaluated — and the names come
     // from the one walk ([`projection_names`]), not a second
@@ -214,7 +223,7 @@ pub(super) fn finish_grouped_rows(
         .collect();
     // The clause's one classification — built once here, parked through
     // and handed to the projection whole: the class's own parked-key plan
-    // ([`ProjectionClass::order_keys`]) both writes the grouped rows'
+    // (`ProjectionClass::order_keys`) both writes the grouped rows'
     // `__ord*` columns (every key already rewritten onto an output column,
     // so parking copies the column) and is the plan the projection reads
     // them back by, so the two cannot drift apart as two derived plans
@@ -228,7 +237,7 @@ pub(super) fn finish_grouped_rows(
         limit: page.limit,
         where_clause: None,
     };
-    let class = ProjectionClass::new(ctx.graph, &fields, ProjectionShape::decide(&fields)?);
+    let class = classed(ctx.graph, &fields, scope)?;
     for row in &mut grouped {
         park_order_keys(&class.order_keys, row, |expr, scope| {
             crate::eval::eval(ctx.graph, scope, expr, ctx.params)
@@ -239,10 +248,9 @@ pub(super) fn finish_grouped_rows(
         &class,
         ProjectionInput::SinkProjected(grouped),
         true,
-        scope,
+        scope.import_row(),
     )?;
-    let result = return_result(ctx.graph, items, clauses, &mut rows)?;
-    Ok((rows, result))
+    return_result(ctx.graph, items, clauses, &mut rows, scope)
 }
 
 /// The charged first-seen group table both grouped shortcuts fold into —
@@ -365,14 +373,6 @@ impl CountedGroups {
                 .expect("count overflow: a group sum past u64 is a broken store")
         })
     }
-}
-
-/// The one count emission: a group's summed count as the answer's Int —
-/// the conversion and its invariant stated once for every shortcut that
-/// answers a `count(*)` (the fold rung, the grouped rows, the label-set
-/// groups).
-pub(super) fn count_value(count: u64) -> Value {
-    Value::Int(i64::try_from(count).expect("a group count past i64 is a broken store"))
 }
 
 /// One grouped row under the shared emission policy: the summed count in

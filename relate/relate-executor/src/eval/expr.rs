@@ -16,22 +16,13 @@ use crate::overlay::ExecGraph;
 use crate::row::Row;
 
 use super::arithmetic::{add, concat, div, mod_op, mul, pow, sub};
+use super::case_fold::{cmp_case_folded, CaseFold, CaseFoldCmpOp, FoldedSides};
+use super::entity_access::reject_deleted_access;
+use super::function::unwrap_case_fold_expr;
 use super::map_source::virtual_own_prop;
 use super::regex_cache::regex_is_match;
 use super::string::char_range;
-use super::{bool_operand, eval, predicate_value_holds};
-
-pub(crate) fn reject_deleted_access(graph: &ExecGraph<'_>, v: &Value) -> Result<()> {
-    match v {
-        Value::Node(n) if graph.is_deleted_node(n.id) => Err(Error::deleted_entity_access(
-            "cannot access properties of a deleted node",
-        )),
-        Value::Relationship(r) if graph.is_deleted_rel(r.id) => Err(Error::deleted_entity_access(
-            "cannot access properties of a deleted relationship",
-        )),
-        _ => Ok(()),
-    }
-}
+use super::{bool_operand, eval, predicate_value_holds, short_circuit};
 
 /// `key` is the property name beside its plan-resolved token;
 /// `Token::Unresolved` for a key the plan never saw (a dynamic or
@@ -71,6 +62,96 @@ pub(crate) fn prop(graph: &ExecGraph<'_>, v: &Value, key: &NamedToken) -> Result
             }
         })
     })
+}
+
+/// Evaluate a binary operator over its operand expressions: zero-allocation
+/// ASCII case-fold comparison pre-emption (preserving left-to-right type-error
+/// precedence), then the absorbing-constant fold, the left operand, the
+/// `AND`/`OR` short-circuit, and finally the right operand.
+pub(crate) fn eval_binary(
+    graph: &ExecGraph<'_>,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+    op: BinaryOp,
+    left: &Expr,
+    right: &Expr,
+) -> Result<Value> {
+    if let Some(cmp_op) = CaseFoldCmpOp::from_binary(op) {
+        let (l_fold, l_expr) =
+            unwrap_case_fold_expr(left).map_or((None, left), |(f, inner)| (Some(f), inner));
+        let (r_fold, r_expr) =
+            unwrap_case_fold_expr(right).map_or((None, right), |(f, inner)| (Some(f), inner));
+        if let Some(sides) = FoldedSides::from_folds(l_fold, r_fold) {
+            let l = eval(graph, row, l_expr, params)?;
+            if sides.left.is_some() {
+                CaseFold::admit_arg(&l)?;
+            }
+            let r = eval(graph, row, r_expr, params)?;
+            return cmp_case_folded(graph, cmp_op, sides, l, r);
+        }
+    }
+    with_absorbing_fold(
+        op,
+        left,
+        right,
+        |folded| Ok(Value::Bool(folded)),
+        || {
+            eval_connective(graph, op, left, right, |operand| {
+                eval(graph, row, operand, params)
+            })
+        },
+    )
+}
+
+/// The one home of the absorbing-constant fold: `on_folded` answers a node
+/// a literal operand decides without reading the other (`x OR true`,
+/// `x AND false`), `otherwise` every other node. With [`eval_connective`]
+/// it is the two-step binary seam [`eval_binary`] and the
+/// aggregate-projection evaluator both run, each with its own operand
+/// evaluator (the aggregate pass also answers a folded node during
+/// discovery without walking either operand).
+pub(crate) fn with_absorbing_fold(
+    op: BinaryOp,
+    left: &Expr,
+    right: &Expr,
+    on_folded: impl FnOnce(bool) -> Result<Value>,
+    otherwise: impl FnOnce() -> Result<Value>,
+) -> Result<Value> {
+    // The absorbing-constant fold (`x OR true`, `x AND false`)
+    // runs at evaluation, not at lowering: REL8-2583 moved
+    // variable resolution to run over both operands unconditionally
+    // (`true OR zz` must still raise `UndefinedVariable`), so the
+    // fold can no longer discard the dead operand before that
+    // check sees it. Folding here instead keeps the dead operand's
+    // *runtime value* unevaluated, matching live Neo4j: `count(*)
+    // OR true` still returns `true` without ever evaluating
+    // `count(*)`. `absorbing_constant` only fires on a literal
+    // `true`/`false` operand; a dynamic left operand that decides
+    // (`n.flag OR (1 / 0 = 1)` with a true flag) is stopped by the
+    // runtime short-circuit below instead (ADR-0761).
+    match op.absorbing_constant(left, right) {
+        Some(folded) => on_folded(folded),
+        None => otherwise(),
+    }
+}
+
+/// A binary node [`with_absorbing_fold`] left open — the seam's second
+/// step: each operand read once through `eval_operand`, and `AND`/`OR`
+/// stop once the left operand decides (ADR-0761) without evaluating the
+/// right.
+pub(crate) fn eval_connective<'e>(
+    graph: &ExecGraph<'_>,
+    op: BinaryOp,
+    left: &'e Expr,
+    right: &'e Expr,
+    mut eval_operand: impl FnMut(&'e Expr) -> Result<Value>,
+) -> Result<Value> {
+    let l = eval_operand(left)?;
+    if let Some(decided) = short_circuit(op, &l)? {
+        return Ok(Value::Bool(decided));
+    }
+    let r = eval_operand(right)?;
+    binary(graph, op, l, r)
 }
 
 pub(crate) fn unary(op: UnaryOp, v: Value) -> Result<Value> {
@@ -222,7 +303,7 @@ fn binary_inner(
 
 /// The side a comparison operator orders its operands on — the direction
 /// the expression evaluator and the index range seek both read.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OrderingSide {
     Greater,
     Less,
@@ -238,6 +319,7 @@ impl OrderingSide {
 /// One ordering operator: the direction it orders on, whether an
 /// incomparable-but-equal pair satisfies it (the `<=`/`>=` disjunct
 /// `a = b`), and the predicate over `Value::compare` that pair determines.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct OrderingOperator {
     pub(crate) side: OrderingSide,
     pub(crate) equality_allowed: bool,
@@ -259,6 +341,15 @@ impl OrderingOperator {
             side,
             equality_allowed,
             pred,
+        }
+    }
+
+    pub(crate) const fn binary_op(self) -> BinaryOp {
+        match (self.side, self.equality_allowed) {
+            (OrderingSide::Less, false) => BinaryOp::Lt,
+            (OrderingSide::Less, true) => BinaryOp::Lte,
+            (OrderingSide::Greater, false) => BinaryOp::Gt,
+            (OrderingSide::Greater, true) => BinaryOp::Gte,
         }
     }
 }
@@ -528,15 +619,43 @@ fn slice_bounds(
 }
 
 /// The row-scalar CASE evaluation: the shared [`eval_case_with`] policy
-/// over `eval` against one row.
+/// over `eval` against one row. The row the arm predicates run against
+/// (the row plus the operand's hidden column) is built once per CASE
+/// evaluation, on the first predicate, not once per arm.
 pub(crate) fn eval_case(
     graph: &ExecGraph<'_>,
     row: &Row,
     params: &BTreeMap<String, Value>,
+    operand: Option<&Expr>,
     when_then: &[(Expr, Expr)],
     else_expr: &Option<Box<Expr>>,
 ) -> Result<Value> {
-    eval_case_with(when_then, else_expr, |expr| eval(graph, row, expr, params))
+    let mut arm_row: Option<Row> = None;
+    eval_case_with(operand, when_then, else_expr, |expr, bound| match bound {
+        Some(value) => {
+            let arm_row = arm_row.get_or_insert_with(|| row_with_case_operand(graph, row, value));
+            eval(graph, arm_row, expr, params)
+        }
+        None => eval(graph, row, expr, params),
+    })
+}
+
+/// `row` extended with the CASE operand's evaluated `value` in the hidden
+/// operand column.
+fn row_with_case_operand(graph: &ExecGraph<'_>, row: &Row, value: &Value) -> Row {
+    let mut bound = row.clone();
+    bound.insert(graph.case_operand_slot().to_string(), value.clone());
+    bound
+}
+
+/// The value of [`Expr::CaseOperand`] in `row`: the operand parked by
+/// [`row_with_case_operand`]. A row without the column is an evaluation
+/// that reached a placeholder outside its CASE's predicates, a contract
+/// break reported as such, never a value.
+pub(crate) fn case_operand_value(graph: &ExecGraph<'_>, row: &Row) -> Result<Value> {
+    row.get(&graph.case_operand_slot())
+        .cloned()
+        .ok_or_else(|| Error::internal("a CASE operand reference was evaluated outside its CASE"))
 }
 
 /// The one CASE selection policy, read by both CASE evaluations — the
@@ -544,23 +663,33 @@ pub(crate) fn eval_case(
 /// so the two cannot drift on laziness or predicate policy. Every arm's
 /// condition is a predicate — the one canonical helper the other
 /// predicate positions read ([`predicate_value_holds`]): the parser
-/// lowers a simple-CASE test operand into the arm's equality comparison,
-/// so first-true wins and an arm that is not true falls through to the
+/// lowers a simple-CASE test operand into the arm's predicate, so
+/// first-true wins and an arm that is not true falls through to the
 /// next; a runtime non-boolean condition is the typed rejection, never a
-/// silent fall-through to ELSE. Only the selected branch evaluates
-/// through `eval_expr`: an unselected THEN or ELSE never runs.
+/// silent fall-through to ELSE. A test operand that is not a stable read
+/// (`operand`) is evaluated exactly once, before the first arm, and
+/// `eval_expr` receives its value (`Some`) for every arm predicate so the
+/// caller can bind it for [`Expr::CaseOperand`]; the operand, the results
+/// and ELSE evaluate with `None`. A nondeterministic or costly operand is
+/// therefore never re-evaluated per arm. Only the selected branch
+/// evaluates its THEN or ELSE: an unselected one never runs.
 pub(crate) fn eval_case_with<'e>(
+    operand: Option<&'e Expr>,
     when_then: &'e [(Expr, Expr)],
     else_expr: &'e Option<Box<Expr>>,
-    mut eval_expr: impl FnMut(&'e Expr) -> Result<Value>,
+    mut eval_expr: impl FnMut(&'e Expr, Option<&Value>) -> Result<Value>,
 ) -> Result<Value> {
+    let operand_value = match operand {
+        Some(operand) => Some(eval_expr(operand, None)?),
+        None => None,
+    };
     for (when, then) in when_then {
-        if predicate_value_holds(&eval_expr(when)?)? {
-            return eval_expr(then);
+        if predicate_value_holds(&eval_expr(when, operand_value.as_ref())?)? {
+            return eval_expr(then, None);
         }
     }
     match else_expr {
-        Some(e) => eval_expr(e),
+        Some(e) => eval_expr(e, None),
         None => Ok(Value::Null),
     }
 }

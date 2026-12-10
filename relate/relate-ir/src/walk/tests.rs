@@ -2,7 +2,7 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::{Clause, NodePattern, PathPattern, PatternElement, RelPattern};
+use crate::{Clause, NodePattern, PathPattern, PatternElement, RelPattern, SubqueryOrigin};
 
 fn var(name: &str) -> Expr {
     Expr::Variable(name.into())
@@ -23,6 +23,7 @@ fn scope_bearing_variants_read_the_graph_and_match_children_skip_set() {
         is_shortest_path_function: false,
     };
     let query = || crate::Query {
+        value_defs: vec![],
         parts: vec![],
         union_all: vec![],
         next: None,
@@ -30,11 +31,17 @@ fn scope_bearing_variants_read_the_graph_and_match_children_skip_set() {
     let bearing: Vec<Expr> = vec![
         Expr::PatternPred { path: path.clone() },
         Expr::ShortestPath { all: false, path },
-        Expr::ExistsSubquery { query: query() },
-        Expr::CountSubquery { query: query() },
+        Expr::ExistsSubquery {
+            query: query(),
+            origin: SubqueryOrigin::Subquery,
+        },
+        Expr::CountSubquery {
+            query: query(),
+            origin: SubqueryOrigin::Subquery,
+        },
         Expr::CollectSubquery {
             query: query(),
-            path_shadow: None,
+            origin: SubqueryOrigin::Subquery,
         },
     ];
     for expr in &bearing {
@@ -58,6 +65,7 @@ fn map_children_visits_every_traversable_subtree() {
     // must reach every one, not just Unary/Binary/Function.
     let marker = Expr::Variable("marker".into());
     let expr = Expr::Case {
+        operand: Some(Box::new(Expr::List(vec![marker.clone()]))),
         when_then: vec![(
             Expr::List(vec![marker.clone()]),
             Expr::List(vec![marker.clone()]),
@@ -233,6 +241,74 @@ fn expr_vars_excludes_comprehension_bound_idents() {
     assert!(vars.contains("x"));
 }
 
+/// `COLLECT { MATCH (a) WHERE a.v = n RETURN m }`: the body binds `a`, so
+/// only `n` and `m` are correlated reads, while [`expr_vars`] keeps its
+/// mentions over-approximation.
+#[test]
+fn correlated_reads_drop_the_names_a_subquery_body_binds() {
+    use crate::ast::body_descent_fixtures::{body, return_clause};
+    let node = NodePattern {
+        variable: Some("a".into()),
+        labels: Vec::new(),
+        label_expr: None,
+        properties: None,
+        prop_keys: Vec::new(),
+        where_clause: None,
+        force_scan: false,
+    };
+    let path = PathPattern {
+        variable: None,
+        subpath_variable: None,
+        length_variable: None,
+        elements: vec![PatternElement::Node(node.clone())],
+        nodes: vec![node],
+        rels: Vec::new(),
+        where_clause: None,
+        mode: None,
+        selector: None,
+        is_shortest_path_function: false,
+    };
+    let matched = Clause::Match {
+        optional: false,
+        match_mode: crate::MatchMode::DifferentRelationships,
+        patterns: vec![path],
+        where_clause: Some(Expr::Binary {
+            op: crate::BinaryOp::Eq,
+            left: Box::new(Expr::Property {
+                expr: Box::new(var("a")),
+                key: "v".into(),
+                key_id: relate_names::Token::Unresolved,
+            }),
+            right: Box::new(var("n")),
+        }),
+        using_index: Vec::new(),
+        using_join: Vec::new(),
+        search: None,
+    };
+    let expr = Expr::CollectSubquery {
+        query: body(vec![
+            matched,
+            return_clause(vec![crate::Projection {
+                expr: var("m"),
+                alias: None,
+                source_text: None,
+            }]),
+        ]),
+        origin: SubqueryOrigin::Comprehension { path_shadow: None },
+    };
+    let sorted = |vars: HashSet<String>| {
+        let mut names: Vec<String> = vars.into_iter().collect();
+        names.sort_unstable();
+        names
+    };
+    let mut mentions = HashSet::new();
+    expr_vars(&expr, &mut mentions);
+    assert_eq!(sorted(mentions), ["a", "m", "n"]);
+    assert!(all_correlated_vars_satisfy(&expr, |name| name != "a"));
+    assert!(!all_correlated_vars_satisfy(&expr, |name| name != "n"));
+    assert!(!all_vars_satisfy(&expr, |name| name != "a"));
+}
+
 #[test]
 fn expr_vars_collects_map_projection_variable_items() {
     let expr = Expr::MapProjection {
@@ -253,6 +329,32 @@ fn expr_vars_collects_map_projection_variable_items() {
     assert!(vars.contains("v"));
     assert!(vars.contains("w"));
     assert_eq!(vars.len(), 3);
+}
+
+#[test]
+fn single_var_probes_answer_over_the_one_fold() {
+    // `single_var_of`: the sole variable, or `None` for zero and for two
+    // or more distinct variables.
+    assert_eq!(single_var_of(&var("x")), Some("x".into()));
+    assert_eq!(single_var_of(&Expr::List(vec![])), None);
+    let two = Expr::Binary {
+        op: crate::BinaryOp::Add,
+        left: Box::new(var("x")),
+        right: Box::new(var("y")),
+    };
+    assert_eq!(single_var_of(&two), None);
+    let same_twice = Expr::List(vec![var("x"), var("x")]);
+    assert_eq!(single_var_of(&same_twice), Some("x".into()));
+    // `single_var_of_besides` with a membership-excluded name: the same
+    // probe over every variable but `skip` — the skipped name alone
+    // contributing nothing.
+    let skip: SmallName = "x".into();
+    let but_skip = |name: &SmallName| name == &skip;
+    assert_eq!(single_var_of_besides(&two, but_skip), Some("y".into()));
+    assert_eq!(single_var_of_besides(&var("x"), but_skip), None);
+    assert_eq!(single_var_of_besides(&same_twice, but_skip), None);
+    let x_and_y = Expr::List(vec![var("x"), var("y")]);
+    assert_eq!(single_var_of_besides(&x_and_y, but_skip), Some("y".into()));
 }
 
 #[test]
@@ -398,7 +500,9 @@ fn references_any_treats_a_subquery_body_as_opaque() {
     use std::collections::HashSet;
 
     let query = crate::Query {
+        value_defs: Vec::new(),
         parts: vec![crate::SingleQuery {
+            value_defs: Vec::new(),
             clauses: vec![Clause::Return {
                 distinct: false,
                 group_by: None,
@@ -415,7 +519,10 @@ fn references_any_treats_a_subquery_body_as_opaque() {
         union_all: Vec::new(),
         next: None,
     };
-    let expr = Expr::ExistsSubquery { query };
+    let expr = Expr::ExistsSubquery {
+        query,
+        origin: SubqueryOrigin::Subquery,
+    };
     let names: HashSet<String> = ["outer".to_string()].into_iter().collect();
     assert!(!references_any(&expr, &names));
 }

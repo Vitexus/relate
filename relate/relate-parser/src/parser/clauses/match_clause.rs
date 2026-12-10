@@ -13,9 +13,9 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UsingHintKind {
     /// The index-hint family: which [`IndexHintKind`] the introducer
-    /// word names — the plain `INDEX`, `RANGE INDEX` and `TEXT INDEX`
-    /// spellings are rows of this one variant, parsed by one dispatch
-    /// arm.
+    /// word names — the plain `INDEX`, `RANGE INDEX`, `TEXT INDEX`, and
+    /// `POINT INDEX` spellings are rows of this one variant, parsed by
+    /// one dispatch arm.
     IndexOf(IndexHintKind),
     Join,
     Scan,
@@ -24,10 +24,11 @@ enum UsingHintKind {
 impl UsingHintKind {
     /// (kind, introducer word) — the one table; the rendered spelling is
     /// derived ([`Self::as_written`]), never stored beside it.
-    const ALL: [(Self, &'static str); 5] = [
+    const ALL: [(Self, &'static str); 6] = [
         (Self::IndexOf(IndexHintKind::Index), "index"),
         (Self::IndexOf(IndexHintKind::RangeIndex), "range"),
         (Self::IndexOf(IndexHintKind::TextIndex), "text"),
+        (Self::IndexOf(IndexHintKind::PointIndex), "point"),
         (Self::Join, "join"),
         (Self::Scan, "scan"),
     ];
@@ -58,8 +59,8 @@ impl UsingHintKind {
     }
 
     /// The kinds as the fallthrough error lists them —
-    /// `INDEX, RANGE INDEX, TEXT INDEX, JOIN, or SCAN` — rendered from
-    /// [`Self::ALL`] through [`Self::as_written`].
+    /// `INDEX, RANGE INDEX, TEXT INDEX, POINT INDEX, JOIN, or SCAN` —
+    /// rendered from [`Self::ALL`] through [`Self::as_written`].
     fn rendered_list() -> String {
         let rendered: Vec<&str> = Self::ALL
             .iter()
@@ -121,7 +122,7 @@ impl<'a> Parser<'a> {
             where_expr = Some(self.parse_expression()?);
         }
 
-        Ok(Clause::Match(MatchClause {
+        Ok(Clause::Match(Spanned::synthetic(MatchClause {
             optional,
             match_mode,
             pattern,
@@ -130,14 +131,15 @@ impl<'a> Parser<'a> {
             using_join: hints.join,
             where_expr,
             search,
-        }))
+        })))
     }
 
     /// CIP-79: zero or more USING planner hints directly after a MATCH
     /// clause's pattern — `USING INDEX [SEEK] <var>:<Label>(<prop>[,
-    /// <prop>...])`, `USING RANGE INDEX <var>:<Label>(<prop>[, ...])`
-    /// and `USING TEXT INDEX <var>:<Label>(<prop>[, ...])` (neither
-    /// typed spelling takes a SEEK modifier), `USING SCAN <var>:<Label>`
+    /// <prop>...])`, `USING RANGE INDEX <var>:<Label>(<prop>[, ...])`,
+    /// `USING TEXT INDEX <var>:<Label>(<prop>[, ...])`, and
+    /// `USING POINT INDEX <var>:<Label>(<prop>[, ...])` (none of the
+    /// typed spellings take a SEEK modifier), `USING SCAN <var>:<Label>`
     /// and `USING JOIN ON <var>[, <var>...]`. `USING` is a non-reserved
     /// word (never added to `token.rs`'s keyword table), recognized by
     /// spelling like `SEARCH`/`FILTER` above. The SCAN variable is
@@ -150,26 +152,34 @@ impl<'a> Parser<'a> {
     pub(in crate::parser) fn parse_using_hints(&mut self) -> ParseResult<UsingHints> {
         let mut hints = UsingHints::default();
         while self.peek_is_ident("using") {
+            let hint_at = self.start_offset();
             self.next_token(); // consume USING
             let kind_tok = self.next_token();
             match UsingHintKind::from_introducer(&kind_tok.literal) {
                 Some(UsingHintKind::IndexOf(ast_kind)) => {
                     // The index family, one arm; the spellings differ
                     // only in what follows the kind word. A typed
-                    // spelling (`RANGE INDEX`, `TEXT INDEX`): the INDEX
-                    // word is part of the spelling, gated exactly like
-                    // the join arm's `ON` (a bare `USING RANGE` or
-                    // `USING TEXT` names no hint). The plain spelling:
+                    // spelling (`RANGE INDEX`, `TEXT INDEX`,
+                    // `POINT INDEX`): the INDEX word is part of the
+                    // spelling, gated exactly like the join arm's `ON`
+                    // (a bare `USING RANGE`, `USING TEXT`, or
+                    // `USING POINT` names no hint). The plain spelling:
                     // the kind word *was* the INDEX token, and the
                     // optional `SEEK` modifier may follow --
                     // `USING INDEX [SEEK] n:Label(prop)` -- same hint,
                     // just a stronger one.
-                    if ast_kind != IndexHintKind::Index {
+                    let kind = if ast_kind != IndexHintKind::Index {
                         self.expect(TokenType::INDEX)?;
+                        ast_kind
                     } else if self.peek_is_ident("seek") {
                         self.next_token();
-                    }
-                    hints.index.push(self.parse_index_hint_tail(ast_kind)?);
+                        IndexHintKind::IndexSeek
+                    } else {
+                        IndexHintKind::Index
+                    };
+                    let mut hint = self.parse_index_hint_tail(kind)?;
+                    hint.span = SourceSpan(self.span_from(hint_at));
+                    hints.index.push(hint);
                 }
                 Some(UsingHintKind::Join) => {
                     // `ON` is mandatory in `USING JOIN ON <var>…` — every
@@ -177,13 +187,23 @@ impl<'a> Parser<'a> {
                     // it, and live Neo4j rejects the bare form.
                     self.expect(TokenType::ON)?;
                     let variables = self.parse_identifier_list()?;
-                    hints.join.push(crate::ast::JoinHint { variables });
+                    hints.join.push(crate::ast::JoinHint {
+                        span: SourceSpan(self.span_from(hint_at)),
+                        variables,
+                    });
                 }
                 Some(UsingHintKind::Scan) => {
+                    let variable_at = self.start_offset();
                     let variable = self.parse_bare_name("identifier")?;
+                    let variable_span = SourceSpan(self.span_from(variable_at));
                     self.expect(TokenType::Colon)?;
                     let label = self.parse_label_name()?;
-                    hints.scan.push(crate::ast::ScanHint { variable, label });
+                    hints.scan.push(crate::ast::ScanHint {
+                        span: SourceSpan(self.span_from(hint_at)),
+                        variable_span,
+                        variable,
+                        label,
+                    });
                 }
                 None => {
                     return Err(self.error_at_token(
@@ -202,16 +222,20 @@ impl<'a> Parser<'a> {
 
     /// The index-hint tail after the kind words —
     /// `<variable>:<Label>(<property>[, …])` — shared by the plain,
-    /// RANGE and TEXT spellings: the one parse of the variable, label
-    /// and property list.
+    /// RANGE, TEXT, and POINT spellings: the one parse of the variable,
+    /// label and property list.
     fn parse_index_hint_tail(&mut self, kind: IndexHintKind) -> ParseResult<crate::ast::IndexHint> {
+        let variable_at = self.start_offset();
         let variable = self.parse_bare_name("identifier")?; // variable
+        let variable_span = SourceSpan(self.span_from(variable_at));
         self.expect(TokenType::Colon)?;
         let label = self.parse_label_name()?;
         self.expect(TokenType::LeftParen)?;
         let properties = self.parse_identifier_list()?;
         self.expect(TokenType::RightParen)?;
         Ok(crate::ast::IndexHint {
+            span: SourceSpan::default(),
+            variable_span,
             kind,
             variable,
             label,
@@ -317,7 +341,7 @@ impl<'a> Parser<'a> {
     /// two clause-level mixing rules a single MATCH can break.
     pub(in crate::parser) fn validate_path_modes(
         &self,
-        pattern: &[PatternPath],
+        pattern: &[Spanned<PatternPath>],
         match_mode: MatchMode,
         match_mode_explicit: bool,
     ) -> ParseResult<()> {

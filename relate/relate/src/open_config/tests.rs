@@ -341,8 +341,8 @@ fn workspace_limit_setting_enables_only_when_positive() {
     );
 }
 
-/// LABS-610: the traversal-depth knob resolves flag first, then the
-/// environment, then 500; 0 and anything over the 2000 ceiling fail.
+/// ADR-0466 / ADR-0843: the traversal-depth knob resolves flag first, then the
+/// environment, then 500; 0 and anything over the 10000 ceiling fail.
 #[test]
 fn traversal_depth_resolves_default_flag_and_env_contract() {
     assert_eq!(
@@ -350,8 +350,8 @@ fn traversal_depth_resolves_default_flag_and_env_contract() {
         None
     );
     assert_eq!(
-        max_traversal_depth_from_setting(Ok("2000".to_string())).unwrap(),
-        Some(2000)
+        max_traversal_depth_from_setting(Ok("10000".to_string())).unwrap(),
+        Some(10000)
     );
     // A blank value is unset; a present-but-unreadable one fails open.
     assert_eq!(
@@ -366,7 +366,7 @@ fn traversal_depth_resolves_default_flag_and_env_contract() {
         .to_string()
         .contains("RELATE_MAX_TRAVERSAL_DEPTH")
     );
-    for bad in ["0", "2001", "nope"] {
+    for bad in ["0", "10001", "nope"] {
         let err = max_traversal_depth_from_setting(Ok(bad.to_string())).unwrap_err();
         assert!(
             err.to_string().contains("RELATE_MAX_TRAVERSAL_DEPTH"),
@@ -386,7 +386,7 @@ fn traversal_depth_resolves_default_flag_and_env_contract() {
     .unwrap_err();
     assert!(
         zero.to_string()
-            .contains("invalid max_traversal_depth: must be between 1 and 2000"),
+            .contains("invalid max_traversal_depth: must be between 1 and 10000"),
         "{zero}"
     );
 }
@@ -640,4 +640,47 @@ fn expression_memo_budget_resolution_defaults_and_fails_loud() {
     };
     let err = resolve_expression_memo_budget(&opts).unwrap_err();
     assert!(err.to_string().contains("expression_memo_budget"), "{err}");
+}
+
+#[test]
+fn checkpoint_interval_setting_unset_blank_valid_and_unparseable() {
+    use std::env::VarError;
+    for blank in [
+        Err(VarError::NotPresent),
+        Ok(String::new()),
+        Ok("  ".into()),
+    ] {
+        assert_eq!(checkpoint_interval_from_setting(blank).unwrap(), None);
+    }
+    assert_eq!(
+        checkpoint_interval_from_setting(Ok("45".into())).unwrap(),
+        Some(Duration::from_secs(45))
+    );
+    assert_eq!(
+        checkpoint_interval_from_setting(Ok("0".into())).unwrap(),
+        Some(Duration::ZERO)
+    );
+    for bad in ["abc", "-1", "1.5", "300s"] {
+        let err = checkpoint_interval_from_setting(Ok(bad.into()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("RELATE_CHECKPOINT_INTERVAL_SECS"), "{err}");
+        assert!(err.contains(bad), "{err}");
+    }
+    let err = checkpoint_interval_from_setting(Err(VarError::NotUnicode("\u{1}".into())))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("RELATE_CHECKPOINT_INTERVAL_SECS"), "{err}");
+}
+
+#[test]
+fn load_csv_dir_setting_blank_is_unset_and_a_value_is_kept_as_written() {
+    use std::ffi::OsString;
+    assert_eq!(load_csv_dir_from_setting(None), None);
+    assert_eq!(load_csv_dir_from_setting(Some(OsString::new())), None);
+    assert_eq!(load_csv_dir_from_setting(Some("  ".into())), None);
+    assert_eq!(
+        load_csv_dir_from_setting(Some("/data/csv".into())),
+        Some(std::path::PathBuf::from("/data/csv"))
+    );
 }

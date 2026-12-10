@@ -8,7 +8,7 @@
 use relate_core::{Error, Result};
 use relate_error::{EngineError, ErrorKind};
 use relate_parser::{
-    Clause, Expr, LocalCallableKind, LocalDefinition, LocalDefinitionBody, LocalOutput,
+    Clause, Expr, ExprKind, LocalCallableKind, LocalDefinition, LocalDefinitionBody, LocalOutput,
     LocalOutputField, ReturnClause, Statement,
 };
 
@@ -61,8 +61,8 @@ pub(super) fn validate_definition(definition: &LocalDefinition) -> Result<()> {
 /// is raised at the detection point -- no defer-through-flag detour.
 fn check_default_is_constant(default: &Expr) -> Result<()> {
     let mut visit = |expr: &Expr| -> std::result::Result<(), EngineError> {
-        match expr {
-            Expr::Variable(name) => Err(rejection(format!(
+        match &expr.kind {
+            ExprKind::Variable(name) => Err(rejection(format!(
                 "default values of local callable parameters may not reference variables \
                  (found {name})"
             ))),
@@ -219,6 +219,16 @@ fn check_union_arms_export_head_names(body: &Statement) -> Result<()> {
 /// rewrite's probes, via thin variants) consults.
 pub(super) fn terminal_return(stmt: &Statement) -> Option<&ReturnClause> {
     match stmt.clauses.last() {
+        Some(Clause::Return(ret)) => Some(ret),
+        _ => None,
+    }
+}
+
+/// [`terminal_return`]'s mutable twin: the same extraction for the
+/// rewrite's in-place final-item mapping -- one spelling of the
+/// terminal-RETURN position, both halves.
+pub(super) fn terminal_return_mut(stmt: &mut Statement) -> Option<&mut ReturnClause> {
+    match stmt.clauses.last_mut() {
         Some(Clause::Return(ret)) => Some(ret),
         _ => None,
     }
@@ -401,7 +411,10 @@ fn link_shape(link: &Statement) -> LinkShape {
     }
     if matches!(
         &ret.limit,
-        Some(Expr::Literal(relate_parser::LiteralValue::Integer(1)))
+        Some(Expr {
+            kind: ExprKind::Literal(relate_parser::LiteralValue::Integer(1)),
+            ..
+        })
     ) {
         return LinkShape::Scalar(ScalarShape::LimitOne);
     }
@@ -496,25 +509,47 @@ pub(super) fn conditional_arms_return(body: &Statement) -> bool {
 
 /// The columns a procedure body exports, in projection order: `None`
 /// when the body does not export (a FINISH/void body).
-pub(crate) fn body_export_names(body: &Statement) -> Option<Vec<SmallName>> {
-    let set = crate::output_vars::compute_subquery_output_vars(body)?;
+/// The chain-aware export-name derivation of a procedure body, the two
+/// facts its rewrite-side readers need kept separate: `Ok(None)` is a
+/// body with no link whose terminal RETURN exports (the FINISH shape),
+/// `Ok(Some(names))` the export set in projection order, and `Err` a
+/// terminal-RETURN item the naming rule cannot name — the authored
+/// rejection the 42N21 aliasing gate owns (it runs first, so `Err` is
+/// the defensive arm here), riding out so the caller spells what it
+/// does with it, never merging the two facts back. The one derivation
+/// the rewrite's output classification and its yield mapping both read
+/// — never a second `terminal_names` walk beside it.
+pub(super) fn chain_export_names(body: &Statement) -> Result<Option<Vec<SmallName>>> {
+    let Some(set) = crate::output_vars::compute_subquery_output_vars(body) else {
+        return Ok(None);
+    };
     for link in chain_links(body) {
         match terminal_names(link) {
             Ok(Some(names)) => {
                 if names.iter().all(|name| set.contains(name)) {
-                    return Some(names);
+                    return Ok(Some(names));
                 }
-                return None;
+                return Ok(None);
             }
             // No terminal RETURN on this link: a later one may still
             // export.
             Ok(None) => continue,
             // An unnameable item is the 42N21 gate's rejection (it runs
-            // first); this link contributes no names.
-            Err(_) => continue,
+            // first, and its own walk covers every link); this link
+            // contributes no names.
+            Err(rejection) => return Err(rejection),
         }
     }
-    None
+    Ok(None)
+}
+
+/// The validation-side export set: [`chain_export_names`]' derivation
+/// with the defensive `Err` arm read as "no export set" — the 42N21
+/// aliasing gate owns the unnameable-item rejection, runs first on the
+/// same body, and its own walk covers every link, so an `Err` here can
+/// only reach a body that gate already refused.
+pub(crate) fn body_export_names(body: &Statement) -> Option<Vec<SmallName>> {
+    chain_export_names(body).ok().flatten()
 }
 
 /// The call-site rules a local procedure call is judged by before the

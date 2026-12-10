@@ -6,7 +6,7 @@ use std::path::Path;
 
 use relate_catalog::IndexDef;
 use relate_engine_api::GraphExport;
-use relate_storage::{checkpoint_at, init_empty_wal, parse_uri_creating, DESTINATION_EXISTS};
+use relate_storage::{checkpoint_at, init_empty_wal, parse_uri_creating};
 
 use crate::error::{ImportError, Result};
 use crate::graph::GraphBuilder;
@@ -22,7 +22,7 @@ pub fn publish(
         .map_err(ImportError::fatal)?;
     let target = match parse_uri_creating(database, None, None) {
         Ok(t) => t,
-        Err(relate_core::Error::Storage(m)) if m.starts_with(DESTINATION_EXISTS) => {
+        Err(relate_core::Error::DestinationExists { .. }) => {
             return Err(ImportError::Conflict(format!(
                 "'{database}' already exists; choose a new --database path or remove it"
             )))
@@ -30,8 +30,13 @@ pub fn publish(
         Err(e) => return Err(ImportError::fatal(e)),
     };
     // The dump's reported marker has no consumer here (the
-    // migrate-on-open report owns it, ADR-0747).
-    let written = checkpoint_at(&target, &graph, 0, graph.commit_ts(), None)
+    // migrate-on-open report owns it, ADR-0747). The cut's admission
+    // set is the empty one, honestly: `parse_uri_creating` made this
+    // destination exclusively (an existing root refuses above), so it
+    // holds no `relate.yaml` — a freshly created import destination
+    // has no contract to admit under (ADR-0804), and an imported node
+    // can never land in a path a contract excludes.
+    let written = checkpoint_at(&target, &graph, 0, graph.commit_ts(), None, &[])
         .and_then(|_| init_empty_wal(&target, 0));
     drop(target);
     written.map_err(|e| remove_created(database, ImportError::fatal(e)))?;

@@ -13,7 +13,7 @@ pub use relate_ir::{
 };
 
 use crate::ast::tree::{expr_contains, SubqueryDescent};
-use relate_parser::{Expr, FunctionCallExpr, GroupBySpec, ReturnItem};
+use relate_parser::{Expr, ExprKind, FunctionCallExpr, GroupBySpec, ReturnItem};
 
 mod alias;
 
@@ -69,8 +69,8 @@ pub(crate) fn contains_aggregation_anywhere(expr: &Expr) -> bool {
 /// its kind's arity contract refuses — the call's own arity rejection is
 /// the reference's first answer, ahead of any operand typing around it.
 pub(crate) fn contains_misshapen_aggregate(expr: &Expr) -> bool {
-    contains_where(expr, Reach::Full, |node| match node {
-        Expr::FunctionCall(call) => misshapen_aggregate(call).is_some(),
+    contains_where(expr, Reach::Full, |node| match &node.kind {
+        ExprKind::FunctionCall(call) => misshapen_aggregate(call).is_some(),
         _ => false,
     })
 }
@@ -96,7 +96,7 @@ pub(crate) fn misshapen_aggregate(call: &FunctionCallExpr) -> Option<AggregateKi
 pub(crate) fn contains_non_collect_aggregation(expr: &Expr) -> bool {
     contains_where(expr, Reach::Historical, |node| {
         is_aggregation_node(node)
-            && !matches!(node, Expr::FunctionCall(fc) if fc.name.with_str(is_collect_aggregate))
+            && !matches!(&node.kind, ExprKind::FunctionCall(fc) if fc.name.with_str(is_collect_aggregate))
     })
 }
 
@@ -117,7 +117,7 @@ pub(crate) fn contains_non_collect_aggregation(expr: &Expr) -> bool {
 pub(crate) fn contains_unbounded_aggregate(expr: &Expr) -> bool {
     contains_where(expr, Reach::Full, |node| {
         is_aggregation_node(node)
-            && matches!(node, Expr::FunctionCall(fc) if fc.name.with_str(is_collect_aggregate))
+            && matches!(&node.kind, ExprKind::FunctionCall(fc) if fc.name.with_str(is_collect_aggregate))
     })
 }
 
@@ -128,7 +128,7 @@ pub(crate) fn contains_unbounded_aggregate(expr: &Expr) -> bool {
 /// of its own, so it does not count.
 pub(crate) fn contains_pattern_comprehension(expr: &Expr) -> bool {
     contains_where(expr, Reach::Full, |node| {
-        matches!(node, Expr::PatternComprehension(_))
+        matches!(&node.kind, ExprKind::PatternComprehension(_))
     })
 }
 
@@ -169,24 +169,52 @@ fn contains_where(expr: &Expr, reach: Reach, admit: impl Fn(&Expr) -> bool) -> b
 /// aggregate function call). The aggregation predicates differ only in
 /// reach, never in this node test.
 fn is_aggregation_node(node: &Expr) -> bool {
-    matches!(node, Expr::CountStar)
-        || matches!(node, Expr::FunctionCall(fc) if fc.name.with_str(is_aggregate_name))
+    matches!(&node.kind, ExprKind::CountStar)
+        || matches!(&node.kind, ExprKind::FunctionCall(fc) if fc.name.with_str(is_aggregate_name))
+}
+
+/// The two operand sides of an aggregation-transparent infix expression
+/// (`Binary`, `Comparison`, `ChronologicalCompare`) — the single vocabulary
+/// shared by [`agg_transparent_enter_child`] and ORDER BY mixed-side validation.
+pub(crate) fn infix_sides(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    match &expr.kind {
+        ExprKind::Binary(b) => Some((&b.left, &b.right)),
+        ExprKind::Comparison(c) => Some((&c.left, &c.right)),
+        ExprKind::ChronologicalCompare(c) => Some((&c.left, &c.right)),
+        _ => None,
+    }
+}
+
+/// The shared aggregation-transparent child-descent vocabulary: infix
+/// operands ([`infix_sides`]), Unary/Paren inner expressions, Property
+/// *values* (dynamic property keys excluded via
+/// [`crate::ast::collect::lexical_identity_excluded`]), and StringInterp
+/// embeds. Function-call arguments and subscript indices/bounds are *not*
+/// part of this vocabulary; callers that also descend into calls and
+/// subscript bases use [`historical_enter_child`].
+pub(crate) fn agg_transparent_enter_child(parent: &Expr, child: &Expr) -> bool {
+    if infix_sides(parent).is_some() {
+        return true;
+    }
+    match &parent.kind {
+        ExprKind::Unary(_) | ExprKind::Paren(_) => true,
+        // A dynamic property key (`n[<expr>]`) is excluded by the crate's
+        // canonical lexical-identity predicate; the value side stays visible.
+        ExprKind::Property(_) => !crate::ast::collect::lexical_identity_excluded(parent, child),
+        // String-interpolation embeds are full expressions and must be walked.
+        ExprKind::StringInterp(_) => true,
+        _ => false,
+    }
 }
 
 /// The historical child-descent filter: the reach the aggregation predicates
-/// have always had (see [`Reach::Historical`]).
-fn historical_enter_child(parent: &Expr, child: &Expr) -> bool {
-    match parent {
-        Expr::Property(p) => std::ptr::eq(child, &p.expr),
-        Expr::Subscript(s) => std::ptr::eq(child, &s.expr),
-        Expr::FunctionCall(_)
-        | Expr::Binary(_)
-        | Expr::Unary(_)
-        | Expr::Paren(_)
-        | Expr::Comparison(_) => true,
-        // CIP-261: embeds are full expressions and must be walked.
-        Expr::StringInterp(_) => true,
-        _ => false,
+/// have always had (see [`Reach::Historical`]), extending
+/// [`agg_transparent_enter_child`] with function calls and subscript bases.
+pub(crate) fn historical_enter_child(parent: &Expr, child: &Expr) -> bool {
+    match &parent.kind {
+        ExprKind::FunctionCall(_) => true,
+        ExprKind::Subscript(s) => std::ptr::eq(child, &s.expr),
+        _ => agg_transparent_enter_child(parent, child),
     }
 }
 

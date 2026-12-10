@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::parser::operators::{CONCAT, DIV, MINUS, MOD, MUL, PLUS, POW};
+use relate_names::FunctionName;
 
 impl<'a> Parser<'a> {
     pub(in crate::parser) fn parse_add_sub(&mut self) -> ParseResult<Expr> {
@@ -9,31 +10,43 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek_type() {
                 TokenType::Plus => {
+                    let op_at = self.start_offset();
                     self.next_token();
                     let right = self.parse_mul_div()?;
-                    left = Expr::Binary(Box::new(BinaryExpr {
-                        left,
-                        op: PLUS,
-                        right,
-                    }));
+                    left = self.node(
+                        ExprKind::Binary(Box::new(BinaryExpr {
+                            left,
+                            op: PLUS,
+                            right,
+                        })),
+                        op_at,
+                    );
                 }
                 TokenType::Dash => {
+                    let op_at = self.start_offset();
                     self.next_token();
                     let right = self.parse_mul_div()?;
-                    left = Expr::Binary(Box::new(BinaryExpr {
-                        left,
-                        op: MINUS,
-                        right,
-                    }));
+                    left = self.node(
+                        ExprKind::Binary(Box::new(BinaryExpr {
+                            left,
+                            op: MINUS,
+                            right,
+                        })),
+                        op_at,
+                    );
                 }
                 TokenType::DoublePipe => {
+                    let op_at = self.start_offset();
                     self.next_token();
                     let right = self.parse_mul_div()?;
-                    left = Expr::Binary(Box::new(BinaryExpr {
-                        left,
-                        op: CONCAT,
-                        right,
-                    }));
+                    left = self.node(
+                        ExprKind::Binary(Box::new(BinaryExpr {
+                            left,
+                            op: CONCAT,
+                            right,
+                        })),
+                        op_at,
+                    );
                 }
                 _ => break,
             }
@@ -46,31 +59,43 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek_type() {
                 TokenType::Star => {
+                    let op_at = self.start_offset();
                     self.next_token();
                     let right = self.parse_exponentiation()?;
-                    left = Expr::Binary(Box::new(BinaryExpr {
-                        left,
-                        op: MUL,
-                        right,
-                    }));
+                    left = self.node(
+                        ExprKind::Binary(Box::new(BinaryExpr {
+                            left,
+                            op: MUL,
+                            right,
+                        })),
+                        op_at,
+                    );
                 }
                 TokenType::Slash => {
+                    let op_at = self.start_offset();
                     self.next_token();
                     let right = self.parse_exponentiation()?;
-                    left = Expr::Binary(Box::new(BinaryExpr {
-                        left,
-                        op: DIV,
-                        right,
-                    }));
+                    left = self.node(
+                        ExprKind::Binary(Box::new(BinaryExpr {
+                            left,
+                            op: DIV,
+                            right,
+                        })),
+                        op_at,
+                    );
                 }
                 TokenType::Percent => {
+                    let op_at = self.start_offset();
                     self.next_token();
                     let right = self.parse_exponentiation()?;
-                    left = Expr::Binary(Box::new(BinaryExpr {
-                        left,
-                        op: MOD,
-                        right,
-                    }));
+                    left = self.node(
+                        ExprKind::Binary(Box::new(BinaryExpr {
+                            left,
+                            op: MOD,
+                            right,
+                        })),
+                        op_at,
+                    );
                 }
                 _ => break,
             }
@@ -81,18 +106,23 @@ impl<'a> Parser<'a> {
     pub(in crate::parser) fn parse_exponentiation(&mut self) -> ParseResult<Expr> {
         let mut left = self.parse_unary()?;
         while self.peek_type() == TokenType::Caret {
+            let op_at = self.start_offset();
             self.next_token();
             let right = self.parse_unary()?;
-            left = Expr::Binary(Box::new(BinaryExpr {
-                left,
-                op: POW,
-                right,
-            }));
+            left = self.node(
+                ExprKind::Binary(Box::new(BinaryExpr {
+                    left,
+                    op: POW,
+                    right,
+                })),
+                op_at,
+            );
         }
         Ok(left)
     }
 
     pub(in crate::parser) fn parse_unary(&mut self) -> ParseResult<Expr> {
+        let start = self.start_offset();
         if self.peek_type() == TokenType::Plus {
             // ADR-0191 pins the operator spelling `RETURN NOT + 1` as a
             // syntax error (KeywordSymbolicNames [34]); keep that pin while
@@ -115,7 +145,10 @@ impl<'a> Parser<'a> {
             }
             self.next_token();
             let expr = self.with_expr_depth(|p| p.parse_unary())?;
-            return Ok(Expr::Unary(Box::new(UnaryExpr { op: PLUS, expr })));
+            return Ok(self.node(
+                ExprKind::Unary(Box::new(UnaryExpr { op: PLUS, expr })),
+                start,
+            ));
         }
         if self.peek_type() == TokenType::Dash {
             // A double (or longer) unary minus applied directly to an
@@ -151,7 +184,7 @@ impl<'a> Parser<'a> {
                     let neg_literal = format!("-{}", next.literal);
                     if let Ok(val) = parse_int_literal(&neg_literal) {
                         self.next_token();
-                        return Ok(Expr::Literal(LiteralValue::Integer(val)));
+                        return Ok(self.node(ExprKind::Literal(LiteralValue::Integer(val)), start));
                     }
                 }
             }
@@ -159,7 +192,10 @@ impl<'a> Parser<'a> {
             // `parse_expression`, so each step must count separately
             // (LABS-69).
             let expr = self.with_expr_depth(|p| p.parse_unary())?;
-            return Ok(Expr::Unary(Box::new(UnaryExpr { op: MINUS, expr })));
+            return Ok(self.node(
+                ExprKind::Unary(Box::new(UnaryExpr { op: MINUS, expr })),
+                start,
+            ));
         }
         self.parse_postfix()
     }
@@ -191,24 +227,11 @@ impl<'a> Parser<'a> {
         (pos, false)
     }
 
-    /// With `PATH [ first` consumed, whether the bracket opens the path
-    /// constructor rather than a subscript. A comma can never follow a
-    /// subscript index, so `PATH [a, r, b]` is the constructor. A
-    /// one-element `PATH [x]` is the constructor only under
-    /// `path-construction` and when `path` is bound nowhere in the statement
-    /// (the subscript reading could only have been an undefined variable).
-    fn path_constructor_follows(&self) -> bool {
-        match self.peek_type() {
-            TokenType::Comma => true,
-            TokenType::RightBracket => {
-                self.options.path_construction && self.path_ident_never_bound()
-            }
-            _ => false,
-        }
-    }
-
     /// The element list of a path constructor whose `first` element is
-    /// parsed, through the closing `]` (ADR-0637).
+    /// parsed (and whose next token is `,`), through the closing `]`
+    /// (ADR-0637, ADR-0872). A comma can never follow a subscript index, so
+    /// `PATH [a, r, b]` is unambiguously the constructor while `PATH [x]`
+    /// stays a subscript on the variable `PATH`.
     fn parse_path_constructor_rest(&mut self, first: Expr) -> ParseResult<Vec<Expr>> {
         let mut elements = vec![first];
         while self.peek_type() == TokenType::Comma {
@@ -220,6 +243,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(in crate::parser) fn parse_postfix(&mut self) -> ParseResult<Expr> {
+        let start = self.start_offset();
         let primary = self.parse_primary()?;
         let ns = Self::extract_namespace(&primary);
         let mut base = PostfixBase::Built(primary, ns);
@@ -233,6 +257,7 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek_type() {
                 TokenType::Dot => {
+                    let dot_at = self.start_offset();
                     self.next_token();
                     let prop_name = self.parse_schema_name("property name after '.'")?;
                     // Check for namespaced function call: expr.name(args) or expr.name.name(args)
@@ -243,16 +268,18 @@ impl<'a> Parser<'a> {
                             PostfixBase::NsPath(path) => Some(std::mem::take(path)),
                         };
                         if let Some(mut func_name) = path {
-                            func_name.push('.');
-                            prop_name.with_str(|seg| func_name.push_str(seg));
+                            append_ns_segment(&mut func_name, &prop_name);
                             self.next_token(); // consume (
                             let args = self.parse_arg_list()?;
                             base = PostfixBase::Built(
-                                Expr::FunctionCall(FunctionCallExpr {
-                                    name: SmallName::from_name(&func_name),
-                                    args,
-                                    distinct: false,
-                                }),
+                                self.node(
+                                    ExprKind::FunctionCall(FunctionCallExpr {
+                                        name: FunctionName::from_name(&func_name),
+                                        args,
+                                        distinct: false,
+                                    }),
+                                    start,
+                                ),
                                 None,
                             );
                             continue;
@@ -286,15 +313,13 @@ impl<'a> Parser<'a> {
                                 match &mut base {
                                     PostfixBase::Built(_, ns) => {
                                         if let Some(mut path) = ns.take() {
-                                            path.push('.');
-                                            prop_name.with_str(|seg| path.push_str(seg));
+                                            append_ns_segment(&mut path, &prop_name);
                                             base = PostfixBase::NsPath(path);
                                             continue;
                                         }
                                     }
                                     PostfixBase::NsPath(path) => {
-                                        path.push('.');
-                                        prop_name.with_str(|seg| path.push_str(seg));
+                                        append_ns_segment(path, &prop_name);
                                         continue;
                                     }
                                 }
@@ -307,15 +332,17 @@ impl<'a> Parser<'a> {
                     base = match base {
                         PostfixBase::Built(expr, mut ns) => {
                             if let Some(ns_str) = ns.as_mut() {
-                                ns_str.push('.');
-                                prop_name.with_str(|seg| ns_str.push_str(seg));
+                                append_ns_segment(ns_str, &prop_name);
                             }
                             PostfixBase::Built(
-                                Expr::Property(Box::new(PropertyAccess {
-                                    expr,
-                                    property: prop_name,
-                                    key_expr: None,
-                                })),
+                                self.node(
+                                    ExprKind::Property(Box::new(PropertyAccess {
+                                        expr,
+                                        property: prop_name,
+                                        key_expr: None,
+                                    })),
+                                    dot_at,
+                                ),
                                 ns,
                             )
                         }
@@ -341,11 +368,8 @@ impl<'a> Parser<'a> {
                             "a call-bound dot-chain only continues at '.' or '('",
                         ));
                     };
-                    // The constructor's `[` directly follows a bare `PATH`
-                    // variable: `x.PATH [`, `(PATH) [` and a second bracket
-                    // all fail one of the two tests.
-                    let is_path_open =
-                        matches!(expr, Expr::Variable(_)) && self.is_path_opener_at(self.pos - 1);
+                    let bracket_pos = self.pos;
+                    let bracket_at = self.start_offset();
                     self.next_token(); // consume [
                                        // Check for [..to]
                     if self.peek_type() == TokenType::DotDot {
@@ -353,21 +377,29 @@ impl<'a> Parser<'a> {
                         let to = self.parse_expression()?;
                         self.expect(TokenType::RightBracket)?;
                         base = PostfixBase::Built(
-                            Expr::Subscript(Box::new(SubscriptExpr {
-                                expr,
-                                index: None,
-                                from: None,
-                                to: Some(to),
-                                slice: true,
-                            })),
+                            self.node(
+                                ExprKind::Subscript(Box::new(SubscriptExpr {
+                                    expr,
+                                    index: None,
+                                    from: None,
+                                    to: Some(to),
+                                    slice: true,
+                                })),
+                                bracket_at,
+                            ),
                             None,
                         );
                         continue;
                     }
                     let first = self.parse_expression()?;
-                    if is_path_open && self.path_constructor_follows() {
+                    if self.peek_type() == TokenType::Comma
+                        && self.is_bare_path_before_bracket(&expr, bracket_pos)
+                    {
                         let elements = self.parse_path_constructor_rest(first)?;
-                        base = PostfixBase::Built(Expr::PathConstruct(elements), None);
+                        base = PostfixBase::Built(
+                            self.node(ExprKind::PathConstruct(elements), start),
+                            None,
+                        );
                         continue;
                     }
                     if self.peek_type() == TokenType::DotDot {
@@ -379,25 +411,31 @@ impl<'a> Parser<'a> {
                         };
                         self.expect(TokenType::RightBracket)?;
                         base = PostfixBase::Built(
-                            Expr::Subscript(Box::new(SubscriptExpr {
-                                expr,
-                                index: None,
-                                from: Some(first),
-                                to,
-                                slice: true,
-                            })),
+                            self.node(
+                                ExprKind::Subscript(Box::new(SubscriptExpr {
+                                    expr,
+                                    index: None,
+                                    from: Some(first),
+                                    to,
+                                    slice: true,
+                                })),
+                                bracket_at,
+                            ),
                             None,
                         );
                     } else {
                         self.expect(TokenType::RightBracket)?;
                         base = PostfixBase::Built(
-                            Expr::Subscript(Box::new(SubscriptExpr {
-                                expr,
-                                index: Some(first),
-                                from: None,
-                                to: None,
-                                slice: false,
-                            })),
+                            self.node(
+                                ExprKind::Subscript(Box::new(SubscriptExpr {
+                                    expr,
+                                    index: Some(first),
+                                    from: None,
+                                    to: None,
+                                    slice: false,
+                                })),
+                                bracket_at,
+                            ),
                             None,
                         );
                     }
@@ -412,7 +450,7 @@ impl<'a> Parser<'a> {
                 // and lets the caller's `<advanced comparison predicate part
                 // 2>` check see it.
                 TokenType::LeftBrace
-                    if matches!(&base, PostfixBase::Built(Expr::Variable(_), _))
+                    if matches!(&base, PostfixBase::Built(e, _) if matches!(&e.kind, ExprKind::Variable(_)))
                         && (self.peek_brace_is_map_projection()
                             // `n {}` is an empty map projection. The
                             // subquery-introducer primaries (EXISTS/COUNT/
@@ -448,7 +486,10 @@ impl<'a> Parser<'a> {
                     };
                     let items = self.parse_map_projection_items()?;
                     base = PostfixBase::Built(
-                        Expr::MapProjection(Box::new(MapProjectionExpr { expr, items })),
+                        self.node(
+                            ExprKind::MapProjection(Box::new(MapProjectionExpr { expr, items })),
+                            start,
+                        ),
                         None,
                     );
                 }
@@ -466,4 +507,23 @@ impl<'a> Parser<'a> {
             }
         }
     }
+
+    /// Whether `[` at `bracket_pos` directly follows a bare, unescaped `PATH`
+    /// variable — the opener condition for `PATH [e1, e2, ...]` (ADR-0872).
+    /// `x.PATH [`, `(PATH) [`, `` `PATH` [ ``, and a chained `[` all fail one
+    /// of the checks. Called only after a comma so ordinary subscripts pay no
+    /// token lookup.
+    fn is_bare_path_before_bracket(&self, expr: &Expr, bracket_pos: usize) -> bool {
+        matches!(&expr.kind, ExprKind::Variable(_))
+            && bracket_pos
+                .checked_sub(1)
+                .and_then(|i| self.tokens.get(i))
+                .is_some_and(|tok| tok.is_bare_ident("PATH"))
+    }
+}
+
+/// Append one `.segment` to a dotted namespace / function-call path.
+fn append_ns_segment(path: &mut String, segment: &SmallName) {
+    path.push('.');
+    segment.with_str(|seg| path.push_str(seg));
 }

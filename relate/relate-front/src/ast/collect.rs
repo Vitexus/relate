@@ -10,25 +10,21 @@
 //! vocabulary (`contains_aggregation`, the alias table) lives in
 //! [`crate::agg`] instead, beside the names it tests.
 
+use relate_model::{HasSpan, Span, Spanned};
 use relate_names::SmallName;
 
-use crate::ident_hash::{IdentBuildHasher, IdentHashMap, IdentHashSet};
+use crate::ident_hash::IdentHashSet;
 
 use relate_error::EngineError;
-use relate_parser::{
-    Clause, Expr, InterpPart, MatchClause, PatternElement, PatternPath, ReturnItem, Statement,
-    UnionPart,
-};
+use relate_parser::{Clause, Expr, ExprKind, InterpPart, MatchClause, PatternElement, PatternPath};
 
-use super::naming::{effective_name, item_variable};
 use super::tree::{walk_expr, walk_expr_with, SubqueryDescent};
-use crate::show_columns::{catalog_output_names, is_catalog_clause};
 
 /// The pattern list a clause carries: `MATCH` and `CREATE` own a list,
 /// `MERGE` a single pattern. The one clause→pattern-list mapping — the shape
 /// rules and the traversal-bound scan read it instead of re-spelling the
 /// match.
-pub(crate) fn clause_patterns(clause: &Clause) -> Option<&[PatternPath]> {
+pub(crate) fn clause_patterns(clause: &Clause) -> Option<&[Spanned<PatternPath>]> {
     match clause {
         Clause::Match(mc) => Some(&mc.pattern),
         Clause::Create(cc) => Some(&cc.pattern),
@@ -41,11 +37,11 @@ pub(crate) fn clause_patterns(clause: &Clause) -> Option<&[PatternPath]> {
 /// `allShortestPaths()` expression, a pattern predicate, or a pattern
 /// comprehension. The one expression→pattern mapping the shape rules and
 /// the traversal-bound scan read instead of re-spelling the match.
-pub(crate) fn pattern_of_expr(expr: &Expr) -> Option<&PatternPath> {
-    match expr {
-        Expr::ShortestPath(shortest) => Some(&shortest.pattern),
-        Expr::PatternPredicate(predicate) => Some(&predicate.pattern),
-        Expr::PatternComprehension(comprehension) => Some(&comprehension.pattern),
+pub(crate) fn pattern_of_expr(expr: &Expr) -> Option<&Spanned<PatternPath>> {
+    match &expr.kind {
+        ExprKind::ShortestPath(shortest) => Some(&shortest.pattern),
+        ExprKind::PatternPredicate(predicate) => Some(&predicate.pattern),
+        ExprKind::PatternComprehension(comprehension) => Some(&comprehension.pattern),
         _ => None,
     }
 }
@@ -92,7 +88,7 @@ pub(crate) fn collect_pattern_element_vars(
     elem: &PatternElement,
     out: &mut IdentHashSet<SmallName>,
 ) {
-    for_each_element_var(elem, &mut |name| {
+    for_each_element_var(elem, &mut |name, _| {
         out.insert(name.clone());
     });
 }
@@ -101,16 +97,19 @@ pub(crate) fn collect_pattern_element_vars(
 /// or relationship's own variable, or a quantified operand's variables plus
 /// its subpath variable). Both [`collect_pattern_element_vars`]'s set fold
 /// and [`pattern_vars`]'s ordered list consume it.
-fn for_each_element_var<'a>(elem: &'a PatternElement, visit: &mut impl FnMut(&'a SmallName)) {
+fn for_each_element_var<'a>(
+    elem: &'a PatternElement,
+    visit: &mut impl FnMut(&'a SmallName, Option<Span>),
+) {
     match elem {
         PatternElement::Node(np) => {
             if let Some(v) = &np.variable {
-                visit(v);
+                visit(v, np.variable_span.0);
             }
         }
         PatternElement::Relationship(rp) => {
             if let Some(v) = &rp.variable {
-                visit(v);
+                visit(v, rp.variable_span.0);
             }
         }
         PatternElement::Quantified(qpp) => {
@@ -118,7 +117,7 @@ fn for_each_element_var<'a>(elem: &'a PatternElement, visit: &mut impl FnMut(&'a
                 for_each_element_var(inner, visit);
             }
             if let Some(v) = &qpp.subpath_variable {
-                visit(v);
+                visit(v, qpp.body_span.0);
             }
         }
     }
@@ -161,13 +160,14 @@ pub(crate) fn distance_metric_arg_index(name: &str) -> Option<usize> {
 /// [`distance_metric_arg_index`]) both parse as variable references
 /// without *being* reads — every reach (the scope reach and the
 /// whole-tree mention reach) excludes them.
-fn lexical_identity_excluded(parent: &Expr, child: &Expr) -> bool {
-    match parent {
-        Expr::Property(p) => !std::ptr::eq(child, &p.expr),
-        Expr::FunctionCall(fc) => match fc.name.with_str(distance_metric_arg_index) {
-            Some(metric) => fc.args.get(metric).is_some_and(|a| std::ptr::eq(child, a)),
-            None => false,
-        },
+pub(crate) fn lexical_identity_excluded(parent: &Expr, child: &Expr) -> bool {
+    match &parent.kind {
+        ExprKind::Property(p) => !std::ptr::eq(child, &p.expr),
+        ExprKind::FunctionCall(fc) => fc
+            .name
+            .with_str(distance_metric_arg_index)
+            .and_then(|metric| fc.args.get(metric))
+            .is_some_and(|a| std::ptr::eq(child, a)),
         _ => false,
     }
 }
@@ -181,44 +181,41 @@ pub(crate) fn expr_child_reaches_scope(parent: &Expr, child: &Expr) -> bool {
     if lexical_identity_excluded(parent, child) {
         return false;
     }
-    match parent {
+    match &parent.kind {
         // The property's value side and a call's non-metric arguments —
         // the children the lexical-identity predicate did not exclude.
-        Expr::Property(_)
-        | Expr::FunctionCall(_)
-        | Expr::Binary(_)
-        | Expr::Comparison(_)
-        | Expr::Unary(_)
-        | Expr::List(_)
-        | Expr::PathConstruct(_)
-        | Expr::Paren(_)
-        | Expr::Subscript(_)
-        | Expr::In(_)
-        | Expr::IsNull(_)
-        | Expr::IsType(_)
-        | Expr::IsNormalized(_)
-        | Expr::ChronologicalCompare(_)
-        | Expr::StringMatch(_)
-        | Expr::Case(_)
-        | Expr::HasLabel(_)
-        | Expr::Map(_) => true,
+        ExprKind::Property(_)
+        | ExprKind::FunctionCall(_)
+        | ExprKind::Binary(_)
+        | ExprKind::Comparison(_)
+        | ExprKind::Unary(_)
+        | ExprKind::List(_)
+        | ExprKind::PathConstruct(_)
+        | ExprKind::Paren(_)
+        | ExprKind::Subscript(_)
+        | ExprKind::In(_)
+        | ExprKind::IsNull(_)
+        | ExprKind::IsType(_)
+        | ExprKind::IsNormalized(_)
+        | ExprKind::ChronologicalCompare(_)
+        | ExprKind::StringMatch(_)
+        | ExprKind::Case(_)
+        | ExprKind::HasLabel(_)
+        | ExprKind::Map(_) => true,
         // CIP-261: embeds are full expressions and must be walked.
-        Expr::StringInterp(parts) => parts
+        ExprKind::StringInterp(parts) => parts
             .iter()
             .any(|part| matches!(part, InterpPart::Interp(e) if std::ptr::eq(child, e.as_ref()))),
-        // CIP-272: a map comprehension's source, key, and value expressions.
-        Expr::MapComprehension(mc) => {
-            std::ptr::eq(child, &mc.source_expr)
-                || std::ptr::eq(child, &mc.key_expr)
-                || std::ptr::eq(child, &mc.value_expr)
-        }
+        // CIP-272: only a map comprehension's source is in the enclosing
+        // scope; its key, value and WHERE sit under its own binders.
+        ExprKind::MapComprehension(mc) => std::ptr::eq(child, &mc.source_expr),
         _ => false,
     }
 }
 
 pub(crate) fn collect_expr_variables(expr: &Expr, vars: &mut IdentHashSet<SmallName>) {
     let mut visit = |node: &Expr| {
-        if let Expr::Variable(v) = node {
+        if let ExprKind::Variable(v) = &node.kind {
             vars.insert(v.clone());
         }
         Ok(())
@@ -232,6 +229,35 @@ pub(crate) fn collect_expr_variables(expr: &Expr, vars: &mut IdentHashSet<SmallN
         result.is_ok(),
         "collect_expr_variables walked a tree that already passed the depth cap"
     );
+}
+
+/// Where `expr` first reads the variable `name` (ADR-0867): the span of the
+/// reference a scope rejection is about, over the same reach as
+/// [`collect_expr_variables`]. `None` when it never reads it, or the node is
+/// unspanned.
+pub(crate) fn variable_reference_span(expr: &Expr, name: &SmallName) -> Option<relate_model::Span> {
+    let mut found = None;
+    let mut visit = |node: &Expr| {
+        if found.is_none() {
+            if let ExprKind::Variable(v) = &node.kind {
+                if v == name {
+                    found = node.span;
+                }
+            }
+        }
+        Ok(())
+    };
+    let result = walk_expr_with(
+        expr,
+        &mut visit,
+        expr_child_reaches_scope,
+        SubqueryDescent::Opaque,
+    );
+    debug_assert!(
+        result.is_ok(),
+        "variable_reference_span walked a tree that already passed the depth cap"
+    );
+    found
 }
 
 /// Whether an expression mentions `name` anywhere — the whole-tree
@@ -254,7 +280,7 @@ pub(crate) fn expr_mentions_variable(expr: &Expr, name: &SmallName) -> bool {
     crate::ast::tree::expr_contains(
         expr,
         |parent, child| !lexical_identity_excluded(parent, child),
-        |node| matches!(node, Expr::Variable(v) if v == name),
+        |node| matches!(&node.kind, ExprKind::Variable(v) if v == name),
         crate::ast::tree::SubqueryDescent::Enter,
     )
 }
@@ -262,49 +288,12 @@ pub(crate) fn expr_mentions_variable(expr: &Expr, name: &SmallName) -> bool {
 /// Bind every variable a pattern introduces into `bound`: each path's own
 /// variable, then its elements' node/relationship variables. Shared by the
 /// MATCH/CREATE/MERGE arms of the scope walkers in [`crate::validate`].
-pub(crate) fn bind_pattern_vars(patterns: &[PatternPath], bound: &mut IdentHashSet<SmallName>) {
+pub(crate) fn bind_pattern_vars(
+    patterns: &[Spanned<PatternPath>],
+    bound: &mut IdentHashSet<SmallName>,
+) {
     for name in pattern_vars(patterns) {
         bound.insert(name.clone());
-    }
-}
-
-/// The one node-variable walker: `visit` runs on every node element's
-/// variable name — node element variables only, not relationship or path
-/// variables (the executor's `create_or_bind_node` reuses only
-/// `Value::Node` bindings, so a relationship or path variable does not
-/// prove a name is an existing node: `MATCH ()-[r:X]->() CREATE (r)-[:Y]->()`
-/// creates a new label-less node) — borrowed from the pattern, descending
-/// into quantified operands. Both node-scope folds — the set the default
-/// validation walk threads and safe mode's scope walker — ride it, so the
-/// node-name enumeration exists once.
-fn for_each_node_var<'a>(element: &'a PatternElement, visit: &mut impl FnMut(&'a SmallName)) {
-    match element {
-        PatternElement::Node(node) => {
-            if let Some(name) = &node.variable {
-                visit(name);
-            }
-        }
-        PatternElement::Relationship(_) => {}
-        PatternElement::Quantified(quantified) => {
-            for inner in &quantified.elements {
-                for_each_node_var(inner, visit);
-            }
-        }
-    }
-}
-
-/// The node-variable fold of a pattern list: every node element variable,
-/// borrowed from the pattern, handed to `visit` — the spelling a
-/// scope-carrying walk uses when it threads node-ness clause by clause, so
-/// no per-pattern table lands in the lowering path.
-fn bind_pattern_node_name_refs<'a>(
-    patterns: &'a [PatternPath],
-    visit: &mut impl FnMut(&'a SmallName),
-) {
-    for path in patterns {
-        for elem in &path.elements {
-            for_each_node_var(elem, visit);
-        }
     }
 }
 
@@ -312,12 +301,24 @@ fn bind_pattern_node_name_refs<'a>(
 /// own variable first, then its elements' variables (quantified operands
 /// and subpath variables included). The one enumeration both
 /// [`bind_pattern_vars`] and call_scope's checked binder consume.
-pub(crate) fn pattern_vars(patterns: &[PatternPath]) -> Vec<&SmallName> {
+pub(crate) fn pattern_vars(patterns: &[Spanned<PatternPath>]) -> Vec<&SmallName> {
+    pattern_var_decls(patterns)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// [`pattern_vars`] with where each name was written (ADR-0867): the
+/// enumeration a located scope rejection reads. A path's own name carries
+/// the path's start; an unspanned (synthesized) declaration carries `None`.
+pub(crate) fn pattern_var_decls(
+    patterns: &[Spanned<PatternPath>],
+) -> Vec<(&SmallName, Option<relate_model::Span>)> {
     let mut out = Vec::new();
     for path in patterns {
-        out.extend(path.path_names());
+        out.extend(path.path_names().map(|name| (name, path.span())));
         for elem in &path.elements {
-            for_each_element_var(elem, &mut |name| out.push(name));
+            for_each_element_var(elem, &mut |name, at| out.push((name, at)));
         }
     }
     out
@@ -331,7 +332,7 @@ pub(crate) fn pattern_vars(patterns: &[PatternPath]) -> Vec<&SmallName> {
 /// the scope-ordered pass's), so the element-predicate positions cannot
 /// drift between the two.
 pub(crate) fn for_each_pattern_where(
-    patterns: &[PatternPath],
+    patterns: &[Spanned<PatternPath>],
     visit: &mut impl FnMut(&Expr) -> Result<(), EngineError>,
 ) -> Result<(), EngineError> {
     fn element_wheres(
@@ -393,6 +394,43 @@ pub(crate) fn binder_names(expr: &Expr) -> Result<IdentHashSet<SmallName>, Engin
     Ok(names)
 }
 
+/// The name-set view the canonical scope checks read: a plain set of
+/// in-scope names, or a scope carrier whose entry presence IS its name
+/// set (the constraints walk's `ExprScope`) — one spelling of every
+/// definedness check over either shape.
+pub(crate) trait NameSet {
+    fn contains_name(&self, name: &SmallName) -> bool;
+}
+
+impl NameSet for IdentHashSet<SmallName> {
+    fn contains_name(&self, name: &SmallName) -> bool {
+        self.contains(name)
+    }
+}
+
+/// The mutable half of [`NameSet`]: a fresh-declaration binding surface.
+/// A plain set inserts; a carrier inserts the entry while preserving any
+/// classification the name already carries (undecided for a fresh one),
+/// so the shared binding-shape helpers walk either shape. A clause that
+/// *rebinds* a potentially shadowed name to an unconstrained value (such
+/// as procedure `YIELD` outputs) uses the carrier's explicit rebind method
+/// (e.g. `ExprScope::rebind_untyped`) instead of `bind_name`.
+pub(crate) trait NameBinding: NameSet {
+    fn bind_name(&mut self, name: SmallName);
+
+    fn bind_names(&mut self, names: impl IntoIterator<Item = SmallName>) {
+        for name in names {
+            self.bind_name(name);
+        }
+    }
+}
+
+impl NameBinding for IdentHashSet<SmallName> {
+    fn bind_name(&mut self, name: SmallName) {
+        self.insert(name);
+    }
+}
+
 /// Check that every variable `expr` references is in `scope`; the first
 /// offender raises the canonical `UndefinedVariable` error. The one
 /// expression-scope check: [`crate::validate::expressions`] uses it at every
@@ -408,14 +446,17 @@ pub(crate) fn binder_names(expr: &Expr) -> Result<IdentHashSet<SmallName>, Engin
 /// name at compile time instead of skipping the dead side.
 pub(crate) fn check_expr_vars_defined(
     expr: &Expr,
-    scope: &IdentHashSet<SmallName>,
+    scope: &impl NameSet,
 ) -> Result<(), EngineError> {
     let mut visitor = DefinedNamesVisitor {
         binders: BinderStack::default(),
         vars: IdentHashSet::default(),
+        first_read: Default::default(),
     };
     walk_expr_scoped(expr, &mut visitor)?;
-    check_names_allowed(&visitor.vars, |v| scope.contains(v))
+    check_names_allowed_at(&visitor.vars, &visitor.first_read, |v| {
+        scope.contains_name(v)
+    })
 }
 
 /// The scope check's [`ScopedExprVisitor`]: an `enter_expr` variable is
@@ -430,17 +471,22 @@ pub(crate) fn check_expr_vars_defined(
 struct DefinedNamesVisitor {
     binders: BinderStack,
     vars: IdentHashSet<SmallName>,
+    /// Where each variable was first read (ADR-0867), for the rejection.
+    first_read: crate::ident_hash::IdentHashMap<SmallName, Span>,
 }
 
 impl ScopedExprVisitor for DefinedNamesVisitor {
     fn enter_expr(&mut self, expr: &Expr) -> Result<(), EngineError> {
-        match expr {
-            Expr::Variable(v) => {
+        match &expr.kind {
+            ExprKind::Variable(v) => {
                 if !self.binders.shadows(v) {
                     self.vars.insert(v.clone());
+                    if let Some(at) = expr.span {
+                        self.first_read.entry(v.clone()).or_insert(at);
+                    }
                 }
             }
-            Expr::MapProjection(projection) => {
+            ExprKind::MapProjection(projection) => {
                 for item in &projection.items {
                     if let relate_parser::MapProjectionItem::Variable(name) = item {
                         if !self.binders.shadows(name) {
@@ -483,7 +529,7 @@ pub(crate) fn has_relationship(pattern: &PatternPath) -> bool {
 /// satisfy `allowed`, else [`EngineError::undefined_variable`] naming the
 /// sorted-first offender.
 pub(crate) fn check_pattern_vars_allowed(
-    patterns: &[PatternPath],
+    patterns: &[Spanned<PatternPath>],
     allowed: impl Fn(&SmallName) -> bool,
 ) -> Result<(), EngineError> {
     let mut vars = IdentHashSet::default();
@@ -496,9 +542,9 @@ pub(crate) fn check_pattern_vars_allowed(
 /// item's target) rather than an expression to walk.
 pub(crate) fn check_name_defined(
     name: &SmallName,
-    scope: &IdentHashSet<SmallName>,
+    scope: &impl NameSet,
 ) -> Result<(), EngineError> {
-    if scope.contains(name) {
+    if scope.contains_name(name) {
         return Ok(());
     }
     Err(name.with_str(EngineError::undefined_variable))
@@ -513,13 +559,26 @@ pub(crate) fn check_names_allowed(
     names: &IdentHashSet<SmallName>,
     allowed: impl Fn(&SmallName) -> bool,
 ) -> Result<(), EngineError> {
+    check_names_allowed_at(names, &Default::default(), allowed)
+}
+
+/// [`check_names_allowed`] with where each name was first read: the
+/// rejection is located at the offender's read when the caller knows it
+/// (ADR-0867).
+pub(crate) fn check_names_allowed_at(
+    names: &IdentHashSet<SmallName>,
+    spans: &crate::ident_hash::IdentHashMap<SmallName, Span>,
+    allowed: impl Fn(&SmallName) -> bool,
+) -> Result<(), EngineError> {
     // `SmallName`'s `Ord` is name-text order, so the sorted-first offender
     // is the lexicographically smallest name text (ADR-0505 §4).
     let mut sorted: Vec<&SmallName> = names.iter().collect();
     sorted.sort();
     for name in sorted {
         if !allowed(name) {
-            return Err(name.with_str(EngineError::undefined_variable));
+            return Err(name
+                .with_str(EngineError::undefined_variable)
+                .located(spans.get(name).copied()));
         }
     }
     Ok(())
@@ -536,199 +595,62 @@ pub(crate) fn interp_embeds(parts: &[InterpPart]) -> impl Iterator<Item = &Expr>
     })
 }
 
-/// Every arm of a statement's UNION chain, with the `all` flag of the link
-/// that attached it (`UNION ALL` vs plain `UNION`), in source order — the
-/// head statement itself is not an arm. `link` is the head statement's own
-/// `union` edge ([`crate::ast::StmtRef::union`] for a walked statement,
-/// `Statement::union` for one in hand); `None` yields no arms. The one
-/// canonical enumeration of a UNION chain for the validate battery, the
-/// lowering's parts fold and [`crate::call_scope`].
-pub(crate) fn union_arms<'a>(
-    link: Option<&'a UnionPart>,
-) -> impl Iterator<Item = (&'a Statement, bool)> + 'a {
-    let mut link = link;
-    std::iter::from_fn(move || {
-        let part = link?;
-        let arm = (&part.statement, part.all);
-        link = part.statement.union.as_deref();
-        Some(arm)
-    })
-}
-
-/// One statement plus every statement of its `UNION` chain, in order: the
-/// chain cursor spelled once for the walkers that must visit a whole
-/// chain (`once(stmt)` then [`union_arms`]' own traversal).
-pub(crate) fn union_chain(stmt: &Statement) -> impl Iterator<Item = &Statement> {
-    std::iter::once(stmt).chain(union_arms(stmt.union.as_deref()).map(|(arm, _)| arm))
-}
-
-/// The column names a WITH/RETURN item list projects: a `*` item passes
-/// the incoming scope through, every other item contributes its
-/// [`effective_name`]. The one project-items-to-names skeleton: both
-/// projection arms of [`crate::output_vars`]'s
-/// `local_stage_output_vars`, [`crate::validate::search`]'s WITH arm (a WITH
-/// replaces the scope), and the WITH arm of [`clause_introduced_names`]
-/// (introduction is exactly projection over an empty incoming scope).
-pub(crate) fn projected_names(
-    items: &[ReturnItem],
-    bound: &IdentHashSet<SmallName>,
-) -> IdentHashSet<SmallName> {
-    project_names(items, bound, effective_name)
-}
-
-/// The name-presence wrapper over the one projection skeleton: renders
-/// the bound set into [`project_with`]'s `(name, payload)` domain, folds,
-/// and collapses the result's keys back — so a name fold's caller spells
-/// only its contribution, never the container adapter.
-fn project_names(
-    items: &[ReturnItem],
-    bound: &IdentHashSet<SmallName>,
-    contribute: impl Fn(&ReturnItem) -> Option<SmallName>,
-) -> IdentHashSet<SmallName> {
-    let bound: IdentHashMap<SmallName, ()> = bound.iter().map(|name| (name.clone(), ())).collect();
-    project_with(items, &bound, |item| {
-        contribute(item).map(|name| (name, ()))
-    })
-    .into_keys()
-    .collect()
-}
-
-/// The one projection fold every payload projection shares: a `*` item
-/// passes the incoming `(name, payload)` pairs through, every other item
-/// contributes the pair its `contribute` derives. Pre-sized (ADR-0505
-/// §4): a `*` passes at most `bound.len()` names through and each other
-/// item at most one pair, so this is an upper bound. The payload is the
-/// projection's per-name fact: `()` for the name-presence folds
-/// ([`projected_names`], [`projected_node_scope`]), a variable kind for
-/// the kind fold (`validate::scope::projected_var_types`) — one
-/// star/pacing policy for every projection.
-pub(crate) fn project_with<V: Clone>(
-    items: &[ReturnItem],
-    bound: &IdentHashMap<SmallName, V>,
-    contribute: impl Fn(&ReturnItem) -> Option<(SmallName, V)>,
-) -> IdentHashMap<SmallName, V> {
-    let mut out =
-        IdentHashMap::with_capacity_and_hasher(bound.len() + items.len(), IdentBuildHasher);
-    for item in items {
-        if item.all {
-            out.extend(
-                bound
-                    .iter()
-                    .map(|(name, payload)| (name.clone(), payload.clone())),
-            );
-            continue;
-        }
-        if let Some((name, payload)) = contribute(item) {
-            out.insert(name, payload);
-        }
+/// The one VALUE-binding admission rule, the shared half of every gate: a
+/// name may bind once per statement (`seen`) and once per clause
+/// (`clause_names`) — a second binding is the authored
+/// `VariableAlreadyBinding`. [`bind_new_value_names`] folds it for the
+/// gates whose per-binding work is a check; the type pass's typed
+/// admission reads the predicate inside its two-phase loop (its kind
+/// commit waits for the clause's end, so same-clause bindings stay
+/// invisible to each other's classification).
+pub(crate) fn admit_value_binding(
+    name: &SmallName,
+    seen: &IdentHashSet<SmallName>,
+    clause_names: &mut IdentHashSet<SmallName>,
+) -> Result<(), EngineError> {
+    if seen.contains(name) || !clause_names.insert(name.clone()) {
+        return Err(name.with_str(EngineError::duplicate_variable));
     }
-    out
+    Ok(())
 }
 
-/// The **node-safe** names a projection carries forward: only a bare
-/// variable that is already node-safe keeps node-ness (under its alias, if
-/// any), and a `*` item passes the whole scope through. Any other projected
-/// expression yields a value the executor will not reuse as an existing node
-/// (`create_or_bind_node` reuses only `Value::Node` bindings), so a
-/// `WITH o` over a may-be-null `OPTIONAL MATCH` binding does not make `o`
-/// node-safe. Safe mode's label-less-write guardrail threads it instead of
-/// [`projected_names`].
-/// Redundant parens around the variable are transparent — the lowered item
-/// is the bare variable, so `WITH (n)` carries node-ness exactly like
-/// `WITH n` (LABS-1615/1616's paren-transparency family).
-pub(crate) fn projected_node_scope(
-    items: &[ReturnItem],
-    bound: &IdentHashSet<SmallName>,
-) -> IdentHashSet<SmallName> {
-    // The name-presence wrapper over the one skeleton, with the
-    // node-safe contribution: only a bare variable already in `bound`
-    // keeps its alias.
-    project_names(items, bound, |item| {
-        item_variable(item).and_then(|name| {
-            bound
-                .contains(name)
-                .then(|| item.alias.clone().unwrap_or_else(|| name.clone()))
-        })
-    })
-}
-
-/// The **node-safe** names a clause introduces: the pattern node variables of
-/// `MATCH`/`CREATE`/`MERGE` only. `UNWIND`/`LOAD CSV` aliases, procedure
-/// `YIELD`s and catalog columns bind values the executor will not reuse as a
-/// node, so they are not node-safe (safe mode's label-less-write guardrail).
-pub(crate) fn clause_node_names(clause: &Clause) -> IdentHashSet<SmallName> {
-    let mut names = IdentHashSet::default();
-    bind_node_name_refs(clause, &mut names);
-    names
-}
-
-/// The per-clause node-name fold: the canonical per-clause node-name fact,
-/// into a caller's set (a `SmallName` clone per name — no text render).
-/// [`clause_node_names`] is the fresh-set form (safe mode's scope walker);
-/// a scope-carrying validation walk rides this form directly, so no
-/// per-clause table lands in the lowering path.
-pub(crate) fn bind_node_name_refs(clause: &Clause, out: &mut IdentHashSet<SmallName>) {
-    // The one clause→pattern-list mapping ([`clause_patterns`]) decides
-    // which clauses bind node names; the fold below only walks them.
-    let Some(patterns) = clause_patterns(clause) else {
-        return;
-    };
-    bind_pattern_node_name_refs(patterns, &mut |name| {
-        out.insert(name.clone());
-    });
-}
-
-/// Names a single clause *introduces* into its body's scope, as one set:
-/// pattern variables (plus a SEARCH clause's SCORE variable) for
-/// MATCH/CREATE/MERGE, the alias for UNWIND/LOAD CSV, the alias-resolved
-/// YIELD names for a procedure call, and the catalog columns for the
-/// SHOW/TERMINATE family. The canonical per-clause introduction fact: the
-/// composed-SHOW `WHERE` check, [`crate::validate::search`]'s SCORE-conflict
-/// scope walk and `validate::expressions`'s catalog arm all derive from it.
-/// `call_scope` derives every arm except its catalog arm, which iterates
-/// [`crate::show_columns::catalog_output_columns`] directly — its ordered
-/// `Vec` fixes the shadow-error order, which this set-typed fold cannot.
-/// Consumers that
-/// need *more* than introduction — a WITH replaces the scope (a projection,
-/// [`crate::validate::search`]'s SCORE-conflict walk) and a `CALL { }` body's
-/// exports depend on the enclosing scope — spell those arms themselves.
-pub(crate) fn clause_introduced_names(clause: &Clause) -> IdentHashSet<SmallName> {
-    let mut names = IdentHashSet::default();
-    match clause {
-        Clause::Match(mc) => {
-            bind_pattern_vars(&mc.pattern, &mut names);
-            if let Some(sv) = search_score_var(mc) {
-                names.insert(sv.clone());
-            }
+/// The one VALUE-binding admission fold: [`admit_value_binding`]'s rule
+/// statement-wide, each binding's own expression checked against the
+/// pre-clause scope (`seen`, extended per clause, so a same-clause
+/// binding is invisible to its siblings — the one per-binding check,
+/// inlined here because every caller runs it; the admission predicate
+/// itself stays the one gate in [`admit_value_binding`]). Returns every
+/// admitted name for the caller's own stickiness bookkeeping; the
+/// per-walk scope types stay the callers' business.
+pub(crate) fn bind_new_value_names<'a>(
+    defs: impl IntoIterator<Item = &'a relate_parser::ValueClause>,
+    seen: &mut IdentHashSet<SmallName>,
+) -> Result<IdentHashSet<SmallName>, EngineError> {
+    let mut consts = IdentHashSet::default();
+    for vc in defs {
+        let mut clause_names = IdentHashSet::default();
+        for binding in &vc.bindings {
+            check_expr_vars_defined(&binding.expr, seen)?;
+            admit_value_binding(&binding.name, seen, &mut clause_names)?;
         }
-        Clause::With(wc) => {
-            names = projected_names(&wc.items, &IdentHashSet::default());
-        }
-        Clause::Unwind(uw) => {
-            names.insert(uw.alias.clone());
-        }
-        Clause::LoadCSV(lc) => {
-            names.insert(lc.alias.clone());
-        }
-        Clause::Create(cc) => {
-            bind_pattern_vars(&cc.pattern, &mut names);
-        }
-        Clause::Merge(mc) => {
-            bind_pattern_vars(std::slice::from_ref(&mc.pattern), &mut names);
-        }
-        Clause::CallProcedure(cp) => {
-            names.extend(cp.yields.effective_names());
-        }
-        clause if is_catalog_clause(clause) => {
-            names.extend(catalog_output_names(clause));
-        }
-        _ => {}
+        // `consts` is exactly the union of the per-clause admitted names —
+        // derived, never a second per-binding insert.
+        consts.extend(clause_names.iter().cloned());
+        seen.extend(clause_names.iter().cloned());
     }
-    names
+    Ok(consts)
 }
 
+mod chain;
+mod projection;
 mod scoped;
 
+pub(crate) use chain::{
+    stage_chain, union_arms, union_chain, union_links, walk_statement_scoped, StagePos, UnionKind,
+};
+pub(crate) use projection::{
+    clause_introduced_names, clause_node_names, project_with, projected_names, projected_node_scope,
+};
 pub(crate) use scoped::{walk_expr_scoped, BinderStack, ScopedExprVisitor};
 
 #[cfg(test)]

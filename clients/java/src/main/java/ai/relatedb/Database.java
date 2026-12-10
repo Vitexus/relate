@@ -9,10 +9,17 @@ import java.util.Map;
 /**
  * An open Relate database over the typed C ABI v2 (ADR-0502), bound
  * through JNA. Lifecycle: {@link #open(String)} / {@link #openReadOnly(String)}
- * a {@link Database}, {@link #connect()} a {@link Connection}, and close
+ * / {@link #openBytes(byte[])} a {@link Database},
+ * {@link #connect()} a {@link Connection}, and close
  * both — {@link Database} and {@link Connection} are
  * {@link AutoCloseable}, so try-with-resources works; without
  * {@code close()} a file store cannot be reopened in the same JVM.
+ *
+ * <p>Every String a caller types into this client crosses through one
+ * strict UTF-8 policy: a lone surrogate, an interior NUL or a null
+ * refuses with {@link IllegalArgumentException} before any native call
+ * — a parameter string value still binds its interior NULs whole, and
+ * a null clone destination keeps the engine's own documented refusal.
  */
 public class Database implements AutoCloseable {
 
@@ -25,8 +32,7 @@ public class Database implements AutoCloseable {
     public static Database open(String uri) {
         PointerByReference out = new PointerByReference();
         PointerByReference err = new PointerByReference();
-        NativeLib.check(NativeLib.lib().relate_database_open(uri, out, err),
-                "relate_database_open", err);
+        NativeLib.check(NativeLib.open(uri, out, err), "relate_database_open", err);
         return new Database(out.getValue());
     }
 
@@ -34,20 +40,70 @@ public class Database implements AutoCloseable {
     public static Database openReadOnly(String uri) {
         PointerByReference out = new PointerByReference();
         PointerByReference err = new PointerByReference();
-        NativeLib.check(NativeLib.lib().relate_database_open_read_only(uri, out, err),
-                "relate_database_open_read_only", err);
+        NativeLib.check(NativeLib.openReadOnly(uri, out, err), "relate_database_open_read_only", err);
         return new Database(out.getValue());
     }
 
-    public Connection connect() {
-        // Canonical entry point (ADR-0220): a null name selects the default
-        // "neo4j" namespace; JNA marshals a null String as NULL.
-        return connect(null);
+    /**
+     * Open the store a {@code .rl} bundle's bytes carry as a read-only
+     * view (ADR-0835): no host file, no lock, no filesystem touch on
+     * the source side — a downloaded artifact, an attachment, an
+     * in-process buffer. The snapshot loads, any in-bundle WAL past the
+     * checkpoint replays, and the buffer is released once the load
+     * completes. Reads succeed; writes and checkpoints fail with the
+     * engine's read-only refusal (kind {@code WriteOnReadOnlyAccessDatabase}),
+     * exactly like {@link #openReadOnly(String)}.
+     * A writable store from the same bytes is
+     * {@link #cloneFromBytes(byte[], String)}. A null or empty bundle is
+     * the empty buffer — the engine refuses it as a store.
+     */
+    public static Database openBytes(byte[] bundle) {
+        long len = bundleLength(bundle);
+        PointerByReference out = new PointerByReference();
+        PointerByReference err = new PointerByReference();
+        NativeLib.check(NativeLib.lib().relate_database_open_bytes(bundle, len, out, err),
+                "relate_database_open_bytes", err);
+        return new Database(out.getValue());
     }
 
     /**
-     * Connect with a session namespace (ADR-0117): "neo4j", "system" or
-     * "system_ontologies", matched case-insensitively. The namespace is the
+     * Publish the store a {@code .rl} bundle's bytes carry into a new
+     * writable store at {@code dest} (ADR-0835) — the same bytes
+     * {@link #openBytes(byte[])} reads, cloned through the engine's
+     * clone machinery. {@code dest}'s suffix picks the format ({@code .rl}
+     * / legacy {@code .cl} bundle, anything else a Native directory);
+     * {@code dest} must not already exist — an existing destination is
+     * refused, not adopted — and a failure after {@code dest} is created
+     * removes it. The source bytes validate before the destination is
+     * created: a refused source never leaves a destination behind. The
+     * clone is a writable store; open it with {@link #open(String)}. A
+     * null bundle is the empty buffer (refused as a store); a null
+     * {@code dest} is a refused call.
+     */
+    public static void cloneFromBytes(byte[] bundle, String dest) {
+        long len = bundleLength(bundle);
+        // A null dest is the documented engine-owned refusal of the
+        // clone contract — everything else crosses strictly.
+        String checked = dest == null ? null : NativeLib.crossing(dest, "clone destination");
+        PointerByReference err = new PointerByReference();
+        NativeLib.check(NativeLib.lib().relate_database_clone_from_bytes(bundle, len, checked, err),
+                "relate_database_clone_from_bytes", err);
+    }
+
+    /** The bundle's byte length — a null bundle is the empty buffer's (NULL, 0) spelling. */
+    private static long bundleLength(byte[] bundle) {
+        return bundle == null ? 0 : bundle.length;
+    }
+
+    public Connection connect() {
+        // Canonical entry point (ADR-0220): the documented default
+        // namespace, spelled here — the crossing layer refuses null.
+        return connect("neo4j");
+    }
+
+    /**
+     * Connect with a session namespace (ADR-0117): "neo4j" or "system",
+     * matched case-insensitively. The namespace is the
      * session default for statements that carry no USE clause.
      * connect() is equivalent to connect("neo4j").
      */
@@ -58,7 +114,7 @@ public class Database implements AutoCloseable {
         ensureOpen();
         PointerByReference out = new PointerByReference();
         PointerByReference err = new PointerByReference();
-        NativeLib.check(NativeLib.lib().relate_connect_namespace(handle, namespace, out, err),
+        NativeLib.check(NativeLib.connectNamespace(handle, namespace, out, err),
                 "relate_connect_namespace", err);
         return new Connection(out.getValue());
     }
@@ -125,10 +181,12 @@ public class Database implements AutoCloseable {
          * months/days), {@link Point}, {@link VectorValue}. A
          * Java type outside that set throws
          * {@link IllegalArgumentException} naming it — never a silent
-         * coercion.
+         * coercion. A {@code String} carrying a lone surrogate — a value,
+         * a name, a nested map key, or the query text — refuses the same
+         * way, before anything crosses.
          */
         public synchronized Result query(String cypher, Map<String, ?> params) {
-            return call(NativeLib.lib()::relate_query_params, "relate_query_params", cypher, params);
+            return call(NativeLib::queryParams, "relate_query_params", cypher, params);
         }
 
         /** Classify a statement with no parameters; see {@link #classify(String, Map)}. */
@@ -149,7 +207,7 @@ public class Database implements AutoCloseable {
          * caller's own statement, caret at the caller's own column.
          */
         public synchronized Result classify(String cypher, Map<String, ?> params) {
-            return call(NativeLib.lib()::relate_classify_params, "relate_classify_params", cypher, params);
+            return call(NativeLib::classifyParams, "relate_classify_params", cypher, params);
         }
 
         /**
@@ -188,7 +246,7 @@ public class Database implements AutoCloseable {
         public synchronized void setNamespace(String namespace) {
             ensureOpen();
             PointerByReference err = new PointerByReference();
-            NativeLib.check(NativeLib.lib().relate_conn_set_namespace(handle, namespace, err),
+            NativeLib.check(NativeLib.setNamespace(handle, namespace, err),
                     "relate_conn_set_namespace", err);
         }
 
@@ -319,7 +377,7 @@ public class Database implements AutoCloseable {
         public QueryType getQueryType() { return queryType; }
         /**
          * The statement's resolved namespace (ADR-0117, ADR-0285):
-         * {@code NEO4J}, {@code SYSTEM} or {@code SYSTEM_ONTOLOGIES}. This is the USE target
+         * {@code NEO4J} or {@code SYSTEM}. This is the USE target
          * when the statement carries a USE clause, otherwise the session
          * namespace.
          */

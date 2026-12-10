@@ -82,13 +82,13 @@ use crate::pattern_engine::PatternEngine;
 use crate::pattern_walk::{node_candidate_stream, node_candidates, CandidateStream};
 use crate::row::Row;
 
-use super::agg_fold::FoldedReturn;
+use super::agg_fold::{FoldedResult, FoldedReturn};
 use super::graph_stats::GraphStats;
 use super::pushdown::{flatten_and_owned, match_scope, Residual};
 use super::record_walk_start;
 use super::shortcut_common::{count_of, Count};
 
-use crate::exec::frontier::frontier_match::{boundary, boundary_vars};
+use crate::exec::frontier::frontier_names::boundary_vars;
 use matcher::Contract;
 use program::{NodePred, NodeTarget};
 
@@ -125,7 +125,7 @@ pub(crate) fn counted_return<'c>(
     match count {
         Count::Star => Some(item),
         Count::Of(var) => {
-            let (start, target) = boundary(pattern)?;
+            let (start, target) = pattern.boundary_nodes()?;
             boundary_vars(start, target)
                 .into_iter()
                 .flatten()
@@ -155,6 +155,10 @@ pub(crate) fn count_fold_tail_consuming(
     item: &Projection,
     consumed_after: usize,
 ) -> Option<FoldedReturn> {
+    // The counted walks are the rows the head `MATCH` matched, which PROFILE
+    // reports (#1580). A count past `u64` is past `i64` too, which the tail
+    // declines.
+    let matched = u64::try_from(count).ok()?;
     let Ok(count) = i64::try_from(count) else {
         return None;
     };
@@ -163,40 +167,16 @@ pub(crate) fn count_fold_tail_consuming(
     let mut out = Row::new();
     out.insert(name.clone(), cell.clone());
     Some(FoldedReturn {
-        result: super::QueryResult::intermediate(vec![name], vec![vec![cell]], graph.stats()),
+        result: FoldedResult::Returned(super::QueryResult::intermediate(
+            vec![name],
+            vec![vec![cell]],
+            graph.stats(),
+        )),
         rows: vec![out],
         consumed_after,
+        matched_rows: Some(matched),
+        operator: None,
     })
-}
-
-/// What a caller wants from a contracted kernel.
-pub(crate) enum KernelMode<'a> {
-    /// Every complete binding, as rows — the clause's output. `want` is
-    /// the plain cap's `SKIP+LIMIT` count riding the kernel (LABS-990,
-    /// ADR-0524): the kernel's **final collection** — the chain's last
-    /// hop, the hub-star's pairing loop — halts after `want` complete
-    /// bindings; `None` collects every binding. Only complete bindings
-    /// are counted, so the answer is exactly `min(want, total)` —
-    /// count-exact by construction, never starved: no intermediate stage
-    /// is capped, because the first `want` partials can all die
-    /// downstream. Which `want` rows arrive is the kernel's enumeration
-    /// order, a contract-free prefix the way ADR-0478 §4 states it for
-    /// the frontier's capped emission: LIMIT without ORDER BY promises a
-    /// count, not a selection. The count's WHERE-exactness rests on the
-    /// kernels' own admissions — a conjunct outside the closed vocabulary
-    /// declines the kernel ([`matcher::compile`]), so only kept rows
-    /// land and no sink filter runs on this path.
-    Rows { want: Option<usize> },
-    /// Existence: stop at the first complete binding whose counted
-    /// expression is non-null. `None` counts every complete binding (an
-    /// `EXISTS { MATCH … }`).
-    Exists { counted: Option<&'a Expr> },
-}
-
-/// A kernel's answer.
-pub(crate) enum KernelOutput {
-    Rows(Vec<Row>),
-    Exists(bool),
 }
 
 /// The row-returning entry: one `MATCH` clause's patterns as the batch
@@ -208,13 +188,14 @@ pub(crate) enum KernelOutput {
 /// The engagement proofs beyond the matcher's: the clause is the
 /// statement's first (a single unbound seed row — bindings carried into a
 /// mid-statement clause keep the walker's per-row semantics), not
-/// `OPTIONAL` (the null-binding arm is the walker's), and no sink
-/// projection rides it (its semantics live in the per-row walker's sink,
-/// the batch chain's own gate). A **plain** limit cap rides as the rows
-/// mode's `want` — it halts the kernel's final collection (LABS-990;
-/// ADR-0524), replacing the earlier policy of dropping the cap and
-/// letting the trailing projection truncate a fully enumerated space; the
-/// ordered and distinct caps still decline (their semantics are the
+/// `OPTIONAL` (the null-binding arm is the walker's), and either no sink
+/// projection rides it or an unordered direct-variable `WITH` projection
+/// rides it (resolved once into [`RowOutput::Projected`] so `WITH p, i` /
+/// `WITH p, s` join build sides compile into `NodeBytecode`). A **plain**
+/// limit cap rides as the rows mode's `want` — it halts the kernel's final
+/// collection (LABS-990; ADR-0524), replacing the earlier policy of dropping
+/// the cap and letting the trailing projection truncate a fully enumerated
+/// space; the ordered and distinct caps still decline (their semantics are the
 /// walker's own, the ladder's gate keeps them there).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_match_kernel(
@@ -225,6 +206,7 @@ pub(crate) fn try_match_kernel(
     patterns: &[PathPattern],
     where_clause: Option<&Expr>,
     cap_want: Option<usize>,
+    projection: Option<&super::sink::SinkProjection<'_>>,
 ) -> Result<Option<(Vec<Row>, KernelRung)>> {
     if kernels_stood_down(ctx.graph.base()) {
         return Ok(None);
@@ -233,8 +215,28 @@ pub(crate) fn try_match_kernel(
         return Ok(None);
     }
     let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
-    let Some(contract) = matcher::compile(patterns, match_mode, &rows[0], &conjuncts) else {
+    let Some(contract) = matcher::compile_in_scope(
+        patterns,
+        match_mode,
+        &rows[0],
+        &conjuncts,
+        ctx.value_scope(),
+    ) else {
         return Ok(None);
+    };
+    let Contract::Chain(chain) = &contract;
+    // One decision, both halves: a projected run materializes only its
+    // projected columns and carries no scope bindings; a plain run
+    // binds every chain variable and re-attaches the scope constants.
+    let (columns, carry_scope) = match projection {
+        Some(proj) => {
+            let Some(cols) = super::morsel_pipeline_sink::direct_projection_bindings(chain, proj)
+            else {
+                return Ok(None);
+            };
+            (cols, false)
+        }
+        None => (super::morsel_pipeline_sink::named_bindings(chain), true),
     };
     let stats = GraphStats::new(ctx.graph.base(), ctx.params);
     if !capped_fits_chain(&contract, cap_want) && !engages(&stats, &conjuncts, &contract, false) {
@@ -243,24 +245,19 @@ pub(crate) fn try_match_kernel(
     let rung = contract.rung();
     #[cfg(test)]
     kernel_engaged();
+    // The clause's VALUE constants reach this entry through ONE carrier:
+    // the context's scope-constant row — the residual's name scope is
+    // built from it (not from the driving row, a second copy of the same
+    // constants) and the emitted rows are re-attached from it below.
     let residual = Residual {
         conjuncts: &conjuncts,
-        scope: &match_scope(ctx.graph, &rows[0], patterns),
+        scope: &match_scope(ctx.graph, ctx.scope_consts, patterns),
     };
-    let output = run(
-        ctx,
-        &contract,
-        &residual,
-        KernelMode::Rows { want: cap_want },
-    )?;
-    Ok(Some(match output {
-        KernelOutput::Rows(rows) => (rows, rung),
-        // `run` answers Rows for the rows mode — the two halves of the
-        // enum pair up at the two entry points, never across them.
-        KernelOutput::Exists(_) => {
-            unreachable!("the row entry never asks for existence")
-        }
-    }))
+    let mut out = run_rows(ctx, chain, &residual, cap_want, columns)?;
+    if carry_scope {
+        super::scope::carry_scope_bindings(&mut out, ctx.scope_consts);
+    }
+    Ok(Some((out, rung)))
 }
 
 /// The existence entry: the patterns of a plain `MATCH` span (the
@@ -281,17 +278,28 @@ pub(crate) fn try_exists_kernel(
     // The frontier family's arm (ADR-0478 Decision 2's first shape): gate on
     // the O(pattern len) `single_quantified` check before allocating
     // `conjuncts` / `GraphStats` so non-quantified `EXISTS` pays zero overhead.
+    // The one spelling of the derivation, lazy: the frontier arm builds
+    // it when it runs, and its decline hands the pair to the chain path
+    // below (`frontier_derived` caches it), never a second flatten.
+    let derive = || -> (Vec<Expr>, GraphStats<'_>) {
+        (
+            wheres.iter().flat_map(flatten_and_owned).collect(),
+            GraphStats::new(ctx.graph.base(), ctx.params),
+        )
+    };
+    let mut frontier_derived: Option<(Vec<Expr>, GraphStats)> = None;
     if crate::exec::frontier::frontier_run::single_quantified(ctx.graph.base(), patterns).is_some()
     {
-        let conjuncts: Vec<Expr> = wheres.iter().flat_map(flatten_and_owned).collect();
-        let stats = GraphStats::new(ctx.graph.base(), ctx.params);
+        let pair = derive();
+        let (conjuncts, stats) = &pair;
         if let Some(hit) = crate::exec::frontier::frontier_run::try_frontier_exists(
-            ctx, patterns, row, match_mode, &conjuncts, counted, &stats,
+            ctx, patterns, row, match_mode, conjuncts, counted, stats,
         )? {
             #[cfg(test)]
             kernel_engaged();
             return Ok(Some(hit));
         }
+        frontier_derived = Some(pair);
     }
     if match_mode != MatchMode::DifferentRelationships || !row.is_empty() {
         return Ok(None);
@@ -312,9 +320,12 @@ pub(crate) fn try_exists_kernel(
             return Ok(None);
         }
     }
-    let conjuncts: Vec<Expr> = wheres.iter().flat_map(flatten_and_owned).collect();
-    let stats = GraphStats::new(ctx.graph.base(), ctx.params);
-    if let Some(contract) = matcher::compile(patterns, match_mode, row, &conjuncts) {
+    // The frontier arm's pair when it ran and declined, a fresh one
+    // from the same closure otherwise.
+    let (conjuncts, stats) = frontier_derived.unwrap_or_else(derive);
+    if let Some(contract) =
+        matcher::compile_in_scope(patterns, match_mode, row, &conjuncts, ctx.value_scope())
+    {
         if engages(&stats, &conjuncts, &contract, true) {
             #[cfg(test)]
             kernel_engaged();
@@ -322,33 +333,66 @@ pub(crate) fn try_exists_kernel(
                 conjuncts: &conjuncts,
                 scope: &match_scope(ctx.graph, row, patterns),
             };
-            let output = run(ctx, &contract, &residual, KernelMode::Exists { counted })?;
-            return Ok(Some(match output {
-                KernelOutput::Exists(hit) => hit,
-                KernelOutput::Rows(_) => {
-                    unreachable!("the existence entry never asks for rows")
-                }
-            }));
+            let Contract::Chain(chain) = &contract;
+            let hit = run_exists(ctx, chain, &residual, counted)?;
+            return Ok(Some(hit));
         }
     }
     Ok(None)
 }
 
-/// Run an engaged contract: the scan segment(s), the walk-start fact, and
-/// the family's kernel.
-fn run(
+/// Run an engaged chain's stream: the scan segment(s) and the
+/// walk-start fact — the shared preamble both typed entries read.
+/// Takes the `Chain` itself: `Contract` has the one variant, so a
+/// `&Contract` parameter would be an identity wrapper every caller
+/// destructures straight back out of.
+fn chain_stream<'a>(
     ctx: ExecCtx<'_>,
-    contract: &Contract<'_>,
+    chain: &'a matcher::Chain<'a>,
     residual: &Residual<'_>,
-    mode: KernelMode<'_>,
-) -> Result<KernelOutput> {
-    let Contract::Chain(chain_contract) = contract;
+) -> Result<CandidateStream> {
     // The walk starts at the pattern's first element, forward —
     // the recorded default (the kernel ignores the start ladder;
     // the cost gate is what decided the plan).
     record_walk_start(WalkStart::seed_side_forward());
-    let starts = scan_stream(ctx, &chain_contract.start, residual)?;
-    super::morsel_pipeline::try_morsel_match(ctx, chain_contract, starts, mode)
+    scan_stream(ctx, &chain.start, residual)
+}
+
+/// Run an engaged contract for its rows — the clause's output through
+/// the projected columns, `want` the plain cap's `SKIP+LIMIT` count
+/// riding the kernel (LABS-990, ADR-0524): the kernel's **final
+/// collection** — the chain's last hop, the hub-star's pairing loop —
+/// halts after `want` complete bindings; `None` collects every
+/// binding. Only complete bindings are counted, so the answer is
+/// exactly `min(want, total)` — count-exact by construction, never
+/// starved: no intermediate stage is capped, because the first `want`
+/// partials can all die downstream. Which `want` rows arrive is the
+/// kernel's enumeration order, a contract-free prefix the way
+/// ADR-0478 §4 states it for the frontier's capped emission: LIMIT
+/// without ORDER BY promises a count, not a selection.
+fn run_rows(
+    ctx: ExecCtx<'_>,
+    chain: &matcher::Chain<'_>,
+    residual: &Residual<'_>,
+    want: Option<usize>,
+    columns: Vec<(String, super::morsel_agg_types::VarSlot)>,
+) -> Result<Vec<Row>> {
+    let starts = chain_stream(ctx, chain, residual)?;
+    super::morsel_pipeline_sink::try_morsel_match_rows(ctx, chain, starts, want, columns)
+}
+
+/// Run an engaged contract for its existence answer — the typed
+/// boolean the boolean-count fold and the `EXISTS { MATCH … }`
+/// subquery read, never an answer kind re-derived (and panicked on)
+/// at the call site.
+fn run_exists(
+    ctx: ExecCtx<'_>,
+    chain: &matcher::Chain<'_>,
+    residual: &Residual<'_>,
+    counted: Option<&Expr>,
+) -> Result<bool> {
+    let starts = chain_stream(ctx, chain, residual)?;
+    super::morsel_pipeline_sink::try_morsel_match_exists(ctx, chain, starts, counted)
 }
 
 /// Streaming candidate source from the funnel without materializing an
@@ -359,10 +403,11 @@ pub(crate) fn scan_stream(
     target: &NodeTarget<'_>,
     residual: &Residual<'_>,
 ) -> Result<CandidateStream> {
+    let seed = ctx.scope_seed();
     node_candidate_stream(
         ctx.graph,
         target.pattern,
-        &Row::new(),
+        seed,
         ctx.params,
         residual.conjuncts,
     )
@@ -376,10 +421,11 @@ pub(crate) fn scan_segment(
     target: &NodeTarget<'_>,
     residual: &Residual<'_>,
 ) -> Result<Vec<NodeId>> {
+    let seed = ctx.scope_seed();
     let candidates = node_candidates(
         ctx.graph,
         target.pattern,
-        &Row::new(),
+        seed,
         ctx.params,
         residual.conjuncts,
     )?;

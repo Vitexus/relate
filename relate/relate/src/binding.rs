@@ -24,26 +24,37 @@ use crate::{ArithmeticFailure, Connection, Error, QueryResult, QueryStats, Value
 pub fn query_result_to_cypher_rows(
     result: &QueryResult,
 ) -> Vec<IndexMap<String, relate_model::CypherValue>> {
+    (0..result.rows.len())
+        .map(|index| query_result_row_to_cypher(result, index))
+        .collect()
+}
+
+/// One positional row of `result` as a named Relate value row — the single
+/// row [`query_result_to_cypher_rows`] repeats, for a surface that renders
+/// only a prefix of a large result (the MCP result cap, ADR-0880).
+///
+/// # Panics
+///
+/// If `index` is past the result's rows, or a row is not rectangular (an
+/// engine contract break).
+pub fn query_result_row_to_cypher(
+    result: &QueryResult,
+    index: usize,
+) -> IndexMap<String, relate_model::CypherValue> {
+    let row = &result.rows[index];
     result
-        .rows
+        .header
+        .columns
         .iter()
-        .map(|row| {
-            result
-                .header
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(i, column)| {
-                    // Engine rows are rectangular by contract (the same
-                    // invariant `stamp_column_types` enforces); a short row
-                    // is a contract break, not a null.
-                    let value = row
-                        .get(i)
-                        .cloned()
-                        .expect("engine rows are rectangular: one value per column");
-                    (column.clone(), value_to_cypher(&value))
-                })
-                .collect()
+        .enumerate()
+        .map(|(i, column)| {
+            // Engine rows are rectangular by contract (the same invariant
+            // `stamp_column_types` enforces); a short row is a contract
+            // break, not a null.
+            let value = row
+                .get(i)
+                .expect("engine rows are rectangular: one value per column");
+            (column.clone(), value_to_cypher(value))
         })
         .collect()
 }
@@ -90,8 +101,14 @@ pub fn query_stats_to_wire(stats: &QueryStats) -> relate_model::wire::WireStatsS
 /// assert_eq!(params["n"], Value::Float(1.0));
 /// assert!(matches!(params["p"], Value::Map(_)));
 /// assert!(params_from_json("[1]").unwrap_err().contains("JSON object"));
+/// assert!(params_from_json(r#"{"n": 18446744073709551616}"#)
+///     .unwrap_err()
+///     .contains("integer exceeds i64 range"));
+/// assert!(params_from_json(r#"{"n": 1e20}"#).is_ok());
 /// ```
 pub fn params_from_json(text: &str) -> Result<BTreeMap<String, Value>, String> {
+    relate_model::serde_value::check_integer_tokens(text.as_bytes())
+        .map_err(|e| format!("invalid params JSON: {e}"))?;
     match serde_json::from_str::<serde_json::Value>(text) {
         Ok(value) => params_from_value(&value),
         Err(e) => Err(format!("invalid params JSON: {e}")),
@@ -270,8 +287,30 @@ pub fn classify_wire(
         })
     }) {
         Ok(envelope) => envelope,
-        Err(e) => wire::error_envelope(&e.to_string()),
+        Err(e) => located_error_envelope(&e),
     }
+}
+
+/// The error envelope of an engine error: the message, plus `line`, `column`
+/// and `offset` when the error is located (ADR-0824) — absent, never null,
+/// otherwise.
+fn located_error_envelope(e: &Error) -> serde_json::Value {
+    let mut envelope = wire::error_envelope(&e.to_string());
+    if let Some(p) = e.position() {
+        let object = envelope
+            .as_object_mut()
+            .expect("the error envelope is an object");
+        object.insert("line".into(), p.line.into());
+        object.insert("column".into(), p.column.into());
+        object.insert("offset".into(), p.offset.into());
+    }
+    envelope
+}
+
+/// The one reading of "optional JSON text, `None` or blank means none" —
+/// parameters and per-call options both decode through it.
+pub(crate) fn non_blank(text: Option<&str>) -> Option<&str> {
+    text.filter(|t| !t.trim().is_empty())
 }
 
 /// Parameters from optional JSON text (`None` or blank means none), or the
@@ -279,7 +318,7 @@ pub fn classify_wire(
 fn optional_params(
     params_json: Option<&str>,
 ) -> Result<BTreeMap<String, Value>, serde_json::Value> {
-    match params_json.filter(|text| !text.trim().is_empty()) {
+    match non_blank(params_json) {
         None => Ok(BTreeMap::new()),
         Some(text) => params_from_json(text).map_err(|message| wire::error_envelope(&message)),
     }
@@ -292,7 +331,7 @@ fn optional_params(
 fn statement_envelope(result: Result<QueryResult, Error>) -> serde_json::Value {
     match result.and_then(|result| query_result_to_wire(&result)) {
         Ok(envelope) => envelope,
-        Err(e) => wire::error_envelope(&e.to_string()),
+        Err(e) => located_error_envelope(&e),
     }
 }
 
@@ -453,7 +492,10 @@ pub const INTERNAL_ERROR_KIND: &str = "InternalError";
 /// facts themselves are `relate_error::error_info`'s alone. The C ABI's
 /// error shape carries this table's kind as its `kind` field (ADR-0745).
 pub fn binding_error_metadata(error: &Error) -> (&'static str, &'static str) {
-    match error {
+    // A located error presents as the error it wraps (ADR-0800): peeled
+    // once here, so no arm below sees the wrapper.
+    match error.unlocated() {
+        Error::Located { .. } => unreachable!("unlocated() peels every Located"),
         Error::UniquenessViolation { .. } => (
             "ConstraintVerificationFailed",
             "ConstraintVerificationFailed",
@@ -493,7 +535,9 @@ pub fn binding_error_metadata(error: &Error) -> (&'static str, &'static str) {
         // class.
         Error::Capacity { .. } => ("MemoryLimitExceeded", "ArgumentError"),
         Error::ResourceLimit { .. } => ("ResourceLimitExceeded", "ClientError"),
-        Error::Storage(_) | Error::Io(_) | Error::Locked(_) => ("StorageError", "SemanticError"),
+        Error::Storage(_) | Error::Io(_) | Error::Locked(_) | Error::DestinationExists { .. } => {
+            ("StorageError", "SemanticError")
+        }
         Error::Internal(_) => (INTERNAL_ERROR_KIND, INTERNAL_ERROR_KIND),
         // The typed procedure-not-found (ADR-0138) carries the fine kind and
         // the `ProcedureError` TCK class live Neo4j reports for an
@@ -510,6 +554,9 @@ pub fn binding_error_metadata(error: &Error) -> (&'static str, &'static str) {
             "ConstraintVerificationFailed",
             "ConstraintVerificationFailed",
         ),
+        // The typed wrong-kind index error keeps the class its stringly
+        // `Execution("WrongIndexType: …")` rendering reported (ADR-0878).
+        Error::WrongIndexType { .. } => ("SemanticError", "SemanticError"),
         Error::Syntax(s) => still_stringly_class(s, NestedErrorClass::SyntaxError),
         Error::Semantic(s) | Error::Execution(s) => {
             still_stringly_class(s, NestedErrorClass::SemanticError)
@@ -817,7 +864,6 @@ mod tests {
                 "SemanticError",
             ),
             (ce::use_clause_with_administration_command(), "SyntaxError"),
-            (ce::system_ontologies_not_queryable(), "SemanticError"),
             (ce::read_only_write(), "WriteOnReadOnlyAccessDatabase"),
             // ADR-0649's committed-source write policy: a statement-level
             // semantic rejection, the read-only twin's class.

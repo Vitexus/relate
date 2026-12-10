@@ -4,8 +4,9 @@
  *
  * The engine runs in-process: `query` is synchronous; `queryAsync` is the
  * Promise-returning form. Databases are a local directory, a single `.rl`
- * file, or `":memory:"`. One writer process per database;
- * `readOnly: true` allows any number of readers.
+ * file, `":memory:"`, or the bytes of a `.rl` bundle
+ * (`openBytes` / `cloneFromBytes`, ADR-0835). One writer process per
+ * database; `readOnly: true` allows any number of readers.
  *
  * The library must be ABI v2 (`relate_abi_version() === 2`); loading
  * an incompatible library fails at `require` time with an
@@ -15,8 +16,8 @@
 /** The plan-time statement classification (ADR-0162 wire code). */
 export type QueryType = "r" | "w" | "rw" | "s";
 
-/** A statement's resolved namespace (ADR-0117): one of the three fixed databases. */
-export type Namespace = "neo4j" | "system" | "system_ontologies";
+/** A statement's resolved namespace (ADR-0117): "neo4j" or "system". */
+export type Namespace = "neo4j" | "system";
 
 /**
  * Where an error's failure happened (ADR-0502 §2): `"compile"` (parse/plan),
@@ -112,10 +113,13 @@ export type PlanStartReason = "bound-pivot" | "cheapest" | "seek-anchored" | "in
 
 /** One operator's PROFILE metrics (`null` on an EXPLAIN tree). */
 export interface PlanActual {
-  rows: number;
+  /** `null` when the engine did not count the operator's rows (ADR-0866). */
+  rows: number | null;
   time_ms: number;
   db_hits: number;
   memory_bytes: number;
+  /** Peak live logical working set retained by this operator (ADR-0871); absent when zero. */
+  peak_working_set_bytes?: number;
   /** Relationship hops taken. */
   hops: number;
   /** Neighbors traversed at the adjacency enumeration. */
@@ -150,7 +154,16 @@ export interface PlanDocument {
   profiled: boolean;
   /** The echoed statement text, or `null` on a hand-built tree. */
   statement: string | null;
+  /** Peak live logical working set across the whole statement (ADR-0871); absent when zero or EXPLAIN. */
+  statement_peak_working_set_bytes?: number;
   root: PlanNode;
+}
+
+/** A located error's place in the statement text (ADR-0824). */
+export interface ErrorPosition {
+  readonly line: number;
+  readonly column: number;
+  readonly offset: number;
 }
 
 /**
@@ -179,6 +192,13 @@ export class RelateError extends Error {
    * class without parsing the message. `null` on a client-side refusal.
    */
   readonly kind: string | null;
+  /**
+   * Where the engine located the failure in the statement (ADR-0824):
+   * the 1-based line, the 1-based character column and the byte offset
+   * of the offending text's start. `null` for an error with no source
+   * position (and for a client-side refusal).
+   */
+  readonly position: ErrorPosition | null;
   /** The drivers' retriable spelling (=== retryable). */
   get isRetriable(): boolean;
 }
@@ -193,6 +213,7 @@ declare class RefusalError extends RelateError {
   readonly gqlStatus: null;
   readonly stage: null;
   readonly kind: null;
+  readonly position: null;
   readonly retryable: false;
 }
 
@@ -327,7 +348,7 @@ export function float(value: number): CypherFloat;
 /** The metadata of one executed statement (Result#consume()). */
 export class ResultSummary {
   readonly counters: Stats;
-  /** The statement's resolved namespace: "neo4j", "system" or "system_ontologies". */
+  /** The statement's resolved namespace: "neo4j" or "system". */
   readonly namespace: Namespace;
   /** The plan-time classification. */
   readonly queryType: QueryType;
@@ -416,7 +437,33 @@ export class Database {
    * handles per path are allowed, one writer.
    */
   static open(uri: string, options?: { readOnly?: boolean }): Database;
-  /** A connection; `namespace` is "neo4j" (default), "system" or "system_ontologies". */
+  /**
+   * Open the store a `.rl` bundle's bytes carry (ADR-0835) — the exact
+   * contents of a downloaded artifact, an attachment or an in-process
+   * buffer — as an ephemeral read-only view: no host file, no lock, no
+   * filesystem touch on the source side. The snapshot loads, any in-bundle
+   * WAL past the checkpoint replays, and the bytes are released once the
+   * load completes. Writes and checkpoints fail with the engine's read-only
+   * refusal (`kind: "WriteOnReadOnlyAccessDatabase"`), exactly like
+   * `open(uri, { readOnly: true })`; a writable store from
+   * the same bytes is {@link Database.cloneFromBytes}.
+   *
+   * `bytes` is a `Uint8Array` (a `Buffer` is one); anything else throws a
+   * `TypeError`. Malformed bytes throw the engine's storage `RelateError`,
+   * never an empty database.
+   */
+  static openBytes(bytes: Uint8Array): Database;
+  /**
+   * Publish the store a `.rl` bundle's bytes carry into a new store at
+   * `dest` (ADR-0835): `dest`'s suffix picks the format (`.rl` / legacy
+   * `.cl` bundle, anything else a Native directory), it must not already
+   * exist (an existing destination is refused, not adopted), and a failure
+   * after it is created removes it — a refused source never leaves a
+   * destination behind. The clone is a writable store; this call returns
+   * no handle — open it with {@link Database.open}.
+   */
+  static cloneFromBytes(bytes: Uint8Array, dest: string): void;
+  /** A connection; `namespace` is "neo4j" (default) or "system". */
   connect(namespace?: string): Connection;
   /** Flush pending changes to disk (checkpoint). */
   checkpoint(): void;

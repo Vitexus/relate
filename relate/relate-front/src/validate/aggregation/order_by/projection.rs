@@ -7,9 +7,9 @@ use crate::ident_hash::IdentHashSet;
 use relate_names::SmallName;
 
 use relate_error::EngineError;
-use relate_parser::{Clause, Expr, ReturnItem, Statement};
+use relate_parser::{Clause, Expr, ExprKind, ReturnItem, Statement};
 
-use super::super::ambiguity::{is_ambiguous_aggregation, GroupingKeys};
+use super::super::ambiguity::{ambiguous_aggregation_at, GroupingKeys};
 use super::super::{
     ambiguous_aggregation_error, is_direct_aggregation, is_projected_item, ProjectionParts,
 };
@@ -41,6 +41,7 @@ pub(in crate::validate::aggregation) fn check_projection_subclauses(
     parts: &ProjectionParts,
     grouping_key_exprs: &[&Expr],
     scope: &IdentHashSet<SmallName>,
+    value_consts: &IdentHashSet<SmallName>,
 ) -> Result<(), EngineError> {
     let mode = projection_mode(parts);
     if matches!(mode, ProjectionMode::Plain)
@@ -48,28 +49,32 @@ pub(in crate::validate::aggregation) fn check_projection_subclauses(
     {
         return Ok(());
     }
-    // The projected row's column names, resolved once for both subclauses:
-    // the canonical `projected_names` projection — a `*` item carries the
-    // incoming scope through and every explicit item lands (pre-star items
-    // included, exactly as the engine projects them), so `WITH *, min(1)
-    // AS m WHERE p IS NOT NULL` keeps `p` visible after the projection
-    // (verified live Neo4j 2026.09).
-    let projected = projected_names(parts.items, scope);
-    let restatable = post_projection_restatable(parts, projected, scope, grouping_key_exprs);
-    // The ambiguity model still owns the mixed aggregation policy
-    // (ADR-0198, ADR-0453); the visibility rule owns which names the
-    // subclause may read.
+    // The VALUE constants' one merge onto the clause's view, stated once
+    // here: the constants ride on top of the incoming scope (an
+    // aggregation's arguments resolve against them) and of the projected
+    // row (a narrowing projection does not delist them) — the fact the
+    // plain `advance_scope` fold drops, re-added by no other channel.
+    let mut incoming = scope.clone();
+    incoming.extend(value_consts.iter().cloned());
+    let mut projected = projected_names(parts.items, &incoming);
+    projected.extend(value_consts.iter().cloned());
+    let restatable = post_projection_restatable(parts, projected, &incoming, grouping_key_exprs);
     let ambiguous_keys = matches!(mode, ProjectionMode::Aggregating).then(|| {
-        GroupingKeys::new(grouping_key_exprs)
-            .with_aliases(parts.items.iter().filter_map(|i| i.alias.as_ref().cloned()))
+        GroupingKeys::new(grouping_key_exprs).with_aliases(
+            parts
+                .items
+                .iter()
+                .filter_map(|i| i.alias.as_ref().cloned())
+                .chain(value_consts.iter().cloned()),
+        )
     });
     for ob in parts.order_by {
         check_post_projection_expr(&ob.expr, &restatable)?;
         // The ambiguity predicate self-gates on aggregation-containing
         // expressions, so it runs unconditionally.
         if let Some(keys) = &ambiguous_keys {
-            if is_ambiguous_aggregation(&ob.expr, keys) {
-                return Err(ambiguous_aggregation_error());
+            if let Some(at) = ambiguous_aggregation_at(&ob.expr, keys) {
+                return Err(ambiguous_aggregation_error(at));
             }
         }
     }
@@ -157,11 +162,13 @@ fn check_post_projection_expr(expr: &Expr, restatable: &Restatable<'_>) -> Resul
             collect_expr_variables(node, &mut vars);
             return check_names_allowed(&vars, |v| restatable.incoming.contains(v));
         }
-        match node {
-            Expr::Variable(v)
+        match &node.kind {
+            ExprKind::Variable(v)
                 if !restatable.projected.contains(v) && !restatable.is_variable_key(v) =>
             {
-                Err(v.with_str(EngineError::undefined_variable))
+                Err(v
+                    .with_str(EngineError::undefined_variable)
+                    .located(node.span))
             }
             _ => Ok(()),
         }
@@ -208,7 +215,8 @@ impl Restatable<'_> {
         // restatement core all judge the same value.
         let expr = unparen(expr);
         !is_subquery(expr)
-            && (self.keys.is_none() || matches!(expr, Expr::Variable(_) | Expr::Property(_)))
+            && (self.keys.is_none()
+                || matches!(&expr.kind, ExprKind::Variable(_) | ExprKind::Property(_)))
             && self.restates_whole(expr)
     }
 
@@ -218,7 +226,7 @@ impl Restatable<'_> {
     fn is_variable_key(&self, name: &SmallName) -> bool {
         self.keys.is_some_and(|keys| {
             keys.iter()
-                .any(|key| matches!(unparen(key), Expr::Variable(v) if v == name))
+                .any(|key| matches!(&unparen(key).kind, ExprKind::Variable(v) if v == name))
         })
     }
 }
@@ -229,10 +237,10 @@ impl Restatable<'_> {
 /// expression. The vocabulary is spelled once here; [`is_subquery`] and
 /// the correlation check derive from it.
 fn subquery_statement(expr: &Expr) -> Option<&Statement> {
-    match expr {
-        Expr::ExistsSubquery(e) => Some(&e.statement),
-        Expr::CountSubquery(e) => Some(&e.statement),
-        Expr::CollectSubquery(e) => Some(&e.statement),
+    match &expr.kind {
+        ExprKind::ExistsSubquery(e) => Some(&e.statement),
+        ExprKind::CountSubquery(e) => Some(&e.statement),
+        ExprKind::CollectSubquery(e) => Some(&e.statement),
         _ => None,
     }
 }
@@ -251,28 +259,48 @@ fn check_subquery_correlation(
     projected: &IdentHashSet<SmallName>,
     incoming: &IdentHashSet<SmallName>,
 ) -> Result<(), EngineError> {
-    let mut used = IdentHashSet::default();
-    let mut introduced = IdentHashSet::default();
-    let mut no_stmt = |_: StmtRef<'_>| Ok(());
-    let mut collect_introduced = |clause: &Clause| {
-        introduced.extend(clause_introduced_names(clause));
+    // One visitor, one introduced set: the clause-introduced and the
+    // VALUE-definition names extend the same set directly — the two
+    // introducing callbacks the three-closure walk hands out share it
+    // through interior mutability (the walk cannot give two closures the
+    // same `&mut`), so the second set and its post-walk merge this
+    // replaced could never drift apart.
+    struct CorrelationVisitor {
+        used: IdentHashSet<SmallName>,
+        introduced: std::cell::RefCell<IdentHashSet<SmallName>>,
+    }
+    let mut visitor = CorrelationVisitor {
+        used: IdentHashSet::default(),
+        introduced: std::cell::RefCell::new(IdentHashSet::default()),
+    };
+    let mut collect_stmt = |node: StmtRef<'_>| {
+        node.extend_value_def_names(&mut visitor.introduced.borrow_mut());
+        Ok(())
+    };
+    let mut collect_clause = |clause: &Clause| {
+        visitor
+            .introduced
+            .borrow_mut()
+            .extend(clause_introduced_names(clause));
         Ok(())
     };
     let mut collect_used = |node: &Expr| {
-        if let Expr::Variable(v) = node {
-            used.insert(v.clone());
+        if let ExprKind::Variable(v) = &node.kind {
+            visitor.used.insert(v.clone());
         }
         Ok(())
     };
     walk_statement_tree(
         statement,
-        &mut no_stmt,
-        &mut collect_introduced,
+        &mut collect_stmt,
+        &mut collect_clause,
         &mut collect_used,
     )?;
+    let introduced = visitor.introduced.into_inner();
     // The sorted-first offender (`SmallName`'s `Ord` is name-text order,
     // ADR-0505 §4).
-    let offender = used
+    let offender = visitor
+        .used
         .iter()
         .filter(|v| incoming.contains(*v) && !projected.contains(*v) && !introduced.contains(*v))
         .min();

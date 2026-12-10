@@ -12,9 +12,10 @@
 //! - [`class_walk::ClassWalk`]: the trails of one exact length between two
 //!   nodes, the class enumeration of `SHORTEST k` and `SHORTEST k GROUPS`
 //!   (ADR-0607).
-//! - [`Search::pair_trails`]: the pair answer as trails; an all-path
-//!   search grows a layered DAG from each end and joins them where they
-//!   meet (ADR-0601), sharing the layer step with [`Search::dag`].
+//! - [`Search::for_each_pair_trail`]: streams the pair answer as trails; an
+//!   all-path search grows a layered DAG from each end and streams their
+//!   join lazily where they meet (ADR-0555, ADR-0601), sharing the layer
+//!   step with [`Search::dag_layers`].
 //!
 //! Searches take the graph and the pattern's direction, types and hop
 //! bounds, and return relationship-id trails; callers build paths with
@@ -37,6 +38,7 @@ use crate::overlay::ExecGraph;
 use crate::store::RelTypes;
 
 pub(crate) mod class_walk;
+pub(crate) mod dag;
 pub(crate) mod layered;
 pub(crate) mod multi_source;
 mod pair;
@@ -145,11 +147,8 @@ pub(crate) struct RelAdmission<'a> {
     /// `Ok(true)` when `rid` may be followed — memoised inside, one
     /// verdict per relationship per route whatever the searches scan.
     check: Rc<dyn Fn(RelId) -> Result<bool> + 'a>,
-    /// Whether `check` reads only parameters (row-invariant).
-    row_invariant: bool,
-    /// This admission's serial id, minted by the route's clause-scoped
-    /// caches.
-    id: u64,
+    /// Row-invariance and serial id — what the reach cache keys on.
+    identity: AdmissionIdentity,
 }
 
 impl<'a> RelAdmission<'a> {
@@ -164,8 +163,7 @@ impl<'a> RelAdmission<'a> {
     ) -> Self {
         Self {
             check,
-            row_invariant,
-            id,
+            identity: AdmissionIdentity::new(row_invariant, id),
         }
     }
 
@@ -174,16 +172,68 @@ impl<'a> RelAdmission<'a> {
         (self.check)(rid)
     }
 
-    /// Whether the admission reads only parameters: row-invariant, so
-    /// its reach sets are valid across the clause's rows.
+    /// The admission's identity, for the reach cache's key.
+    pub(crate) fn identity(&self) -> &AdmissionIdentity {
+        &self.identity
+    }
+}
+
+/// What a reach cache needs to name one admission: whether it reads only
+/// parameters (row-invariant, so its reach sets are valid across the
+/// clause's rows) and the serial id the route's clause-scoped caches
+/// minted for it — never an allocation address a later route could reuse.
+/// Embedded by [`RelAdmission`] and [`EdgeAdmission`], so the identity
+/// has one spelling.
+#[derive(Clone, Copy)]
+pub(crate) struct AdmissionIdentity {
+    row_invariant: bool,
+    id: u64,
+}
+
+impl AdmissionIdentity {
+    fn new(row_invariant: bool, id: u64) -> Self {
+        Self { row_invariant, id }
+    }
+
     pub(crate) fn row_invariant(&self) -> bool {
         self.row_invariant
     }
 
-    /// The admission's serial id: the reach cache's name for the one
-    /// route that compiled it.
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+}
+
+/// A route's per-hop edge admission for 1-hop QPP-level `WHERE` predicates
+/// that read multiple QPP variables (head, rel, tail) or cannot be promoted
+/// to a single inner boundary node. Evaluated in the pattern's forward
+/// `(head, rel, tail)` orientation regardless of whether the search is
+/// running reversed.
+#[derive(Clone)]
+pub(crate) struct EdgeAdmission<'a> {
+    check: Rc<dyn Fn(NodeId, RelId, NodeId) -> Result<bool> + 'a>,
+    identity: AdmissionIdentity,
+}
+
+impl<'a> EdgeAdmission<'a> {
+    pub(crate) fn new(
+        check: Rc<dyn Fn(NodeId, RelId, NodeId) -> Result<bool> + 'a>,
+        row_invariant: bool,
+        id: u64,
+    ) -> Self {
+        Self {
+            check,
+            identity: AdmissionIdentity::new(row_invariant, id),
+        }
+    }
+
+    pub(crate) fn admits(&self, head: NodeId, rid: RelId, tail: NodeId) -> Result<bool> {
+        (self.check)(head, rid, tail)
+    }
+
+    /// The admission's identity, for the reach cache's key.
+    pub(crate) fn identity(&self) -> &AdmissionIdentity {
+        &self.identity
     }
 }
 
@@ -225,6 +275,13 @@ pub(crate) struct Search<'a, 'g> {
     /// every relationship without overhead; a set admission turns the
     /// hop reader's handoffs into one-hop batches.
     pub rels: Option<RelAdmission<'a>>,
+    /// Optional per-hop edge admission for 1-hop QPP-level `WHERE` predicates
+    /// evaluated in the pattern's `(head, rel, tail)` orientation.
+    pub edges: Option<EdgeAdmission<'a>>,
+    /// Whether this search is traversing against the pattern's forward
+    /// direction (flipped by [`Self::reversed`]), so [`Self::admits_edge`]
+    /// orients `(from, to)` back to `(head, tail)`.
+    pub is_reversed: bool,
 }
 
 impl Search<'_, '_> {
@@ -257,17 +314,47 @@ impl Search<'_, '_> {
         }
     }
 
-    /// Degree of `node` along this search's direction and types — the
-    /// O(1) edge-count heuristic used by bidirectional searches to expand
-    /// the cheaper frontier side first.
+    /// Whether this search filters traversed hops through a QPP edge
+    /// admission predicate.
+    pub(super) fn filters_edges(&self) -> bool {
+        self.edges.is_some()
+    }
+
+    /// Whether the hop `from -rid-> to` (in this search's traversal
+    /// direction) satisfies the QPP edge admission in the pattern's
+    /// `(head, rel, tail)` orientation.
     #[inline]
-    pub(crate) fn node_degree(&self, node: NodeId) -> usize {
-        self.graph.base().typed_adj_len(node, self.dir, &self.types)
+    pub(super) fn admits_edge(&self, from: NodeId, rid: RelId, to: NodeId) -> Result<bool> {
+        match &self.edges {
+            None => Ok(true),
+            Some(admission) => {
+                let (head, tail) = if self.is_reversed {
+                    (to, from)
+                } else {
+                    (from, to)
+                };
+                admission.admits(head, rid, tail)
+            }
+        }
+    }
+
+    /// Sum the edge degrees of `nodes` under a single held `AdjReadGuards`
+    /// acquisition, avoiding per-node `RwLock` churn during bidirectional BFS
+    /// frontier selection.
+    #[inline]
+    pub(super) fn frontier_edges(&self, nodes: impl IntoIterator<Item = NodeId>) -> usize {
+        let guards = self.graph.base().adj_read_guards();
+        let mut total = 0usize;
+        for node in nodes {
+            total = total.saturating_add(guards.typed_adj_len(node, self.dir, &self.types));
+        }
+        total
     }
     /// The same search along the reversed direction.
     pub(crate) fn reversed(&self) -> Self {
         Self {
             dir: self.dir.flip(),
+            is_reversed: !self.is_reversed,
             ..self.clone()
         }
     }
@@ -346,11 +433,11 @@ impl Search<'_, '_> {
             .try_for_each_hop_batch(node, dir, &self.types, buf, |hops| {
                 self.graph.cancel_ticks_n(hops.len())?;
                 note_expands(hops.len());
-                if !self.filters_rels() {
+                if !self.filters_rels() && !self.filters_edges() {
                     return f(hops);
                 }
                 for hop in hops {
-                    if self.admits_rel(hop.rid)? {
+                    if self.admits_rel(hop.rid)? && self.admits_edge(node, hop.rid, hop.peer)? {
                         f(std::slice::from_ref(hop))?;
                     }
                 }
@@ -360,13 +447,8 @@ impl Search<'_, '_> {
 
     /// Every relationship followed out of `node`, with the node it reaches.
     pub(crate) fn hops(&self, node: NodeId) -> Result<Vec<(NodeId, RelId)>> {
-        self.hops_along(self.dir, node)
-    }
-
-    /// [`Self::hops`] along `dir`.
-    fn hops_along(&self, dir: Direction, node: NodeId) -> Result<Vec<(NodeId, RelId)>> {
         let mut out = Vec::new();
-        self.each_hop_batch_along(dir, node, |hops| {
+        self.each_hop_batch_along(self.dir, node, |hops| {
             out.extend(hops.iter().map(|hop| (hop.peer, hop.rid)));
             Ok(())
         })?;
@@ -383,6 +465,30 @@ impl Search<'_, '_> {
 /// only what the searches themselves read.
 pub(crate) fn followable(start: &NodePattern, rel: &RelPattern, end: &NodePattern) -> bool {
     rel.types_are_complete_filter() && start.labels_serve_by_name() && end.labels_serve_by_name()
+}
+
+/// Lazily memoized frontier edge-degree sum shared by bidirectional search
+/// sides (`Side` in `pair.rs` and `Grown` in `layered.rs`).
+#[derive(Default)]
+pub(super) struct FrontierEdges(Option<usize>);
+
+impl FrontierEdges {
+    #[inline]
+    pub(super) fn get(&mut self, compute: impl FnOnce() -> usize) -> usize {
+        *self.0.get_or_insert_with(compute)
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+/// Bidirectional frontier-steering tie-break: cheaper edge-degree sum first,
+/// then smaller node count, then shallower depth.
+#[inline]
+pub(super) fn cheaper_frontier(lhs: (usize, usize, u32), rhs: (usize, usize, u32)) -> bool {
+    lhs <= rhs
 }
 
 /// Whether no relationship occurs twice in `trail`.

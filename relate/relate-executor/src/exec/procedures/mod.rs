@@ -28,11 +28,12 @@ use relate_core::{Result, Value};
 use relate_model::EntityKind;
 
 use crate::ctx::ExecCtx;
+use crate::metrics::ParkedRecord;
 use crate::procedure_registry::ProcSignature;
 use crate::row::Row;
 
 use super::compose::ComposeSource;
-use super::feed::StreamedFeed;
+use super::feed::{RowStream, StreamedFeed};
 use super::QueryResult;
 use ontology::{exec_ontology_write_call, OntologyProc, OntologyWrite};
 
@@ -118,8 +119,13 @@ pub(crate) enum CallResolution<'a> {
     /// [`CallResolution::Compose`] like every row-producing call.
     Ontology { write: OntologyWrite },
     /// A void call: its per-row binding — the arguments are still bound and
-    /// type-checked, no rows are produced.
-    Void { binding: resolve::CallBinding<'a> },
+    /// type-checked, no rows are produced. `check` is the built-in's
+    /// producer row when it declares one (`db.awaitIndex`): run per row for
+    /// its contract errors.
+    Void {
+        binding: resolve::CallBinding<'a>,
+        check: Option<&'static ProcSignature>,
+    },
     /// A row-producing call's composition source — streamed into a folding
     /// consumer (ADR-0555) or materialized with the ADR-0463 charge.
     Compose(ComposeSource<'a>),
@@ -185,9 +191,10 @@ pub(crate) enum CallClauseOut<'a> {
 /// The dispatcher's pipeline facts for one `CALL`, passed in as one named
 /// value — this module reads call facts and the dispatcher's own pipeline
 /// facts, never the clause pipeline itself.
-pub(crate) struct CallPipeline {
-    /// A PROFILE sink is attached.
-    pub(crate) profiled: bool,
+pub(crate) struct CallPipeline<'a> {
+    /// The clause's PROFILE record, when a sink is attached; a parked
+    /// generator carries it.
+    pub(crate) record: Option<ParkedRecord<'a>>,
     /// The follower is a projection, which takes the call's generator as a
     /// feed — the same `projection_follows` guard the `LOAD CSV` and
     /// `UNWIND` arms park by.
@@ -204,10 +211,10 @@ pub(crate) struct CallPipeline {
 /// fired), and answer the terminal void call's empty unit result.
 pub(crate) fn exec_call_clause<'a>(
     ctx: ExecCtx<'a>,
-    rows: Vec<Row>,
+    input: RowStream<'a>,
     call: CallSpec<'a>,
-    pipeline: CallPipeline,
-    scope_names: impl FnOnce() -> Vec<String>,
+    pipeline: CallPipeline<'a>,
+    scope_names: impl FnOnce() -> Result<Vec<String>>,
 ) -> Result<CallClauseOut<'a>> {
     // ONE resolution answers both forms: the parked path streams the
     // composition source it carries, the materializing tail below runs the
@@ -221,15 +228,19 @@ pub(crate) fn exec_call_clause<'a>(
         // divert — the resolution's other arms — is not a streamable row
         // producer and falls to the materializing tail.
         CallResolution::Compose(source) if pipeline.parks => {
-            return Ok(CallClauseOut::Parked(StreamedFeed::new(
+            return Ok(CallClauseOut::Parked(StreamedFeed::over_stream(
                 ctx,
-                rows,
+                input,
                 Box::new(source),
-                pipeline.profiled,
+                pipeline.record,
             )));
         }
         resolution => resolution,
     };
+    // The materializing arms hold the whole input; only the parked form
+    // above keeps the upstream stream.
+    let mut input = input;
+    let rows = input.drain()?;
     // The resolution's void fact, read as the typed arm it is — never an
     // empty-Vec sentinel (a Compose source resolving zero columns must
     // still answer its rows, not trade them for an empty unit result).
@@ -257,13 +268,11 @@ pub(crate) fn exec_call_clause<'a>(
             exec_ontology_write_call(ctx, rows, call, write)?,
             Vec::new(),
         ),
-        CallResolution::Void { binding } => {
+        CallResolution::Void { binding, check } => {
             // The void-procedure policy's one spelling: an OPTIONAL call
             // with no return columns over no input rows pads one unit row
             // — its own row, carried as data.
-            let pad = pad_or_each(&rows, call.optional, |row| {
-                binding.bind_row(row).map(|_| ())
-            })?;
+            let pad = pad_or_each(&rows, call.optional, |row| binding.run_void_row(row, check))?;
             ((rows, pad), Vec::new())
         }
         CallResolution::Compose(source) => {
@@ -276,7 +285,7 @@ pub(crate) fn exec_call_clause<'a>(
     // it, so bind the scope names explicitly (ADR-0335) onto the pad's
     // own row — the walk paid only here, never per CALL clause.
     if let Some(mut pad) = pad {
-        for name in scope_names() {
+        for name in scope_names()? {
             pad.insert(name, Value::Null);
         }
         rows.push(pad);

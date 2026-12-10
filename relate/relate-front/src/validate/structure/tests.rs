@@ -4,7 +4,7 @@
 //! variable, paren and map-projection shapes).
 
 use super::*;
-use relate_parser::Expr;
+use relate_parser::ExprKind;
 
 #[test]
 fn relationship_variable_cannot_span_two_shortest_path_patterns() {
@@ -133,7 +133,7 @@ fn count_subquery_over(body: &str) -> relate_parser::Statement {
     let Clause::Return(rc) = &mut wrapper.clauses[0] else {
         panic!("expected the wrapper's RETURN clause");
     };
-    let Expr::CountSubquery(cs) = &mut rc.items[0].expr else {
+    let ExprKind::CountSubquery(cs) = &mut rc.items[0].expr.kind else {
         panic!("expected the wrapper's count subquery item");
     };
     cs.statement = body;
@@ -241,12 +241,12 @@ fn explicit_traversal_bounds_above_the_limit_are_rejected_at_lowering() {
             "{query}: the offending bound must be named: {error}"
         );
         assert!(
-            error.contains("--max-traversal-depth"),
-            "{query}: the knob must be named: {error}"
+            error.contains("traversal-depth limit") && !error.contains("--max-traversal-depth"),
+            "{query}: message must be surface-neutral: {error}"
         );
         assert!(
-            error.contains("(up to 2000)"),
-            "{query}: the ceiling must be named: {error}"
+            error.contains("lower the path bound to 500 or less") && !error.contains("raise it"),
+            "{query}: above the ceiling only a smaller bound is offered: {error}"
         );
     }
 }
@@ -268,19 +268,51 @@ fn traversal_bounds_at_or_below_the_limit_and_unbounded_forms_pass() {
             .unwrap_or_else(|e| panic!("{query}: a legal traversal bound was rejected: {e}"));
     }
 }
-/// The expression-embedded patterns carry hop bounds too; they are
-/// checked by the same walk so a predicate cannot bypass admission.
+/// The expression-embedded patterns carry hop bounds too; pattern predicates
+/// and pattern comprehensions are checked by the same walk so a predicate
+/// cannot bypass admission. Expression-form `shortestPath()` /
+/// `allShortestPaths()` are exempt (ADR-0843).
 #[test]
 fn expression_embedded_traversal_bounds_are_checked() {
     for query in [
         "MATCH (a) WHERE (a)-[*1..1000000]->() RETURN a",
         "RETURN [(a)-[*1..1000000]->(b) | b] AS xs",
-        "RETURN shortestPath((a)-[*1..1000000]->(b)) AS p",
     ] {
         let error = crate::parse_and_lower(query).unwrap_err().to_string();
         assert!(
             error.contains("TraversalDepthExceeded"),
             "{query}: wrong error: {error}"
+        );
+    }
+}
+
+/// ADR-0843: shortest-path selectors and functions under trail-or-stricter
+/// semantics are exempt from `max_traversal_depth`, while `WALK` and
+/// `REPEATABLE ELEMENTS` remain subject to the admission limit.
+#[test]
+fn shortest_path_selectors_and_expressions_are_exempt_under_trail_mode() {
+    for query in [
+        "MATCH p = ANY SHORTEST (:C {id: 0}) ((a:C)-[:NEXT_TO]->(b:C)){1,600} (:C {id: 600}) RETURN length(p)",
+        "MATCH p = ALL SHORTEST (a)-[*1..5000]->(b) RETURN length(p)",
+        "MATCH p = SHORTEST 5 (a)-[*1..5000]->(b) RETURN length(p)",
+        "MATCH p = SHORTEST 2 GROUPS (a)-[*1..5000]->(b) RETURN length(p)",
+        "MATCH p = shortestPath((a)-[*1..5000]->(b)) RETURN length(p)",
+        "MATCH p = allShortestPaths((a)-[*1..5000]->(b)) RETURN length(p)",
+        "MATCH (a), (b) RETURN shortestPath((a)-[*1..5000]->(b)) AS p",
+        "MATCH (a), (b) RETURN allShortestPaths((a)-[*1..5000]->(b)) AS ps",
+    ] {
+        crate::parse_and_lower(query)
+            .unwrap_or_else(|e| panic!("{query}: shortest-path query must be admitted: {e}"));
+    }
+    for query in [
+        "MATCH p = ANY SHORTEST WALK ((a)-[:R]->(b)){1,600} RETURN length(p)",
+        "MATCH REPEATABLE ELEMENTS p = ANY SHORTEST ((a)-[:R]->(b)){1,600} RETURN length(p)",
+        "MATCH (a), (b) RETURN shortestPath(WALK (a)-[*1..5000]->(b)) AS p",
+    ] {
+        let error = crate::parse_and_lower(query).unwrap_err().to_string();
+        assert!(
+            error.contains("TraversalDepthExceeded"),
+            "{query}: WALK / REPEATABLE ELEMENTS shortest-path must still be checked: {error}"
         );
     }
 }
@@ -344,15 +376,16 @@ fn qpp_bound_multiplier_enforces_effective_hop_depth() {
     m.pattern[0]
         .elements
         .push(relate_parser::PatternElement::Quantified(
-            relate_parser::QuantifiedPathPattern {
+            relate_model::Spanned::synthetic(relate_parser::QuantifiedPathPattern {
                 subpath_variable: None,
+                body_span: Default::default(),
                 elements: vec![inner_qpp],
                 where_expr: None,
                 quantifier: relate_parser::PathQuantifier {
                     min: 1,
                     max: Some(6),
                 },
-            },
+            }),
         ));
     let nested_err = crate::validate::structure::validate_traversal_bounds(&clauses, 100)
         .unwrap_err()
@@ -396,15 +429,16 @@ fn qpp_bound_multiplier_enforces_effective_hop_depth() {
     m.pattern[0]
         .elements
         .push(relate_parser::PatternElement::Quantified(
-            relate_parser::QuantifiedPathPattern {
+            relate_model::Spanned::synthetic(relate_parser::QuantifiedPathPattern {
                 subpath_variable: None,
+                body_span: Default::default(),
                 elements: inner_elements,
                 where_expr: None,
                 quantifier: relate_parser::PathQuantifier {
                     min: 0,
                     max: Some(0),
                 },
-            },
+            }),
         ));
     let inner_overflow = crate::validate::structure::validate_traversal_bounds(&big_clauses, 100)
         .unwrap_err()

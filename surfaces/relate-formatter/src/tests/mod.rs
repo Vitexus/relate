@@ -4,10 +4,10 @@
 //! (`cypher_literal`), unicode-width table layout and `.width` truncation
 //! (`table_layout`), `.mode cypher` emission (`cypher_mode`), terminal escape /
 //! control-char hardening (`escape`), the JSON/JSONL rendering pins
-//! (`json_pin`), the speedscope evented-profile export pins
-//! (`speedscope`), the plan-text rendering pins over real engine plan
-//! trees (`plan_text`, ADR-0359), and the per-mode notification rendering
-//! (`notifications`, ADR-0363).
+//! (`json_pin`), cross-mode value rendering pins (`mode_pins`), the
+//! speedscope evented-profile export pins (`speedscope`), the plan-text
+//! rendering pins over real engine plan trees (`plan_text`, ADR-0359), and
+//! the per-mode notification rendering (`notifications`, ADR-0363).
 
 use super::*;
 use relate_model::wire;
@@ -19,6 +19,7 @@ mod cypher_mode;
 mod escape;
 mod formats;
 mod json_pin;
+mod mode_pins;
 mod notifications;
 mod plan_table;
 mod plan_text;
@@ -113,6 +114,7 @@ fn render_with_meta(
             row_cap,
             plan,
             timings,
+            run_notifications: &[],
         },
     )
     .unwrap();
@@ -226,7 +228,7 @@ fn profile_fixture() -> PlanFixture {
             Vec::new(),
         )
         .with_metrics(Some(relate::ClauseMetrics {
-            rows: 1,
+            rows: Some(1),
             db_hits: 3,
             memory_bytes: 25,
             expression_built_bytes: 7,

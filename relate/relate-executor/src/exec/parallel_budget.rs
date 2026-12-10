@@ -69,6 +69,50 @@ pub(super) struct ParallelDecision {
     pub(super) chunk_size: usize,
 }
 
+/// Rough work units per document-field pass in a fulltext corpus build
+/// (a read, a tokenization, a handful of postings), for the budget's
+/// worker scaling (ADR-0832).
+const CORPUS_WORK_UNITS_PER_DOC_FIELD: u64 = 8;
+
+/// Estimated retained bytes per document-field in a corpus-build worker's
+/// chunk output, for the pool's per-worker headroom check (ADR-0832).
+const CORPUS_CHUNK_BYTES_PER_DOC_FIELD: u64 = 512;
+
+/// The fulltext corpus build's budget (ADR-0832): the document-field pass
+/// count as work units, chunks pinned to the build's chunk size so chunk
+/// boundaries are fixed by document count, never by worker scheduling.
+/// Returns the budget beside the per-worker retained-bytes estimate the
+/// pool's headroom check reads.
+pub(super) fn corpus_build_budget(
+    n_docs: usize,
+    n_fields: usize,
+    chunk_size: usize,
+) -> (ParallelBudget, u64) {
+    // The file's one usize→u64 conversion idiom.
+    let n_docs = u64::try_from(n_docs).unwrap_or(u64::MAX);
+    let n_fields = u64::try_from(n_fields).unwrap_or(u64::MAX);
+    (
+        ParallelBudget {
+            est_work_units: n_docs
+                .saturating_mul(n_fields)
+                .saturating_mul(CORPUS_WORK_UNITS_PER_DOC_FIELD),
+            min_chunk: chunk_size,
+            max_chunk: chunk_size,
+        },
+        // A worker's accumulator retains every chunk it pulls before the
+        // merge — with the chunk size pinned, that share is the whole
+        // output divided by the worker count. The pool never runs more
+        // workers than the configured thread ceiling, so pricing the
+        // share at the ceiling is the conservative per-worker figure:
+        // workers × share ≥ the corpus-sized total the headroom check
+        // must cover.
+        n_docs
+            .saturating_mul(n_fields)
+            .saturating_mul(CORPUS_CHUNK_BYTES_PER_DOC_FIELD)
+            / u64::try_from(relate_core::resolve_query_threads().max(1)).unwrap_or(u64::MAX),
+    )
+}
+
 /// Estimated work volume and chunk-size bounds for one parallel operator run.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ParallelBudget {
@@ -155,16 +199,21 @@ pub(super) fn rel_types_incidences(graph: &Graph, rel_types: &RelTypes, dir: Dir
 }
 
 /// `O(1)` estimated node population matching `seed`'s static label filter.
-fn seed_node_count(graph: &Graph, seed: &NodePattern) -> u64 {
+pub(super) fn seed_node_count(graph: &Graph, seed: &NodePattern) -> u64 {
     match seed.label_scan() {
-        LabelScanShape::Conjunction => seed
-            .conjunction_names()
-            .and_then(|names| {
-                names
-                    .iter()
-                    .map(|l| l.with_str(|s| graph.label_count(s)))
-                    .min()
-            })
+        // Both keyed shapes seed from the retained `labels` list:
+        // `Exact`'s list is the requirement itself (a static
+        // conjunction's base is its own operand list, the invariant the
+        // lowering populates it from), `Superset`'s is a mixed
+        // expression's positive base — the base population, an `O(1)`
+        // over-estimate that only gates parallelism volume, never a
+        // match count. An empty list (an untyped exact node) falls
+        // back to the whole graph.
+        LabelScanShape::Exact | LabelScanShape::Superset => seed
+            .labels
+            .iter()
+            .map(|(label, _)| label.with_str(|s| graph.label_count(s)))
+            .min()
             .unwrap_or_else(|| graph.approx_node_count()),
         LabelScanShape::Disjunction(arms) => {
             let union_sum = arms
@@ -333,6 +382,92 @@ pub(super) fn ms_bfs_chain_budget(
     ms_bfs_budget(num_sources, lanes, per_chunk_edges)
 }
 
+/// Budget for zero-hop filtered node-scan counts (`MATCH (n:Label) WHERE ...
+/// RETURN count(*)`). Predicates carrying subquery/pattern probes (`EXISTS`,
+/// `NOT EXISTS`, `COUNT { }`, `COLLECT { }`, pattern predicates) do multi-hop
+/// work per candidate and use fine chunks (`min_chunk = 4`, `max_chunk = 256`)
+/// to smooth hub degree skew; plain expression filters scale at 1 unit/node.
+pub(super) fn zero_hop_filter_budget(n_starts: usize, has_subquery: bool) -> ParallelBudget {
+    let n = u64::try_from(n_starts).unwrap_or(u64::MAX);
+    if has_subquery {
+        ParallelBudget {
+            est_work_units: n.saturating_mul(64),
+            min_chunk: 4,
+            max_chunk: 256,
+        }
+    } else {
+        ParallelBudget {
+            est_work_units: n,
+            min_chunk: 64,
+            max_chunk: BATCH_ROWS,
+        }
+    }
+}
+
+/// Budget for independent read-only `UNION` / `UNION ALL` arms: one chunk per
+/// arm, volume-gated by `graph_work` against `min_work_units()` so small-graph
+/// or trivial `UNION` bodies never pay thread-spawn overhead, while scaling
+/// workers up to `min(part_count, max_workers)` once above threshold.
+pub(super) fn union_arms_budget(part_count: usize, graph_work: u64) -> ParallelBudget {
+    let arms = u64::try_from(part_count).unwrap_or(u64::MAX);
+    let est = if graph_work < min_work_units() {
+        graph_work
+    } else {
+        graph_work.max(arms.saturating_mul(WORK_PER_WORKER))
+    };
+    ParallelBudget {
+        est_work_units: est,
+        min_chunk: 1,
+        max_chunk: 1,
+    }
+}
+
+/// Rough work units one exact-vector-scan candidate costs beyond its
+/// coordinate multiplies: the enumerated property read, its coordinate parse,
+/// and the window admission (ADR-0879).
+const VECTOR_CANDIDATE_WORK_UNITS: u64 = 8;
+
+/// Estimated retained bytes one worker's exact-scan window holds per retained
+/// candidate: a `limit`-sized heap entry beside the row it returns (ADR-0879,
+/// the scalar `Ranked` heap and its `(id, score)` output pair).
+const VECTOR_WINDOW_BYTES_PER_ENTRY: u64 = 32;
+
+/// Budget for the exact vector scan's morsels over the index population
+/// (ADR-0879): one work unit per coordinate multiplied plus a fixed
+/// per-candidate read, chunked in morsels sized by [`ParallelBudget::decide`].
+/// The per-worker retained-bytes estimate is the `limit`-sized top-k window
+/// one worker holds, floored at the ledger's charge quantum so an empty charge
+/// never escapes reservation.
+pub(super) fn vector_scan_budget(n_ids: usize, dim: usize, limit: usize) -> (ParallelBudget, u64) {
+    let n_ids = u64::try_from(n_ids).unwrap_or(u64::MAX);
+    let per_candidate = u64::try_from(dim)
+        .unwrap_or(u64::MAX)
+        .saturating_add(VECTOR_CANDIDATE_WORK_UNITS);
+    let limit = u64::try_from(limit).unwrap_or(u64::MAX);
+    (
+        ParallelBudget {
+            est_work_units: n_ids.saturating_mul(per_candidate),
+            min_chunk: 64,
+            max_chunk: BATCH_ROWS,
+        },
+        limit
+            .saturating_mul(VECTOR_WINDOW_BYTES_PER_ENTRY)
+            .max(relate_core::tokens::CHARGE_QUANTUM_BYTES),
+    )
+}
+
+/// Budget for multi-seed GPM / frontier VLP count walks: each seed performs a
+/// multi-hop traversal, with fine chunks (`min_chunk = 4`, `max_chunk = 256`)
+/// to rebalance skewed reply/reachability trees across workers.
+pub(super) fn gpm_seed_budget(n_seeds: usize) -> ParallelBudget {
+    let n = u64::try_from(n_seeds).unwrap_or(u64::MAX);
+    ParallelBudget {
+        est_work_units: n.saturating_mul(64),
+        min_chunk: 4,
+        max_chunk: 256,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +603,44 @@ mod tests {
         assert_eq!(wcoj_budget(100, 5, 1).est_work_units, 500);
         assert_eq!(wcoj_budget(100, 5, 3).est_work_units, 2_500);
         assert_eq!(wcoj_budget(100, u64::MAX, 4).est_work_units, u64::MAX);
+    }
+
+    #[test]
+    fn zero_hop_union_and_gpm_budgets() {
+        // Subquery zero-hop scales by 64 with fine chunks; plain scales by 1
+        let sub = zero_hop_filter_budget(1_000, true);
+        assert_eq!(sub.est_work_units, 64_000);
+        assert_eq!(sub.min_chunk, 4);
+        assert_eq!(sub.max_chunk, 256);
+        assert!(sub.decide(1_000, 4).is_some());
+
+        let plain = zero_hop_filter_budget(1_000, false);
+        assert_eq!(plain.est_work_units, 1_000);
+        assert_eq!(plain.decide(1_000, 4), None);
+
+        // Union arms: 1 arm declines; small graph work declines; above threshold
+        // scales to min(arms, max_workers)
+        assert_eq!(union_arms_budget(1, 100_000).decide(1, 4), None);
+        assert_eq!(union_arms_budget(3, 1_000).decide(3, 8), None);
+        assert_eq!(
+            union_arms_budget(3, 100_000).decide(3, 8),
+            Some(ParallelDecision {
+                workers: 3,
+                chunk_size: 1,
+            })
+        );
+        assert_eq!(
+            union_arms_budget(6, 100_000).decide(6, 4),
+            Some(ParallelDecision {
+                workers: 4,
+                chunk_size: 1,
+            })
+        );
+
+        // GPM seed budget: 1,000 seeds -> 64k work -> parallel with fine chunks
+        let gpm = gpm_seed_budget(1_000);
+        assert_eq!(gpm.est_work_units, 64_000);
+        assert_eq!(gpm.min_chunk, 4);
+        assert!(gpm.decide(1_000, 4).is_some());
     }
 }

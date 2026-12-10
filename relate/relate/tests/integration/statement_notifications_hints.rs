@@ -13,9 +13,9 @@ use crate::common;
 // Relate is allowed to warn more than Neo4j (LABS-710), so an exact-list
 // assertion would pin the extra coverage as if it were the contract; the
 // hint kinds are what these tests pin.
-use common::{
-    connection, has_notification, int, kinds, notifications_of_kind, run, scalar_one, string,
-};
+use common::fixtures::connection;
+use common::rows::{has_notification, kinds, notifications_of_kind, run, scalar_one};
+use common::values::{int, string};
 use relate_model::wire::NotificationKind;
 
 /// The index-hint rule: a hint with no catalog index on its label warns
@@ -26,9 +26,8 @@ use relate_model::wire::NotificationKind;
 fn index_hint_notification_fires_and_suppresses() {
     let mut conn = connection();
     // Fire: no index serves the hint — one row per hint spelling, the
-    // 01N31 text naming the hint as written (the range- and text-typed
-    // kinds ride the same rule and the same serving logic; the TEXT row
-    // is the LABS-1608 repro's own shape, CONTAINS predicate included).
+    // 01N31 text naming the hint as written (the range-, text-, and
+    // point-typed kinds ride the same rule and the same serving logic).
     for (query, named_index) in [
         (
             "EXPLAIN MATCH (n:Person) USING INDEX n:Person(name) \
@@ -44,6 +43,11 @@ fn index_hint_notification_fires_and_suppresses() {
             "EXPLAIN MATCH (n:L1) USING TEXT INDEX n:L1(p1) \
              WHERE n.p1 CONTAINS 'a' RETURN n",
             "TEXT INDEX :L1(p1)",
+        ),
+        (
+            "EXPLAIN MATCH (n:PtC) USING POINT INDEX n:PtC(v) \
+             WHERE n.v = point({x: 1.0, y: 2.0}) RETURN n",
+            "POINT INDEX :PtC(v)",
         ),
     ] {
         let explained = conn.query(query).unwrap();
@@ -314,6 +318,40 @@ fn a_text_index_hint_query_returns_its_rows() {
     );
 }
 
+/// REL8-3187: `USING POINT INDEX` parses, validates, suppresses `01N31` when
+/// a covering point index exists, and returns matching rows end to end
+/// across equality, bounding-box, and bounded-distance predicates.
+#[test]
+fn a_point_index_hint_query_returns_its_rows_and_suppresses_01n31() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "CREATE (:PtC {id: 1, v: point({x: 1.0, y: 2.0})}), \
+                (:PtC {id: 2, v: point({x: 9.0, y: 9.0})}), \
+                (:PtC {id: 4, v: point({x: 1.0, y: 2.0})})",
+    );
+    run(&mut conn, "CREATE POINT INDEX p_PtC FOR (n:PtC) ON (n.v)");
+    let eq_query = "MATCH (n:PtC) USING POINT INDEX n:PtC(v) \
+                    WHERE n.v = point({x: 1.0, y: 2.0}) \
+                    RETURN n.id AS id ORDER BY id";
+    let bbox_query = "MATCH (n:PtC) USING POINT INDEX n:PtC(v) \
+                      WHERE point.withinBBox(n.v, point({x: 0.0, y: 0.0}), point({x: 2.0, y: 3.0})) \
+                      RETURN n.id AS id ORDER BY id";
+    let distance_query = "MATCH (n:PtC) USING POINT INDEX n:PtC(v) \
+                          WHERE point.distance(n.v, point({x: 1.0, y: 2.0})) < 1.0 \
+                          RETURN n.id AS id ORDER BY id";
+    let expected = vec![vec![int(1)], vec![int(4)]];
+    for query in [eq_query, bbox_query, distance_query] {
+        assert_eq!(run(&mut conn, query).rows, expected, "{query}");
+    }
+    let explained = run(&mut conn, &format!("EXPLAIN {eq_query}"));
+    assert!(
+        !has_notification(&explained, NotificationKind::HintedIndexNotFound),
+        "a covering point index suppresses 01N31: {:?}",
+        kinds(&explained)
+    );
+}
+
 /// REL8-2289: a hint on a property read by `IS NOT NULL` is fulfilled (live
 /// 2026.10.1 serves it from a RANGE index) and the query runs end to end;
 /// `IS NULL` stays an unfulfillable hint.
@@ -337,9 +375,9 @@ fn an_index_hint_is_fulfilled_by_is_not_null() {
         int(2)
     );
     let statement = "MATCH (n:User) USING INDEX n:User(email) WHERE n.email IS NULL RETURN n";
-    let err = common::refused_literal(&mut conn, statement);
+    let err = common::rows::refused_literal(&mut conn, statement);
     assert!(err.to_string().contains("cannot be fulfilled"), "{err}");
-    common::assert_error_class(&err, "SyntaxError", statement);
+    common::rows::assert_error_class(&err, "SyntaxError", statement);
 }
 
 /// A hint on a relationship variable is served by a relationship index on

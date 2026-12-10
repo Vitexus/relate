@@ -1,7 +1,7 @@
 //! WAL segment readers, the WAL frame encoder, and the crash-seeded store
 //! fixtures, plus the deterministic test-store open policy.
 
-use super::run;
+use super::rows::run;
 
 /// `(segment name, magic)` of every complete WAL segment under `dir`,
 /// sorted by name — the last entry is the active segment (a rotate in
@@ -50,6 +50,15 @@ pub fn magics(dir: &std::path::Path, codec: relate_storage::SnapshotCodecKind) -
         .collect()
 }
 
+/// The store's manifest `format_version`, read through the store's own VFS
+/// (a Native directory or a `.rl` bundle alike) — the one reader the
+/// format-version assertions share.
+pub fn manifest_format_version(root: &std::path::Path) -> u64 {
+    read_store_json(root, "manifest.json")["format_version"]
+        .as_u64()
+        .expect("a manifest carries a numeric format_version")
+}
+
 /// Open a store's VFS by the storage crate's own path rule: the bundle VFS
 /// for a `.rl` file, the Native VFS for a directory. A `BundleVfs` holds
 /// the host file's exclusive flock, so the handle must be dropped before
@@ -60,6 +69,28 @@ pub fn store_vfs(root: &std::path::Path) -> Box<dyn relate_storage::Vfs> {
     } else {
         Box::new(relate_storage::NativeVfs::new(root))
     }
+}
+
+/// Read a store-relative snapshot JSON object through the store's own
+/// VFS, so it works for Native directory stores and `.rl` bundles
+/// alike — the reader [`edit_store_json`] builds on.
+pub fn read_store_json(root: &std::path::Path, virt_path: &str) -> serde_json::Value {
+    let vfs = store_vfs(root);
+    serde_json::from_slice(&relate_storage::read_to_vec(&*vfs, virt_path).unwrap()).unwrap()
+}
+
+/// Read a store-relative snapshot JSON object, apply `edit`, and write it
+/// back, over [`read_store_json`]. Works for Native directory stores and
+/// `.rl` bundles alike.
+pub fn edit_store_json(
+    root: &std::path::Path,
+    virt_path: &str,
+    edit: impl FnOnce(&mut serde_json::Value),
+) {
+    let mut data = read_store_json(root, virt_path);
+    edit(&mut data);
+    let vfs = store_vfs(root);
+    relate_storage::atomic_write(&*vfs, virt_path, &serde_json::to_vec(&data).unwrap()).unwrap();
 }
 
 /// The store-relative name of the active (highest-numbered) WAL segment,

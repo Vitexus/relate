@@ -29,7 +29,7 @@ try (Database db = Database.open(":memory:");          // or "./mydata" / "./tas
     // result.columns(): List<String>        // ["n"]
     // result.rows(): List<List<Object>>     // [[1L]] — positional, typed values
     // result.getQueryType(): QueryType READ | WRITE | READ_WRITE | SCHEMA (ADR-0162)
-    // result.getNamespace(): Namespace NEO4J | SYSTEM | SYSTEM_ONTOLOGIES (resolved)
+    // result.getNamespace(): Namespace NEO4J | SYSTEM (resolved)
     // result.getBookmark(): "relate:<n>" after an auto-commit write, else null
     // result.getNotifications(): List<Notification> — [] on a plain run
     // result.getPlan(): PlanDocument | null — EXPLAIN / PROFILE only
@@ -61,6 +61,8 @@ and `x86_64` natives, minSdk 26; needs Android Gradle Plugin 8.5.1+ for
 artifact, not the plain `ai.relatedb:relate` jar, on Android.
 
 ## Gotchas
+
+- **PROFILE `PlanActual.rows` is a `Long`:** `null` when the engine did not count the operator's rows (a fold with no tally, ADR-0866).
 
 - **Metadata vocabularies are closed enums** — a `getQueryType()` /
   `getNamespace()` / `Notification` severity and category value outside the documented set throws
@@ -111,7 +113,9 @@ artifact, not the plain `ai.relatedb:relate` jar, on Android.
   `DatabaseException` for `Neo.DatabaseError.*`; every exception carries
   `getCode()`, `getGqlStatus()`, `getStage()` (the closed enum
   `RelateException.Stage`: `COMPILE` / `RUNTIME` / `INTERNAL`),
-  `isRetryable()` and `getKind()` (the machine binding kind, ADR-0745:
+  `isRetryable()`, `getPosition()` (a `Position(line, column, offset)` record
+  when the engine located the error in the statement, ADR-0824; null
+  otherwise) and `getKind()` (the machine binding kind, ADR-0745:
   `"StorageError"`, `"SyntaxError"`, `"WriteConflict"` — branch on it,
   never on the message, which is the engine's own text for every engine
   error but the engine-internal variant, ADR-0745).
@@ -128,3 +132,4 @@ Full contract: `docs/api/java/spec.md` (packaging, load order, error text,
 types, namespaces).
 - **Statement timeout (ADR-0692):** `conn.setStatementTimeout(Duration)` bounds each statement on the connection (`Duration.ZERO` clears; the default is none). A statement past it throws `RelateException` (`query timed out after …`); the connection stays usable.
 - **Classification without execution (ADR-0773):** `conn.classify(cypher, params)` plans the statement **as sent** and never executes it: the `Result` carries `getQueryType()`, `getPlan()` and `getNotifications()`, no rows. `classify("PROFILE CREATE (n)")` answers `QueryType.WRITE` and creates nothing; a syntax error throws the same text `query` reports (no `EXPLAIN` prefix).
+- **Bundle bytes open and clone (ADR-0835):** `Database.openBytes(byte[] bundle)` opens the store a `.rl` bundle's bytes carry as a read-only view — no host file, no lock, no filesystem touch; writes and checkpoints fail with the engine's read-only refusal (kind `WriteOnReadOnlyAccessDatabase`). `Database.cloneFromBytes(byte[] bundle, String dest)` publishes the same bytes into a new writable store at `dest` (suffix-inferred format, exclusive create, failure cleanup; a refused source never creates the destination). A null or empty bundle is the empty buffer the engine refuses as a store; a null `dest` refuses. Compiled example: `docs/api/java/examples/BundleBytes.java`.

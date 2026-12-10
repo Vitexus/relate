@@ -38,7 +38,10 @@ transaction's bookmark (`relate:<n>`, the engine's commit sequence,
 increasing per store; `None` if nothing was written); an auto-commit
 write's bookmark is `cursor.consume().bookmark`. Read-only access (multiple readers
 per database, no writes or checkpoints):
-`relate.connect(path, read_only=True)` — the store must exist.
+`relate.connect(path, read_only=True)` — the store must exist. Readers
+share a **directory** store with one writer; a `.rl` bundle admits one
+process at a time, so a reader beside a live writer fails
+`storage locked: <path>`.
 
 Preview opt-in (keyword-only, ADR-0719): `relate.connect(path,
 preview="ontology")` / `relate.Database(path, preview="ontology")` —
@@ -46,6 +49,19 @@ a comma-separated feature-name list, the same grammar as
 `RELATE_PREVIEW`, unioned once at the open with the variable and the
 store's `relate.yaml` `preview:` list; a bad name fails the
 construction; the opt-in survives `reset()`.
+
+`.rl` bundle bytes (ADR-0835): `relate.Database.open_bytes(data)` —
+`bytes`/`bytearray`, the exact contents of a `.rl` file — is the
+ephemeral grammar: a read-only view with no file touched, writes refuse
+(`WriteOnReadOnlyAccessDatabase`), `reset()` refuses
+(`NotSupportedError` — the bytes are released once loaded, the view
+stays usable). `relate.Database.clone_from_bytes(data, dest,
+to_snapshot_format=None)` is the durable grammar: a new store at `dest`
+(`.rl` suffix = bundle, else directory; refuse-if-exists; source codec
+kept unless transcoded) — then `relate.connect(dest)` opens it
+writable. Malformed bytes raise the engine's storage error (`not a
+Relate .rl bundle`), never an empty database, and a refused clone never
+creates the destination.
 
 ## Result handling
 
@@ -144,7 +160,10 @@ params=None)`, mirroring `execute`.
   `e.neo4j_code`, `e.gql_status`, `e.stage` (`compile`/`runtime`/
   `internal`) and `e.retryable` — retry a transaction only when
   `e.retryable` is true (a write-write conflict). All four are `None` on a
-  binding-level misuse (closed connection, wrong thread).
+  binding-level misuse (closed connection, wrong thread). A statement the
+  engine rejects at a source position also sets `e.line`, `e.column` and
+  `e.offset` (1-based line and column, byte offset); they are `None`
+  otherwise.
 - Write counters live on `cursor.stats` (11 counters, zero-padded; Neo4j's
   counting: labels per node, every property write, schema DDL counted).
 - Temporal values are `datetime` objects when stdlib carries them losslessly
@@ -162,7 +181,9 @@ params=None)`, mirroring `execute`.
   `relate.Duration(months=1)` for a month duration.
 - Vectors are `relate.Vector` (`.coordinate_type`, `.dimension`,
   `.values`) at every depth, never a dict; a returned one binds back as a
-  parameter. Build new ones in Cypher: `vector($list, 3, FLOAT32)`.
+  parameter. Build new ones in Cypher: `vector($list, 3)` stores the default
+  FLOAT16 kind (coordinates round at ingest); `vector($list, 3, FLOAT32)`
+  keeps FLOAT32 exactly.
 - `bytes`/`bytearray` parameters arrive as a `LIST<INTEGER>` (0–255) and
   come back as a `list` of `int`; the engine's real byte array (ADR-0327)
   is Bolt-only and cannot be stored as a property.
@@ -170,3 +191,4 @@ params=None)`, mirroring `execute`.
 Full spec: https://github.com/relatedb/relate — `docs/api/python/`.
 - **Statement timeout (ADR-0692):** `conn.statement_timeout = seconds` bounds each statement on the connection (`None`/`0` clears; the default is none). A statement past it raises `OperationalError` (`query timed out after …`); the connection stays usable.
 - **Memory charge (ADR-0042):** `conn.memory_usage()` returns `relate.MemoryUsage(used, limit)` — the logical graph+index bytes the `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` cap is enforced on (a vector is `16 + 2|4|8·dim`), not RSS; `limit` is `None` when unlimited.
+- **Safety limits (env, read at `connect()`):** there are no kwargs; set `RELATE_EXPRESSION_MEMORY_LIMIT` (default 256 MiB; `none`/`0` = no cap) or `RELATE_MAX_TRAVERSAL_DEPTH` (default 500, 1–10000) in `os.environ` **before** `relate.connect(...)`. Refusals say `--expression-memory-limit` / `--max-traversal-depth` (the CLI spelling) and raise `DataError` / `ProgrammingError`; the 1 000 000-pass nested-evaluation budget raises `OperationalError` and has no setting. An unbounded `*` is exempt from the traversal cap; only an explicit bound above it is refused.

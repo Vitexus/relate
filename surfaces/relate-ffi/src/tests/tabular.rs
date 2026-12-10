@@ -1,9 +1,11 @@
 use crate::abi::relate_status;
 use crate::result::*;
-use crate::support::{cell, int_of, open_memory, run, take_error_json, Session};
+use crate::support::{
+    cell, int_of, open_memory, result_error_shape, run, take_error_json, Session,
+};
 use crate::tabular::*;
 use relate::INTERNAL_MESSAGE;
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::os::raw::c_char;
 use std::ptr;
 
@@ -239,6 +241,43 @@ fn ffi_query_on_poisoned_conn_nulls_out_param() {
     }
 }
 
+/// A read-only open of a store written by an older release never rewrites
+/// it (ADR-0127 §7, ADR-0136): the committed golden bundles carry an older
+/// format marker plus a WAL tail, and the file is byte-identical after a
+/// read-only open, a query and a close.
+#[test]
+fn ffi_read_only_open_leaves_an_older_bundle_byte_identical() {
+    for set in relate_test_support::GOLDEN_STORE_SETS {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store.cl");
+        std::fs::copy(relate_test_support::golden_store(set, "graph.cl"), &store).unwrap();
+        let before = std::fs::read(&store).unwrap();
+        let uri = CString::new(store.to_str().unwrap()).unwrap();
+        // SAFETY: test drives the FFI with handles, strings and out-params
+        // it owns.
+        unsafe {
+            let mut db: *mut relate_database = ptr::null_mut();
+            let mut conn: *mut relate_connection = ptr::null_mut();
+            assert!(matches!(
+                relate_database_open_read_only(uri.as_ptr(), &mut db, ptr::null_mut()),
+                relate_status::RELATE_OK
+            ));
+            assert!(matches!(
+                relate_connect_namespace(db, ptr::null(), &mut conn, ptr::null_mut()),
+                relate_status::RELATE_OK
+            ));
+            relate_destroy_result(run(conn, "MATCH (n) RETURN count(n) AS n"));
+            relate_disconnect(conn);
+            relate_database_close(db);
+        }
+        assert_eq!(
+            std::fs::read(&store).unwrap(),
+            before,
+            "{set}: a read-only open through the C ABI rewrote the store"
+        );
+    }
+}
+
 /// A read-only open rejects writes through the error channel: the failing
 /// statement rides the result (ADR-0502 §2) with the engine's
 /// read-only-write classification beside the engine message.
@@ -276,10 +315,8 @@ fn ffi_read_only_open_rejects_writes() {
             relate_status::RELATE_OK
         ));
         assert_eq!(relate_result_is_error(failed), 1);
-        let shape = CStr::from_ptr(relate_result_error_json(failed))
-            .to_str()
-            .unwrap();
-        let shape: serde_json::Value = serde_json::from_str(shape).unwrap();
+        // SAFETY: the result is an error result, asserted above.
+        let shape = result_error_shape(failed);
         assert!(
             shape["message"]
                 .as_str()
@@ -307,5 +344,60 @@ fn ffi_read_only_open_rejects_writes() {
         relate_destroy_result(result);
         relate_disconnect(wconn);
         relate_database_close(writable);
+    }
+}
+
+/// A `.rl` bundle admits one process at a time (ADR-0136): a read-only
+/// open beside a live writer fails on the open's own error channel with
+/// the typed storage-locked shape — the stage, the `StorageError` kind and
+/// the engine's `storage locked: <path>` message — not the fixed
+/// `internal error`. A native directory store admits the same reader.
+#[test]
+fn ffi_read_only_open_of_a_writer_held_bundle_is_a_typed_locked_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = CString::new(dir.path().join("held.rl").to_str().unwrap()).unwrap();
+    let native = CString::new(dir.path().join("held").to_str().unwrap()).unwrap();
+    // SAFETY: test drives the FFI with handles, strings and out-params it
+    // owns.
+    unsafe {
+        for (uri, reader_admitted) in [(&native, true), (&bundle, false)] {
+            let mut writer: *mut relate_database = ptr::null_mut();
+            assert!(matches!(
+                relate_database_open(uri.as_ptr(), &mut writer, ptr::null_mut()),
+                relate_status::RELATE_OK
+            ));
+            let mut wconn: *mut relate_connection = ptr::null_mut();
+            assert!(matches!(
+                relate_connect_namespace(writer, ptr::null(), &mut wconn, ptr::null_mut()),
+                relate_status::RELATE_OK
+            ));
+            let seeded = run(wconn, "CREATE (:Seed)");
+            assert_eq!(relate_result_is_error(seeded), 0);
+            relate_destroy_result(seeded);
+            relate_disconnect(wconn);
+
+            let mut reader: *mut relate_database = ptr::null_mut();
+            let mut error: *mut c_char = ptr::null_mut();
+            let status = relate_database_open_read_only(uri.as_ptr(), &mut reader, &mut error);
+            if reader_admitted {
+                assert!(matches!(status, relate_status::RELATE_OK));
+                assert!(error.is_null());
+                relate_database_close(reader);
+            } else {
+                assert!(matches!(status, relate_status::RELATE_ERROR));
+                assert!(reader.is_null());
+                let shape = take_error_json(error);
+                assert_eq!(shape["stage"], "internal", "{shape}");
+                assert_eq!(shape["kind"], "StorageError", "{shape}");
+                assert_eq!(shape["retryable"], false, "{shape}");
+                assert!(
+                    shape["message"]
+                        .as_str()
+                        .is_some_and(|m| m.starts_with("storage locked: ")),
+                    "the engine's locked message rides the shape: {shape}"
+                );
+            }
+            relate_database_close(writer);
+        }
     }
 }

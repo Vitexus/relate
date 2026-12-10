@@ -331,10 +331,6 @@ impl BindingSink for HashProbeSink<'_, '_, '_> {
     fn halted(&self) -> bool {
         false
     }
-
-    fn id_order_saturated(&self, _var: &relate_names::SmallName) -> bool {
-        false
-    }
 }
 
 /// Merged-row schema mapping.

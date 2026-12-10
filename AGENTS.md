@@ -443,6 +443,50 @@ Process, not code shape:
   work-picking queries and backlog sweeps read that state; anything else
   is invisible to pickers until manually re-stated. `In Progress`/`Done`
   = the worker's lifecycle to drive, never the filer's default
+- **Deferred review findings are filed per PR and consolidated per
+  hotspot, never one ticket per finding.** A PR's deferred design /
+  architecture / code-rot findings go into ONE `review-tasks` ticket
+  (`deferred findings #<PR>`, a `Files:` section, one line per finding
+  with its id and `file:line`). Actual defects are fixed in the PR, never
+  deferred. A re-reported or already-ticketed finding files nothing.
+  **Every deferral ticket has a hotspot umbrella as its Linear parent**
+  (`parentId`), never a stand-alone filing. The **umbrella** ticket
+  (Agent Backlog, `relate` project, one Area and the `code-health` Theme
+  label, a `Files:` section and the merged fix brief) covers one crate
+  or sub-crate area, never a span of crates; a structural change that
+  crosses crates is owned by the umbrella of the crate that homes the
+  new thing, and the consuming crates' umbrellas carry a note and a
+  later slice, not a copy of the plan. Filing a deferral: find the open umbrella whose
+  `Files:` cover the finding's files and file the ticket as its
+  sub-issue; none open → create the umbrella first, then the sub-issue.
+  Sub-issues wait for the umbrella's planning pass (next rule), which
+  closes them. A new deferral never opens a second umbrella over files an open one
+  covers. A Linear issue has one parent: a ticket that already has one is
+  flagged, never re-parented silently
+- **The umbrella consolidates its inputs; planning drains the review
+  backlog, waiting never does.** Deferral tickets, review findings and
+  ranking data are *inputs*, not a work queue: they are never worked one
+  by one and never pile up as open tickets. Rank umbrellas by change
+  frequency × complexity (indentation depth, with its trend), weighted by
+  fix-commit count and open deferral count per file or crate; skip an
+  area whose files open PRs touch. Planning an umbrella is one pass by a
+  strong-tier (Opus-class) planner, read-only against `main`: it
+  re-evaluates every input against the tree (HOLDS / STALE / NIT /
+  DEFECT, each with `file:line` evidence), clusters the HOLDS findings
+  into 2–4 structural problems (a concept modelled twice, parallel state,
+  a layering inversion, an oversized module mixing policies), and writes
+  the plan into the umbrella's description: per problem the one design
+  change that removes it, the findings it subsumes, the PR slices in
+  order, and what is skipped and why. Then every input ticket is closed
+  as consolidated into the umbrella (a comment naming it); STALE and NIT
+  inputs are skipped without comment or follow-up. A DEFECT is never
+  buried in the plan: it keeps its own ticket and its own fix. Executors
+  work only from the plan, one slice per PR carrying the umbrella's id; a
+  slice's own deferred findings are NOT ticketed (they fold into the next
+  ranking). The umbrella closes when its last slice has merged and each
+  slice's structural premise is verified gone from `main`. Only
+  conceptual, architecture, design and code-rot work is planned this way;
+  a style nit is never worth a slice
 - **Clean up after yourself at merge time.** Every workspace a PR used —
   worktree (`git worktree remove` + branch delete, local + remote),
   scratch clones and experiment dirs, gbuild trees/nodes and the
@@ -513,9 +557,10 @@ Process, not code shape:
 ## Merge bar and review-loop bounds
 
 - **Fix before merge: blocker / critical / high / medium** findings from
-  any review bot. **Defer nits and lows** — batch them into a
-  `review-tasks` Linear issue (Agent Backlog, with a `Files:` section) and
-  merge without them; never block a security or feature PR on polish
+  any review bot. **Defer nits and lows** — batch them into the PR's one
+  `review-tasks` Linear issue (Agent Backlog, with a `Files:` section; see
+  the deferral and hotspot-umbrella rules above) and merge without them;
+  never block a security or feature PR on polish
 - **Bound the loop.** A round that only re-reports stale entries or
   repeats an already-ticketed class ends the loop: land the PR — target
   hours, not days
@@ -683,6 +728,38 @@ Process, not code shape:
   same arguments) or fall back to an external channel (PR comment via
   `gh`). Direct invokes of ToolSearch-deferred tools can silently drop
   in routed sessions (claude-code#103057)
+- **Shared `CARGO_TARGET_DIR` & `xtask`**: `testing/xtask/src/main.rs`
+  bakes `CARGO_MANIFEST_DIR` at compile time — after removing a worktree
+  that shared `CARGO_TARGET_DIR`, run `cargo clean -p xtask` before
+  `cargo xtask check-boundaries`. Never build a foreign checkout against
+  a feature worktree's shared `CARGO_TARGET_DIR` (artifact mtimes poison
+  incremental rebuilds)
+
+## Surface and client gotchas
+
+- **Go vendored header**: `clients/go/include/relate.h` is a byte-equal
+  vendored copy of `surfaces/relate-ffi/include/relate.h`, enforced by
+  `clients/go/header_test.go`; update both in the same change
+- **Swift XCFramework**: `clients/swift` links a prebuilt XCFramework
+  (`Package.swift`, built by `scripts/build-xcframework.sh`); new C ABI
+  `relate_*` symbols need an XCFramework rebuild before Swift can wrap
+  them
+- **.NET `[LibraryImport]` byte buffers**: `[LibraryImport]`
+  (`clients/dotnet/src/Relate.Net/Interop/NativeMethods.cs`) marshals
+  `ReadOnlySpan<byte>` as a bare pointer and drops a paired length
+  parameter, segfaulting at call time — declare C ABI `(ptr, len)` pairs
+  as `byte*` + `nuint` with manual `fixed` pinning and
+  `len == 0 ? null : p`
+- **.NET xUnit `[InlineData]` + lone surrogates**: ECMA-335 attribute
+  blobs serialize string arguments as UTF-8, silently replacing lone
+  surrogates with U+FFFD and deduping rows — pass lone-surrogate test
+  data via method-body literals or `[MemberData]`/`TheoryData`
+- **WASM `JsString` boundary**: `wasm-bindgen` encodes `&str`/`String`
+  arguments via `TextEncoder` (replacing lone surrogates with U+FFFD)
+  before Rust runs; validate raw JS strings in
+  `surfaces/relate-wasm/src/bindings.rs` with `js_sys::JsString` +
+  `is_valid_utf16()` (and thread new engine `OpenOptions` fields through
+  `surfaces/relate-wasm/src/open_options.rs`)
 
 ## The cookbook
 
@@ -731,16 +808,14 @@ RELATE_PREVIEW=<name>` error. The registry (`relate-core/src/preview.rs`)
 is the single feature-name table — a feature PR adds its row there and
 gates at the parse/dispatch point. Only syntax-extending features gate
 (additive function names don't); ADR-0497's name-admission gates are the
-recorded exception, and its taxonomy records the four gate-location
-exceptions. The `db.ontology.*` procedure family and the
-`system_ontologies` namespace visibility (feature name `ontology`) are one
-of them: the family gates at procedure dispatch and the namespace through
-the namespace registry's one mapping (ADR-0378, ADR-0593), tracking a
-non-final external spec — while off, every call fails with the authored
-`semantic error: SemanticError: preview feature 'ontology' is not enabled:
-set RELATE_PREVIEW=ontology` error, `SHOW PROCEDURES` omits the four rows,
-and the namespace is invisible (see Database administration below); on,
-the rows are listed and callable and the namespace is visible.
+recorded exception, and its taxonomy records the three gate-location
+exceptions. The `db.ontology.*` procedure family (feature name
+`ontology`) is one of them: it gates at procedure dispatch (ADR-0378),
+tracking a non-final external spec — while off, every call fails with the
+authored `semantic error: SemanticError: preview feature 'ontology' is not
+enabled: set RELATE_PREVIEW=ontology` error and `SHOW PROCEDURES` omits
+the four rows; on, the rows are listed and callable. The opt-in does not
+touch namespace visibility (ADR-0830).
 
 Name gates hide a name, not a syntax: while off, a call fails with the
 registry's ordinary `UnknownFunction` rejection (42N48) and `SHOW
@@ -770,24 +845,20 @@ its failing backlog never blocks a PR, while a currently-passing scenario
 newly failing is a red regression like any other, ADR-0661).
 
 Database administration (ADR-0116): every store has three fixed namespaces
-— `neo4j`, `system`, `system_ontologies`; `USE` routes the statement,
+— `neo4j`, `system` and the hidden `system_ontologies`; `USE` routes the statement,
 unknown name fails (42N00). Supported commands = `SHOW DATABASE[S]`, `SHOW
 DEFAULT/HOME DATABASE`, `SHOW SETTINGS`, `ALTER DATABASE … SET DEFAULT
 LANGUAGE` only —
 everything else (`CREATE`/`DROP`/`ALTER DATABASE` otherwise,
-`START`/`STOP`, aliases, composite forms) fails 51N27. `system_ontologies`
-is visible only under the `ontology` opt-in (ADR-0593): without it the
-namespace is invisible — `SHOW DATABASES` lists the two CE rows, and
-`USE`, session connect and `ALTER DATABASE` treat the name as unknown
-(42N00, never the authored preview error; the mapping in
-relate-core/src/namespace.rs is the one table). With the opt-in it is
-visible and not queryable (ADR-0229): every statement routed there —
-reads included, `EXPLAIN`-wrapped included — fails with the authored 42N17
-text (`This database is not queryable. Use the db.ontology.* procedures on
-the user database 'neo4j' instead.`); only the ADR-0116 §2
-database-administration commands run from there; the stored ontology
-document is reachable only via `db.ontology.*` procedures, and no graph is
-derived from it. `SHOW ROLES/SERVERS/USERS` stays out of the merge gate
+`START`/`STOP`, aliases, composite forms) fails 51N27. A fixed namespace
+is listed or hidden — one table in relate-core/src/namespace.rs
+(ADR-0830). `system_ontologies` is hidden always, whatever the preview
+set: `SHOW DATABASES` lists the two CE rows, and `USE`, session connect,
+`set_namespace`, `ALTER DATABASE` and every surface's namespace input
+treat the name as unknown (42N00); it has no element-id segment. The store
+keeps its durable catalog entry; the stored ontology document is reachable
+only via `db.ontology.*` procedures on `neo4j`, and no graph is derived
+from it. `SHOW ROLES/SERVERS/USERS` stays out of the merge gate
 unless a later ADR brings it back. Bolt = transport (ADR-0057), not Neo4j
 feature parity.
 

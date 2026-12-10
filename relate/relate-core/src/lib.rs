@@ -8,6 +8,7 @@ pub const MAX_WIRE_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 mod arity;
 mod auto_literal;
+mod byte_order_mark;
 mod cancel;
 pub mod ce_messages;
 mod convert;
@@ -19,6 +20,7 @@ pub mod deadline;
 /// read.
 mod determinism;
 mod dynamic;
+mod env_value;
 mod error;
 /// The shared error-kind vocabulary (ADR-0502 §2 moved it here from
 /// `relate-error`, which re-exports it): the finest TCK-aligned
@@ -33,6 +35,7 @@ mod load_pool;
 mod memory_limit;
 mod namespace;
 mod output_safety;
+mod path_construct;
 mod presence_bits;
 mod preview;
 mod query_threads;
@@ -46,9 +49,13 @@ mod value;
 
 pub use arity::{
     builtin_arity, ArityContract, CHAR_LENGTH_ARITY, FORMAT_ARITY, FUNCTION_REQUIRES_ONE_ARGUMENT,
-    KEYS_ARITY, LENGTH_REQUIRES_A_PATH, NULLIF_ARITY, VECTOR_ARITY,
+    KEYS_ARITY, LENGTH_REQUIRES_A_PATH, NULLIF_ARITY, STRING_INDEXOF_ARITY, STRING_JOIN_ARITY,
+    STRING_REGEXREPLACE_ARITY, VECTOR_ARITY,
 };
 pub use auto_literal::{auto_literal, AutoLiteralGuard};
+pub use byte_order_mark::{strip_leading_bom, UTF8_BOM};
+#[cfg(target_arch = "wasm32")]
+pub use cancel::CancelSignal;
 pub use cancel::{check_cancelled, CancelToken};
 pub use convert::{
     column_type_name, cypher_to_value, plan_value_to_cypher, value_to_cypher, MAX_PLAN_WIRE_DEPTH,
@@ -57,17 +64,19 @@ pub use determinism::{is_aggregate_nondeterministic, is_statement_volatile};
 pub use dynamic::{
     dynamic_label_names, dynamic_property_key, DynamicAccessError, DynamicNameToken,
 };
+pub use env_value::{is_blank_env_value, present_env_value, EnvValueNotUtf8};
 pub use error::{
-    expected_type_detail, invalid_argument_text, map_entity_mismatch_detail,
-    negate_mismatch_detail, negative_page_bound_text, number_out_of_range_text,
-    uniqueness_violation_detail, ArgumentFault, ArithmeticFailure, CapacityKind, Error, Result,
-    TruncationCondition, NEGATIVE_PAGE_BOUND_DETAIL, SUBSCRIPT_LIST_OR_MAP_DETAIL,
+    destination_exists_text, expected_type_detail, invalid_argument_text,
+    map_entity_mismatch_detail, negate_mismatch_detail, negative_page_bound_text,
+    number_out_of_range_text, uniqueness_violation_detail, ArgumentFault, ArithmeticFailure,
+    CapacityKind, Error, Result, TruncationCondition, NEGATIVE_PAGE_BOUND_DETAIL,
+    SUBSCRIPT_LIST_OR_MAP_DETAIL,
 };
 pub use error_kinds::{
     duplicate_variable_detail, undefined_variable_detail, unknown_function_detail, ErrorKind,
     TckErrorClass,
 };
-pub use list_returns::{builtin_returns_list, list_returning_names};
+pub use list_returns::{builtin_returns_list, list_return, list_returning_names, ListReturn};
 pub use literal::{
     binary_operator_kind, negate_float, negate_number, shape_kind, unary_operator_kind,
     DecidedShape, LiteralValueKind, TOSTRING_TYPE_ERROR_DETAIL,
@@ -82,10 +91,14 @@ pub use memory_limit::{
 };
 pub use namespace::{
     is_graph_selector_function_name, node_element_id, parse_node_element_id, parse_rel_element_id,
-    rel_element_id, ElementIdRef, Namespace, GRAPH_SELECTOR_FUNCTIONS,
+    rel_element_id, ElementIdRef, ListedNamespace, Namespace, GRAPH_SELECTOR_FUNCTIONS,
     GRAPH_SELECTOR_FUNCTION_NAMES,
 };
 pub use output_safety::{escape_unsafe_output, is_unsafe_output_char, quote_message};
+pub use path_construct::{
+    is_valid_path_construct_arity, path_element_expected_name, path_element_is_node,
+    PATH_CONSTRUCT_ARITY,
+};
 pub use presence_bits::PresenceBits;
 pub use preview::{
     preview_feature_disabled_text, DetectorKind, GateOwner, GateSite, ParseOption, PreviewFeature,
@@ -93,9 +106,12 @@ pub use preview::{
     STORE_CONFIG_FILE,
 };
 pub use query_threads::{resolve_query_threads, with_query_threads, QUERY_THREADS_ENV};
+/// The source span an [`Error::Located`] carries (ADR-0800), and its
+/// resolved position (ADR-0824).
+pub use relate_model::{Position, Span};
 pub use static_input_types::{
-    returns_list_element, static_call_return, static_input_rejection, static_input_signature,
-    static_input_signatures, StaticArgKind, StaticInputSignature,
+    static_call_return, static_input_rejection, static_input_signature, static_input_signatures,
+    static_path_element_rejection, StaticArgKind, StaticInputSignature,
 };
 pub use temporal::{QueryClockGuard, Temporal, TransactionClock};
 pub use tokens::{ExecutionReceipt, TokenEstimate, TokenOutcome};

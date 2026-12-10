@@ -79,7 +79,8 @@
 
 use relate_core::PreviewFeatures;
 use relate_error::{EngineError, ErrorKind};
-use relate_parser::{Clause, Expr, SearchSpec, Statement};
+use relate_model::HasSpan;
+use relate_parser::{Clause, Expr, ExprKind, Statement};
 
 mod aggregation;
 mod boolean_position;
@@ -95,6 +96,7 @@ mod index_hint;
 mod match_shape;
 mod page_bounds;
 mod pattern;
+mod preview_detectors;
 mod safe_mode;
 mod scope;
 mod search;
@@ -111,7 +113,7 @@ mod static_types;
 mod structure;
 mod writes;
 
-pub(crate) use self::aggregation::{alias_shadows_its_own_base, is_aliased, non_aggregating};
+pub(crate) use self::aggregation::{alias_shadows_its_own_base, is_aliased, non_aggregating_items};
 pub use self::aggregation::{
     validate_aggregation_semantics, validate_clause_slots, validate_expression_slots,
     validate_order_by_aggregation,
@@ -138,7 +140,7 @@ pub use self::show::{
     validate_show_requires_yield_before_return, validate_show_system_graph_reads,
 };
 pub use self::static_calls::validate_static_call_types;
-pub(crate) use self::static_types::validate_static_operator_types;
+pub use self::static_types::validate_static_operator_types;
 pub(crate) use self::structure::validate_projection_names;
 pub use self::structure::{
     validate_count_subquery_union_shapes, validate_expr_traversal_bounds, validate_foreach_body,
@@ -206,6 +208,11 @@ pub(crate) use float16_gate::statement_uses_float16_coordinate_types;
 /// element type already implies) fails closed in the executor's
 /// graph-type layer with the same authored error.
 pub(crate) use graph_type_gate::statement_graph_type_gates;
+pub(crate) use preview_detectors::{
+    statement_uses_chronological_comparisons, statement_uses_gql_value,
+    statement_uses_hybrid_search, statement_uses_path_construction,
+    statement_uses_simple_path_mode,
+};
 
 /// Whether any clause of `stmt` — at any nesting depth, FOREACH bodies
 /// included — satisfies `pred`. The one statement-wide existence walk the
@@ -268,45 +275,6 @@ fn statement_any_hit(
         },
     )?;
     Ok(found.get())
-}
-
-/// Whether the statement's AST names a CIP-278 `COMBINE` source anywhere
-/// (a MATCH search clause, at any subquery depth) -- the predicate the
-/// ADR-0371 `hybrid-search` preview gate checks before lowering. A walk
-/// error propagates: the gate never answers "no" over a tree it could not
-/// walk.
-pub(crate) fn statement_uses_hybrid_search(stmt: &Statement) -> Result<bool, EngineError> {
-    statement_any_clause(stmt, |clause| {
-        matches!(
-            clause,
-            Clause::Match(match_clause)
-                if match_clause
-                    .search
-                    .as_ref()
-                    .is_some_and(|search| matches!(search.spec, SearchSpec::Combine(_)))
-        )
-    })
-}
-
-/// Whether the statement's AST uses one of the four Cypher 25 chronological
-/// comparison operators anywhere (at any subquery depth) -- the predicate
-/// the ADR-0371 `chronological-comparisons` preview gate checks before
-/// anything of the statement validates or lowers. The operators always
-/// parse into the `Expr::ChronologicalCompare` node (the parser recognizes
-/// them contextually after `IS`, so no wider grammar changes), and the
-/// gate decides only whether a statement carrying one may run. A walk error
-/// propagates: the gate never answers "no" over a tree it could not walk.
-pub(crate) fn statement_uses_chronological_comparisons(
-    stmt: &Statement,
-) -> Result<bool, EngineError> {
-    statement_any_expr(stmt, |expr| matches!(expr, Expr::ChronologicalCompare(_)))
-}
-
-/// Whether the statement's AST uses the `PATH [ ... ]` constructor anywhere --
-/// the predicate the ADR-0371 `path-construction` preview gate checks. A walk
-/// error propagates, as for the other detectors.
-pub(crate) fn statement_uses_path_construction(stmt: &Statement) -> Result<bool, EngineError> {
-    statement_any_expr(stmt, |expr| matches!(expr, Expr::PathConstruct(_)))
 }
 
 // ---- ADR-0257 nesting-depth guard and whole-tree validation ----
@@ -497,7 +465,8 @@ enum NestedBody {
 fn validate_nested_body(body: &Statement, kind: NestedBody) -> Result<(), EngineError> {
     let rules = kind.rules();
     if let Some(expression) = rules.expression {
-        validate_expression_body(body, expression)?;
+        validate_expression_body(body, expression)
+            .map_err(|error| error.located(body.clauses.last().and_then(|clause| clause.span())))?;
     }
     if rules.subquery {
         validate_shortest_path_mixing(body)?;
@@ -627,16 +596,16 @@ pub(crate) fn validate_statement_tree_with_policy(
             // The same body rule set the CALL arm applies: EXISTS and COUNT
             // carry the expression-body composition rules (COUNT alone the
             // UNION-shape pair), and every body gets the mixing check.
-            match expr {
-                Expr::CountSubquery(cs) => validate_nested_body(
+            match &expr.kind {
+                ExprKind::CountSubquery(cs) => validate_nested_body(
                     &cs.statement,
                     NestedBody::Expression(ExpressionBody::Count),
                 ),
-                Expr::ExistsSubquery(cs) => validate_nested_body(
+                ExprKind::ExistsSubquery(cs) => validate_nested_body(
                     &cs.statement,
                     NestedBody::Expression(ExpressionBody::Exists),
                 ),
-                Expr::CollectSubquery(cs) => {
+                ExprKind::CollectSubquery(cs) => {
                     validate_nested_body(&cs.statement, NestedBody::Collect)
                 }
                 _ => Ok(()),
@@ -684,12 +653,15 @@ fn validate_statement_node(
     // The call-argument rules before the operator rules: semantic
     // analysis types an operand bottom-up, so a call's own arity or
     // argument rejection is the reference engine's first answer, ahead of
-    // the boolean position the call's declared return then fails.
-    validate_static_call_types(clauses, options.preview)?;
-    validate_static_operator_types(clauses, options.preview)?;
+    // the boolean position the call's declared return then fails. Each
+    // entry covers its rule's two expression sources — the VALUE
+    // definitions and the clauses — in this one order, so the pairing is
+    // the rules' own, never the battery's.
+    validate_static_call_types(stmt, options.preview)?;
+    validate_static_operator_types(stmt, options.preview)?;
     validate_limit_skip(clauses)?;
     validate_union_columns(stmt)?;
-    validate_clause_slots(clauses)?;
+    validate_clause_slots(stmt)?;
     // LABS-610: appended so every historical validator keeps its
     // first-error precedence. The expression-embedded half (pattern
     // predicates, pattern comprehensions, `shortestPath()`) rides the
@@ -702,6 +674,7 @@ fn validate_statement_node(
     // 42N71: a statement body that is nothing but `USE` clauses is
     // incomplete (`RETURN EXISTS { USE neo4j }`, a bare `USE neo4j`).
     reject_use_only_statement(clauses)?;
+    reject_misplaced_conclusion(clauses)?;
     // LABS-680 (ADR-0477): the safe-mode shape rules ride the same
     // per-statement battery, so every nested body — UNION arms, NEXT
     // stages, CALL/WHEN/ELSE/FOREACH bodies, and expression-embedded
@@ -728,6 +701,29 @@ fn validate_statement_node(
     Ok(())
 }
 
+/// `RETURN` and `FINISH` conclude their query: only routing (`USE`) clauses
+/// may follow one. The planner enforces the same rule on the lowered IR as a
+/// backstop; checking it here reports it where the clause is written.
+fn reject_misplaced_conclusion(clauses: &[Clause]) -> Result<(), EngineError> {
+    for (index, clause) in clauses.iter().enumerate() {
+        if !matches!(clause, Clause::Return(_) | Clause::Finish(_)) {
+            continue;
+        }
+        if clauses[index + 1..]
+            .iter()
+            .all(|later| matches!(later, Clause::Use(_)))
+        {
+            continue;
+        }
+        return Err(EngineError::semantic(
+            ErrorKind::InvalidClauseComposition,
+            format!("{} must terminate its query", clause.keyword()),
+        )
+        .located(clause.span()));
+    }
+    Ok(())
+}
+
 /// 42N71 (incomplete query): a statement body consisting of nothing but
 /// `USE` clauses cannot stand as a query (`RETURN EXISTS { USE neo4j }`, a
 /// bare top-level `USE neo4j`). Neo4j's rule is that the query must conclude
@@ -747,7 +743,8 @@ fn reject_use_only_statement(clauses: &[Clause]) -> Result<(), EngineError> {
                     "incomplete query: a query cannot conclude with {}; it must conclude with a RETURN clause, a FINISH clause, an update clause, a unit subquery call, or a procedure call",
                     last.keyword()
                 ),
-            ));
+            )
+            .located(last.span()));
         }
     }
     Ok(())
@@ -757,7 +754,7 @@ fn reject_use_only_statement(clauses: &[Clause]) -> Result<(), EngineError> {
 // e.g. `1.34E999`) is rejected at parse time in
 // `relate-parser::parser::parse_primary` — see the `TokenType::Float`
 // arm there. It must happen at parse time rather than in a validator: once a
-// numeric literal has been folded into `Expr::Literal(LiteralValue::Float(
+// numeric literal has been folded into `ExprKind::Literal(LiteralValue::Float(
 // f64::INFINITY))`, it is indistinguishable from the legitimate CIP-55
 // `Infinity`/`Inf`/`NaN` keyword literals, which also evaluate to an
 // infinite/NaN `Float` and must NOT be rejected.

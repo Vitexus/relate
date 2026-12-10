@@ -8,7 +8,7 @@
 //! - `MorselPipeline` / `FrontierNfa` / `Walker` on remaining shapes.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use relate_ir::{is_agg_expr, path_pattern_vars, Clause, Expr, MatchMode, PathPattern, Projection};
 use relate_names::{NamedToken, SmallName};
@@ -32,9 +32,22 @@ const HASH_JOIN_GUESS_MARGIN: u128 = 2;
 /// integer `NodeId` hash-table build entry (`2:1`). With this ratio:
 /// - whenever flipping does not reduce graph edge walks (`build_walked >= nested_edges`),
 ///   `2 * build_walked + row_count > 2 * nested_edges`, so hash join always declines;
-/// - whenever flipping cuts edge walks by at least `row_count / 2` (including 1:1 / N:1
-///   patterns with a selective filter on the unshared end), hash join pays.
+/// - whenever flipping cuts edge walks enough that the build side prices at most
+///   `1 / CROSS_CLAUSE_MIN_ADVANTAGE` of the nested walk (including 1:1 / N:1 patterns
+///   with a selective filter on the unshared end), hash join pays.
 const CROSS_CLAUSE_HOP_COST: u128 = 2;
+
+/// How many times fewer edges than the nested expansion the build side must
+/// walk before the cross-clause hash join pays. The nested side prices one
+/// expansion per carried row from a degree estimate that is a bucket's
+/// upper bound (up to 2x the mean), and the build side is a row table that
+/// holds every edge it walked in memory (ADR-0463), so a join whose walk is
+/// only slightly under the nested estimate saves nothing in the usual case
+/// and holds a table of the whole second pattern: a mask of every `Person`
+/// over `(a)-[:FOLLOWS]->(b:Person)` walked 2.4M edges against a 3.2M nested
+/// estimate (the true nested walk is 2.4M) and was refused at the
+/// expression cap.
+const CROSS_CLAUSE_MIN_ADVANTAGE: u128 = 2;
 
 /// Planner-selected physical execution strategy for one `MATCH` clause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +170,7 @@ pub fn evaluate_cross_clause_cost(
             .saturating_mul(CROSS_CLAUSE_HOP_COST)
             .saturating_add(row_count)
             <= nested_cost
+            && cost.walked.saturating_mul(CROSS_CLAUSE_MIN_ADVANTAGE) <= nested_edges
     });
 
     CrossClauseCost { cheapest_end, pays }
@@ -200,14 +214,16 @@ fn per_row_expand_cost(
     apply_hop_bound(1, start_node, rel, seed_is_start, stats).max(1)
 }
 
-/// Populate the per-`(part_idx, clause_idx)` `MatchStrategy` map for one stage's parts.
+/// Populate the per-`(part_idx, clause_idx)` `MatchStrategy` map for one
+/// stage's parts — [`crate::plan::MatchStrategyMap`], the table's one
+/// type spelling, on the producing side too.
 pub(crate) fn plan_match_strategies(
-    parts: &[Vec<Clause>],
+    parts: &[crate::plan::PlanPart],
     stats: &dyn PatternStats,
-) -> BTreeMap<(usize, usize), MatchStrategy> {
-    let mut strategies = BTreeMap::new();
-    for (part_idx, clauses) in parts.iter().enumerate() {
-        plan_part_strategies(part_idx, clauses, stats, &mut strategies);
+) -> crate::plan::MatchStrategyMap {
+    let mut strategies = crate::plan::MatchStrategyMap::new();
+    for (part_idx, part) in parts.iter().enumerate() {
+        plan_part_strategies(part_idx, &part.clauses, stats, &mut strategies);
     }
     strategies
 }
@@ -300,7 +316,7 @@ fn plan_part_strategies(
     part_idx: usize,
     clauses: &[Clause],
     stats: &dyn PatternStats,
-    out: &mut BTreeMap<(usize, usize), MatchStrategy>,
+    out: &mut crate::plan::MatchStrategyMap,
 ) {
     let mut scope: Vec<String> = Vec::new();
     let mut bound: HashSet<String> = HashSet::new();
@@ -735,7 +751,7 @@ fn estimate_pattern_rows(
         .nodes
         .iter()
         .zip(pat.rels.iter())
-        .map(|(node, rel)| (node, rel, seed_on_rel_start(rel, false)));
+        .map(|(node, rel)| super::Hop::new(node, rel, seed_on_rel_start(rel, false)));
     let start_bound = first.variable.as_ref().is_some_and(|v| v.with_str(bound));
     if start_bound {
         return Some(walk_cost(Estimate::Measured(input_rows), hops, stats));

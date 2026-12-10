@@ -20,6 +20,8 @@ await init();
 
 const db = new RelateDb();
 const result = JSON.parse(db.execute("RETURN 1 AS n", null));
+// JSON.parse rounds integers past 2^53 - 1: use parseEnvelope (below) when a
+// result can hold ids, counters or other large INTEGERs.
 // result.columns: ["n"]
 // result.columnTypes: ["INTEGER"]
 // result.rows: [{ n: 1 }]
@@ -40,18 +42,74 @@ Constraints (ADR-0085, ADR-0145):
   `opfs://<name>` is the durable browser store (ADR-0145): a dedicated
   worker only, via `FileSystemSyncAccessHandle`. `Database::open` on
   the engine still rejects that scheme.
-- **JSON snapshot codec.** The wasm32 build has no Parquet codec. Both
-  the in-memory database and an OPFS store use `SnapshotCodecKind::Json`.
+- **`.rl` bundle bytes open without a pool.** `RelateDb.openBundle(bytes)`
+  (ADR-0835, ADR-0836) loads a fetched bundle's bytes as an ephemeral
+  read-only view; `await RelateDb.cloneBundle(bytes, "opfs://name")`
+  materializes them into a writable OPFS store. The host owns the
+  `fetch()` — the engine has no network stack.
+- **Browser-openable bundles carry a JSON checkpoint.** The wasm32
+  build has no Parquet codec (ADR-0085, ADR-0105): both the in-memory
+  database and an OPFS store use `SnapshotCodecKind::Json`, and a
+  bundle whose checkpoint is Parquet — the native default codec —
+  refuses on both `openBundle` and `cloneBundle` with the exact error
+  `storage error: parquet snapshot codec is not compiled into this
+  build (the browser (wasm32) build reads JSON or Markdown checkpoints
+  only — republish the bundle with `relate clone
+  --to-snapshot-format json SOURCE DEST.rl`)`. Publish browser-bound
+  bundles with `relate clone --to-snapshot-format json`; a bundle with
+  no checkpoint yet opens too. Check a bundle's codec first with
+  `relate info BUNDLE.rl` (the `snapshot` line names it).
 - **Single-threaded.** No background checkpoint timer. `:memory:` calls
   may run on the page thread. OPFS calls run in a dedicated worker.
 
-## No statement timeout (ADR-0692)
+## Statement deadline (ADR-0692, ADR-0815)
 
-The browser build has no timer thread, so the engine's statement deadline
-(`Connection::set_statement_timeout`, the `--timeout` / `tx_timeout` /
-`maxExecutionTime` family on the other surfaces) never fires there and the
-package exposes no timeout option. A host that must bound a statement runs
-the engine in a Web Worker and terminates the worker.
+The browser build has no timer thread, so the engine's timer-driven
+statement deadline (`Connection::set_statement_timeout`, the `--timeout` /
+`tx_timeout` / `maxExecutionTime` family on the other surfaces) cannot fire
+on its own. The package instead polls a clock: `setStatementTimeout(ms)`
+bounds each following statement, and the executor checks the deadline as
+it works. A statement past its budget ends with the `TimedOut` error and
+the database stays usable, so a console's Stop control does not have to
+terminate the worker. The check is cooperative: a statement ends at its
+next poll, not mid-instruction.
+
+### Cancel from outside the thread (ADR-0870)
+
+A statement runs synchronously inside the worker, so a `postMessage` to
+that worker is not delivered until the statement returns. The package takes
+a host flag in shared memory instead:
+
+```js
+const flag = new Int32Array(new SharedArrayBuffer(4)); // post it to the worker
+db.setCancelSignal(flag);                              // in the worker
+// ...from any other thread, while a statement runs:
+Atomics.store(flag, 0, 1);
+// ...once execute has settled, in the worker:
+Atomics.store(flag, 0, 0);
+```
+
+- `setCancelSignal(signal)` takes an `Int32Array` over a
+  `SharedArrayBuffer` of at least one element; element `0` is the flag.
+  `null` or `undefined` clears it. Any other value is refused with an error
+  naming `SharedArrayBuffer`. The signal belongs to the handle and survives
+  `reset`.
+- Any non-zero value in the flag ends the running statement with the
+  `query cancelled` error (distinct from `query timed out`); the database
+  stays usable and an open explicit transaction fails as after any
+  cancellation. With a statement timeout also armed, an external cancel
+  keeps its own error.
+- The flag is level-triggered and the engine only reads it, once every 256
+  checks. The host clears it after `execute` has settled; a flag raised
+  while no statement runs ends the next statement at its first check, and a
+  flag raised after a statement's last check is not honored.
+- A browser page can construct a `SharedArrayBuffer` only when it is
+  cross-origin isolated (`Cross-Origin-Opener-Policy: same-origin` and
+  `Cross-Origin-Embedder-Policy: require-corp`); Node, Deno and Bun need no
+  headers. Without one, `setStatementTimeout` is the stop that needs no
+  isolation. The `RelateDb` must live in a worker for a page to cancel it:
+  a handle on the page thread blocks the page's own event loop while it
+  executes.
 
 ## Build
 
@@ -110,9 +168,10 @@ const result = JSON.parse(wireJson);
 // result.rows: Array<Record<string, unknown>>   // e.g. [{ n: 1 }] — objects keyed by column, in the columns order (ADR-0634); read `columns` for the authoritative order
 // result.stats: { nodes_created, ... }
 // result.plan: Record<string, unknown> | null // ADR-0381; null on a plain run
-// result.notifications: Array<Record<string, unknown>> // ADR-0363; [] on a plain run
+// result.notifications: Array<Record<string, unknown>> // ADR-0363; [] on a plain run (a skipped schema DDL carries its note, ADR-0876)
 // result.elapsed_ms: number                // engine-reported statement ms (ADR-0221)
 // result.error: string | null              // null on success
+// result.line / result.column / result.offset: number // ADR-0824; present only on a located error
 // (classify's envelope adds result.queryType: "r" | "w" | "rw" | "s" — ADR-0773)
 ```
 
@@ -136,7 +195,7 @@ field; an unknown key, a wrong type, or a value the engine refuses
 
 | Key | Environment equivalent | Meaning |
 | --- | --- | --- |
-| `maxTraversalDepth` | `RELATE_MAX_TRAVERSAL_DEPTH` | Largest explicit hop bound (`*1..N`) a statement may ask for; 1–2000, default 500 (ADR-0466) |
+| `maxTraversalDepth` | `RELATE_MAX_TRAVERSAL_DEPTH` | Largest explicit hop bound (`*1..N`) a general enumeration statement may ask for; 1–10000, default 500; trail-or-stricter shortest-path queries are exempt (ADR-0466, ADR-0843) |
 | `expressionMemoryLimit` | `RELATE_EXPRESSION_MEMORY_LIMIT` | Per-allocation expression cap in bytes; 0 = no cap (ADR-0463) |
 | `expressionMemoBudget` | `RELATE_EXPRESSION_MEMO_BUDGET` | Memo-table budget in MiB; 0 = off (ADR-0657) |
 | `logicalGraphSizeLimit` | `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` | Live graph + index cap in bytes; 0 = unlimited (ADR-0042) |
@@ -164,7 +223,74 @@ the worker skips Rust destructors. A second agent that still holds the
 catalog handle fails with `storage locked: opfs://<name>`. An exhausted
 slot pool throws a storage error. Any other `uri` throws.
 
-`execute(query: string, paramsJson: string | null): string` — runs one
+`RelateDb.openBundle(bytes: Uint8Array, preview?, options?)` — opens the
+store a `.rl` bundle's bytes carry, as an ephemeral read-only view
+(ADR-0835, ADR-0836): `bytes` are the exact contents of a `.rl`
+single-file bundle — the host owns the `fetch()` that produced them —
+parsed in memory with no OPFS pool, no lock, and no filesystem touch.
+The snapshot loads and any in-bundle WAL past the checkpoint replays
+exactly as a `.rl` path open does, and the bytes are released once the
+load completes. The handle is read-only by construction: `execute` of a
+writing statement is refused in the envelope and `reset()` throws, both
+with the read-only refusal — there is no `readOnly` argument because the
+open has no other mode. `preview` and `options` are the constructor's,
+with the same grammar and validation. A wasm32 build decodes bundles
+whose checkpoint is JSON or Markdown, or none yet; a Parquet-checkpoint
+bundle — the native default codec — refuses with the exact message the
+refusals table below carries, whose hint names the republish command a
+page can act on. Malformed bytes throw a JS
+`Error` carrying the engine's typed
+storage refusal — never an empty database. It is
+`Database::open_bundle_bytes`.
+
+```js
+const response = await fetch(new URL("./tracked.rl", import.meta.url));
+const db = RelateDb.openBundle(new Uint8Array(await response.arrayBuffer()));
+const found = JSON.parse(db.execute("MATCH (n:Tracked) RETURN count(n) AS c", null));
+// found.rows: [{ c: 1 }]
+```
+
+`await RelateDb.cloneBundle(bytes: Uint8Array, uri: string, preview?, options?)` —
+the durable grammar (ADR-0836): clones the bundle's bytes into a
+writable OPFS store at `uri` (`opfs://<name>`, the same one-segment name
+grammar as `open`) and returns its opened writable handle — the host
+fetches the bundle once and gets a materialized store, with no second
+prepare. The bytes are validated before anything is created, and the
+destination pool must be empty: a name that already holds a store (or
+any entry) refuses with `clone destination already exists` and is left
+untouched — wipe the name first (`reset()` on a handle there) to
+re-materialize. A failure after the publish started, or after the
+clone's own open failed, empties the pool
+back, so the name stays reusable. `preview` and `options` are the
+constructor's and ride the returned handle, which is an OPFS handle for
+every other method (`reset`, the Full-durability `commit`), opened in
+the codec the clone published. The
+bundle's checkpoint codec is kept (JSON and Markdown decode on wasm32;
+a Parquet checkpoint refuses as above). Runs in a dedicated worker like
+`open`. It is `Database::clone_from_bytes_into_vfs` over the prepared
+pool.
+
+```js
+const response = await fetch("./graph.rl");
+const db = await RelateDb.cloneBundle(
+  new Uint8Array(await response.arrayBuffer()),
+  "opfs://graph",
+);
+db.execute("CREATE (:Landed)", null); // the cloned store is writable
+```
+
+### Bundle-bytes refusals
+
+Both grammars throw a JS `Error` carrying the engine's typed storage
+refusal (never an empty database, never a silent fallback):
+
+| Trigger | Exact message | Remedy |
+| --- | --- | --- |
+| The bundle's checkpoint is Parquet (the native default codec) | `storage error: parquet snapshot codec is not compiled into this build (the browser (wasm32) build reads JSON or Markdown checkpoints only — republish the bundle with \`relate clone --to-snapshot-format json SOURCE DEST.rl\`)` | Republish the bundle with `relate clone --to-snapshot-format json data.rl web.rl` |
+| The bytes are not a `.rl` container | `storage error: not a Relate .rl bundle …` | Fetch the bundle file itself, not an HTML error page |
+| The clone's `opfs://` name already holds a store | `storage error: clone destination already exists` | Wipe the name first (`reset()` on a handle there) |
+
+`execute(query: string, paramsJson: string | null, options?: { readOnly?: boolean }): string` — runs one
 Cypher statement and returns the `relate_model::wire` JSON
 envelope as a string (same envelope as every other Relate
 surface); it is `relate::execute_wire`, the statement step of
@@ -180,12 +306,59 @@ is the wasm target default), which JS observes as a
 must be replaced (a new worker, or a page reload). Test for it with
 `isWasmTrap` below.
 
+`options` (ADR-0816) is `undefined`, `null`, or an object with one key,
+`readOnly` (boolean). `{ readOnly: true }` runs **this statement** under
+the engine's read access mode (ADR-0742) on a writable handle: a statement
+that would change the graph or the catalog (a data or schema clause, a
+writing `CALL { … }` body, a writes-flagged built-in procedure — however
+the statement was built, parameters included) is refused before any work
+is done, as an `error` in the envelope (`AccessMode: Writing in read access
+mode not allowed. Attempted write to neo4j`) with empty `stats` and no
+rows, and the data is untouched. Reads run, a read-only `CALL { … }`
+included. The handle's previous access mode is back afterwards whatever
+the outcome. Inside an explicit transaction a refusal fails the
+transaction like any statement error (`transaction failed; rollback
+required`, ADR-0028): `rollback()` before the next statement. `readOnly: false` or absence leaves the handle as
+it is; the option narrows a call and never widens a handle opened read-only.
+The key set is closed: an unknown key or a wrong type is an `error`
+envelope and the statement does not run. It is `relate::execute_wire_with_options`.
+Scope is `execute`; `executeScript` and `classify` take no options.
+
+`query` and `paramsJson` must be well-formed UTF-16. The boundary's
+string encoding (a `TextEncoder` inside wasm-bindgen's glue) silently
+replaces a lone — unpaired — surrogate with U+FFFD, so the strings are
+checked before that substitution, where the true code units are still
+visible, and refused instead: `query must be well-formed UTF-16: it
+contains a lone surrogate, which would be silently replaced with U+FFFD
+at the WebAssembly boundary; nothing was run`. `paramsJson` built with
+`JSON.stringify` never trips the rule — `JSON.stringify` escapes a lone
+surrogate, and the engine's own decode rejects the escape
+(`invalid params JSON: lone leading surrogate in hex escape …`) — the
+boundary rule only fires for text assembled by hand around a raw code
+unit. A
+`query`/`paramsJson` that is not a string value at all is refused the
+same way (`query must be a string, got 'number'`), never a trap.
+Surrogate pairs — an emoji, any supplementary-plane character — are
+well-formed and cross untouched. The rule is about the JS string
+itself: a `\uD800` escape *inside a Cypher string literal* is plain
+ASCII at this boundary and keeps the engine's own literal rule
+(ADR-0865, U+FFFD).
+
 `reset(): void` — drops the current database and connection. An
 in-memory handle opens a fresh `:memory:` database. An OPFS handle
 wipes that `opfs://` name and reopens it, so a later reload stays
 empty. An open transaction is discarded with the connection (connection
 drop is the implicit rollback, ADR-0028 §5). Throws on open or wipe
 failure.
+
+`setStatementTimeout(ms: number | undefined): void` — bounds each following
+statement on this handle to `ms` milliseconds (ADR-0815); `0` or
+`undefined` clears the bound, the default. A statement past the budget
+returns the wire envelope's `error` with the `query timed out after …`
+text and the `TimedOut` code of ADR-0692; an open transaction fails as it
+does after any cancelled statement. Throws on a negative, NaN or unrepresentable
+`ms`. The deadline is polled, and the clock is read once every 256 polls,
+so a statement can overrun by the time those polls take.
 
 `classify(query: string, paramsJson: string | null): string` — classifies
 one Cypher statement **without executing it** (ADR-0773) and returns its
@@ -197,7 +370,9 @@ carries: `queryType`, the plan-derived type (`"r"` / `"w"` / `"rw"` /
 wrapped around the caller's text, so a syntax error's `error` echoes the
 caller's own statement with the caret at the caller's own column, the same
 text `execute` reports for it. `paramsJson` decodes exactly as
-`execute`'s, so the plan is the run's. Nothing executes under any
+`execute`'s, so the plan is the run's. `query` and `paramsJson` follow
+`execute`'s well-formedness rule (the same `error` envelope refusal).
+Nothing executes under any
 preamble: `classify("PROFILE CREATE (n)", null)` answers `"w"` and leaves
 the graph untouched. The envelope renders through `renderResult` like any
 other (`renderResult` reads no `queryType`).
@@ -214,7 +389,9 @@ is not null; outside a transaction each statement auto-commits, so the
 ones before it stay applied, while inside an open `begin()` the
 statements run in that transaction and nothing is durable until its
 `commit()`. A blank or comment-only script returns `[]`; parameters that do
-not decode return one error envelope and run nothing. A CLI dot-command
+not decode return one error envelope and run nothing — and a `script` or
+`paramsJson` that breaks `execute`'s well-formedness rule is the same
+shape: one `error` envelope, nothing run. A CLI dot-command
 line (`.begin`) is a statement of its own and fails as a syntax error.
 
 ```js
@@ -317,10 +494,16 @@ Runnable examples live in [`examples/`](examples/): `return_one.js`
 (one round-trip), `classify.js` (classification without execution,
 ADR-0773), `execute_script.js` (a multi-statement script and a
 failing one), `transactions.js` (begin, the in-transaction read,
-rollback, and a committed bookmark, ADR-0775), `render_result.js`
+rollback, and a committed bookmark, ADR-0775), `statement_timeout.js` (a deadline ending a
+long statement, ADR-0815), `render_result.js`
 (a recording), `is_wasm_trap.js`
-(trap classification, per-engine wording), `open_options.js` (engine knobs),
-and `parse_envelope.js` (exact 64-bit integers). CI runs them against
+(trap classification, per-engine wording), `open_options.js` (engine knobs), `read_only_call.js` (one statement read-only on a writable handle, ADR-0816),
+`parse_envelope.js` (exact 64-bit integers), `lone_surrogate.js`
+(a lone surrogate refused at the boundary, surrogate pairs crossing
+untouched, REL8-3302), and `open_bundle.js` (a
+fetched `.rl` bundle opened read-only, ADR-0836 — the runner stages
+the committed `tracked.rl` and `tracked-parquet.rl` fixtures from
+`testdata/bundles/` beside it). CI runs them against
 the release bundle (the `wasm` job):
 
 ```sh
@@ -358,7 +541,8 @@ Success:
 each entry carries `code`, `gql_status`, `severity`, `category`, `title`,
 `description` and `remedy`, plus `operator_id` on operator-scoped kinds. It
 is empty on a plain run (the engine derives notifications only where an
-`EXPLAIN`/`PROFILE` plan tree is built); an `EXPLAIN` envelope carries the
+`EXPLAIN`/`PROFILE` plan tree is built) except after a schema statement that
+applied nothing, which carries its `00NA0`/`00NA1` entry (ADR-0876); an `EXPLAIN` envelope carries the
 plan-time list, e.g. the `Neo.ClientNotification.Statement.CartesianProduct`
 entry. `elapsed_ms` is the engine-reported statement elapsed (ADR-0221),
 with its ADR-0491 phase split (`parse_ms`/`plan_ms`/`execute_ms`) and the

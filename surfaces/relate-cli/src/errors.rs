@@ -204,6 +204,8 @@ impl Classified {
 fn classify(e: &relate::Error) -> Classified {
     use relate::{ArithmeticFailure, Error as E};
     use ErrorClass::{Conflict, Fatal, Validation};
+    // A located error classifies as the error it wraps (ADR-0800).
+    let e = e.unlocated();
     // ADR-0502 §2: the retryable bit is the engine's classification fact
     // (the drivers' transient test — a write-write conflict and a retryable
     // processing cap are the only retryable classes), read from the one
@@ -216,6 +218,8 @@ fn classify(e: &relate::Error) -> Classified {
     // non-retryable `ResourceLimit` share one Neo4j code), so they stay a
     // local, exhaustive derivation.
     let (class, kind) = match e {
+        // Peeled once at the top of the function, so no arm sees it.
+        E::Located { .. } => unreachable!("unlocated() peels every Located"),
         // The typed procedure-not-found (ADR-0138) keeps the legacy Syntax
         // class its pinned rendering had.
         E::Syntax(_) | E::ProcedureNotFound { .. } => (Validation, ErrorFamily::Syntax),
@@ -252,9 +256,11 @@ fn classify(e: &relate::Error) -> Classified {
             (Validation, ErrorFamily::Type)
         }
         // Rounding-necessary and cancellation were `Execution` (ADR-0307).
-        E::Execution(_) | E::Arithmetic(ArithmeticFailure::RoundingNecessary) | E::Cancelled => {
-            (Fatal, ErrorFamily::Execution)
-        }
+        // The typed wrong-kind index error (ADR-0878) was an `Execution`.
+        E::Execution(_)
+        | E::WrongIndexType { .. }
+        | E::Arithmetic(ArithmeticFailure::RoundingNecessary)
+        | E::Cancelled => (Fatal, ErrorFamily::Execution),
         // The statement deadline (ADR-0692) is the `--timeout` class, exit 7.
         E::TimedOut { .. } => (ErrorClass::Timeout, ErrorFamily::Execution),
         E::Conflict => (Conflict, ErrorFamily::Conflict),
@@ -263,7 +269,7 @@ fn classify(e: &relate::Error) -> Classified {
         // family: fatal, exit 1, kind `capacity`.
         E::Capacity { .. } => (Fatal, ErrorFamily::Capacity),
         E::ResourceLimit { .. } => (Fatal, ErrorFamily::Resource),
-        E::Storage(_) => (Fatal, ErrorFamily::Storage),
+        E::Storage(_) | E::DestinationExists { .. } => (Fatal, ErrorFamily::Storage),
         E::Locked(_) => (Conflict, ErrorFamily::Locked),
         E::Io(_) => (Fatal, ErrorFamily::Io),
         E::Internal(_) => (Fatal, ErrorFamily::Internal),
@@ -409,6 +415,14 @@ fn report_envelope(
 /// when the parser echoed the line, `line` and `column` when it reported only a
 /// position. Absent, never null, when the position is unknown.
 fn add_syntax_position(error: &mut serde_json::Map<String, serde_json::Value>, e: &relate::Error) {
+    // ADR-0824: a located error's resolved position, as data. It is the
+    // only position source for a located error, so the two never overwrite.
+    if let Some(p) = e.position() {
+        error.insert("line".into(), p.line.into());
+        error.insert("column".into(), p.column.into());
+        error.insert("offset".into(), p.offset.into());
+        return;
+    }
     match SyntaxPosition::from_error(e) {
         Some(SyntaxPosition::Excerpt { source, column }) => {
             error.insert("column".into(), column.into());
@@ -427,6 +441,18 @@ fn add_syntax_position(error: &mut serde_json::Map<String, serde_json::Value>, e
 /// separate lines (ADR-0290); otherwise `prefix` and the engine text on one
 /// sanitized line, exactly as before.
 fn print_human(prefix: &str, e: &relate::Error, diagnostics: &mut dyn Write) {
+    // ADR-0824: a located error shows the Neo4j suffix on its line and the
+    // sanitized source line with the caret under the position.
+    if let Some(p) = e.position() {
+        write_error(
+            diagnostics,
+            format_args!("{prefix}{e} {}", relate::position_suffix(p)),
+        );
+        for line in relate::position_echo(p).lines() {
+            write_report(diagnostics, line);
+        }
+        return;
+    }
     let Some(echo) = SyntaxPosition::from_error(e).and_then(|p| p.echo_lines()) else {
         write_error(diagnostics, format_args!("{prefix}{e}"));
         return;
@@ -611,7 +637,7 @@ mod tests {
             (E::ty("x"), 6, "validation_error", "type", false),
             (E::execution("x"), 1, "fatal_error", "execution", false),
             (E::conflict(), 5, "conflict", "conflict", true),
-            (E::capacity(2, 1), 1, "fatal_error", "capacity", false),
+            (E::capacity(2, 1, 1), 1, "fatal_error", "capacity", false),
             (
                 // ADR-0494: the per-record WAL payload cap refusal is the
                 // capacity family, never the storage family it replaced.
@@ -743,6 +769,40 @@ mod tests {
             envelope_value(&err, Some(unknown_origin))["error"]["committed"],
             0
         );
+    }
+
+    /// ADR-0824: a located error's envelope carries `line`, `column` and
+    /// `offset`, its stderr shows the suffix and the caret, and an unlocated
+    /// error carries neither.
+    #[test]
+    fn a_located_error_reports_its_position() {
+        let located = E::semantic("bad")
+            .at(relate::Span::new(7, 8))
+            .resolve_position("RETURN 1 AND 2");
+        let v = envelope_value(&located, None);
+        assert_eq!(
+            (
+                &v["error"]["line"],
+                &v["error"]["column"],
+                &v["error"]["offset"]
+            ),
+            (&1.into(), &8.into(), &7.into())
+        );
+        let mut diagnostics = Vec::new();
+        print_human("", &located, &mut diagnostics);
+        let text = String::from_utf8(diagnostics).unwrap();
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            [
+                "semantic error: bad (line 1, column 8 (offset: 7))",
+                "  RETURN 1 AND 2",
+                "         ^"
+            ],
+            "{text}"
+        );
+        assert!(envelope_value(&E::semantic("bad"), None)["error"]
+            .get("line")
+            .is_none());
     }
 
     #[test]

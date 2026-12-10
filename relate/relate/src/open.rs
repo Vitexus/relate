@@ -14,8 +14,8 @@ use relate_core::{
 };
 use relate_executor::{CsvPolicy, Graph, PatternEngine};
 use relate_storage::{
-    open_store_notifying, open_store_readonly_with_ontology, parse_uri_opening_with_config,
-    CodecOpenConfig, SnapshotCodecKind, StoreTarget, Vfs, Wal,
+    open_store_for_mode, parse_uri_opening_with_config, CodecOpenConfig, SnapshotCodecKind,
+    StoreTarget, Vfs, Wal,
 };
 
 use super::commit_timing::commit_timing_env;
@@ -23,10 +23,10 @@ use super::ontology;
 use super::open_config::{
     reject_cypherlite_env, resolve_bulk_batch_limits, resolve_checkpoint_interval,
     resolve_codec_config, resolve_durability_mode, resolve_expression_memo_budget,
-    resolve_expression_memory_limit, resolve_load_csv_max_bytes, resolve_load_threads,
-    resolve_max_traversal_depth, resolve_memory_limit, resolve_pattern_engine,
-    resolve_preflight_preview, resolve_snapshot_codec, resolve_token_limits,
-    resolve_wal_payload_limit, PreflightPreview,
+    resolve_expression_memory_limit, resolve_load_csv_dir, resolve_load_csv_max_bytes,
+    resolve_load_threads, resolve_max_traversal_depth, resolve_memory_limit,
+    resolve_pattern_engine, resolve_preflight_preview, resolve_snapshot_codec,
+    resolve_token_limits, resolve_wal_payload_limit, PreflightPreview,
 };
 use super::shared::{OpenResolved, SharedOpenState};
 use super::token_budget;
@@ -45,34 +45,31 @@ pub(crate) type ScreenedOpen = relate_storage::ReadonlyStore<Graph>;
 
 /// The one loader selection and screen for a store open — the open
 /// path and the Follow-mode reload both load through this, so both
-/// policies have one home. Every read-only-mode open (`ReadOnly`,
-/// `Follow`, or `Ephemeral`) of a **durable** store loads through the
-/// non-trimming read-only loader (ADR-0136 — it opens no WAL for
-/// append and repairs nothing); a writable open, and any open of a
-/// `:memory:`-shaped store (which has no existing WAL for the
-/// read-only loader to open), loads through the notifying writable
-/// loader, which reports each trimmed torn tail the moment it is
-/// trimmed (a trim is durable, so a failure anywhere later in the open
-/// must not swallow the durability event — the same reporting the
-/// promote path uses). The typed [`OpenMode`] — the same one the
-/// `StoreTarget` was constructed from — decides, so the loader choice
-/// cannot disagree with the construction. The screen every consumer of
-/// a loaded ontology document owes it runs once on the returned
-/// carrier, whichever loader ran: a stored document must parse before
-/// it is trusted (a corrupt or hand-crafted record surfaces here
-/// rather than at the first procedure that touches it).
+/// policies have one home. `relate_storage::open_store_for_mode` owns
+/// the mode-aware dispatch between the non-trimming read-only loader
+/// (ADR-0136) and the notifying writable loader (which reports each
+/// trimmed torn tail immediately through `report_trimmed_tail`). The
+/// typed [`OpenMode`] — the same one the `StoreTarget` was constructed
+/// from — decides, so the loader choice cannot disagree with the
+/// construction. The screen every consumer of a loaded ontology
+/// document owes it runs once on the returned carrier, whichever loader
+/// ran: a stored document must parse before it is trusted (a corrupt or
+/// hand-crafted record surfaces here rather than at the first procedure
+/// that touches it).
 pub(crate) fn open_store_screened(
     target: &StoreTarget,
     mode: OpenMode,
     wal_payload_limit: u64,
+    admission: &relate_storage::OpenAdmission,
 ) -> Result<ScreenedOpen> {
-    let opened = if mode.is_read_only() && target.vfs().durable() {
-        open_store_readonly_with_ontology(target, wal_payload_limit)?
-    } else {
-        // The notify sink already reported the open's trims, so the
-        // report is not carried past the screen.
-        open_store_notifying(target, wal_payload_limit, &mut report_trimmed_tail)?.store
-    };
+    let opened = open_store_for_mode(
+        target,
+        mode.storage_mode(),
+        wal_payload_limit,
+        &mut report_trimmed_tail,
+        admission,
+    )?
+    .store;
     ontology::validate_stored_document(opened.ontology.as_deref())?;
     Ok(opened)
 }
@@ -80,16 +77,20 @@ pub(crate) fn open_store_screened(
 /// [`open_store_screened`] inside a load scope of `threads`: the load's
 /// transient allocations are charged to one fresh tracker, and its peak is
 /// returned beside the screened store. The open and the Follow gap reload
-/// both load through this.
+/// both load through this; a Follow reload passes the session's frozen
+/// markdown exclusion list (`frozen_exclude`, ADR-0804) so the reload
+/// walks under the open's resolution — an edited `relate.yaml` takes
+/// effect at the next open, never mid-session.
 pub(crate) fn open_store_scoped(
     target: &StoreTarget,
     mode: OpenMode,
     wal_payload_limit: u64,
     threads: LoadThreads,
+    admission: &relate_storage::OpenAdmission,
 ) -> Result<(ScreenedOpen, u64)> {
     let tracker = Arc::new(OpenTransientTracker::new());
     let opened = with_load_scope(threads, Arc::clone(&tracker), || {
-        open_store_screened(target, mode, wal_payload_limit)
+        open_store_screened(target, mode, wal_payload_limit, admission)
     })?;
     Ok((opened, tracker.peak_bytes()))
 }
@@ -119,7 +120,10 @@ fn resolve_vortex(opts: &OpenOptions, preview: PreviewFeatures) -> Result<bool> 
 /// codec. A build without the feature refuses here, before any lease. A
 /// Vortex snapshot format named with no opt-in still fails closed, at the
 /// codec's availability check (the registry is process-wide, so an
-/// earlier opted-in open in the same process keeps it installed).
+/// earlier opted-in open in the same process keeps it installed). The
+/// peeked config is this preflight's alone: the open's vault admission
+/// (ADR-0804) resolves later, inside the load's own read, where a `.rl`
+/// bundle's imported in-band copy is visible.
 fn install_vortex_codec_if_requested(
     opts: &OpenOptions,
     preflight: PreflightPreview,
@@ -345,12 +349,7 @@ impl Database {
     /// adopts it, and a legacy `.cypherlite/` without the manifest (a
     /// classic store's schema mirror alone) is inert, opened unchanged.
     pub fn open_vfs(vfs: Arc<dyn Vfs>, opts: OpenOptions) -> Result<Self> {
-        let knobs = Self::open_preflight(&opts)?;
-        install_vortex_codec_if_requested(
-            &opts,
-            knobs.preview,
-            &relate_storage::peek_vfs_config(&*vfs)?,
-        )?;
+        let knobs = Self::preflight_and_install_codec(&opts, &*vfs)?;
         // No lease to protect here (the VFS is caller-supplied): the
         // construction itself gates the codec configuration before its
         // pre-read step, so a config-refused open never reaches the
@@ -361,16 +360,88 @@ impl Database {
         // for its parse): every read-only shape — frozen, follow,
         // ephemeral — is a read-only construction; follow itself is
         // refused below for a store with no native directory.
-        let mode = match opts.mode {
-            OpenMode::Writable => relate_storage::OpenMode::OpenOrCreate,
-            OpenMode::ReadOnly | OpenMode::Follow | OpenMode::Ephemeral => {
-                relate_storage::OpenMode::ReadOnly
-            }
-        };
+        let mode = opts.mode.storage_mode();
         let codec = knobs.snapshot_codec.unwrap_or_default();
         let store =
             StoreTarget::from_vfs_with_codec_opening(vfs, codec, mode, knobs.codec_config.clone())?;
         Self::open_store(store, opts, knobs)
+    }
+
+    /// Open the store a `.rl` bundle's bytes carry, as an ephemeral
+    /// read-only view (ADR-0835): `bytes` are the exact contents of a
+    /// `.rl` single-file bundle — a downloaded file, an attachment, an
+    /// in-process buffer — parsed in memory with no host file, no lock,
+    /// and no filesystem touch. The snapshot loads and any in-bundle WAL
+    /// past the checkpoint replays exactly as a `.rl` path open does, and
+    /// writes and checkpoints are refused exactly like
+    /// [`OpenMode::ReadOnly`]: the open is read-only by construction —
+    /// `opts.mode` is not consulted (the mode is ephemeral), and a
+    /// durable copy is [`Database::clone_from_bytes`]. Every other
+    /// [`OpenOptions`] knob applies, and `opts.wal_dir` is refused like a
+    /// `.rl` path's (a bundle embeds its WAL). The bytes are released
+    /// once the load completes: the handle holds nothing open, and the
+    /// buffer it read is free.
+    ///
+    /// ```
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let path = dir.path().join("backup.rl");
+    /// let writer = relate::Database::open(path.to_str().unwrap()).unwrap();
+    /// writer.connect().unwrap().query("CREATE (:Tracked)").unwrap();
+    /// drop(writer);
+    /// let bytes = std::fs::read(&path).unwrap();
+    /// let db = relate::Database::open_bundle_bytes(&bytes, relate::OpenOptions::default()).unwrap();
+    /// assert!(db.is_read_only());
+    /// let mut conn = db.connect().unwrap();
+    /// let rows = conn.query("MATCH (n:Tracked) RETURN count(n) AS n").unwrap();
+    /// assert_eq!(rows.rows[0][0].as_int(), Some(1));
+    /// assert!(conn.query("CREATE (:Nope)").is_err());
+    /// # Ok::<(), relate::Error>(())
+    /// ```
+    pub fn open_bundle_bytes(bytes: &[u8], opts: OpenOptions) -> Result<Self> {
+        Self::open_bundle_bytes_inner(
+            bytes,
+            OpenOptions {
+                mode: OpenMode::Ephemeral,
+                ..opts
+            },
+        )
+    }
+
+    /// The one bytes-open construction: [`Database::open_bundle_bytes`]'s
+    /// ephemeral form and [`Database::clone_from_bytes`]'s frozen source
+    /// over one path, the mode read from `opts` exactly as `open_with`
+    /// reads it. Both grammars are read-only shapes, so the store is
+    /// read-only by construction whatever mode chose it — the mode only
+    /// decides whether the loaded source is released afterwards.
+    pub(crate) fn open_bundle_bytes_inner(bytes: &[u8], opts: OpenOptions) -> Result<Self> {
+        let vfs = relate_storage::bundle_bytes_vfs(bytes, opts.wal_dir.clone())?;
+        let knobs = Self::preflight_and_install_codec(&opts, &*vfs)?;
+        // The path open's install-before-resolve order, over the bytes
+        // container: the target half's codec resolution consults the shard
+        // registry the preamble may just have installed — a vortex bundle
+        // on a feature build would otherwise be refused where the path
+        // open succeeds.
+        let store = relate_storage::parse_bundle_bytes_with_vfs(
+            vfs,
+            knobs.snapshot_codec,
+            knobs.codec_config.clone(),
+        )?;
+        Self::open_store(store, opts, knobs)
+    }
+
+    /// The vfs-backed open preamble `open_vfs` and the bytes arm share:
+    /// the fail-before-lease preflight, the store-committed config peeked
+    /// through the VFS, and the Vortex shard-codec install the peek's
+    /// declaration may require (ADR-0703) — the two arms differ only in
+    /// how the store is built.
+    fn preflight_and_install_codec(opts: &OpenOptions, vfs: &dyn Vfs) -> Result<OpenKnobs> {
+        let knobs = Self::open_preflight(opts)?;
+        install_vortex_codec_if_requested(
+            opts,
+            knobs.preview,
+            &relate_storage::peek_vfs_config(vfs)?,
+        )?;
+        Ok(knobs)
     }
 
     /// LOAD CSV root and byte limit from `opts` — the root with
@@ -383,10 +454,7 @@ impl Database {
     /// not create the database directory — the fail-before-lease contract
     /// the preflight below upholds.
     fn load_csv_policy(opts: &OpenOptions) -> Result<CsvPolicy> {
-        let root = opts
-            .load_csv_dir
-            .clone()
-            .or_else(|| std::env::var_os("RELATE_LOAD_CSV_DIR").map(PathBuf::from));
+        let root = resolve_load_csv_dir(opts);
         let policy = CsvPolicy::new(root, resolve_load_csv_max_bytes(opts)?)?;
         Ok(match &opts.load_csv_remote {
             Some(remote) => policy.with_remote(Arc::clone(remote)),
@@ -415,7 +483,7 @@ impl Database {
             pattern_engine: resolve_pattern_engine()?,
             snapshot_codec: resolve_snapshot_codec(opts)?,
             codec_config: resolve_codec_config(opts)?,
-            checkpoint_interval: resolve_checkpoint_interval(opts),
+            checkpoint_interval: resolve_checkpoint_interval(opts)?,
             bulk_batch_limits: resolve_bulk_batch_limits()?,
             wal_payload_limit: resolve_wal_payload_limit(opts)?,
             token_limits: resolve_token_limits(opts)?,
@@ -426,6 +494,12 @@ impl Database {
     fn open_store(store: StoreTarget, opts: OpenOptions, knobs: OpenKnobs) -> Result<Self> {
         let read_only = opts.mode.is_read_only();
         let follow = opts.mode.follows();
+        // ADR-0804: this open is fresh — the load resolves the
+        // effective exclusion set from its own one config read (the
+        // only read that can be the one read: a `.rl` bundle's
+        // in-band config exists only after the open imports it), and
+        // the dirty-WAL guard reads the same value the walk admitted.
+        let admission = &relate_storage::OpenAdmission::Fresh;
         // LABS-903: an ephemeral open is `OpenMode::Ephemeral` — read-only
         // by construction and never a follower, so the illegal combinations
         // (a writable or following turn-into) are unrepresentable rather
@@ -442,6 +516,11 @@ impl Database {
         if follow && store.filesystem_dir().is_none() {
             return Err(Error::semantic(
                 "live freshness (WAL follow) is only supported for native directory databases",
+            ));
+        }
+        if follow && store.wal_is_memory() {
+            return Err(Error::semantic(
+                "live freshness (WAL follow) requires a bootstrapped store with a WAL",
             ));
         }
         // Every field is named: a new `OpenKnobs` field must be handled here
@@ -476,7 +555,13 @@ impl Database {
                 config,
             },
             open_peak_transient_bytes,
-        ) = open_store_scoped(&store, opts.mode, wal_payload_limit, load_threads)?;
+        ) = open_store_scoped(
+            &store,
+            opts.mode,
+            wal_payload_limit,
+            load_threads,
+            admission,
+        )?;
         check_loaded_graph(&graph)?;
         graph.configure_load_csv(csv_policy);
         // ADR-0463: the per-allocation expression cap rides the same
@@ -493,6 +578,12 @@ impl Database {
         // store-level `StoreServices` bundle as the CSV policy, so every
         // namespace and session of the store gates (and lists) alike.
         graph.configure_preview(sources);
+        // ADR-0804: the markdown vault's resolved exclusion list rides
+        // the same pre-share bundle, so every namespace's `SHOW
+        // SETTINGS` reports it — the one codec gate
+        // ([`StoreConfig::markdown_exclude_for`]) applied here, at its
+        // one facade site: the install that feeds the setting row.
+        graph.configure_markdown_exclude(config.markdown_exclude_for(store.snapshot_codec()));
         // ADR-0729: the serving surface's bound address rides the same
         // pre-share bundle, so every namespace's `SHOW DATABASES` reports it.
         graph.configure_advertised_address(opts.advertised_address.clone());
@@ -600,6 +691,10 @@ fn finish_open(
     if let Some(committed) = committed {
         crate::committed::apply(shared, &committed)?;
     }
+    // ADR-0406 §2: a markdown store's learned key properties are its
+    // implicit uniqueness constraints, applied after the committed schema
+    // so a key the ontology already constrains is left alone.
+    crate::committed::apply_implicit_keys(&shared.graph, &shared.store)?;
     // ADR-0687: the state this open installed — the WAL replay and the
     // committed schema above — is the token table's baseline, not a change:
     // no plan can predate the open, so the mutation sites' reports are

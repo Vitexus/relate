@@ -1,11 +1,17 @@
-//! The mutable clause visitor of the local-callable resolver (ADR-0382):
-//! walks every clause of a statement, rewriting local procedure calls in
-//! place and visiting each expression slot, beside the expression visitor
-//! in `rewrite.rs`.
+//! The mutable AST visitor of the local-callable resolver (ADR-0382):
+//! the clause half — walks every clause of a statement, rewriting local
+//! procedure calls in place and visiting each expression slot — beside
+//! the expression/pattern half (the expression, label-expression,
+//! path-pattern and search-spec visitors below): the find side of the
+//! rewrite family in one module, while `rewrite/` holds only the
+//! construction kit (what a rewrite builds).
 
 use relate_core::Result;
+use relate_model::Spanned;
+use relate_names::SmallName;
 use relate_parser::{
-    CallProcedureClause, Clause, Expr, GraphTypeBody, LocalCallableKind, PageStage, ReturnItem,
+    CallProcedureClause, Clause, Expr, ExprEdgeMut, GraphTypeBody, LabelExpr, LocalCallableKind,
+    PageStage, PatternElement, PatternPath, ReturnItem, SearchSpec,
 };
 
 use super::rewrite::CallEnd;
@@ -31,7 +37,9 @@ impl Resolver {
         // validators' own pass.
         if clauses.iter().any(|clause| {
             matches!(clause, Clause::CallProcedure(call)
-                if self.frame_callable(LocalCallableKind::Procedure, &call.procedure).is_some())
+            if call.procedure.with_str(|text| {
+                self.frame_callable(LocalCallableKind::Procedure, text).is_some()
+            }))
         }) {
             validate::validate_local_call_sites(clauses, site)?;
         }
@@ -71,7 +79,10 @@ impl Resolver {
         if let Some(where_expr) = &mut call.where_expr {
             self.visit_expr(where_expr)?;
         }
-        let Some(callable) = self.lookup(LocalCallableKind::Procedure, &call.procedure)? else {
+        let Some(callable) = call
+            .procedure
+            .with_str(|text| self.lookup(LocalCallableKind::Procedure, text))?
+        else {
             return Ok(None);
         };
         self.rewrite_procedure_call(
@@ -142,14 +153,18 @@ impl Resolver {
                 }
                 Ok(())
             }
-            Clause::Return(ret) => self.visit_projection(
-                &mut ret.items,
-                &mut ret.order_by,
-                &mut ret.skip,
-                &mut ret.limit,
-                ret.group_by.as_mut(),
-            ),
+            Clause::Return(ret) => {
+                let ret = &mut ret.node;
+                self.visit_projection(
+                    &mut ret.items,
+                    &mut ret.order_by,
+                    &mut ret.skip,
+                    &mut ret.limit,
+                    ret.group_by.as_mut(),
+                )
+            }
             Clause::With(with) => {
+                let with = &mut with.node;
                 self.visit_projection(
                     &mut with.items,
                     &mut with.order_by,
@@ -188,36 +203,40 @@ impl Resolver {
             }
             Clause::CallProcedure(call) => return self.rewrite_call(call, site, end),
             Clause::ShowFunctions(show) => {
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
+                self.visit_show_tail(&mut show.node.where_expr, &mut show.node.stages)
             }
             Clause::ShowConstraints(show) => {
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
+                self.visit_show_tail(&mut show.node.where_expr, &mut show.node.stages)
             }
             Clause::ShowIndexes(show) => {
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
+                self.visit_show_tail(&mut show.node.where_expr, &mut show.node.stages)
             }
             Clause::ShowDatabases(show) => {
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
+                self.visit_show_tail(&mut show.node.where_expr, &mut show.node.stages)
             }
-            Clause::ShowRoles(show) => self.visit_show_tail(&mut show.where_expr, &mut show.stages),
+            Clause::ShowRoles(show) => {
+                self.visit_show_tail(&mut show.node.where_expr, &mut show.node.stages)
+            }
             Clause::ShowServers(show) => {
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
+                self.visit_show_tail(&mut show.node.where_expr, &mut show.node.stages)
             }
-            Clause::ShowUsers(show) => self.visit_show_tail(&mut show.where_expr, &mut show.stages),
+            Clause::ShowUsers(show) => {
+                self.visit_show_tail(&mut show.node.where_expr, &mut show.node.stages)
+            }
             Clause::ShowProcedures(show) => {
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
+                self.visit_show_tail(&mut show.node.where_expr, &mut show.node.stages)
             }
             Clause::ShowSettings(show) => {
                 if let Some(names) = &mut show.names {
                     self.visit_expr(names)?;
                 }
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
+                self.visit_show_tail(&mut show.node.where_expr, &mut show.node.stages)
             }
             Clause::ShowTransactions(show) => {
                 for id in &mut show.ids {
                     self.visit_expr(id)?;
                 }
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
+                self.visit_show_tail(&mut show.node.where_expr, &mut show.node.stages)
             }
             Clause::TerminateTransactions(terminate) => {
                 for id in &mut terminate.ids {
@@ -226,7 +245,7 @@ impl Resolver {
                 Ok(())
             }
             Clause::Use(use_clause) => self.visit_expr(&mut use_clause.graph_expr),
-            Clause::Finish => Ok(()),
+            Clause::Finish(_) => Ok(()),
             Clause::StandaloneOrderBy(order_by) => self.visit_stages(&mut order_by.stages),
             Clause::Conditional(conditional) => {
                 for branch in &mut conditional.branches {
@@ -313,6 +332,168 @@ impl Resolver {
             self.visit_option_values(&mut constraint.options)?;
         }
         Ok(())
+    }
+
+    /// The one mutable expression visitor: rewrites local function
+    /// invocations in place and recurses into nested subquery statements
+    /// (each a fresh scope frame, so definitions inside an expression
+    /// subquery stay local to it). Expression edges come from
+    /// [`Expr::try_for_each_edge_mut`] (exhaustive there, so a new variant is covered
+    /// by one edit); only the arms below that enter a pattern, label
+    /// expression or nested statement are spelled out here.
+    pub(in crate::local_callables) fn visit_expr(&mut self, expr: &mut Expr) -> Result<()> {
+        // Every node takes its edges, in the table's visit order, from the
+        // parser's one table (patterns and subqueries before the expression
+        // children, a label expression after them -- the order the whole-tree
+        // walker uses). A function call is rewritten after its arguments, so
+        // the call site sees them already resolved.
+        expr.try_for_each_edge_mut(|edge| match edge {
+            ExprEdgeMut::Expr(child) => self.visit_expr(child),
+            ExprEdgeMut::Pattern(pattern) => self.visit_pattern(pattern),
+            ExprEdgeMut::Subquery(statement) => {
+                self.resolve_statement(statement, CallSite::Expression)
+            }
+            ExprEdgeMut::Label(label) => self.visit_label_expr(label),
+        })?;
+        self.rewrite_function_call(expr)?;
+        Ok(())
+    }
+
+    /// The mutable label-expression visitor: only the dynamic
+    /// `$(…)`/`$all(…)`/`$any(…)` atoms carry expressions.
+    pub(in crate::local_callables) fn visit_label_expr(
+        &mut self,
+        label_expr: &mut LabelExpr,
+    ) -> Result<()> {
+        match label_expr {
+            LabelExpr::Label(_) | LabelExpr::Wildcard => Ok(()),
+            LabelExpr::Dynamic(dynamic) => self.visit_expr(&mut dynamic.expr),
+            LabelExpr::Not(inner) => self.visit_label_expr(inner),
+            LabelExpr::And(items) | LabelExpr::Or(items) => {
+                for item in items {
+                    self.visit_label_expr(item)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The mutable path-pattern visitor: property values, dynamic property
+    /// keys, and per-element `WHERE` clauses can all carry invocations.
+    pub(in crate::local_callables) fn visit_pattern(
+        &mut self,
+        path: &mut PatternPath,
+    ) -> Result<()> {
+        if let Some(where_expr) = &mut path.where_expr {
+            self.visit_expr(where_expr)?;
+        }
+        for element in &mut path.elements {
+            self.visit_pattern_element(element)?;
+        }
+        Ok(())
+    }
+
+    /// The element core shared by [`Self::visit_pattern`] and its
+    /// quantified-sub-path recursion (a quantified sub-path's elements are
+    /// always a node/relationship pair, never another quantified pattern).
+    fn visit_pattern_element(&mut self, element: &mut PatternElement) -> Result<()> {
+        match element {
+            PatternElement::Node(node) => {
+                let node = &mut node.node;
+                self.visit_element_slots(
+                    &mut node.label_expr,
+                    &mut node.properties,
+                    &mut node.properties_param,
+                    &mut node.where_expr,
+                )
+            }
+            PatternElement::Relationship(rel) => {
+                let rel = &mut rel.node;
+                self.visit_element_slots(
+                    &mut rel.type_expr,
+                    &mut rel.properties,
+                    &mut rel.properties_param,
+                    &mut rel.where_expr,
+                )
+            }
+            PatternElement::Quantified(quantified) => {
+                if let Some(where_expr) = &mut quantified.where_expr {
+                    self.visit_expr(where_expr)?;
+                }
+                for inner in &mut quantified.elements {
+                    self.visit_pattern_element(inner)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The four mutable slots a node and a relationship element share —
+    /// the label/type expression (both [`Option<LabelExpr>`]), the
+    /// property map, the whole-map `$param` and the element's own `WHERE`
+    /// — one helper, matching `walk_element_fields_tree`'s shape (the
+    /// immutable walks' slot enumeration), so the two arms visit them
+    /// once and a future element variant with the same slots cannot miss
+    /// one.
+    fn visit_element_slots(
+        &mut self,
+        label_or_type: &mut Option<Spanned<LabelExpr>>,
+        properties: &mut [(SmallName, Expr)],
+        properties_param: &mut Option<Expr>,
+        where_expr: &mut Option<Expr>,
+    ) -> Result<()> {
+        for (_, value) in properties {
+            self.visit_expr(value)?;
+        }
+        if let Some(param) = properties_param {
+            self.visit_expr(param)?;
+        }
+        if let Some(label_expr) = label_or_type {
+            self.visit_label_expr(label_expr)?;
+        }
+        if let Some(where_expr) = where_expr {
+            self.visit_expr(where_expr)?;
+        }
+        Ok(())
+    }
+
+    /// The mutable search-source visitor (CIP-278 sources on a MATCH
+    /// SEARCH clause): every expression slot of an index specification or
+    /// a nested COMBINE, mirroring `validate::walk_search_spec`'s slots.
+    pub(in crate::local_callables) fn visit_search_spec(
+        &mut self,
+        spec: &mut SearchSpec,
+    ) -> Result<()> {
+        match spec {
+            SearchSpec::Index(index) => {
+                self.visit_expr(&mut index.for_expr)?;
+                if let Some(analyzer) = &mut index.analyzer {
+                    self.visit_expr(analyzer)?;
+                }
+                if let Some(inner_where) = &mut index.inner_where {
+                    self.visit_expr(inner_where)?;
+                }
+                if let Some(offset) = &mut index.offset_expr {
+                    self.visit_expr(offset)?;
+                }
+                self.visit_expr(&mut index.limit_expr)
+            }
+            SearchSpec::Combine(combine) => {
+                for source in &mut combine.sources {
+                    self.visit_search_spec(&mut source.spec)?;
+                    if let Some(weight) = &mut source.weight_expr {
+                        self.visit_expr(weight)?;
+                    }
+                }
+                if let Some(constant) = &mut combine.constant_expr {
+                    self.visit_expr(constant)?;
+                }
+                if let Some(limit) = &mut combine.limit_expr {
+                    self.visit_expr(limit)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     fn visit_set_items(&mut self, items: &mut [relate_parser::SetItem]) -> Result<()> {

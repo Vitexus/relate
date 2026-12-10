@@ -4,10 +4,20 @@ The product Python binding is the native extension in `surfaces/relate-python`.
 Wheels publish to GitHub Releases and to PyPI as `relate-db` on tagged
 releases via trusted publishing (`import relate`).
 
+The bytes of a `.rl` bundle — a downloaded artifact, an HTTP response
+body, an attachment — open without a filesystem round-trip through the
+`relate.Database` class (ADR-0835): `Database.open_bytes(data)` loads the
+bytes into an ephemeral read-only view (writes refuse exactly like a
+read-only open; the bytes are released once the store is loaded), and
+`Database.clone_from_bytes(data, dest)` publishes them into a new writable
+store through the clone machinery — `relate.connect(dest)` then opens it
+as an ordinary DB-API connection. Hosts that own their I/O hand the bytes
+straight to the engine; no temp file, no lock, no residue to clean up.
+
 The DB-API connection selects its session namespace at connect time
 (`relate.connect(database=":memory:", namespace="neo4j")`) and switches it
 between transactions with `Connection.set_namespace(name)`; the fixed
-namespaces are `neo4j`, `system` and `system_ontologies` (ADR-0117 §4).
+namespaces are `neo4j` and `system` (ADR-0117 §4).
 
 Every native `QueryResult` also reports *its own* statement metadata
 (ADR-0285): `result.namespace` is the statement's resolved namespace — the
@@ -24,7 +34,9 @@ graph/spatial/list/map/duration names and `ANY` report `None`). And it
 carries `notifications` (ADR-0363): the plan-time query-notification list,
 empty on a plain run and populated by `EXPLAIN`/`PROFILE`, in the
 engine-native shape (`code`, `gql_status`, `severity`, `category`, `title`,
-`description`, `remedy`, plus `operator_id` on operator-scoped kinds).
+`description`, `remedy`, plus `operator_id` on operator-scoped kinds). On a
+`PROFILE` plan, an operator's `actual["rows"]` is `None` when the engine did
+not count its rows (ADR-0866) and `0` when it counted none.
 
 Result rows are `relate.Record`s — `dict`s with driver-style conveniences
 (attribute access, `.data()`, `.keys()` in column order) — and cursors carry

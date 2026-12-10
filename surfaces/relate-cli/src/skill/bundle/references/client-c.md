@@ -66,7 +66,9 @@ explicit transaction — `"relate:<n>"`, the engine's commit sequence.
   `"StorageError"` / `"SyntaxError"` / `"WriteConflict"`) and `message`
   (the engine's own text for every engine error but the engine-internal
   variant, ADR-0745; the fixed `internal error` for engine-internal
-  failures and caught panics). Parse it once, branch on
+  failures and caught panics), plus the integers `line`, `column` and
+  `offset` after it when the engine rejected the statement at a source
+  position (absent otherwise; ignore keys you do not know). Parse it once, branch on
   `kind`, and map `retryable` to your
   transient class; never sniff message text. No thread-local slot, so the
   channel is async-safe.
@@ -94,15 +96,15 @@ explicit transaction — `"relate:<n>"`, the engine's commit sequence.
 - **One connection, one thread at a time** — a `relate_database` may be
   shared across threads; a `relate_connection` (and a params builder)
   must not. A caught panic poisons the handle: close it and open a new one.
-- **`system_ontologies` is visible only under the `ontology` preview
-  opt-in (ADR-0593; ADR-0719's sources: `RELATE_PREVIEW`, the
-  embedder's `OpenOptions.preview`, or the store's `relate.yaml`)**
-  — without the opt-in the connect fails "Graph not found:
-  system_ontologies" and `SHOW DATABASES` lists two rows; with it, statements
-  routed there fail as error results (42N17 text) — use the `db.ontology.*`
-  procedures on `neo4j` instead. Unknown names fail "Graph not found".
+- **Namespaces are `neo4j` and `system`** — any other name fails the
+  connect "Graph not found: <name>"; `SHOW DATABASES` lists those two
+  rows. The stored ontology is read through the `db.ontology.*`
+  procedures on `neo4j` (the `ontology` preview opt-in, ADR-0719's
+  sources: `RELATE_PREVIEW`, the embedder's `OpenOptions.preview`, or
+  the store's `relate.yaml`).
 
 Full contract: `docs/api/c/spec.md` (symbol table, ownership, walker, params
 builder, bookmarks, threading, panic safety).
 - **Classification without execution (ADR-0773):** `relate_classify_params(conn, cypher, params, &r, &err)` plans the statement **as sent** — params bound like `relate_query_params`, nothing executed, a caller-typed `PROFILE` included — and answers the EXPLAIN run's result shape: `relate_result_query_type` / `_plan_json` / `_notifications` populated, no columns or rows. A syntax error rides the result echoing the caller's own statement (caret at the caller's column), byte-identical to the plain run's report. Same error channels as `relate_query_params`.
 - **Statement timeout (ADR-0692):** `relate_conn_set_statement_timeout(conn, ms, &err)` bounds each statement on that connection (`0` clears; the embedded default is none). A statement past it is an *error result* (`relate_result_is_error`, code `…TransactionTimedOutClientConfiguration`), not a failed call; the connection stays usable.
+- **Bundle bytes open and clone (ADR-0835):** `relate_database_open_bytes(ptr, len, &db, &err)` opens the store a `.rl` bundle's bytes carry as a read-only view — no host file, no lock, no filesystem touch; a write is a statement failure on the result and `relate_checkpoint` a status failure, both the engine's read-only refusal (`gql_status` `42N18`, see `relate_database_open_read_only`). `relate_database_clone_from_bytes(ptr, len, dest, &err)` publishes the same bytes into a new writable store at `dest` (suffix-inferred format, exclusive create, failure cleanup; a refused source never creates the destination). `ptr`/`len` follow the trusted-length contract (the buffer must hold `len` bytes); a NULL `ptr` with `len` 0 is the empty buffer, NULL with bytes to read refuses. Compiled example: `docs/api/c/examples/bundle_bytes.c`.

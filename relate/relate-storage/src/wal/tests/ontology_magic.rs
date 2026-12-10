@@ -6,26 +6,6 @@
 
 use super::*;
 
-fn ontology_set() -> RedoOp {
-    RedoOp::OntologySet {
-        database: "neo4j".into(),
-        spec: "{}".into(),
-    }
-}
-
-fn ontology_drop() -> RedoOp {
-    RedoOp::OntologyDrop {
-        database: "neo4j".into(),
-    }
-}
-
-/// First eight bytes of a segment file: its identity magic.
-fn segment_magic(vfs: &dyn Vfs, path: &str) -> [u8; 8] {
-    crate::vfs::read_to_vec(vfs, path).unwrap()[..8]
-        .try_into()
-        .unwrap()
-}
-
 #[test]
 fn segment_magic_follows_the_ontology_held_flag() {
     let vfs = Arc::new(MemoryVfs::new());
@@ -168,26 +148,23 @@ fn ontology_op_in_mdbwal01_segment_is_corruption_at_open_replay_and_record_read(
 }
 
 /// The ontology magic a build before ADR-0735 wrote (`MDBWAL02`) keeps its
-/// meaning: its ontology frame replays, the store counts as holding the
-/// ontology, and a further ontology op appends in place without a rotation.
+/// meaning: its ontology frame replays and the store counts as holding the
+/// ontology. A further op never appends under that older magic (ADR-0854
+/// §2): it moves to a fresh `MDBWAL04` segment, leaving the old one's bytes.
 #[test]
 fn a_legacy_mdbwal02_segment_keeps_its_ontology_meaning() {
-    let payload = serde_json::to_vec(&WalRecord {
-        lsn: 1,
-        commit_ts: 1,
-        ops: vec![ontology_set()],
-    })
-    .unwrap();
-    let vfs = Arc::new(MemoryVfs::new());
-    vfs.create_dir_all("wal").unwrap();
-    write_magic(&*vfs, "wal/00000001.log", b"MDBWAL02", true).unwrap();
-    write_frame(&*vfs, "wal/00000001.log", &payload);
+    let vfs = seed_legacy_mdbwal02(vec![ontology_set()]);
     let mut wal = Wal::open(Arc::clone(&vfs) as Arc<dyn Vfs>, "wal", 0).unwrap();
     assert!(wal.ontology_held());
     assert_eq!(wal.replay(0).unwrap()[0].ops, vec![ontology_set()]);
     wal.append_commit(2, &[ontology_drop()]).unwrap();
-    assert_eq!(segment_magic(&*vfs, "wal/00000001.log"), *b"MDBWAL02");
-    assert!(!vfs.exists("wal/00000002.log").unwrap());
+    assert_eq!(
+        segment_magic(&*vfs, "wal/00000001.log"),
+        *SegmentMagic::PrePackedOntology.bytes()
+    );
+    assert_eq!(segment_magic(&*vfs, "wal/00000002.log"), *ONTOLOGY_MAGIC);
+    assert!(wal.ontology_held());
+    assert_eq!(wal.replay(0).unwrap().len(), 2);
 }
 
 /// ADR-0120 §3: the 16 MiB document cap is checked at the commit-preflight

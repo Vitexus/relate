@@ -37,6 +37,16 @@ public class ErrorsTest {
     }
 
     @Test
+    void aLocatedStatementErrorCarriesItsPositionFromTheEngine() {
+        Database db = Database.open(":memory:");
+        RelateException e = assertThrows(RelateException.class,
+                () -> db.connect().query("MATCH (n)\nRETURN 1 AND 2"));
+        assertEquals(new RelateException.Position(2, 8, 17), e.getPosition());
+        // an unlocated error carries none
+        assertNull(assertThrows(RelateException.class, () -> db.connect().query("RETURN")).getPosition());
+    }
+
+    @Test
     void missingParameterIsAClientException() {
         Database db = Database.open(":memory:");
         ClientException e = assertThrows(ClientException.class,
@@ -116,6 +126,19 @@ public class ErrorsTest {
     }
 
     @Test
+    void aLocatedErrorCarriesItsPositionAndAPartialOneRefuses() {
+        String base = "{\"code\":\"Neo.ClientError.Statement.SyntaxError\",\"gql_status\":\"42001\","
+                + "\"stage\":\"compile\",\"retryable\":false,\"kind\":\"SyntaxError\",\"message\":\"m\"";
+        assertNull(RelateException.fromErrorJson(base + "}", "test").getPosition());
+        RelateException.Position p = RelateException.fromErrorJson(
+                base + ",\"line\":2,\"column\":7,\"offset\":19}", "test").getPosition();
+        assertEquals(new RelateException.Position(2, 7, 19), p);
+        RelateException partial = assertThrows(RelateException.class,
+                () -> RelateException.fromErrorJson(base + ",\"line\":2,\"column\":7}", "test"));
+        assertTrue(partial.getMessage().contains("partial position"), partial.getMessage());
+    }
+
+    @Test
     void aNonObjectErrorShapeRefusesThroughTheOnePolicy() {
         // The object guard is total: a null node (an empty document) and a
         // non-object node refuse through the one Json policy
@@ -174,14 +197,14 @@ public class ErrorsTest {
         for (Namespace ns : Namespace.values()) {
             assertEquals(ns, ResultReader.decodeNamespace(ns.wire()));
         }
-        assertEquals(Namespace.SYSTEM_ONTOLOGIES, ResultReader.decodeNamespace("system_ontologies"));
         for (String bad : new String[] {"", "R", "x", null}) {
             RelateException e = assertThrows(RelateException.class,
                     () -> ResultReader.decodeQueryType(bad));
             assertTrue(e.getMessage().startsWith("ABI contract violated: query type"),
                     e.getMessage());
         }
-        for (String bad : new String[] {"", "Neo4j", "other", null}) {
+        // A hidden namespace's name (ADR-0830) is as unknown as any other.
+        for (String bad : new String[] {"", "Neo4j", "other", "system_ontologies", null}) {
             RelateException e = assertThrows(RelateException.class,
                     () -> ResultReader.decodeNamespace(bad));
             assertTrue(e.getMessage().startsWith("ABI contract violated: namespace"),

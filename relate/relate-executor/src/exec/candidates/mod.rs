@@ -176,7 +176,15 @@ pub(crate) fn resolve_search_index(
         _ => return Err(Error::execution(format!("IndexDoesNotExist: {index_name}"))),
     };
     if detail.kind != expected_kind {
-        return Err(Error::execution(format!("WrongIndexType: {index_name}")));
+        let owned_by_constraint =
+            crate::redo::backing_constraint_by_name(index_name, &graph.named_constraints())
+                .is_some();
+        return Err(Error::WrongIndexType {
+            index: index_name.to_string(),
+            existing_kind: detail.kind.display_name(),
+            expected_kind: expected_kind.display_name(),
+            owned_by_constraint,
+        });
     }
     // An index created inside the current transaction is populating until
     // the transaction commits — a transient rejection, not a scan over a
@@ -258,7 +266,7 @@ pub(crate) fn ranked_candidates(
 /// The presence invariant of an enumerated node: the enumeration named it,
 /// so it must exist in the read snapshot — the shared panic, without
 /// fetching the record.
-fn expect_enumerated_node(graph: &ExecGraph<'_>, id: NodeId) {
+pub(crate) fn expect_enumerated_node(graph: &ExecGraph<'_>, id: NodeId) {
     if !graph.node_exists(id) {
         vanished_enumerated_candidate(id);
     }
@@ -496,15 +504,6 @@ impl TopWindow {
         }
     }
 
-    /// The worst retained score once the window is full (`None` while it has
-    /// room): the bar a candidate must beat to place.
-    pub(crate) fn worst_score(&self) -> Option<f64> {
-        if self.window == 0 || self.worst_first.len() < self.window {
-            return None;
-        }
-        self.worst_first.peek().map(|r| r.0.score)
-    }
-
     /// The retained candidates best-first, windowed by the constructor's
     /// `offset`/`limit` — the heap emits best-first already
     /// (`Reverse<Ranked>` ascending is `Ranked` best-first).
@@ -678,3 +677,6 @@ impl<'a> ReadView<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod top_window_tests;

@@ -119,7 +119,7 @@ fn profile_reports_the_wanted_rows_for_the_scan() {
         ("MATCH (n) WITH n LIMIT 2 RETURN n", 2),
     ] {
         let records = profiled(&g, cypher);
-        assert_eq!(records[0].rows, want, "scan rows for {cypher}");
+        assert_eq!(records[0].rows, Some(want), "scan rows for {cypher}");
     }
 }
 
@@ -138,7 +138,7 @@ fn a_limit_one_scan_retains_only_the_row_it_returns() {
         let mut built = items(n);
         built.graph.configure_expression_memory_limit(Some(CAP));
         let record = profiled(&built.graph, QUERY).remove(0);
-        assert_eq!(record.rows, 1, "rows at {n} nodes");
+        assert_eq!(record.rows, Some(1), "rows at {n} nodes");
         assert!(record.memory_bytes > 0, "row bytes at {n} nodes");
         assert_eq!(
             *first_row_bytes.get_or_insert(record.memory_bytes),
@@ -176,10 +176,12 @@ fn shapes_that_change_the_arriving_rows_are_not_pushed() {
             "MATCH (n) WITH n LIMIT 1 WHERE n.id > 5 RETURN n.id AS id",
             false,
         ),
-        // No limit, or a limit of zero: nothing bounds the scan.
+        // No limit: nothing bounds the scan.
         ("MATCH (n) RETURN n.id AS id SKIP 1", true),
         ("MATCH (n) RETURN n.id AS id", false),
-        ("MATCH (n) RETURN n.id AS id LIMIT 0", true),
+        // LIMIT 0 short-circuits the pure read prefix before the scan runs
+        // (REL8-3150), so the batch chain never engages.
+        ("MATCH (n) RETURN n.id AS id LIMIT 0", false),
         // A later clause reads rows the limit would have cut.
         (
             "MATCH (n) MATCH (m:Commit {id: 0}) RETURN n.id AS id LIMIT 1",

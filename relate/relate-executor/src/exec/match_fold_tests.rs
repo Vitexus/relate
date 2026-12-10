@@ -114,18 +114,16 @@ fn an_empty_match_still_yields_the_keyless_group() {
 fn profile_counts_the_rows_the_stream_took() {
     let built = hub(6);
     let matched = "MATCH (h:N {id: 0})-[:E*1..2]->(e)";
-    let folded = profiled(&built.graph, &format!("{matched} RETURN count(*) AS c"));
-    let staged = profiled(
-        &built.graph,
-        &format!("{matched} WITH * RETURN count(*) AS c"),
-    );
+    let (folded_stmt, staged_stmt) = written_and_held(matched, "RETURN count(*) AS c");
+    let folded = profiled(&built.graph, &folded_stmt);
+    let staged = profiled(&built.graph, &staged_stmt);
     let held = profiled(
         &built.graph,
         &format!("{matched} WITH h, e LIMIT 999999 RETURN count(*) AS c"),
     );
     let held_head = record_for(&held, 0);
     assert!(
-        held_head.rows > 0 && held_head.memory_bytes > 0,
+        held_head.rows.is_some_and(|rows| rows > 0) && held_head.memory_bytes > 0,
         "the capped control holds its rows"
     );
     let folded_head = record_for(&folded, 0);
@@ -146,7 +144,7 @@ fn profile_counts_the_rows_the_stream_took() {
     );
     assert_eq!(
         staged_with.rows, staged_head.rows,
-        "the `WITH *` stage passes every row through"
+        "the `WITH *, 1 AS tag` stage passes every row through"
     );
     assert_eq!(staged_with.memory_bytes, 0, "the stage holds no rows");
 }
@@ -350,7 +348,7 @@ fn a_declining_frontier_rung_offers_the_fold_nothing() {
     let query =
         parse_and_lower("MATCH (x:N)-[:T*1..]->(y:N) RETURN count(DISTINCT y) AS c").unwrap();
     let plan = relate_planner::plan(query, &mut |_| false).unwrap();
-    let clauses = &plan.parts[0];
+    let clauses = &plan.parts[0].clauses;
     let Clause::Match {
         match_mode,
         patterns,
@@ -414,7 +412,7 @@ fn parked_fold_pairs_are_charged_against_the_expression_limit() {
         parse_and_lower("MATCH (x:N {id: 0})-[:E*1..]->(y:N) RETURN count(DISTINCT y) AS c")
             .unwrap();
     let plan = relate_planner::plan(query, &mut |_| false).unwrap();
-    let clauses = &plan.parts[0];
+    let clauses = &plan.parts[0].clauses;
     let Clause::Match {
         match_mode,
         patterns,
@@ -503,17 +501,30 @@ fn single_node_boolean_bytecode_predicate_in_path_fold() {
         let records = profiled(&g, &written);
         assert_eq!(
             records.len(),
-            1,
-            "path fold must consume the aggregating RETURN into clause 0 for {written}"
+            2,
+            "path fold reports PROFILE metrics for both MATCH and folded RETURN for {written}"
         );
         let head = record_for(&records, 0);
+        // The MATCH reports the bindings it matched — what the folded count
+        // tallied — not the one aggregated row the fold emits (#1580).
         assert_eq!(
-            head.rows, 1,
-            "path fold emits the single aggregated group row directly for {written}"
+            head.rows.and_then(|rows| i64::try_from(rows).ok()),
+            Some(expected),
+            "the folded MATCH reports its matched bindings for {written}"
+        );
+        assert_eq!(
+            head.memory_bytes, 0,
+            "path fold holds no intermediate MATCH rows for {written}"
         );
         assert_eq!(
             head.kernel, None,
             "path fold runs try_match_folds, not the walker"
+        );
+        let ret = record_for(&records, 1);
+        assert_eq!(
+            (ret.rows, ret.time_ns, ret.reads.total()),
+            (Some(1), 0, 0),
+            "folded RETURN reports its row count with zero double-counted time/db_hits for {written}"
         );
         let got = exec_cypher(&g, &written);
         assert_eq!(

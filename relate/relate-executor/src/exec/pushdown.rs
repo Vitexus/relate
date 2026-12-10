@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use relate_core::{Result, Value};
-use relate_ir::{clause_read_vars, BinaryOp, Clause, Expr, PathPattern};
+use relate_ir::{call_scope_imports, clause_read_vars, BinaryOp, Clause, Expr, PathPattern};
 use relate_names::SmallName;
 
 use crate::eval::{expr_vars, predicate_holds};
@@ -13,10 +13,9 @@ use crate::overlay::ExecGraph;
 use crate::row::{row_bound, Row};
 
 pub(crate) use super::agg_fold::FoldedReturn;
+use super::classification::ProjectionFields;
 pub(crate) use super::match_cap::{match_limit_cap, MatchCap};
-use super::scope::{
-    call_scope_reads, for_each_pattern_bound_name, has_star_item, ProjectionFields,
-};
+use super::scope::{for_each_pattern_bound_name, has_star_item};
 
 static ANON: AtomicU64 = AtomicU64::new(1);
 
@@ -27,12 +26,13 @@ pub(crate) struct Residual<'a> {
 
 impl Residual<'_> {
     /// The degenerate residual — no conjuncts, empty scope: the one
-    /// spelling of "read with no residual pushdown".
+    /// spelling of "read with no residual pushdown", its empty set the
+    /// one shared [`empty_name_set`](super::scope::empty_name_set)
+    /// every empty name set in the crate points at.
     pub(crate) fn empty() -> Residual<'static> {
-        static EMPTY_SCOPE: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
         Residual {
             conjuncts: &[],
-            scope: EMPTY_SCOPE.get_or_init(HashSet::new),
+            scope: super::scope::empty_name_set(),
         }
     }
 }
@@ -124,14 +124,14 @@ pub(crate) fn ready_conjuncts<'a>(
 /// Whether every conjunct of `ready` (a [`ready_conjuncts`] list) holds on
 /// `row`: the per-candidate half of [`residual_ok`], the evaluation the
 /// once-per-loop readiness derivation feeds.
-pub(crate) fn conjuncts_hold(
+pub(crate) fn conjuncts_hold<E: std::borrow::Borrow<Expr>>(
     graph: &ExecGraph<'_>,
     row: &Row,
-    ready: &[&Expr],
+    ready: &[E],
     params: &BTreeMap<String, Value>,
 ) -> Result<bool> {
     for c in ready {
-        if !predicate_holds(graph, row, c, params)? {
+        if !predicate_holds(graph, row, c.borrow(), params)? {
             return Ok(false);
         }
     }
@@ -263,8 +263,23 @@ fn projection_has_scope_bearing_expr(fields: &ProjectionFields<'_>) -> bool {
 fn abandons_trim(clause: &Clause) -> bool {
     match clause {
         Clause::Catalog(_) | Clause::Conditional { .. } | Clause::Foreach { .. } => true,
-        Clause::CallSubquery { scope, .. } => call_scope_reads(scope).is_none(),
-        _ => false,
+        Clause::CallSubquery { .. } => call_scope_imports(clause).is_none(),
+        Clause::Match { .. }
+        | Clause::Create { .. }
+        | Clause::Merge { .. }
+        | Clause::Delete { .. }
+        | Clause::Set { .. }
+        | Clause::Remove { .. }
+        | Clause::With { .. }
+        | Clause::Return { .. }
+        | Clause::Unwind { .. }
+        | Clause::Call { .. }
+        | Clause::LoadCsv { .. }
+        | Clause::Use { .. }
+        | Clause::CreateIndex { .. }
+        | Clause::DropIndex { .. }
+        | Clause::ShowIndexes
+        | Clause::Finish => false,
     }
 }
 

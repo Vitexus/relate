@@ -15,8 +15,10 @@ mod pattern_stats;
 mod point;
 mod poisoned;
 mod prop_store;
+mod property_counts;
 mod range;
 mod rebuild;
+mod reclaim;
 mod restore;
 mod sealed;
 mod sealed_arena;
@@ -845,33 +847,6 @@ fn string_index_is_lazy_until_first_seek() {
 }
 
 #[test]
-fn an_unaddressable_in_list_answers_empty_without_building_the_pair() {
-    let g = Graph::default();
-    g.begin_write().unwrap();
-    g.create_node(
-        vec!["C".into()],
-        BTreeMap::from([("k".into(), Value::Int(1))]),
-    )
-    .unwrap();
-    g.commit_write();
-    let lid = g.interner.get_id("C").unwrap();
-    let kid = g.interner.get_id("k").unwrap();
-    let labels = ["C".to_string()];
-    let ts = g.commit_ts();
-    assert!(g.equality_postings_values(&labels, "k", &[], ts).is_empty());
-    assert!(g
-        .equality_postings_values(&labels, "k", &[Value::Float(f64::NAN)], ts)
-        .is_empty());
-    assert!(!g.prop_pair_built((lid, kid)), "no probe, no build");
-    assert_eq!(
-        g.equality_postings_values(&labels, "k", &[Value::Int(1)], ts)
-            .len(),
-        1
-    );
-    assert!(g.prop_pair_built((lid, kid)));
-}
-
-#[test]
 fn string_index_dirty_catchup_after_writes() {
     let g = Graph::default();
     g.begin_write().unwrap();
@@ -1126,10 +1101,7 @@ fn catalog_index_detail_builds_and_drop_discards() {
         .lookup_range_seek(
             &["Place".into()],
             "n",
-            &RangeSeek::Cmp {
-                op: relate_ir::BinaryOp::Gte,
-                bound: Value::Int(4),
-            },
+            &RangeSeek::cmp(relate_ir::BinaryOp::Gte, Value::Int(4)).unwrap(),
             g.commit_ts(),
         )
         .unwrap();
@@ -1365,48 +1337,6 @@ fn gc_drops_superseded_version_after_pin_releases() {
         )
         .unwrap();
     assert_eq!(found, vec![id]);
-}
-
-#[test]
-fn claiming_pin_blocks_gc_horizon() {
-    let g = Graph::default();
-    g.begin_write().unwrap();
-    g.create_node(vec!["A".into()], BTreeMap::new()).unwrap();
-    commit_via_replay(&g);
-    assert_eq!(g.gc_horizon(), g.commit_ts());
-    g.pins[0].store(PIN_CLAIMING, Ordering::Release);
-    assert_eq!(g.gc_horizon(), 0);
-    g.pins[0].store(PIN_FREE, Ordering::Release);
-    assert_eq!(g.gc_horizon(), g.commit_ts());
-}
-
-#[test]
-fn full_pin_table_fails_fast_with_snapshot_pin_and_recovers() {
-    let g = Graph::default();
-    let mut held = Vec::new();
-    for _ in 0..PIN_SLOTS {
-        held.push(g.pin_now().unwrap());
-    }
-    // Count the real acquisition loop's retries, not scheduler-dependent elapsed time.
-    let mut retries = 0;
-    let error = g
-        .pin_now_with_retry(|| {
-            retries += 1;
-            assert!(
-                retries <= PIN_ACQUIRE_RETRIES,
-                "pin acquisition exceeded its retry budget"
-            );
-        })
-        .err()
-        .expect("a full pin table must fail");
-    assert_eq!(retries, PIN_ACQUIRE_RETRIES);
-    assert_eq!(
-        error,
-        relate_core::Error::Execution(format!("snapshot pin: all {PIN_SLOTS} slots are held"))
-    );
-    // Releasing one pin lets the next acquisition succeed again (ADR-0111).
-    held.pop();
-    assert!(g.pin_now().is_ok());
 }
 
 #[test]

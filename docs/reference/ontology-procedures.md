@@ -2,9 +2,8 @@
 
 The `db.ontology.*` procedures manage the store's single ontology document:
 one Ontology Graph Spec document for the user database `neo4j` — the sole
-stored source of truth; no graph is derived from it, and
-the `system_ontologies` namespace is visible only under the same
-`RELATE_PREVIEW=ontology` opt-in (ADR-0593) and not queryable
+stored source of truth; no graph is derived from it, and no database
+exposes it
 ([ADR-0116](../adr/0116-fixed-namespaces-community-edition-semantics.md),
 [ADR-0120](../adr/0120-ontology-document-persistence.md),
 [ADR-0121](../adr/0121-ontology-procedures.md),
@@ -15,7 +14,8 @@ the `system_ontologies` namespace is visible only under the same
 [ADR-0364](../adr/0364-ontology-spec-main-gate.md),
 [ADR-0378](../adr/0378-ontology-procedures-preview-gate.md),
 [ADR-0667](../adr/0667-ontology-procedure-parity.md),
-[ADR-0744](../adr/0744-ontology-spec-read-range-gate.md)). No database
+[ADR-0744](../adr/0744-ontology-spec-read-range-gate.md),
+[ADR-0830](../adr/0830-hidden-namespaces.md)). No database
 argument — each procedure acts on the database it is executed against
 (the session database or the `USE` target). The procedures' code ships
 in every build: all CLI bundles, the Rust crate, the language bindings,
@@ -34,7 +34,7 @@ are revised
 ([ADR-0667](../adr/0667-ontology-procedure-parity.md)): `SHOW
 PROCEDURES` is the live rendering of the signatures and modes, and this
 reference documents what the signatures do not: the
-preview and namespace gates, the accepted document shape, the storage
+preview gate, the namespace rule, the accepted document shape, the storage
 and checkpoint behavior, and `apply`'s validate-first data check. Since
 [ADR-0744](../adr/0744-ontology-spec-read-range-gate.md) §4 the document
 engine behind the procedures is the published spec library
@@ -72,28 +72,22 @@ reloads with the gate off, and the stored document is served again once the
 store is reopened with the opt-in. WASM builds have no process environment,
 so they cannot enable the feature; the procedures are unreachable there
 until a programmatic opt-in exists. The code itself still ships in every
-build — no Cargo feature and no `cfg` — and the ADR-0229 42N17 text is
-unchanged.
+build — no Cargo feature and no `cfg`.
 
-The same registry row gates the `system_ontologies` namespace's visibility
-(ADR-0593): while the feature is off the namespace is invisible — `SHOW
-DATABASES` lists the two CE rows, and every route to the name (`USE`, the
-`rl-onto` element-id segment, session connect, `set_namespace`, `ALTER
-DATABASE`) fails with that site's ordinary unknown-database rejection,
-never the authored preview error above — ADR-0371's name-gate rule: an
-error must not advertise a name the catalog does not list. The durable
-catalog entry is untouched (the opt-in is per-open, not durable), so an
-existing store lists two rows while off and three once the opt-in is set.
+The opt-in gates the procedures and the capability row below only; it
+adds no database. `SHOW DATABASES` lists the two CE rows, `neo4j` and
+`system`, with the feature on or off (ADR-0830).
 
 ## Capability listing
 
 The same opt-in adds one row to `dbms.listCapabilities()`
 (ADR-0561's listing of the engine's own capabilities):
-`ontology.supported.version`, a STRING whose value is the highest
+`ontology.supported_version`, a STRING whose value is the highest
 Ontology Graph Spec version this engine accepts — the same pin the
-procedures validate against, today `1.2.0` (raised to 1.1.0 by
+procedures validate against, today `2.0.0` (raised to 1.1.0 by
 [ADR-0487](../adr/0487-ontology-graph-spec-1-1-0-bump.md), to 1.2.0 by
-[ADR-0810](../adr/0810-ontology-graph-spec-1-2-0-bump.md); the ceiling
+[ADR-0810](../adr/0810-ontology-graph-spec-1-2-0-bump.md), to 2.0.0 by
+[ADR-0874](../adr/0874-ontology-graph-spec-2-0-0-bump.md); the ceiling
 of the released-version read range
 [ADR-0744](../adr/0744-ontology-spec-read-range-gate.md)). The entry
 mirrors Neo4j's own capability of that name (ADR-0741), so ontology
@@ -108,7 +102,7 @@ row appears there.)
 
 ```cypher
 CALL dbms.listCapabilities() YIELD name, value
-WHERE name = 'ontology.supported.version' RETURN value
+WHERE name = 'ontology.supported_version' RETURN value
 ```
 
 ## Procedures
@@ -129,9 +123,10 @@ storage behavior, and `apply`'s validate-first data check.
 superset; both syntaxes denote the same document and behave identically
 after parsing). The accepted shape is the published Ontology Graph Spec
 document (ADR-0364, raised to 1.1.0 by ADR-0487, to 1.2.0 by
-[ADR-0810](../adr/0810-ontology-graph-spec-1-2-0-bump.md)), accepted from
-any released version's canonical URI (today 1.0.0, 1.1.0 and 1.2.0,
-re-stamped to the latest at `set`; ADR-0744). `set` runs the
+[ADR-0810](../adr/0810-ontology-graph-spec-1-2-0-bump.md), to 2.0.0 by
+[ADR-0874](../adr/0874-ontology-graph-spec-2-0-0-bump.md)), accepted from
+any released version's canonical URI (today 1.0.0, 1.1.0, 1.2.0 and
+2.0.0, re-stamped to the latest at `set`; ADR-0744). `set` runs the
 document through the codec before anything is committed (ADR-0667):
 a `null` or empty argument clears the stored ontology — the same clear
 `drop` pushes — and a non-empty argument is validated and stored in the
@@ -155,14 +150,14 @@ accept, and every refusal text a submission sees is the library's.
 | Node | keyed by node id; nullable `label` (shorthand for `labels.identifier`; a `label` naming a *different* label than `labels.identifier` is carried — both members survive); `labels` with nullable `identifier`, `implied`/`optional` string arrays and `extensions`; `properties` and `constraints` maps; `extensions`; `description`, `aliases`, `reference`. No `name` member since 1.1.0. |
 | Relationship | keyed by relationship id; required `type`, `from`, `to` (a type-less entry fails validation — the library's schema requires the member); `properties` and `constraints` maps; `extensions`; `description`, `aliases`, `reference`. No `name` member since 1.1.0. |
 | Endpoint (`RelationshipTarget`) | no required members; optional `node` and `label` strings; nullable `count`, `min_count`, `max_count` integers — the core validation refuses a negative count and a `count` combined with `min_count`/`max_count`. |
-| Property | keyed by property id; optional `type` from the closed `Neo4jType` enum (absent defaults to `ANY`); nullable `dimension`; nullable `must_exist`, `unique`, `key` — a set flag expands into a constraint at decode, an explicit `false` is preserved; `one_of` array of strings or `pattern`, not both; nullable `name`; `aliases` string array (descriptive); `description`, `reference`, `pattern`; `extensions`. |
+| Property | keyed by property id; optional `type` from the closed `Neo4jType` enum (absent defaults to `ANY`); nullable `dimension`; nullable `must_exist`, `unique`, `key` — a set flag expands into a constraint at decode, an explicit `false` is preserved; `one_of` array of strings or `pattern`, not both; `aliases` string array (descriptive); `description`, `reference`, `pattern`; `extensions`. No `name` member since 2.0.0 — removed, not deprecated: a property's database name is its id. A document still carrying the member is refused by the facade's direct set (the structural gate) and accepted-but-dropped by `set` (the codec's decode) — the stored form never carries one ([ADR-0874](../adr/0874-ontology-graph-spec-2-0-0-bump.md)). |
 | Constraint | id-keyed map, one shape for node and relationship owners; required `type` (`EXISTS`, `KEY`, `PROPERTY_TYPE` or `UNIQUE`) and `properties` (string array; an `EXISTS`/`PROPERTY_TYPE` entry covers exactly one property, and every listed property must be declared on the owner); nullable `name`; `extensions`. |
-| Extensions | closed objects: node `indexes` map plus optional `display` and `custom`; relationship `indexes` map and `custom`; property, labels and constraint `custom` only; document `data_source_tables` and `data_source_mappings` maps plus `custom`; since 1.2.0 every data-source mapping entry (node, relationship, query) also carries `custom`. A `custom` payload is booleans, integers, floats, strings, lists and maps with string keys — nulls are refused. |
+| Extensions | closed objects: node `indexes` map plus optional `display` and `custom`; relationship `indexes` map and `custom`; property, labels and constraint `custom` only; document `data_source_tables` and `data_source_mappings` maps plus `custom`, and since 2.0.0 `tools` — a map of `Tool` entries (required `type`, `name`, `description`, `query`; optional `parameters`, each a `ToolParameter` with a closed `ToolParameterType` enum) declaring queries the ontology's tooling may surface, carried data the converter compiles to nothing; since 1.2.0 every data-source mapping entry (node, relationship, query) also carries `custom`; since 2.0.0 a `RELATIONSHIP` mapping entry may identify its endpoints by columns (`IdentifierMapping` entries, keyed by `relationship_column`) as an alternative to `from_node`/`to_node`, and the library's core validation checks mapping references — a mapping's node, relationship, table and column references must resolve inside the document ([ADR-0874](../adr/0874-ontology-graph-spec-2-0-0-bump.md)). A `custom` payload is booleans, integers, floats, strings, lists and maps with string keys — nulls are refused. |
 
 A main-shaped document, abbreviated:
 
 ```yaml
-schema: https://neo4j.com/docs/ontology-graph-spec/1.2.0/schema.json
+schema: https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json
 version: "1"                     # string, not an integer
 id: movies
 nodes:
@@ -250,16 +245,22 @@ The cutover is a read range over the released spec versions
 (ADR-0364 §1's exact-URI rule, raised to 1.1.0 by ADR-0487 §1, widened by
 [ADR-0744](../adr/0744-ontology-spec-read-range-gate.md)):
 a document whose `schema` URL names any released Ontology Graph Spec
-version at its canonical base — today 1.0.0, 1.1.0 and 1.2.0, the list read
-from the library's own version facts — is accepted,
+version at its canonical base — today 1.0.0, 1.1.0, 1.2.0 and 2.0.0,
+the list read from the library's own version facts — is accepted,
 with the URL read the way the published spec library reads it
 (surrounding whitespace, trailing slashes and a missing `schema.json`
 are normalized away). An accepted older version is re-stamped: `set`
-stores it in the canonical form the equivalent 1.2.0 document produces,
+stores it in the canonical form the equivalent 2.0.0 document produces,
 so the URI a reader sees is always the latest one. An unreleased or
 unknown version — or a URL at any other base, including the retired
 draft line — fails at the gate, and resubmitting a content-conforming
-document is the migration. The shapes are not versioned: validation
+document is the migration. One removed member bites older submissions:
+the property display `name` is gone in 2.0.0 — `set` (the codec path)
+accepts such a document and drops the member, so the stored canonical
+form never carries property `name`s, while the Rust facade's direct
+`commit_ontology_set` refuses it at the structural gate
+([ADR-0874](../adr/0874-ontology-graph-spec-2-0-0-bump.md)).
+The shapes are not versioned: validation
 always checks the latest published schema, so an older version's URI
 never revives its retired members — `set` drops a 1.0.0-only member (a
 node `name`, a constraint `label`, `tables`/`mappings`) from the stored
@@ -319,12 +320,17 @@ The enforceable/descriptive split frames the conversion (ADR-0226 §2):
 fields never do — `description`, `aliases`, `reference`,
 `labels.optional`, endpoint `count`/`min_count`/`max_count`, `one_of`,
 `pattern`, every extension, the document metadata (`version`, `name`,
-`description`) and the property, constraint and index `name` fields.
+`description`) and the constraint and index `name` fields. A property's
+display `name` is removed in 2.0.0 — its resolved name is its id — and
+the ADR-0826 skip-report shape is unchanged: the report still carries
+the property id cell and the name cell, and the two now always carry the
+same value ([ADR-0874](../adr/0874-ontology-graph-spec-2-0-0-bump.md) §2).
 Which enforceable fields map to which graph-type constructs — the type
 widening, the flag-derived constraints, the endpoint forms — and which
 parts are skipped as having no equivalent follow the revised mapping
-([ADR-0667](../adr/0667-ontology-procedure-parity.md)); the result row
-reports the skipped parts. The descriptive fields
+([ADR-0667](../adr/0667-ontology-procedure-parity.md), the skip report's
+structure per [ADR-0826](../adr/0826-ontology-apply-skipped-report-structure.md));
+the result row reports the skipped parts. The descriptive fields
 remain available through `db.ontology.get` — the stored document is the
 sole source of truth, and no graph is derived from it (ADR-0229 §3).
 
@@ -359,14 +365,6 @@ Each procedure acts on the database it is executed against — the session
 database or the `USE` target (ADR-0227 §1) — which must be `neo4j`
 (ADR-0121 §2):
 
-- Executed against `system_ontologies` (visible only under the
-  `ontology` opt-in, ADR-0593), every procedure — `get` included —
-  fails that namespace's not-queryable gate first (ADR-0229 §1/§2), with
-  `SemanticError: This database is not queryable. Use the db.ontology.*
-  procedures on the user database 'neo4j' instead.` (GQLSTATUS 42N17,
-  `EXPLAIN`/`PROFILE`-wrapped included). While the opt-in is off the
-  namespace itself is invisible — the route fails as an unknown database
-  before the procedure surface is reached.
 - Executed against `system`, the procedures fail with
   `Ontologies can only be stored for the user database 'neo4j'.`
 - An unknown `USE` target fails at routing with 42N00 before the procedure
@@ -383,48 +381,17 @@ database or the `USE` target (ADR-0227 §1) — which must be `neo4j`
 - `get` reads the document the calling transaction sees (see above).
 - `apply` writes only `neo4j` and may run in explicit transactions.
 
-## The `system_ontologies` namespace: gated visibility, never queryable
+## No ontology database
 
-`system_ontologies` stays a fixed namespace of every store — its durable
-catalog row is always written — but its dialect visibility rides the
-`ontology` preview row (ADR-0593):
-
-- **Opt-in off (the default): the namespace is invisible.** `SHOW
-  DATABASES` lists the two CE rows, and every route to the name fails
-  with the site's ordinary unknown-database rejection — `USE
-  system_ontologies` (and `graph.byElementId` on the `rl-onto` segment)
-  with `Graph not found: system_ontologies` (42N00), session-namespace
-  connect and `set_namespace` the same, `ALTER DATABASE
-  system_ontologies` as an unknown target (a no-op under `IF EXISTS`).
-  The name-shape stays valid — the CLI `--namespace` flag and the client
-  wire vocabularies still accept the spelling — and the refusal moves to
-  the post-open connect. Never the authored preview error: an error must
-  not advertise a name the catalog does not list (ADR-0371's name-gate
-  rule).
-- **Opt-in on: the namespace is visible and selectable** everywhere a
-  namespace name is parsed — `SHOW DATABASES` keeps its row (ADR-0116
-  §6's values), session-namespace selection over the embedding APIs and
-  Bolt, a static `USE` target, the CLI `--namespace` flag, and
-  `graph.byElementId` keeps decoding the `rl-onto` element-id segment to
-  it. But every statement routed to it — reads
-  included, `EXPLAIN`/`PROFILE`-wrapped included — fails at the plan-based
-  semantic gate with (ADR-0229 §1/§2):
-
-```text
-semantic error: SemanticError: This database is not queryable. Use the db.ontology.* procedures on the user database 'neo4j' instead.
-```
-
-(GQLSTATUS 42N17.) What still runs while routed to `system_ontologies` is
-exactly the ADR-0116 §2 database-administration commands — `SHOW
-DATABASE[S] [name]`, `SHOW DEFAULT DATABASE`, `SHOW HOME DATABASE`,
-`ALTER DATABASE … SET DEFAULT LANGUAGE`. No graph is derived from the stored
-document (ADR-0229 §3 supersedes ADR-0120 §2): the document is reachable
-only through the `db.ontology.*` procedures above — `get` reads it, and
-`apply` turns it into `neo4j`'s current graph type. The ADR-0226 §1
-document→graph mapping is not shipped; it is revived from git history when
-Neo4j publishes its mapping. The divergence from live Neo4j CE 2026.09 —
-which allows reads on `system_ontologies` — is deliberate and recorded in
-ADR-0229.
+The stored document has no database of its own (ADR-0830): the store
+keeps an internal catalog entry for it, but no caller can name it — `SHOW
+DATABASES` lists only `neo4j` and `system`, with the opt-in on or off.
+No graph is derived from the stored document (ADR-0229 §3 supersedes
+ADR-0120 §2): the document is reachable only through the
+`db.ontology.*` procedures above — `get` reads it, and `apply` turns it
+into `neo4j`'s current graph type. The ADR-0226 §1 document→graph mapping
+is not shipped; it is revived from git history when Neo4j publishes its
+mapping.
 
 ## Storage behavior
 
@@ -438,8 +405,8 @@ older binaries.
   start with `MDBWAL03`.
 - A Parquet checkpoint of a store holding an ontology publishes one
   immutable `ontology/<128-bit-hex>.json` object and a manifest with
-  `ontology_path` at `format_version: 8`; without an ontology the manifest
-  stays at 7. A JSON checkpoint carries the document inline as the
+  `ontology_path` at `format_version: 10`; without an ontology the manifest
+  stays at 9. A JSON checkpoint carries the document inline as the
   `graph.json` `ontology` field, written with `value_encoding: 5` (encoding
   4 plus that field); without an ontology it keeps 4.
 - Reopening a store loads the stored document — a committed but not yet
@@ -452,10 +419,10 @@ older binaries.
   JSON-equivalent value model, the depth cap — never the version gate or
   the structural validator (ADR-0364 §4).
 - After a `drop`, a checkpoint and WAL recycling, the store returns to
-  `MDBWAL03` segments, manifest v7 and `value_encoding` 4, and older
+  `MDBWAL03` segments, manifest v9 and `value_encoding` 4, and older
   binaries can open it again.
 - Older binaries fail closed on an ontology-carrying store — at the
-  `MDBWAL04` segment, the v8 manifest or `value_encoding: 5` — before
+  `MDBWAL04` segment, the v10 manifest or `value_encoding: 5` — before
   modifying any data (ADR-0114). A pre-bump ontology-aware binary likewise
   refuses a main-shape document at open, through its own stored-document
   validation and with no version-marker change; the bytes are intact and
@@ -499,7 +466,7 @@ A small ontology in YAML — one node type with a key property, in the
 published document shape:
 
 ```yaml
-schema: https://neo4j.com/docs/ontology-graph-spec/1.2.0/schema.json
+schema: https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json
 id: example
 version: "1"
 nodes:
@@ -528,25 +495,26 @@ CALL db.ontology.get() YIELD ontology RETURN ontology;
 CALL db.ontology.get('json') YIELD ontology RETURN ontology;
 ```
 
-The `system_ontologies` namespace is visible only under the same
-`RELATE_PREVIEW=ontology` opt-in (ADR-0593) and not queryable — every other
-statement routed there, reads included, fails with the 42N17 text above
-(ADR-0229). Without the opt-in the namespace is invisible: two rows, and
-`USE` fails as an unknown database:
+The opt-in adds no database (ADR-0830):
 
 ```cypher
-SHOW DATABASES YIELD name RETURN name;   -- two rows without the opt-in (ADR-0593), three with it
-USE system_ontologies MATCH (n) RETURN count(n) AS c;  -- opt-in on: fails 42N17, not queryable; off: 42N00, unknown database
+SHOW DATABASES YIELD name RETURN name;   -- neo4j, system: with the opt-in as without it
 ```
 
 Apply the ontology as the database's current graph type. The call answers
 one result row — the applied model's name else id, the constraints the
 statement created and dropped, and the parts without a graph-type
-equivalent. The derived key then gates writes — here a `Person` without
-the key property `id` fails the `CREATE`:
+equivalent. Each skipped part is one map — `element` (the ontology entry
+id), `property` (the property id within the element, `null` for
+element-level reports), `kind` (one of `NOT_REPRESENTABLE_TYPE`,
+`NO_EQUIVALENT`, `EMPTY_ELEMENT`, `AMBIGUOUS_RELATIONSHIP_TYPE`) and
+`message` (the human-readable report) — the list distinct and sorted by
+message (ADR-0826). The derived key then gates writes — here a `Person`
+without the key property `id` fails the `CREATE`:
 
 ```cypher
 CALL db.ontology.apply() YIELD ontology, constraintsCreated, constraintsDropped, skipped;
+// skipped: [{element: 'Person', property: null, kind: 'NO_EQUIVALENT', message: 'optional labels on Person'}, ...]
 SHOW CURRENT GRAPH TYPE;
 CREATE (:Person);                        -- fails: the derived key id gates writes
 CREATE (:Person {id: 'p1'});

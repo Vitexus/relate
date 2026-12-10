@@ -117,9 +117,11 @@ what the graph actually holds.
   in `columnTypes`, ADR-0224;
   `--mode toon` for the compact TOON tabular form),
   `--param N=V` (repeatable),
-  `--snapshot-format json` (empty dir only; `parquet` — whose checkpoints
-  are ADR-0553's wide-column parts — too in builds with that codec, as
-  `--help` lists),
+  `--snapshot-format json|markdown` (empty dir or unbootstrapped markdown
+  vault; `parquet` — whose checkpoints are ADR-0553's wide-column parts —
+  too in builds with that codec, as `--help` lists; `--load <dir>` and
+  `-d <dir> --read-only` also auto-detect unbootstrapped markdown vaults
+  with zero disk mutations, ADR-0807),
   `--logical-graph-size-limit SIZE`, `--concurrent-logical-workspace-limit SIZE`
   (a positive value turns query admission on; omit leaves it off, ADR-0452),
   `--max-rows N` (rows printed per statement; under an
@@ -143,16 +145,10 @@ what the graph actually holds.
   operator-scoped entries). The plan table's `Warnings` column and footer
   already cover the three plan-warning kinds, so do not expect them in the
   block.
-- Namespaces: every store has three fixed namespaces — `neo4j` (user data,
-  the default), `system` (SHOW/administration commands) and
-  `system_ontologies` (visible only under `RELATE_PREVIEW=ontology`,
-  ADR-0593: without it the connect fails "Graph not found:
-  system_ontologies" and `SHOW DATABASES` lists the two CE rows; with it,
-  every non-administration statement routed there fails with 42N17
-  `This database is not queryable. Use the db.ontology.* procedures on
-  the user database 'neo4j' instead.`
-  — read the stored ontology through `CALL db.ontology.get()` on `neo4j`,
-  with the same opt-in set).
+- Namespaces: `neo4j` (user data, the default) and `system`
+  (SHOW/administration commands). Any other name fails "Graph not found".
+  The stored ontology is read through `CALL db.ontology.get()` on `neo4j`
+  (needs `RELATE_PREVIEW=ontology`).
   `--namespace NAME` (case-insensitive) sets the session namespace for the
   whole run; `USE <name>` inside a statement switches it for that
   statement. Example:
@@ -245,12 +241,12 @@ db.execute("CREATE (p:Person {name: $name})", {"name": "Alice"})
 for row in db.execute("MATCH (p:Person) RETURN p.name"):
     print(row["p.name"])
 
-db.execute("BEGIN")
+db.autocommit = False                # transactions are DB-API, not BEGIN/COMMIT statements
 try:
     db.execute("MATCH (n:Legacy) DELETE n")
-    db.execute("COMMIT")
+    db.commit()
 except Exception:
-    db.execute("ROLLBACK")
+    db.rollback()
 db.close()
 ```
 
@@ -271,7 +267,9 @@ attribute access for valid identifiers, plus `.data()`, `.keys()`, and
 `pl.from_arrow()` both work). `cursor.consume()` returns a
 `ResultSummary` (counters, resolved namespace, query type,
 `bookmark`, engine-reported `elapsed_ms`). Errors carry the engine's
-`neo4j_code`, `gql_status`, `stage` and `retryable`; durations arrive as
+`neo4j_code`, `gql_status`, `stage` and `retryable` (plus `line`,
+`column` and `offset` when the engine rejected the statement at a source
+position); durations arrive as
 `relate.Duration`, vectors as `relate.Vector`, and `element_id` is
 Cypher's `elementId()` — see [client-python](references/client-python.md). `cursor.description` type codes come from
 the engine-reported column types (ADR-0224): `STRING`/`BINARY` map to

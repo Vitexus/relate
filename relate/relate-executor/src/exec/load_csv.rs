@@ -22,14 +22,15 @@ use relate_ir::Expr;
 use relate_names::SmallName;
 
 use crate::csv::{
-    field_terminator_char, record_value, split_csv_line, RecordCursor, FILE_KEY, LINE_KEY,
-    POSITION_KEYS,
+    field_terminator_char, record_value, reported_source, split_csv_header, split_csv_line,
+    RecordCursor, FILE_KEY, LINE_KEY, POSITION_KEYS,
 };
 use crate::ctx::ExecCtx;
 use crate::eval::eval;
+use crate::metrics::ParkedRecord;
 use crate::row::Row;
 
-use super::feed::{FeedSource, StreamedFeed};
+use super::feed::{FeedSource, RowStream, StreamedFeed};
 
 /// The read opened on one input row: the row being read for (the template
 /// the bound record column joins), its source's remaining records, and —
@@ -39,7 +40,8 @@ struct OpenRead {
     template: Row,
     cursor: RecordCursor<Arc<str>>,
     headers: Option<Vec<String>>,
-    /// The source as the query spelled it — the value `file()` reads.
+    /// The source as `file()` reports it: the query's spelling without a
+    /// local `file:` scheme (ADR-0861).
     source: Arc<str>,
     /// Records consumed so far, the header record included: the next
     /// record's `linenumber()` is this plus one.
@@ -141,8 +143,8 @@ impl FeedSource for LoadCsvSource<'_> {
         // to list rows.
         let headers: Option<Vec<String>> = if self.with_headers {
             cursor
-                .next_record(self.delim)
-                .map(|h| split_csv_line(h, self.delim))
+                .next_record(self.delim)?
+                .map(|h| split_csv_header(h, self.delim))
         } else {
             None
         };
@@ -153,7 +155,7 @@ impl FeedSource for LoadCsvSource<'_> {
             template: row,
             cursor,
             headers,
-            source: path,
+            source: Arc::from(reported_source(&path)),
             line,
         });
         Ok(true)
@@ -170,7 +172,7 @@ impl FeedSource for LoadCsvSource<'_> {
             .as_ref()
             .expect("charge_facts is read on an open source");
         Ok((
-            current.cursor.remaining_records(self.delim, yields_row),
+            current.cursor.remaining_records(self.delim, yields_row)?,
             // The record column plus the hidden position columns.
             current.template.len().saturating_add(1 + POSITION_WIDTH),
         ))
@@ -181,7 +183,7 @@ impl FeedSource for LoadCsvSource<'_> {
             return Ok(None);
         };
         loop {
-            let Some(record) = current.cursor.next_record(self.delim) else {
+            let Some(record) = current.cursor.next_record(self.delim)? else {
                 return Ok(None);
             };
             // Every record is a line, a blank one included, so the count
@@ -223,7 +225,7 @@ pub(super) fn exec_load_csv(
     rows: Vec<Row>,
     spec: LoadCsvSpec<'_>,
 ) -> Result<Vec<Row>> {
-    load_csv_feed(ctx, rows, spec, false)?.materialize()
+    load_csv_feed(ctx, RowStream::held(rows), spec, None)?.materialize()
 }
 
 /// The clause's feed over its source: the constructor both the parked
@@ -231,20 +233,21 @@ pub(super) fn exec_load_csv(
 /// construction and its terminator refusal.
 pub(super) fn load_csv_feed<'a>(
     ctx: ExecCtx<'a>,
-    rows: Vec<Row>,
+    inputs: RowStream<'a>,
     spec: LoadCsvSpec<'a>,
-    profiled: bool,
+    record: Option<ParkedRecord<'a>>,
 ) -> Result<StreamedFeed<'a>> {
-    Ok(StreamedFeed::new(
+    Ok(StreamedFeed::over_stream(
         ctx,
-        rows,
+        inputs,
         Box::new(LoadCsvSource::new(spec)?),
-        profiled,
+        record,
     ))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::fs;
 
@@ -254,11 +257,13 @@ mod tests {
 
     use super::super::test_support::{
         column, exec_cypher_on, int_cell, profiled_write_routed, try_exec_cypher_on, value_cell,
+        ClauseRecords,
     };
     use super::{exec_load_csv, load_csv_feed, LoadCsvSource, LoadCsvSpec};
     use crate::csv::{local_file_url, test_root, CsvPolicy};
     use crate::ctx::ExecCtx;
-    use crate::exec::feed::FeedSource;
+    use crate::exec::feed::{FeedSource, RowStream};
+    use crate::metrics::{ParkedRecord, PlanMetricsSite};
     use crate::row::Row;
     use crate::{ExecGraph, Graph};
 
@@ -419,8 +424,8 @@ mod tests {
         assert_eq!(width, built.len());
     }
 
-    /// `file()` is the source as the query spelled it, never the resolved
-    /// host path (ADR-0081); both functions are `null` outside `LOAD CSV`
+    /// `file()` is the source as the query spelled it minus a local `file:`
+    /// scheme, never the resolved host path (ADR-0081, ADR-0861); both functions are `null` outside `LOAD CSV`
     /// and after an aggregating `WITH`; a non-aggregating `WITH` carries
     /// them (ADR-0731).
     #[test]
@@ -494,9 +499,9 @@ mod tests {
     }
 
     /// Neo4j-parity ragged-row rule: under WITH HEADERS a short record maps
-    /// the missing names to null (an absent field is distinguishable from
-    /// an empty one); extra cells past the header width are dropped; list
-    /// rows keep their natural width.
+    /// the missing names to null, as does an empty unquoted cell; extra
+    /// cells past the header width are dropped; list rows keep their
+    /// natural width.
     #[test]
     fn load_csv_with_headers_maps_missing_cells_to_null() {
         let dir = test_root();
@@ -514,7 +519,7 @@ mod tests {
             vec![
                 vec![s("1"), s("2"), Value::Null],
                 vec![s("3"), s("4"), s("5")],
-                vec![s("9"), s(""), Value::Null],
+                vec![s("9"), Value::Null, Value::Null],
             ]
         );
         let lists = exec_cypher_on(&view, "LOAD CSV FROM 'ragged.csv' AS row RETURN row");
@@ -524,7 +529,7 @@ mod tests {
                 vec![Value::List(vec![s("a"), s("b"), s("c")].into())],
                 vec![Value::List(vec![s("1"), s("2")].into())],
                 vec![Value::List(vec![s("3"), s("4"), s("5"), s("6")].into())],
-                vec![Value::List(vec![s("9"), s("")].into())],
+                vec![Value::List(vec![s("9"), Value::Null].into())],
             ]
         );
     }
@@ -747,21 +752,29 @@ mod tests {
         let params = BTreeMap::new();
         let url = Expr::String("rows.csv".into());
         let variable = SmallName::from_name("row");
+        let sink = ClauseRecords(RefCell::new(Vec::new()));
         let feed = load_csv_feed(
             ExecCtx::new(&view, &params),
-            vec![Row::new()],
+            RowStream::held(vec![Row::new()]),
             LoadCsvSpec {
                 with_headers: false,
                 url: &url,
                 variable: &variable,
                 field_terminator: None,
             },
-            true,
+            Some(ParkedRecord::at(PlanMetricsSite::at(&sink, 1, 0), 0)),
         )
         .unwrap();
-        let stats = feed.stats();
+        let facts = feed.facts().expect("a feed built with a record has facts");
         assert_eq!(feed.materialize().unwrap().len(), 3);
-        assert_eq!(stats.rows(), 3, "the collecting drain notes every row");
+        facts.report();
+        let records = sink.0.take();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].rows,
+            Some(3),
+            "the collecting drain notes every row"
+        );
     }
 
     /// LABS-1845: a streamed `LOAD CSV` reports its own clause facts after
@@ -787,7 +800,8 @@ mod tests {
         let load = &records[0];
         assert_eq!(load.clause, 0);
         assert_eq!(
-            load.rows, 3,
+            load.rows,
+            Some(3),
             "the parked feed's facts report after the drain"
         );
         assert_eq!(load.expression_built_bytes, 0, "no list was built");

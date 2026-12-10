@@ -223,8 +223,9 @@ serve`, repeatable):
 
 - **Default** (no `--origin`): the loopback set (`http(s)://localhost`,
   `127.0.0.1`, `[::1]`, any port) **plus `https://browser.neo4j.io` and
-  `https://console.neo4j.io`**, so
-  the hosted Neo4j Browser works out of the box.
+  `https://console.neo4j.io`**, so the hosted pages' Origin is admitted. That
+  is the CORS/guard half only: those pages are https-only and `serve` has no
+  TLS, so they reach `serve` through a TLS-terminating proxy, not directly.
 - An explicit `--origin URL` list **replaces** the default — loopback
   origins are no longer implied.
 - `--origin *` allows every Origin. Risk: with `--auth none`, any website
@@ -251,7 +252,7 @@ CORS behavior:
   when that origin is allowlisted, and no such header otherwise (a 403 for
   a non-allowlisted origin stays unreadable by the browser).
 - `OPTIONS` on any route is a preflight: **204**, unauthenticated and
-  body-free, with `Access-Control-Allow-Methods: GET, POST, OPTIONS` and
+  body-free, with `Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS` and
   `Access-Control-Allow-Headers: Authorization, Content-Type, sentry-trace, baggage`, plus the
   ACAO echo when the origin is allowlisted.
 
@@ -412,10 +413,8 @@ the cap) until the next such operation or shutdown.
 
 ## Namespaces and expected client noise
 
-`{databaseName}` selects one of the fixed namespaces `neo4j`, `system`,
-`system_ontologies` (ADR-0116). `system_ontologies` is visible only under
-`RELATE_PREVIEW=ontology` (ADR-0593): without the opt-in selecting it fails
-the same way. An unknown name fails with **404** and code
+`{databaseName}` selects one of the fixed namespaces `neo4j` or `system`
+(ADR-0116, ADR-0830). An unknown name fails with **404** and code
 `42N00` in the error envelope.
 
 Expected client noise: Neo4j Browser probes `https://<host>:<port>/` before
@@ -720,7 +719,7 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   ADR-0357)
   when the statement was `EXPLAIN` / `PROFILE`, in the Neo4j Query API v2
   node shape (LABS-376, verified against Neo4j 5.26's own response): the
-  node's metrics ride as FIELDS — `dbHits`, `records`, `time` (ms),
+  node's metrics ride as FIELDS — `dbHits`, `records` (omitted when the engine did not count the operator's rows, ADR-0866), `time` (ms),
   `hasPageCacheStats` (always `false`; the engine is in-memory),
   `pageCacheHits` / `pageCacheMisses` (always 0) and `pageCacheHitRatio`
   (0.0) — the args map is named **`arguments`** (never the Bolt wire's
@@ -732,7 +731,10 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   pair, `NodeIndexSeekByRange` for a comparison window, the `Details`
   string reading `RANGE INDEX <var>:<Label>(<prop>) WHERE <prop> <op>
   <bound>` and `EstimatedRows` carrying the seek's own count — the same
-  names and details every plan surface renders.
+  names and details every plan surface renders. A POINT-indexed
+  `point.distance`/`point.withinBBox` window is a `NodeIndexSeekByRange` too,
+  its `Details` reading `POINT INDEX <var>:<Label>(<prop>) WHERE <predicate>`
+  (ADR-0838).
   A seek-started `MATCH` with at least one relationship also nests display-only
   children — the seek step and one `Expand` per hop: a fused virtual child (ADR-0622) is an ordinary child node whose `arguments` carry `FusedInto` (the parent operator's `Id`; the key's presence is what marks the node fused) and, only on the seek step of a PROFILE tree, the pair `SeekTimeNs` + `NodeReads`. It never carries `Rows`/`TimeNs`/`DbHits`/`MemoryBytes`/`ExpressionBuiltBytes`: those stay the parent clause's totals. A hop `Expand` child carries no metrics (no per-hop counter exists).
   `arguments` carries the engine's own args map as-is — the richer internal
@@ -742,7 +744,8 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   (`measured`, `sampled`, `statistic` or `defaulted`: the planner ladder level behind the
   estimate, present exactly when `EstimatedRows` is, ADR-0708), the PROFILE metric
   entries (`Rows`, `TimeNs`, `DbHits`, `MemoryBytes`, `ExpressionBuiltBytes` —
-  Neo4j's own
+  plus `PeakWorkingSetBytes` when nonzero and `StatementPeakWorkingSetBytes` on
+  the root when nonzero, ADR-0871; Neo4j's own
   `arguments` keeps its `Rows`/`DbHits` there too), the expression-memo
   entries when a memo was probed on the operator (ADR-0654, presence-only:
   `MemoProbes`, `MemoHits`, `MemoInserts`, `MemoRefused`, `MemoBytes` — never
@@ -751,10 +754,12 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   traversal-rung entries on a `MATCH` operator (`PatternEngine`, the
   store's `RELATE_PATTERN_ENGINE` mode; and on a PROFILE tree the served
   clause's `KernelRung` — `chain` with `KernelHops`, `hub-star`,
-  `frontier-nfa`, or `walker`), the ADR-0424 vector-scan entries on an
+  `frontier-nfa`, `shortest-route`, or `walker`), the ADR-0424 vector-scan entries on an
   operator that ran a vector similarity scan (`VectorScanValue` and
   `VectorScanCompanion` together: the scans the exact `Value` sweep and the
-  binary companion each served; the packed matrix was deleted, ADR-0786), and on the root the
+  binary companion each served — the companion's ids are approximate and its
+  scores exact, recall set by the expansion factor, ADR-0801; the packed
+  matrix was deleted, ADR-0786), and on the root the
   Neo4j-facing args (`version`, `planner*`, `runtime*`, `Memory`,
   `GlobalMemory`, `string-representation`). The metric fields above are
   projected from the same values, so both carry the metric (Neo4j's own
@@ -818,6 +823,14 @@ timing block.
 {"errors": [{"code": "42N00", "message": "semantic error: DatabaseNotFound: Graph not found: movies"}]}
 ```
 
+An error the engine raised at a source position (ADR-0824) ends its `message`
+with the Neo4j suffix `(line L, column C (offset: O))` and carries the same
+numbers as a structured member, absent otherwise:
+
+```json
+{"errors": [{"code": "22G03", "message": "type error: … (line 1, column 8 (offset: 7))", "position": {"line": 1, "column": 8, "offset": 7}}]}
+```
+
 HTTP status and `code` by failure:
 
 | Status | Code | Failure |
@@ -833,7 +846,7 @@ HTTP status and `code` by failure:
 | 400 | `42N02` | a statement references a parameter missing from `parameters` |
 | 400 | `22G03` | type error |
 | 400 | `51N27` | unsupported database-administration command (ADR-0116) |
-| 400 | `42N18` | write against the read-only `system_ontologies` namespace |
+| 400 | `42N18` | write against a read-only store |
 | 400 | `22N20` / `22N21` / `22N23` / `22N24` / `22G03` | a `point()` map rejection at its own site: dimension mismatch, unknown srid or crs, latitude out of range, non-finite coordinate, wrong-typed argument (code `Neo.ClientError.Statement.ArgumentError`, ADR-0559) |
 | 400 | `42000` | any other caller-facing engine error |
 | 507 | `42000` | engine `Capacity`: the graph cap, the 256 MiB expression cap, or the 64 MiB per-commit WAL payload cap (ADR-0494) — the message names the cap and, for the commit cap, the batching remedy (`CALL { … } IN TRANSACTIONS OF n ROWS` or client-side batches); never the generic 500. Inside a transaction the commit cap is refused on the statement that takes the transaction's redo over it (ADR-0604), so the reply carries the refusal, not the later commit |

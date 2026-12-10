@@ -43,6 +43,8 @@ bookmark, _ := conn.Commit()                    // "" when nothing committed
 
 ## Gotchas
 
+- **PROFILE `Actual.Rows` is a `*int64`:** `nil` when the engine did not count the operator's rows (a fold with no tally, ADR-0866) — check for `nil` before dereferencing.
+
 - **Metadata vocabularies are closed** — a `QueryType`, `Namespace`, notification
   `Severity` or `Category` (or error stage) outside the documented set is an
   `ABI contract violated: ...` error, like the Java and Swift clients. The
@@ -76,7 +78,8 @@ bookmark, _ := conn.Commit()                    // "" when nothing committed
   untrusted input into the statement text.
 - **Errors are typed, never message-sniffed** — engine and boundary failures
   are `*relate.Error` with `Code`, `GQLStatus`, `Stage`
-  (`compile` / `runtime` / `internal`), `Retryable` and `Kind` (the
+  (`compile` / `runtime` / `internal`), `Retryable`, `Position` (`*Position{Line, Column, Offset}` when the engine
+  located the error in the statement, ADR-0824; nil otherwise) and `Kind` (the
   machine binding kind, ADR-0745: `"StorageError"`, `"SyntaxError"`,
   `"WriteConflict"` — branch on it; the message is the engine's own text
   for every engine error but the engine-internal variant, ADR-0745);
@@ -90,6 +93,16 @@ bookmark, _ := conn.Commit()                    // "" when nothing committed
   unlimited; `:memory:` vanishes on close. `Close` is idempotent and any
   method after it returns `ErrClosed` (`errors.Is`); a dropped handle is
   closed by its finalizer, but do not rely on it.
+- **Bundle bytes open and clone (ADR-0835):** `relate.OpenBytes(bundle)`
+  opens the store a `.rl` bundle's bytes carry as a read-only view — no
+  host file, no lock, no filesystem touch; writes and checkpoints fail
+  with the engine's read-only refusal (kind `WriteOnReadOnlyAccessDatabase`), and the bytes are the caller's again once the
+  open returns. `relate.CloneFromBytes(bundle, dest)` publishes the same
+  bytes into a new writable store at `dest` (suffix-inferred format,
+  exclusive create, failure cleanup; a refused source never creates the
+  destination). A nil or empty bundle and bytes that are not a bundle are
+  typed `*relate.Error` refusals, never an empty database. Runnable
+  example: `docs/api/go/examples/bundle_bytes.go`.
 - **Statement timeout (ADR-0692):** `conn.SetStatementTimeout(d)` bounds each statement on the connection (`0` clears; the default is none). A statement past it returns an `*Error` with code `…TransactionTimedOutClientConfiguration`; the connection stays usable.
 - **Classification without execution (ADR-0773):** `conn.Classify(cypher)` / `conn.ClassifyParams(cypher, params)` plan the statement **as sent** and never execute it: the `Result` carries `QueryType`, `Plan` and `Notifications`, no rows. `Classify("PROFILE CREATE (n)")` answers `QueryTypeWrite` and creates nothing; a syntax error returns the same `*Error` text `Query` reports (no `EXPLAIN` prefix).
 

@@ -5,9 +5,10 @@
 
 use std::collections::BTreeMap;
 
-use relate_ir::{BinaryOp, Direction, Expr, NodePattern, PathPattern, RelPattern};
+use relate_ir::{BinaryOp, Expr, LabelExpr, NodePattern, PathPattern, RelPattern};
 use relate_names::{NamedToken, SmallName};
 use relate_planner::PatternStats;
+use relate_test_support::fold_shapes::{and_beside, or_expr};
 
 use crate::stats::PlanStats;
 
@@ -29,6 +30,36 @@ pub(super) fn node(variable: Option<&str>, labels: &[&str]) -> NodePattern {
         where_clause: None,
         force_scan: false,
     }
+}
+
+/// The mixed-base node shape: the retained list keys a positive
+/// required base and the expression keeps a residual the per-candidate
+/// check narrows — what `MATCH (c:Cell&!Symbol)` carries once the
+/// lowering populates the base.
+pub(super) fn mixed_node(variable: Option<&str>, base: &str, negated: &str) -> NodePattern {
+    let mut pattern = node(variable, &[base]);
+    // `And([base, Not(negated)])` — the shared [`and_beside`] spine
+    // with the base the single retained label.
+    pattern.label_expr = Some(and_beside(
+        &[base],
+        LabelExpr::Not(Box::new(LabelExpr::Label(SmallName::from_name(negated)))),
+    ));
+    pattern
+}
+
+/// The fold's base-carrying shape (LABS-1083): `And([C, Or([A, B])])`
+/// with the base retained — the `:C` population the scan and a counted
+/// seek key on, the arms serving the union.
+pub(super) fn fold_base_node(
+    variable: Option<&str>,
+    base: &str,
+    disjuncts: &[&str],
+) -> NodePattern {
+    let mut pattern = node(variable, &[base]);
+    // `And([base, Or(disjuncts)])` — the shared [`and_beside`] spine
+    // with the base the single retained label.
+    pattern.label_expr = Some(and_beside(&[base], or_expr(disjuncts)));
+    pattern
 }
 
 /// A node pattern with a folded property map — ADR-0024's fold shape,
@@ -57,21 +88,14 @@ pub(super) fn row_bound(var: &str, prop: &str) -> Expr {
 /// One rel pattern with the given types and quantifier bounds.
 pub(super) fn rel(types: &[&str], min: u32, max: Option<u32>) -> RelPattern {
     RelPattern {
-        variable: None,
         types: types
             .iter()
             .map(|s| (SmallName::from_name(s), Default::default()))
             .collect(),
-        type_expr: None,
-        direction: Direction::Outgoing,
-        properties: None,
-        prop_keys: Vec::new(),
         var_length: max.is_some() || min > 1,
         min_hops: min,
         max_hops: max,
-        where_clause: None,
-        quantified: false,
-        legacy_type_separator: false,
+        ..RelPattern::anonymous()
     }
 }
 
@@ -104,6 +128,10 @@ pub(super) struct Seeking {
     equalities: Vec<(&'static str, &'static str, u64)>,
     ranges: Vec<(&'static str, &'static str, u64)>,
     indexed: Vec<(&'static str, &'static str)>,
+    /// The POINT-indexed `(label, property, window rows)` the spatial
+    /// stub answers for any function-call conjunct (ADR-0838).
+    spatial: Vec<(&'static str, &'static str, u64)>,
+    property_indexed: bool,
     params: BTreeMap<String, crate::Value>,
 }
 
@@ -119,6 +147,8 @@ pub(super) fn seeking(
         equalities: equalities.to_vec(),
         ranges: ranges.to_vec(),
         indexed: Vec::new(),
+        spatial: Vec::new(),
+        property_indexed: false,
         params,
     }
 }
@@ -130,11 +160,50 @@ impl Seeking {
         self.indexed = pairs.to_vec();
         self
     }
+
+    /// The POINT-indexed windows the spatial stub prices (ADR-0838).
+    pub(super) fn with_spatial(mut self, windows: &[(&'static str, &'static str, u64)]) -> Self {
+        self.spatial = windows.to_vec();
+        self
+    }
+
+    /// Whether the stub's store carries a property index — the
+    /// `AllNodesScan` gate (REL8-2999's SEARCH-driven scan test).
+    pub(super) fn with_property_index(mut self) -> Self {
+        self.property_indexed = true;
+        self
+    }
 }
 
 impl PlanStats for Seeking {
     fn has_property_index(&self) -> bool {
-        false
+        self.property_indexed
+    }
+    fn spatial_rows(
+        &self,
+        label: &str,
+        _: &SmallName,
+        conjunct: &Expr,
+    ) -> Option<relate_executor::SpatialRows> {
+        // The live recognizer's shapes only: a two-argument distance or
+        // a three-argument bounding box.
+        let Expr::Function { name, args, .. } = conjunct else {
+            return None;
+        };
+        let window = name.with_str(|n| {
+            (n.eq_ignore_ascii_case("point.distance") && args.len() == 2)
+                || (n.eq_ignore_ascii_case("point.withinbbox") && args.len() == 3)
+        });
+        if !window {
+            return None;
+        }
+        self.spatial
+            .iter()
+            .find(|(l, _, _)| *l == label)
+            .map(|(_, property, rows)| relate_executor::SpatialRows {
+                property: (*property).to_string(),
+                rows: *rows,
+            })
     }
     fn range_indexed_properties(&self) -> Vec<crate::stats::RangeIndexedProperty> {
         self.indexed

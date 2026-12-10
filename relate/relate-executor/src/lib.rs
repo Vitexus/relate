@@ -117,19 +117,20 @@ pub use exec::bulk::{
 pub use exec::ddl_options::{
     committed_catalog_ops, resolve_committed_index_options, CommittedIndexFact,
 };
-pub use exec::graph_stats::GraphStats;
+pub use exec::graph_stats::{GraphStats, SpatialRows};
+pub use exec::implicit_keys::implicit_key_constraint_ops;
 pub use exec::procedures::{check_explicit_arity, check_implicit_passing_mode};
 pub use exec::{
-    catalog_create_statements, ddl_notifications::ddl_notifications, execute, execute_read_at,
-    execute_read_streaming_at, validate_deferred_existence, ExecRequest, GradeProbe, QueryResult,
-    ReadAdmission,
+    catalog_create_statements, ddl_notifications::ddl_notifications, deferred_existence_owed,
+    execute, execute_read_at, execute_read_streaming_at, validate_deferred_existence, ExecRequest,
+    GradeProbe, QueryResult, ReadAdmission,
 };
 pub use frontier_decline::{FrontierDecline, FrontierDeclineReason, FrontierRunDecline};
 pub use function_registry::builtin_function_deprecation;
 pub use graph::constraint_keys::admission::{ConstraintAdmission, SlotPosition};
 pub use graph::{
-    AppliedTokenChanges, CheckpointTheater, ContainsCount, DatabaseEntry, Graph, Procedure,
-    QueryStats, SchemaSnapshot, SnapshotPin,
+    AppliedTokenChanges, CheckpointTheater, ContainsCount, DatabaseEntry, DetachedPin, Graph,
+    PinHandle, Procedure, QueryStats, SchemaSnapshot, SnapshotPin,
 };
 // The experimental property-store seam (ADR-0665): a columnar store installed
 // with `Graph::attach_prop_store` implements this trait. Doc-hidden — an
@@ -163,12 +164,29 @@ pub use graph::take_index_rebuilds;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use graph::take_vector_companion_serves;
+// The companion's exactly rescored row count (ADR-0801), read by the facade's
+// test to prove the scan stops after the overfetch window. The counter lives
+// with its writer in the scan module; only the reader is exported.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use exec::vector::take_vector_companion_reranked_rows;
+// The exact vector scan's parallel-engagement count (ADR-0879), read by the
+// facade's and executor's tests to prove a large population takes the morsel
+// pool instead of the serial per-id loop.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use exec::vector::take_vector_parallel_scans;
 // The graph-level fulltext corpus cache's build and serve counts (ADR-0781),
 // read by integration tests to pin cross-statement caching and selective
 // write-dirt invalidation without wall-clock.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use graph::{take_fulltext_corpus_builds, take_fulltext_corpus_serves};
+// The parallel corpus build's count (ADR-0832), read by integration tests
+// to pin that a large-population cold build takes the parallel path.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use exec::fulltext::take_fulltext_parallel_corpus_builds;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use vector_config::set_vector_companion_labels_for_tests;
@@ -205,7 +223,7 @@ pub use memory::DenseSpans;
 // the entry points' documented return type is nameable beside it.
 #[doc(hidden)]
 pub use memory::RedoDelta;
-pub use overlay::{ExecGraph, ScratchCheckpoint, StatementMark, WriteScratch};
+pub use overlay::{ExecGraph, ScratchCheckpoint, StatementMark, TxMetadata, WriteScratch};
 // The diagnostic switch's typed value (ADR-0519): re-exported for the
 // `relate` crate's open path (the resolver and the installer below),
 // the one public path — deliberately not advertised API beyond it.
@@ -240,7 +258,7 @@ pub use procedure_gate::{procedure_preview_feature, GatedCapability, GATED_CAPAB
 pub use procedure_registry::{
     builtin_procedure_deprecation, builtin_procedure_signature, call_is_write,
     is_ontology_procedure, is_ontology_store_op, is_ontology_write_procedure, is_void_procedure,
-    value_matches_proc_type, ProcSignature, BUILTIN_PROCEDURE_SIGNATURES,
+    value_matches_proc_type, ProcSignature, BUILTIN_PROCEDURE_SIGNATURES, CHECKPOINT_PROCEDURE,
 };
 pub use redo::{
     legacy_property_encoding, props_from_json, split_legacy_property_encoding, IndexDetailSpec,

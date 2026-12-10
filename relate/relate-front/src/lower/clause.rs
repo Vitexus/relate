@@ -113,7 +113,7 @@ pub(super) fn lower_clause(c: &cl::Clause) -> Result<mdb::Clause> {
         | cl::Clause::CreateGraphType(_)
         | cl::Clause::AlterCurrentGraphType(_)
         | cl::Clause::AlterDatabase(_) => lower_schema_ddl(c)?,
-        cl::Clause::Finish => mdb::Clause::Finish,
+        cl::Clause::Finish(_) => mdb::Clause::Finish,
         cl::Clause::LoadCSV(l) => mdb::Clause::LoadCsv {
             with_headers: l.with_headers,
             url: lower_expr(&l.source)?,
@@ -186,7 +186,7 @@ fn is_legacy_range_form(ix: &cl::CreateIndexClause) -> bool {
         && ix.properties.len() == 1
         && ix.with_properties.is_empty()
         && matches!(ix.options, cl::OptionsForm::Absent)
-        && matches!(ix.kind, cl::IndexKind::Range)
+        && matches!(&ix.kind, cl::IndexKind::Range)
         && ix
             .name
             .as_ref()
@@ -298,82 +298,13 @@ pub(super) fn lower_projections(items: &[cl::ReturnItem]) -> Result<Vec<mdb::Pro
     items
         .iter()
         .map(|i| {
-            let expr = if i.all {
-                mdb::Expr::Star
-            } else {
-                lower_expr(&i.expr)?
-            };
             Ok(mdb::Projection {
-                source_text: column_label(&i.expr, &i.source_text, &expr),
-                expr,
+                source_text: i.source_text.clone(),
+                expr: lower_expr(&i.expr)?,
                 alias: i.alias.clone(),
             })
         })
         .collect()
-}
-
-/// Column label for an unaliased projection: the parser's verbatim source
-/// text, except for aggregate aliases (`percentile_cont`, `stdev_samp`,
-/// …) whose column name follows the CIP-128 canonical function name
-/// resolved during expression lowering. Doing the rewrite once at
-/// lowering time keeps [`relate_ir::Projection::output_name`] a plain
-/// field read.
-fn column_label(
-    parsed: &cl::Expr,
-    source_text: &Option<String>,
-    lowered: &mdb::Expr,
-) -> Option<String> {
-    let display = match lowered {
-        // CIP-128: aggregate aliases execute under their canonical name
-        // (`percentile_cont` → `percentileCont`); the column name follows.
-        // Scoped to the function-call arm: `RETURN (1 + 2)` keeps its
-        // parens in the column name, matching Neo4j.
-        mdb::Expr::Function { name, .. } => Some(name.to_string()),
-        _ => None,
-    };
-    call_label_or_source(parsed, source_text, display.as_deref())
-}
-
-/// The column-label policy's one core, shared by the lowering's
-/// [`column_label`] and its authored twin above: the verbatim source
-/// text, except for a function call whose column name follows its
-/// display spelling — `display` already resolved by the caller (the
-/// lowering's resolved name, the alias table's display spelling), and
-/// `unwrapped_call_source` splicing the argument-list source in
-/// lockstep with the AST (`Expr::Paren` is unwrapped by `lower_expr`,
-/// so the parsed side unwraps — and strips the matching outer parens
-/// from the text — in lockstep).
-fn call_label_or_source(
-    parsed: &cl::Expr,
-    source_text: &Option<String>,
-    display: Option<&str>,
-) -> Option<String> {
-    let src = source_text.as_ref()?;
-    if let (Some(display), Some(args_src)) = (display, unwrapped_call_source(parsed, src)) {
-        return Some(format!("{display}{args_src}"));
-    }
-    Some(src.clone())
-}
-
-/// If `parsed` is a (possibly parenthesized) function call, returns the
-/// argument-list substring of `src` starting at the call's `(`. Advances
-/// the AST and text views in lockstep so a parse/text mismatch degrades
-/// to `None` rather than desynchronizing.
-fn unwrapped_call_source<'a>(parsed: &cl::Expr, src: &'a str) -> Option<&'a str> {
-    let mut inner = parsed;
-    let mut text = src;
-    while let cl::Expr::Paren(p) = inner {
-        let stripped = text
-            .strip_prefix('(')
-            .and_then(|s| s.strip_suffix(')'))
-            .map(str::trim)?;
-        inner = p;
-        text = stripped;
-    }
-    if !matches!(inner, cl::Expr::FunctionCall(_)) {
-        return None;
-    }
-    text.find('(').map(|open| &text[open..])
 }
 
 pub fn lower_order(items: &[cl::OrderByItem]) -> Result<Vec<mdb::OrderItem>> {
@@ -486,10 +417,10 @@ struct MatchWhereHalves {
 
 /// ADR-0678's window split, one lowering for both halves: a searching
 /// MATCH's outer WHERE splits at its top-level `AND` conjuncts (the one
-/// canonical [`flatten_and`](super::expr::flatten_and), paren-transparent
-/// so `(a AND s)` splits like its paren-free spelling) — the conjuncts
-/// that never mention the `SCORE AS` variable stay the MATCH's
-/// `where_clause`, the mentioning ones become the SEARCH clause's
+/// canonical [`flatten_binary`](crate::ast::tree::flatten_binary),
+/// paren-transparent so `(a AND s)` splits like its paren-free spelling) —
+/// the conjuncts that never mention the `SCORE AS` variable stay the
+/// MATCH's `where_clause`, the mentioning ones become the SEARCH clause's
 /// `post_where`. Which half carries which conjunct, and why the score
 /// cannot join the window's count, is `SearchClause::post_where`'s
 /// contract — the one statement of the rule (ADR-0678). A MATCH with no
@@ -510,7 +441,7 @@ fn split_match_where(m: &cl::MatchClause) -> Result<MatchWhereHalves> {
         });
     };
     let mut conjuncts = Vec::new();
-    super::expr::flatten_and(where_expr, &mut conjuncts);
+    crate::ast::tree::flatten_binary(where_expr, "AND", &mut conjuncts);
     // The score half is the whole-tree mention test (ADR-0678's split):
     // a score reference inside a correlated subquery or comprehension
     // body is still a score conjunct — the scope collector would miss
@@ -595,3 +526,7 @@ fn lower_search_spec(binding_var: &SmallName, spec: &cl::SearchSpec) -> Result<m
         }),
     })
 }
+
+#[cfg(test)]
+#[path = "clause_tests.rs"]
+mod tests;

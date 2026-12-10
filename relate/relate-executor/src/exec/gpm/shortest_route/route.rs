@@ -2,44 +2,36 @@
 //! resolved once, picks the searches; each (start, end) partition binds
 //! its selected trails the way the GPM walker does.
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
-use relate_core::{Error, NodeId, RelId, Result, Value};
+use relate_core::{NodeId, RelId, Result, Value};
 use relate_ir::{NodePattern, PathPattern};
 
 use crate::ctx::ExecCtx;
-use crate::eval::bytecode::{NodeBytecode, PreparedBytecode};
-use crate::eval::predicate_holds;
 use crate::exec::candidates::node_ok;
 use crate::exec::gpm::{gpm_bind_node, unbounded_dfs_cap};
-use crate::exec::kernels::program::InternedLabels;
 use crate::pattern_walk::{bind_path_names, bind_rel_stub_list, memoized_path_rung};
 use crate::row::{Row, RowRung};
 use crate::shortest::{path_from_trail, Search};
-use crate::ExecGraph;
 
 use super::super::sink::MatchedSink;
 use super::anchor::Anchor;
+use super::fan_drivers::FanSource;
 use super::filters::{PathFilter, RouteFilters};
-use super::guard::{InnerNode, InnerPlan, Keep, QppInner, Shape};
+use super::guard::{Keep, Shape};
 use super::k_select;
+use super::ladder::LadderGate;
 use super::memoised_verdicts;
-#[cfg(test)]
-use super::note_qpp_plan;
+use super::qpp_filter::{bind_qpp_inner, build_edge_admission, QppFilters};
 use super::rel_admission;
 use super::trail_walk;
 use super::RouteCaches;
 
-/// The (s, e) pair trail reader a partition's source holds — the fn
-/// pointer spelling names it for the one sourceless call site
-/// ([`Route::no_pair_source`]); every real source is a closure.
-type PairSource = fn(NodeId, NodeId) -> Result<Vec<Vec<RelId>>>;
-
 /// How a (start, end) partition selects its trails, decided once per route
 /// in [`Route::try_new`].
 #[derive(Clone, Copy)]
-enum PartitionArm {
+pub(super) enum PartitionArm {
     /// An inline predicate filters the search: walk trails in ascending
     /// length and answer the first satisfying length.
     Filtered,
@@ -63,7 +55,7 @@ pub(super) struct Route<'a> {
     /// same-node pair before 51N23 can reject it.
     pub(super) filters: RouteFilters<'a>,
     /// The partition's selection arm, from the selector and the filters.
-    arm: PartitionArm,
+    pub(super) arm: PartitionArm,
     /// The unbounded DFS cap memo — the route-granularity spelling of the
     /// walk memo `GpmCtx::unbounded_dfs_cap` takes: filled on the first
     /// unbounded filtered partition, read by every later one, so the rel
@@ -81,7 +73,7 @@ pub(super) struct Route<'a> {
     /// The consumer's halt cell — a probe's verdict, or the collecting
     /// sink's cap-full cell: raised once it needs no more rows, read only
     /// through [`Self::halted`]. Every sink has one, so it is not optional.
-    halt: &'a Cell<bool>,
+    pub(super) halt: &'a Cell<bool>,
     /// The pattern-tier route caches (see [`RouteCaches`]): the last
     /// start's reach set and the filtered endpoint sides, one carrier the
     /// route reads both through.
@@ -105,13 +97,30 @@ impl<'a> Route<'a> {
         sink: &MatchedSink<'a, '_>,
         caches: &'a RouteCaches,
     ) -> Option<Self> {
-        // The route's halt cell and its path filter both come FROM the
-        // sink: the route stops when its sink halts, and the filter is
-        // the sink's residual applied to this pattern — the
-        // correspondences are established here, not by two caller-supplied
-        // arguments that must happen to agree.
-        let halt = sink.halt_cell();
-        let mut filters = RouteFilters::split(path, &shape, sink.residual());
+        Self::try_new_with(
+            ctx,
+            path,
+            row,
+            shape,
+            sink.residual(),
+            sink.halt_cell(),
+            caches,
+        )
+    }
+
+    /// Construct a route from an explicit residual and halt cell, shared by
+    /// the trail-emitting sink entry ([`Self::try_new`]) and the trail-free
+    /// consumer-aware entry ([`super::counted`]).
+    pub(super) fn try_new_with(
+        ctx: ExecCtx<'a>,
+        path: &'a PathPattern,
+        row: &'a Row,
+        shape: Shape<'a>,
+        residual: &'a crate::exec::pushdown::Residual<'a>,
+        halt: &'a Cell<bool>,
+        caches: &'a RouteCaches,
+    ) -> Option<Self> {
+        let mut filters = RouteFilters::split(path, &shape, residual);
         // The route's per-relationship admission (ADR-0776): the
         // pattern's own rel predicates plus the lowerable clause folds,
         // compiled once with one memo. The lowered conjuncts leave the
@@ -146,12 +155,20 @@ impl<'a> Route<'a> {
             .qpp_inner
             .as_ref()
             .map(|inner| Rc::new(QppFilters::prepare(ctx, inner)));
-        let interior = qpp_filters.as_ref().map(|filters| {
-            let filters = Rc::clone(filters);
-            memoised_verdicts(move |id: NodeId| {
-                Ok(filters.head.admits(ctx, id, row)? && filters.tail.admits(ctx, id, row)?)
-            })
-        });
+        let interior = qpp_filters
+            .as_ref()
+            .filter(|filters| !filters.is_unconstrained())
+            .map(|filters| {
+                let filters = Rc::clone(filters);
+                memoised_verdicts(move |id: NodeId| filters.admits_node(ctx, id, row))
+            });
+        let edges = shape
+            .qpp_inner
+            .as_ref()
+            .filter(|inner| !inner.edge_where.is_empty())
+            .map(|inner| {
+                build_edge_admission(ctx, inner, shape.rel, row, caches.next_admission_id())
+            });
         let rel = shape.rel;
         let search = Search {
             graph: ctx.graph,
@@ -167,6 +184,8 @@ impl<'a> Route<'a> {
             bfs: Some(&caches.bfs),
             interior,
             rels: prepared.admission,
+            edges,
+            is_reversed: false,
         };
         let route = Self {
             ctx,
@@ -242,18 +261,15 @@ impl<'a> Route<'a> {
 
     /// Push every selected row into `out` as it is bound: the row's
     /// anchoring, resolved once, picks the searches. A pattern whose
-    /// minimum exceeds its maximum matches nothing (no row, no decline —
-    /// the route took it). Declining is the anchoring's job
-    /// ([`Route::anchor`], beside the constructor's declines), never the
-    /// run's: once an anchor exists, every row it binds is pushed. The run
-    /// stops early once the sink is halted.
-    pub(super) fn run(&self, out: &mut MatchedSink<'_, '_>) -> Result<bool> {
+    /// minimum exceeds its maximum matches nothing. Declining is the
+    /// constructor's job ([`Route::try_new`]), never the run's: once a
+    /// route exists, every row it binds is pushed. The run stops early
+    /// once the sink is halted.
+    pub(super) fn run(&self, out: &mut MatchedSink<'_, '_>) -> Result<()> {
         if self.search.min > self.search.max {
-            return Ok(true);
+            return Ok(());
         }
-        let Some(anchor) = self.anchor()? else {
-            return Ok(false);
-        };
+        let anchor = self.anchor()?;
         #[cfg(test)]
         super::anchor::note_anchor(anchor.arm());
         match anchor {
@@ -266,10 +282,10 @@ impl<'a> Route<'a> {
                 self.fan_origins(&origins, way, far.as_ref(), out)?;
             }
             Anchor::Loop { starts } => {
-                self.each_of(&starts, |s| self.self_partition(s, out))?;
+                self.each_of(&starts, |s| self.pair_partition(s, s, out))?;
             }
         };
-        Ok(true)
+        Ok(())
     }
 
     /// Whether the search can decide every predicate it must evaluate, against
@@ -306,7 +322,7 @@ impl<'a> Route<'a> {
         filter.decidable_on(&probe)
     }
 
-    fn node_ok(&self, id: NodeId, np: &NodePattern, row: &Row) -> Result<bool> {
+    pub(super) fn node_ok(&self, id: NodeId, np: &NodePattern, row: &Row) -> Result<bool> {
         let ExecCtx { graph, params, .. } = self.ctx;
         node_ok(graph, id, np, row, params)
     }
@@ -352,56 +368,85 @@ impl<'a> Route<'a> {
         Ok(gpm_bind_node(self.ctx.graph, np, id, &mut row).then_some(row))
     }
 
-    /// Both endpoints fixed, a real (s, e) pair: the pair search for
-    /// single-path selectors, the bidirectional layered search for
-    /// all-path ones.
+    /// Emit one `(s, e)` endpoint-pair partition (`s == e` self-pairs included).
+    /// Distinct pairs check the last-start reachability cache before running the
+    /// pair search; self-pairs skip the reach cache.
     fn pair_partition(&self, s: NodeId, e: NodeId, out: &mut MatchedSink<'_, '_>) -> Result<()> {
         let Some(srow) = self.bind_start(s)? else {
             return Ok(());
         };
-        self.partition(
-            s,
-            e,
-            &srow,
-            out,
-            Some(|s, e| {
-                // A reachable end still takes the search below.
-                if self.caches.reach.unreachable(&self.search, s, e)? {
-                    return Ok(Vec::new());
-                }
-                self.search.pair_trails(s, e)
-            }),
-        )
-    }
-
-    /// The loop anchor's (s, s) partition: the start row, then the
-    /// partition's own constructed trails (no source — the zero-length
-    /// path at a zero bound, else the closed trails), never a search.
-    fn self_partition(&self, s: NodeId, out: &mut MatchedSink<'_, '_>) -> Result<()> {
-        let Some(srow) = self.bind_start(s)? else {
+        if s == e {
+            return self.self_partition(s, &srow, out);
+        }
+        // A reachable end still takes the search below.
+        if self.caches.reach.unreachable(&self.search, s, e)? {
             return Ok(());
-        };
-        self.partition(s, s, &srow, out, Self::no_pair_source())
+        }
+        self.distinct_partition(s, e, &srow, out, |offer| {
+            self.search.for_each_pair_trail(s, e, offer)?;
+            Ok(())
+        })
     }
 
-    /// The sourceless pair (the statically-known self-pair) — `None` for
-    /// the pair source, typed once here: the fn pointer is never
-    /// constructed or called, it only names the source type the self-pair
-    /// carries none of.
-    fn no_pair_source() -> Option<PairSource> {
-        None
-    }
-
-    /// Emit the (s, e) partition of a row with the start bound: nothing
-    /// when `e` fails the end pattern, else every trail `trails` holds for
-    /// the pair — the s = e partition is [`Self::plain_partition`]'s.
-    pub(super) fn partition(
+    /// Emit one `(s, e)` partition supplied by the shared fan driver.
+    pub(super) fn fan_partition(
         &self,
         s: NodeId,
         e: NodeId,
         srow: &Row,
         out: &mut MatchedSink<'_, '_>,
-        trails: Option<impl FnOnce(NodeId, NodeId) -> Result<Vec<Vec<RelId>>>>,
+        source: FanSource<'_>,
+    ) -> Result<()> {
+        match source {
+            FanSource::SelfPair => self.self_partition(s, srow, out),
+            FanSource::Layered { layer, far, way } => {
+                self.distinct_partition(s, e, srow, out, |offer| {
+                    layer.for_each_trail(self.ctx.graph, far, way.trail_order(), offer)?;
+                    Ok(())
+                })
+            }
+            FanSource::Swept { depth } => self.distinct_partition(s, e, srow, out, |offer| {
+                let bounded = Search {
+                    max: depth,
+                    ..self.search.clone()
+                };
+                bounded.for_each_pair_trail(s, e, offer)?;
+                Ok(())
+            }),
+        }
+    }
+
+    /// Emit one self-pair (`s == e`) partition through the route's arm.
+    fn self_partition(&self, s: NodeId, srow: &Row, out: &mut MatchedSink<'_, '_>) -> Result<()> {
+        self.dispatch_partition(s, s, srow, out, |out| {
+            self.plain_self_partition(s, srow, out)
+        })
+    }
+
+    /// Emit one distinct-pair (`s != e`) partition through the route's arm,
+    /// streaming `Plain` trails from `stream_trails`.
+    fn distinct_partition(
+        &self,
+        s: NodeId,
+        e: NodeId,
+        srow: &Row,
+        out: &mut MatchedSink<'_, '_>,
+        stream_trails: impl FnOnce(&mut dyn FnMut(&[RelId]) -> Result<bool>) -> Result<()>,
+    ) -> Result<()> {
+        self.dispatch_partition(s, e, srow, out, |out| {
+            self.plain_distinct_partition(s, e, srow, out, stream_trails)
+        })
+    }
+
+    /// Admit `(s, e)` against the end pattern and 51N23, then dispatch to
+    /// `Filtered`, `Counted`, or the caller's `Plain` trail emitter.
+    fn dispatch_partition(
+        &self,
+        s: NodeId,
+        e: NodeId,
+        srow: &Row,
+        out: &mut MatchedSink<'_, '_>,
+        emit_plain: impl FnOnce(&mut MatchedSink<'_, '_>) -> Result<()>,
     ) -> Result<()> {
         if !self.node_ok(e, self.shape.end, srow)? {
             return Ok(());
@@ -412,50 +457,66 @@ impl<'a> Route<'a> {
         match self.arm {
             PartitionArm::Filtered => self.feasible_partition(s, e, srow, out),
             PartitionArm::Counted(keep) => k_select::select_k(self, (s, e), srow, keep, out),
-            PartitionArm::Plain => self.plain_partition(s, e, srow, out, trails),
+            PartitionArm::Plain => emit_plain(out),
         }
     }
 
+    /// Whether the QPP's head and tail inner filters admit the pair — the
+    /// pair's own fact, independent of any length. Ladders ask it through
+    /// [`LadderGate`](super::ladder::LadderGate); the plain partition asks once.
     pub(super) fn qpp_endpoints_admitted(&self, head_at: NodeId, tail_at: NodeId) -> Result<bool> {
         let Some(filters) = self.qpp_filters.as_ref() else {
             return Ok(true);
         };
-        Ok(filters.head.admits(self.ctx, head_at, self.row)?
-            && filters.tail.admits(self.ctx, tail_at, self.row)?)
+        filters.admits_pair(self.ctx, head_at, tail_at, self.row)
     }
 
-    /// The unselected partition: every trail the search holds between the
-    /// pair, the zero-length path or the closed trails when `s = e`.
-    fn plain_partition(
+    /// The unselected self-pair (`s == e`) partition: the zero-length path
+    /// when `min == 0`, else every shortest closed trail through `s`.
+    fn plain_self_partition(
+        &self,
+        s: NodeId,
+        srow: &Row,
+        out: &mut MatchedSink<'_, '_>,
+    ) -> Result<()> {
+        if self.search.min == 0 {
+            self.offer_trail(s, s, &[], srow, out)?;
+            return Ok(());
+        }
+        if !self.qpp_endpoints_admitted(s, s)? {
+            return Ok(());
+        }
+        for trail in self.search.closed(s)? {
+            if self.halted() {
+                break;
+            }
+            self.offer_trail(s, s, &trail, srow, out)?;
+        }
+        Ok(())
+    }
+
+    /// The unselected distinct-pair (`s != e`) partition: admit the QPP
+    /// endpoints once, then stream trails through `stream_trails` until
+    /// exhausted or halted.
+    fn plain_distinct_partition(
         &self,
         s: NodeId,
         e: NodeId,
         srow: &Row,
         out: &mut MatchedSink<'_, '_>,
-        trails: Option<impl FnOnce(NodeId, NodeId) -> Result<Vec<Vec<RelId>>>>,
+        stream_trails: impl FnOnce(&mut dyn FnMut(&[RelId]) -> Result<bool>) -> Result<()>,
     ) -> Result<()> {
-        if s == e && self.search.min == 0 {
-            self.offer_trail(s, e, &[], srow, out)?;
-            return Ok(());
-        }
         if !self.qpp_endpoints_admitted(s, e)? {
             return Ok(());
         }
-        let trails = if s == e {
-            self.search.closed(s)?
-        } else {
-            match trails {
-                Some(trails) => trails(s, e)?,
-                None => return Err(Error::internal("a non-self partition has no trail source")),
-            }
-        };
-        for trail in &trails {
+        let mut offer = |trail: &[RelId]| -> Result<bool> {
             if self.halted() {
-                break;
+                return Ok(true);
             }
             self.offer_trail(s, e, trail, srow, out)?;
-        }
-        Ok(())
+            Ok(self.halted())
+        };
+        stream_trails(&mut offer)
     }
 
     /// 51N23 for the (s, e) partition: the spelling's runtime policy (a
@@ -464,7 +525,7 @@ impl<'a> Route<'a> {
     /// the policy would reject the pair but the MATCH's own WHERE drops it
     /// first, as live plans it ahead of the search — the partition emits
     /// nothing; the rejection itself is the `Err`.
-    fn common_end_dropped(&self, s: NodeId, e: NodeId, srow: &Row) -> Result<bool> {
+    pub(super) fn common_end_dropped(&self, s: NodeId, e: NodeId, srow: &Row) -> Result<bool> {
         let policy = self.shape.spelling.common_end_nodes();
         let Err(rejection) = policy.reject(s, e, self.search.min) else {
             return Ok(false);
@@ -493,13 +554,8 @@ impl<'a> Route<'a> {
     ) -> Result<()> {
         let max = self.walk_max();
         let mut walk = trail_walk::TrailWalk::new(self, s, e, srow);
-        for length in self.shape.min..=max {
-            // The halt fact, at the ladder head like the sibling ladders
-            // (`each_of`, the trail loop, `select_k`): once the consumer
-            // is answered, later lengths walk for nothing.
-            if self.halted() {
-                break;
-            }
+        let mut gate = LadderGate::new((s, e), self.shape.min, max);
+        while let Some(length) = gate.next(self)? {
             if walk.any_of_length(length, out)? {
                 return Ok(());
             }
@@ -582,131 +638,9 @@ impl<'a> Route<'a> {
     pub(super) fn emitted(&self) -> usize {
         self.emitted.get()
     }
-}
 
-/// Lazy bytecode state: unparsed constants until the first candidate
-/// actually reaches this node's property evaluation, matching walker error
-/// semantics when zero interior nodes are visited.
-struct LazyBytecode {
-    code: NodeBytecode,
-    prep: Option<PreparedBytecode<'static>>,
-}
-
-impl LazyBytecode {
-    fn new(code: NodeBytecode) -> Self {
-        Self { code, prep: None }
+    /// Record one emitted partition for fan-productivity tracking.
+    pub(super) fn note_emitted(&self) {
+        self.emitted.set(self.emitted.get() + 1);
     }
-
-    fn admits(&mut self, ctx: ExecCtx<'_>, id: NodeId) -> Result<bool> {
-        let prep = match &mut self.prep {
-            Some(prep) => prep,
-            slot @ None => {
-                *slot = Some(self.code.clone().prepare_owned(ctx)?);
-                slot.as_mut().expect("assigned above")
-            }
-        };
-        prep.admits(ctx, id)
-    }
-}
-
-enum InnerNodeFilter<'a> {
-    Fast {
-        labels: InternedLabels<'a>,
-        bytecode: Option<Box<RefCell<LazyBytecode>>>,
-    },
-    Fallback(&'a NodePattern),
-}
-
-impl<'a> InnerNodeFilter<'a> {
-    fn prepare(ctx: ExecCtx<'a>, node: &InnerNode<'a>) -> Self {
-        #[cfg(test)]
-        note_qpp_plan(node.plan.kind());
-        match &node.plan {
-            InnerPlan::LabelsOnly => Self::Fast {
-                labels: InternedLabels::resolve(ctx, node.pattern),
-                bytecode: None,
-            },
-            InnerPlan::Bytecode(code) => Self::Fast {
-                labels: InternedLabels::resolve(ctx, node.pattern),
-                bytecode: Some(Box::new(RefCell::new(LazyBytecode::new(code.clone())))),
-            },
-            InnerPlan::Fallback => Self::Fallback(node.pattern),
-        }
-    }
-
-    fn admits(&self, ctx: ExecCtx<'_>, id: NodeId, row: &Row) -> Result<bool> {
-        match self {
-            Self::Fast { labels, bytecode } => {
-                if !labels.admits(ctx.graph, id) {
-                    return Ok(false);
-                }
-                match bytecode {
-                    Some(cell) => cell.borrow_mut().admits(ctx, id),
-                    None => Ok(true),
-                }
-            }
-            Self::Fallback(np) => qpp_node_ok(ctx, id, np, row),
-        }
-    }
-}
-
-/// Prepared boundary node filters for both endpoints of a 1-hop QPP unit.
-struct QppFilters<'a> {
-    head: InnerNodeFilter<'a>,
-    tail: InnerNodeFilter<'a>,
-}
-
-impl<'a> QppFilters<'a> {
-    fn prepare(ctx: ExecCtx<'a>, inner: &QppInner<'a>) -> Self {
-        let head = InnerNodeFilter::prepare(ctx, &inner.head);
-        let tail = InnerNodeFilter::prepare(ctx, &inner.tail);
-        Self { head, tail }
-    }
-}
-
-/// Bind group-variable lists for a 1-hop QPP's inner head and tail nodes along
-/// `trail`.
-fn bind_qpp_inner(
-    row: &mut Row,
-    graph: &ExecGraph<'_>,
-    inner: &QppInner<'_>,
-    s: NodeId,
-    trail: &[RelId],
-) {
-    if inner.head.pattern.variable.is_none() && inner.tail.pattern.variable.is_none() {
-        return;
-    }
-    let path = path_from_trail(graph, s, trail);
-    let node_vals: Vec<Value> = path
-        .nodes
-        .into_iter()
-        .map(|n| Value::Node(n.into()))
-        .collect();
-    let k = trail.len();
-    let heads = &node_vals[..k];
-    let tails = &node_vals[1..];
-    for (var, slice) in [
-        (inner.head.pattern.variable.as_ref(), heads),
-        (inner.tail.pattern.variable.as_ref(), tails),
-    ] {
-        if let Some(var) = var {
-            row.insert(var.to_string(), Value::List(slice.to_vec().into()));
-        }
-    }
-}
-
-/// Evaluate a 1-hop QPP inner node pattern (labels, property map, and optional
-/// inline `WHERE`) against `id` using general tree evaluation.
-fn qpp_node_ok(ctx: ExecCtx<'_>, id: NodeId, np: &NodePattern, row: &Row) -> Result<bool> {
-    if !node_ok(ctx.graph, id, np, row, ctx.params)? {
-        return Ok(false);
-    }
-    let Some(where_expr) = &np.where_clause else {
-        return Ok(true);
-    };
-    let mut probe = row.clone();
-    if !gpm_bind_node(ctx.graph, np, id, &mut probe) {
-        return Ok(false);
-    }
-    predicate_holds(ctx.graph, &probe, where_expr, ctx.params)
 }

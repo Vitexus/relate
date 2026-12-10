@@ -661,13 +661,20 @@ test-opencode-review-post:
 	$(PYTHON) $(CURDIR)/scripts/tests/test_opencode_review_post.py
 
 ## test-pr-classify: Unit-test the PR classifier — the pure policy, the
-##   diff cut, the state-document layer, and the pinned contract, one
+##   diff cut, the state-document layer, the large-PR transport, and the pinned contract, one
 ##   test module per source module (scripts/pr_classify*.py)
 test-pr-classify:
 	$(PYTHON) $(CURDIR)/scripts/tests/test_pr_classify.py
 	$(PYTHON) $(CURDIR)/scripts/tests/test_pr_classify_diff.py
 	$(PYTHON) $(CURDIR)/scripts/tests/test_pr_classify_state.py
 	$(PYTHON) $(CURDIR)/scripts/tests/test_pr_classify_contract.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_pr_classify_io.py
+
+## test-pr-review-map: Unit-test the PR architecture review map — workspace
+##   graph parsing, auto-zoom module edges, Mermaid rendering, and sticky
+##   comment upsert (scripts/pr_review_map*.py)
+test-pr-review-map:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_pr_review_map.py
 
 ## test-install-sh: Offline stub-curl harness for distribution/install.sh
 test-install-sh:
@@ -687,6 +694,13 @@ test-sign-repo-metadata:
 ##   tree publishes; skips without dpkg-deb or gpg)
 test-build-apt-repo:
 	sh $(CURDIR)/scripts/tests/test_build_apt_repo.sh
+
+## test-android-aar: The Android AAR publisher suite (scripts/android-aar.sh):
+##   publish resolves a relative --out from any working directory before
+##   signing and zipping the Central Portal bundle under the group path
+##   (the v1.6.0 Central publish died on the opposite)
+test-android-aar:
+	sh $(CURDIR)/scripts/tests/test_android_aar.sh
 
 ## test-common-sh: The scripts/lib/common.sh helper suite — sha256_of's
 ##   bare-hex contract holds whatever the file's name looks like (the
@@ -748,14 +762,14 @@ test-load-perf-scripts:
 ## test-scripts: Every scripts/tests suite through one owner — the CI lanes
 ##   run this aggregate; membership is enforced by test_makefile_targets.sh
 test-scripts: test-compare-loadtest test-install-sh test-sign-repo-metadata \
-	test-build-apt-repo test-common-sh \
+	test-build-apt-repo test-android-aar test-common-sh \
 	test-stage-setup-scripts \
 	test-baseline-scripts test-bolt-compat-scripts test-adr-scripts \
 	test-release-scripts test-front-bench-scripts test-opencode-review-post \
 	test-stamp-swift-package \
 	test-build-xcframework test-rename-residuals test-merge-test-binaries \
 	test-makefile-targets test-premerge-check \
-	test-load-perf-scripts test-pr-classify
+	test-load-perf-scripts test-pr-classify test-pr-review-map
 
 VERSION ?= $(shell sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
 

@@ -128,7 +128,8 @@ fn unreadable_parquet_versions_gate_before_wal_recovery() {
     let dir = tempfile::tempdir().unwrap();
     for target in parquet_stores(dir.path()) {
         checkpointed_store_with_torn_tail(&target);
-        for version in [9, 99] {
+        let first_unreadable = crate::version::manifest::WIDE_ONTOLOGY_VERSION + 1;
+        for version in [first_unreadable, 99] {
             rewrite_manifest_version(&target, version);
             assert_failed_open_preserves_wal(
                 &target,
@@ -196,4 +197,49 @@ fn fresh_stores_open_and_write_wal_magic() {
     open_store::<relate_executor::Graph>(&bundle).unwrap();
     let segment = vfs::read_to_vec(&*bundle.vfs, "wal/00000001.log").unwrap();
     assert!(segment.starts_with(MAGIC), "bundle segment magic");
+}
+
+#[test]
+fn caller_supplied_memory_vfs_opens_classic_codec_readonly_without_wal() {
+    let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
+    let target = StoreTarget::from_vfs_with_codec_opening(
+        Arc::clone(&vfs),
+        SnapshotCodecKind::Json,
+        OpenMode::ReadOnly,
+        None,
+    )
+    .unwrap();
+    assert!(target.wal_is_memory());
+
+    let (graph, wal) = open_store_readonly::<relate_executor::Graph>(&target).unwrap();
+    assert_eq!(graph.live_node_count(), 0);
+    assert_eq!(wal.lsn, 0);
+    assert!(
+        vfs.list_dir("").unwrap().is_empty(),
+        "read-only classic open over MemoryVfs must not mutate the caller's VFS"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn caller_supplied_durable_vfs_refuses_classic_codec_readonly_without_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs: Arc<dyn Vfs> = Arc::new(NativeVfs::new(dir.path().to_path_buf()));
+    let target = StoreTarget::from_vfs_with_codec_opening(
+        Arc::clone(&vfs),
+        SnapshotCodecKind::Json,
+        OpenMode::ReadOnly,
+        None,
+    )
+    .unwrap();
+    assert!(!target.wal_is_memory());
+
+    let err = open_store_readonly::<relate_executor::Graph>(&target)
+        .err()
+        .expect("durable classic VFS without WAL must still fail closed per ADR-0136");
+    assert!(
+        err.to_string()
+            .contains("read-only open requires an existing WAL"),
+        "{err}"
+    );
 }

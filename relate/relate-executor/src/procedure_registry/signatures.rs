@@ -2,7 +2,7 @@
 //! procedure's signature and catalog metadata, kept under the file-size rule
 //! by the compact constructors.
 
-use super::{ProcSignature, RowProducer};
+use super::{ProcSignature, RowProducer, CHECKPOINT_PROCEDURE};
 use crate::catalog_meta::{DeprecatedBy, ProcArgMeta};
 
 /// The identical return-column list `db.info` and `dbms.info` share
@@ -87,6 +87,33 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
     // test in `procedure_registry`'s tests; engine classification
     // (`writes`, `executable`, `listed`) lives in these rows alone. The
     // seed set answers neo4j-graphrag's writer (relatedb/relate#862).
+    ProcSignature::read("apoc.algo.dijkstra")
+        .described("Computes the weighted shortest path between startNode and endNode over relationships matching relTypesAndDirections using non-negative numeric edge weights from weightPropertyName (with optional defaultWeight when the property is missing).")
+        .args(&[
+            ProcArgMeta::described("startNode", "The source node of the weighted shortest path.", "NODE"),
+            ProcArgMeta::described("endNode", "The target node of the weighted shortest path.", "NODE"),
+            ProcArgMeta::described(
+                "relTypesAndDirections",
+                "Pipe-separated relationship type and direction filters (e.g. 'ROAD>', '<RAIL', 'KNOWS', or '' for any).",
+                "STRING",
+            ),
+            ProcArgMeta::described(
+                "weightPropertyName",
+                "Relationship property holding the non-negative numeric edge weight.",
+                "STRING",
+            ),
+            ProcArgMeta::with_default(
+                "defaultWeight",
+                "Optional fallback weight when weightPropertyName is absent; null or NaN skips unweighted edges.",
+                "FLOAT",
+                "null",
+            ),
+        ])
+        .returns(&[
+            ProcArgMeta::described("path", "The minimum-weight path from startNode to endNode.", "PATH"),
+            ProcArgMeta::described("weight", "The total accumulated weight along path.", "FLOAT"),
+        ])
+        .rows(RowProducer::ApocAlgoDijkstra),
     ProcSignature::write("apoc.create.addLabels")
         .described("Compatibility (ADR-0699): adds the labels through Cypher's dynamic labels — `SET nodes:$(labels)`.")
         .writes()
@@ -112,12 +139,34 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
             ),
         ])
         .returns(&[ProcArgMeta::described("rel", "The merged relationship.", "RELATIONSHIP")]),
+    // ADR-0846: the APOC meta-schema map Neo4j's MCP server
+    // (`mcp-neo4j-cypher`) reads for `get_neo4j_schema`
+    // (relatedb/relate#1500). A Rust row producer over the ADR-0112
+    // inferred-schema scan — the ADR-0699 Cypher-body form cannot build
+    // the dynamic-keyed output map. `config` is accepted and ignored:
+    // every count is exact (upstream's sampled per-direction counts are
+    // an artifact the consumer never reads).
+    ProcSignature::read("apoc.meta.schema")
+        .works_on_system()
+        .described("Compatibility (ADR-0846): the APOC meta-schema map — one map keyed by label and relationship type, with counts, inferred property types and the catalog's index/constraint flags. The config map is accepted and ignored; counts are exact.")
+        .args(&[ProcArgMeta::with_default(
+            "config",
+            "The APOC config map (`sample`, `maxRels`, …). Accepted and ignored; counts are exact.",
+            "MAP",
+            "{}",
+        )])
+        .returns(&[ProcArgMeta::described(
+            "value",
+            "The meta-schema map, keyed by label and relationship type.",
+            "MAP",
+        )])
+        .rows(RowProducer::ApocMetaSchema),
     // Neo4j 2026.05 still lists the older singular
     // `db.awaitIndex` alongside the current plural
     // `db.awaitIndexes` (see the worked "Combining all
     // commands" example table, which lists both as distinct real
-    // procedures) -- kept here purely as a catalog entry, like every other
-    // `SHOW PROCEDURES`-only name in this list.
+    // procedures). Indexes build synchronously, so the wait is already
+    // satisfied; the producer only refuses a name no index carries.
     ProcSignature::read("db.awaitIndex")
         .works_on_system()
         .described("Wait for an index to come online (for example: CALL db.awaitIndex(\"MyIndex\", 300)).")
@@ -125,26 +174,27 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
             ProcArgMeta::described("indexName", "The name of the index to await.", "STRING"),
             AWAIT_INDEX_TIMEOUT,
         ])
-        .executable(false),
+        .rows(RowProducer::DbAwaitIndex),
     ProcSignature::read("db.awaitIndexes")
         .works_on_system()
         .described("Wait for all indexes to come online (for example: CALL db.awaitIndexes(300)).")
         .args(&[AWAIT_INDEX_TIMEOUT]),
-    ProcSignature::dbms("db.checkpoint")
+    ProcSignature::dbms(CHECKPOINT_PROCEDURE)
         .works_on_system()
+        .writes_files()
         .described("Initiate and wait for a new check point, or wait any already on-going check point to complete. Note that this temporarily disables the `db.checkpoint.iops.limit` setting in order to make the check point complete faster. This might cause transaction throughput to degrade slightly, due to increased IO load.")
         .returns(&[
             ProcArgMeta::described("success", "Whether the checkpoint succeeded.", "BOOLEAN"),
             ProcArgMeta::described("message", "A human-readable status message.", "STRING"),
         ])
-        .executable(false),
+        .rows(RowProducer::DbCheckpoint),
     ProcSignature::dbms("db.clearQueryCaches")
         .admin()
         .works_on_system()
         .described("Clears all query caches.")
         .executable(false),
     ProcSignature::write("db.create.setNodeVectorProperty")
-        .described("Compatibility (ADR-0699): stores the embedding as a list property — the Cypher `SET node[key] = vector` the dynamic property key expresses.")
+        .described("Compatibility (ADR-0699, ADR-0822): stores the embedding as a vector property of the default kind — the Cypher `SET node[key] = vector(vector, size(vector))` the dynamic property key expresses.")
         .writes()
         .args(&[
             ProcArgMeta::described("node", "The node on which the new property will be stored.", "NODE"),
@@ -152,7 +202,7 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
             ProcArgMeta::described("vector", "The embedding to store.", "LIST<FLOAT>"),
         ]),
     ProcSignature::write("db.create.setRelationshipVectorProperty")
-        .described("Compatibility (ADR-0699): stores the embedding as a list property — the Cypher `SET relationship[key] = vector` the dynamic property key expresses.")
+        .described("Compatibility (ADR-0699, ADR-0822): stores the embedding as a vector property of the default kind — the Cypher `SET relationship[key] = vector(vector, size(vector))` the dynamic property key expresses.")
         .writes()
         .args(&[
             ProcArgMeta::described(
@@ -284,9 +334,7 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
     // `writes: true` on set/drop/apply routes their statements to the
     // write path (the facade's `write_route`, ADR-0121);
     // `store_level: true` on set/drop alone is the store-op classification
-    // the facade's statement-level gates read (ADR-0120 §3); statements
-    // routed to `system_ontologies` fail ADR-0229 §1's gate before
-    // `writes` could matter there.
+    // the facade's statement-level gates read (ADR-0120 §3).
     ProcSignature::schema("db.ontology.apply")
         .described(
             "Apply the stored ontology of the current database to its graph type, replacing the existing \
@@ -301,8 +349,12 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
             ProcArgMeta::described("constraintsDropped", "Number of constraints dropped.", "INTEGER"),
             ProcArgMeta::described(
                 "skipped",
-                "Ontology parts without a graph type equivalent, not applied.",
-                "LIST<STRING>",
+                "Ontology parts without a graph type equivalent, not applied. Each entry is a map with \
+                 the keys `element` (the ontology entry id), `property` (the property id within the \
+                 element, null for element-level reports), `kind` (one of NOT_REPRESENTABLE_TYPE, \
+                 NO_EQUIVALENT, EMPTY_ELEMENT, AMBIGUOUS_RELATIONSHIP_TYPE) and `message` (the \
+                 human-readable report).",
+                "LIST<MAP<STRING, ANY>>",
             ),
         ]),
     ProcSignature::schema("db.ontology.drop")
@@ -491,5 +543,6 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
     // system-database-capable, so `works_on_system` stays off.
     ProcSignature::dbms("tx.setMetaData")
         .described("Attaches a map of data to the transaction. The data will be printed when listing queries, and inserted into the query log.")
-        .args(&[ProcArgMeta::new("metadata", "MAP")]),
+        .args(&[ProcArgMeta::new("metadata", "MAP")])
+        .rows(RowProducer::TxSetMetaData),
 ];

@@ -52,8 +52,7 @@ use relate_markdown as md;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-use super::ReplayWindow;
-use crate::snapshot::DeferredOpenAction;
+use super::{OpenTail, ReplayWindow};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::SnapshotCodecKind;
 use crate::StoreTarget;
@@ -85,12 +84,14 @@ pub(crate) use adoption::{
     adoption_refusal, adoption_rename_error, prepare_legacy_engine_dir_vfs, AdoptionVerdict,
     EngineEntry,
 };
+pub(crate) use exclude::VaultExclusions;
 pub(crate) use layout::{
     engine_dir, engine_dir_probe_error, legacy_sidecar_error, LegacySidecarRepair, SidecarSpelling,
     ENGINE_DIR, LEGACY_ENGINE_DIR, MANIFEST, WAL_DIR,
 };
 pub(crate) use manifest::{
-    has_store_files, read_manifest, read_manifest_cold, ManifestProbe, VaultManifest,
+    has_store_files, manifest_exclude, read_manifest, read_manifest_cold, ManifestProbe,
+    VaultManifest,
 };
 use vault::*;
 
@@ -253,6 +254,16 @@ fn parse_body_name_list(names: &str) -> Option<Vec<String>> {
 pub fn recorded_body_properties(target: &StoreTarget) -> Result<MarkdownBodyProperties> {
     Ok(read_manifest(target)?
         .map(|manifest| manifest.bodies)
+        .unwrap_or_default())
+}
+
+/// The label → key property pairs the sidecar records as learned (the
+/// property each label's node files are named by): empty when the store
+/// has no sidecar yet. The open tail turns each pair into the label's
+/// implicit uniqueness constraint (ADR-0406 §2).
+pub fn recorded_label_keys(target: &StoreTarget) -> Result<BTreeMap<String, String>> {
+    Ok(read_manifest(target)?
+        .map(|manifest| manifest.learned.keys)
         .unwrap_or_default())
 }
 
@@ -465,20 +476,39 @@ fn rel_identity(
 
 /// Whether the vault changed on disk since the last checkpoint — the
 /// dirty-WAL open guard (ADR-0406 §5), through the one `vault_matches`
-/// predicate. `false` when there is no manifest yet.
-fn vault_changed_since_checkpoint(target: &StoreTarget) -> Result<bool> {
+/// predicate. `false` when there is no manifest yet. The walk runs
+/// under the open's one admission set (ADR-0804) — the same value the
+/// load's walk admitted, threaded through the open tail: an edited
+/// `markdown.exclude` between the checkpoint and this open shifts the
+/// admission, and a guard walking the older set would pass an older
+/// expectation over a differently-admitted base — the exact replay
+/// this guard exists to refuse.
+fn vault_changed_since_checkpoint(
+    target: &StoreTarget,
+    exclusions: &VaultExclusions,
+) -> Result<bool> {
     let Some(manifest) = read_manifest(target)? else {
         return Ok(false);
     };
-    Ok(!vault_matches_stat_first(&*target.vfs(), &manifest)?)
+    Ok(!vault_matches_stat_first(
+        &VaultWalk::new(&*target.vfs(), exclusions),
+        &manifest,
+    )?)
 }
 
 /// The markdown store's dirty-WAL open guard (ADR-0406 §5): with WAL
 /// records past the checkpoint LSN, replaying deltas over a vault that
 /// changed underneath is refused instead of corrupting the base. The
-/// codec owns the policy; `open` dispatches per codec.
-fn check_open_guard(target: &StoreTarget, window: ReplayWindow) -> Result<()> {
-    if window.wal_lsn > window.checkpoint_lsn && vault_changed_since_checkpoint(target)? {
+/// codec owns the policy; `open` dispatches per codec. The guard walks
+/// under the open's admission set (ADR-0804) — the one value the
+/// load's walk admitted.
+fn check_open_guard(
+    target: &StoreTarget,
+    window: &ReplayWindow,
+    exclusions: &VaultExclusions,
+) -> Result<()> {
+    if window.wal_lsn > window.checkpoint_lsn && vault_changed_since_checkpoint(target, exclusions)?
+    {
         return Err(md::vault_error(
             "the markdown vault changed on disk while uncheckpointed writes were pending; \
              reopen without the edits or recover from a checkpointed state",
@@ -492,14 +522,16 @@ fn check_open_guard(target: &StoreTarget, window: ReplayWindow) -> Result<()> {
 /// refused — then, the base proven safe, the load's deferred
 /// re-baseline publishes, so the edits the load picked up become the
 /// guard's new expectation without ever bypassing the refusal. The
-/// codec owns the policy; `open` dispatches per codec.
+/// codec owns the policy; the ops table's markdown row dispatches it,
+/// the session's admission set riding beside the shared tail
+/// (ADR-0804) — the row's own parameter, never a field on the tail.
 pub(crate) fn finish_open(
     target: &StoreTarget,
-    window: ReplayWindow,
-    deferred: Option<DeferredOpenAction>,
+    tail: OpenTail,
+    exclusions: &VaultExclusions,
 ) -> Result<()> {
-    check_open_guard(target, window)?;
-    match deferred {
+    check_open_guard(target, &tail.window, exclusions)?;
+    match tail.deferred {
         Some(action) => action.run(target),
         None => Ok(()),
     }
@@ -508,10 +540,15 @@ pub(crate) fn finish_open(
 pub(crate) fn snapshot_data_bytes(target: &StoreTarget) -> Result<u64> {
     // Summed from metadata alone — the JSON codec's twin sums without
     // reading store bytes, and so does the vault (the paths-only walk
-    // never fetches content).
+    // never fetches content) — under the exclusion set the sidecar
+    // records (ADR-0804): excluded paths are not the store's data.
+    // The cold read never refuses a legacy sidecar an info path has
+    // no business refusing. The walked entry carries the walk's own
+    // stat, so the sum reads it and never re-stats the path.
+    let exclusions = VaultExclusions::of_manifest(read_manifest_cold(target)?.as_ref());
     let mut sum = 0u64;
-    for walked in walk_paths(&*target.vfs())? {
-        sum = sum.saturating_add(target.vfs.metadata(&walked.path)?.len);
+    for walked in VaultWalk::new(&*target.vfs(), &exclusions).paths()? {
+        sum = sum.saturating_add(walked.meta.len);
     }
     if target.vfs.exists(MANIFEST)? {
         sum = sum.saturating_add(target.vfs.metadata(MANIFEST)?.len);
@@ -520,11 +557,13 @@ pub(crate) fn snapshot_data_bytes(target: &StoreTarget) -> Result<u64> {
 }
 
 mod checkpoint;
+mod exclude;
 mod journal;
 mod label_keys;
 mod load;
 mod manifest;
 mod ontology;
+mod refusals;
 mod vault;
 mod views;
 
@@ -558,6 +597,40 @@ pub(crate) fn prepare_lease(
         ));
     }
     Ok(markdown.then_some(SnapshotCodecKind::Markdown))
+}
+
+/// Whether a caller-supplied VFS target (already known to hold no published
+/// sidecar manifest and no WAL at the default VFS prefix) may attach a virtual
+/// empty in-memory WAL for read-only loading (ADR-0807): allowed iff neither
+/// engine directory (`.relate/wal` nor `.cypherlite/wal`) holds WAL segments.
+pub(crate) fn admits_virtual_readonly_wal(target: &StoreTarget) -> Result<bool> {
+    let vfs = target.vfs();
+    for spelling in SidecarSpelling::ALL {
+        if crate::wal::has_segments(&*vfs, spelling.wal_dir())? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Construct a read-only native target for a never-bootstrapped markdown
+/// vault (ADR-0807): backed by the vault's native root VFS and an empty
+/// in-memory WAL, with no native lease or WAL directory on disk.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn unbootstrapped_readonly_target(
+    dir: std::path::PathBuf,
+    vfs: std::sync::Arc<dyn crate::Vfs>,
+) -> Result<StoreTarget> {
+    crate::on_vfs_with_empty_memory_wal(vfs, Some(dir), SnapshotCodecKind::Markdown)
+}
+
+/// Whether `vfs` holds unbootstrapped markdown-vault evidence: committed
+/// ontology evidence (`ontology.yaml` / `ontology.json` or a `relate.yaml`
+/// declaring `markdown.ontology`) or at least one non-hidden, non-reserved
+/// `.md` node file anywhere under the root.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn has_unbootstrapped_vault_evidence(vfs: &dyn crate::Vfs) -> Result<bool> {
+    Ok(ontology::has_committed_ontology_evidence(vfs)? || vault::has_node_file(vfs)?)
 }
 
 #[cfg(test)]

@@ -46,30 +46,19 @@ fn exists_constraints_require_their_properties() {
     assert_eq!(
         mapping.body.node_types[0].properties,
         [
-            GraphTypePropertyType {
-                name: SmallName::from_name("a"),
-                value_type: TypeExpr::Predefined {
-                    kind: PredefinedKind::String,
-                    not_null: true,
-                },
-                default_value: None,
-                inline_constraint: None,
-            },
-            GraphTypePropertyType {
-                name: SmallName::from_name("b"),
-                value_type: TypeExpr::Predefined {
-                    kind: PredefinedKind::Any,
-                    not_null: true,
-                },
-                default_value: None,
-                inline_constraint: None,
-            },
+            not_null_property("a", PredefinedKind::String),
+            not_null_property("b", PredefinedKind::Any),
         ]
     );
     assert!(mapping.body.constraints.is_empty());
     assert_eq!(
-        mapping.skipped,
-        ["untyped property N.b (not representable)"]
+        rendered(&mapping.skipped),
+        [row(
+            "N",
+            Some("b"),
+            "NOT_REPRESENTABLE_TYPE",
+            "untyped property N.b (not representable)"
+        )]
     );
 }
 
@@ -227,9 +216,12 @@ fn an_element_with_no_representable_content_is_dropped_keeping_constraints() {
              "constraints":{"id_key":{"type":"KEY","properties":["id"]}}}}"#);
     let mapping = to_graph_type_body(&doc).expect("converts");
     assert!(mapping.body.node_types.is_empty());
-    assert!(mapping
-        .skipped
-        .contains(&"element type Empty has no representable content".to_owned()));
+    assert!(rendered(&mapping.skipped).contains(&row(
+        "Empty",
+        None,
+        "EMPTY_ELEMENT",
+        "element type Empty has no representable content"
+    )));
     assert_eq!(
         mapping.body.constraints,
         vec![expected_constraint(
@@ -282,7 +274,7 @@ fn flags_and_constraint_objects_become_named_definitions() {
     let doc = doc(r#","nodes":{"N":{"label":"N",
              "properties":{
                  "a":{"type":"STRING"},
-                 "zeta":{"type":"STRING","name":"zed","unique":true},
+                 "zeta":{"type":"STRING","unique":true},
                  "id":{"type":"STRING","key":true}},
              "constraints":{
                  "n_ba":{"type":"KEY","properties":["a","zeta"],"name":"n_ba"},
@@ -296,7 +288,7 @@ fn flags_and_constraint_objects_become_named_definitions() {
                 Some("n_ba"),
                 "N",
                 false,
-                &["a", "zed"],
+                &["a", "zeta"],
                 GraphTypeConstraintVerb::Key,
                 true,
             ),
@@ -311,10 +303,10 @@ fn flags_and_constraint_objects_become_named_definitions() {
             // Then the decode-derived flag entries, in property order,
             // under the library's generated names.
             expected_constraint(
-                Some("zed_N_uniq"),
+                Some("zeta_N_uniq"),
                 "N",
                 false,
-                &["zed"],
+                &["zeta"],
                 GraphTypeConstraintVerb::Unique,
                 true,
             ),
@@ -346,15 +338,7 @@ fn relationship_constraint_definitions_target_the_edge_type() {
     let mapping = to_graph_type_body(&doc).expect("converts");
     assert_eq!(
         mapping.body.edge_types[0].properties,
-        [GraphTypePropertyType {
-            name: SmallName::from_name("since"),
-            value_type: TypeExpr::Predefined {
-                kind: PredefinedKind::Date,
-                not_null: true,
-            },
-            default_value: None,
-            inline_constraint: None,
-        }]
+        [not_null_property("since", PredefinedKind::Date)]
     );
     assert_eq!(
         mapping.body.constraints,
@@ -380,8 +364,10 @@ fn relationship_constraint_definitions_target_the_edge_type() {
 }
 
 /// A `KEY`/`UNIQUE` entry over a property whose resolved name is empty
-/// — a blank display `name` on an optional unrepresentable property,
-/// the one silent path the declaration guards miss (such a property
+/// — a blank property **id** (since 2.0.0 removed the display `name`
+/// member, the resolved name is the id, ADR-0874 §2) on an optional
+/// unrepresentable property, the one silent path the declaration
+/// guards miss (such a property
 /// declares nothing, so its empty name never fails there; the core
 /// validation set Relate runs does not include the library's
 /// blank-name rule) — is refused, restoring the old converter's
@@ -390,32 +376,29 @@ fn relationship_constraint_definitions_target_the_edge_type() {
 /// document's explicit object meet the same guard, never a definition
 /// over the empty name.
 #[test]
-fn key_and_unique_entries_over_an_empty_resolved_name_fail() {
-    // The `key` flag, decode-expanded into a KEY entry listing `p`.
-    let flagged = node_doc(
-        json!({"p": {"type": "ANY", "name": "", "key": true}}),
-        json!({}),
-    );
+fn key_and_unique_entries_over_an_empty_property_id_fail() {
+    // The `key` flag, decode-expanded into a KEY entry listing `""`.
+    let flagged = node_doc(json!({"": {"type": "ANY", "key": true}}), json!({}));
     let err = to_graph_type_body(&flagged).expect_err("an empty asserted name fails");
     let text = err.to_string();
     assert!(matches!(&err, OntologyError::Mapping(_)), "{text}");
     assert!(text.contains("Ontology node 'N'"), "{text}");
     assert!(
-        text.contains("property '' is asserted by a constraint entry"),
+        text.contains("constraint 'key_N_' lists the empty property name"),
         "{text}"
     );
     assert!(text.contains("non-empty"), "{text}");
 
-    // The explicit `UNIQUE` entry, naming the same blank-named
+    // The explicit `UNIQUE` entry, naming the same blank-id
     // property — one uniform guard, one refusal.
     let listed = node_doc(
-        json!({"p": {"type": "ANY", "name": ""}}),
-        json!({"c": {"type": "UNIQUE", "properties": ["p"]}}),
+        json!({"": {"type": "ANY"}}),
+        json!({"c": {"type": "UNIQUE", "properties": [""]}}),
     );
     let err = to_graph_type_body(&listed).expect_err("an empty listed name fails");
     assert!(
         err.to_string()
-            .contains("property '' is asserted by a constraint entry"),
+            .contains("constraint 'c' lists the empty property name"),
         "{err}"
     );
 }

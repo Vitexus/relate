@@ -26,7 +26,7 @@ use relate_test_support::pokec::{open, PokecShape};
 use relate_test_support::profiler::{sample, DEFAULT_FREQUENCY};
 
 use self::groups::{Group, Run, GROUPS};
-use crate::alloc;
+use relate_test_support::counting_alloc as alloc;
 
 /// The process's peak resident set size so far, in bytes. Monotonic, so a
 /// group's own peak is only readable in a fresh process (`--group NAME`).
@@ -151,7 +151,8 @@ fn plan_evidence(out: &QueryResult) -> String {
                 "{} [kernel={} rows={} db_hits={} hops={} walks={} node_reads={}]",
                 node.operator,
                 m.kernel.map_or("-", |k| k.as_str()),
-                m.rows,
+                m.rows
+                    .map_or_else(|| "-".to_string(), |rows| rows.to_string()),
                 m.db_hits,
                 m.reads.hops,
                 m.reads.neighbor_walks,

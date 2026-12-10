@@ -4,8 +4,10 @@
 //! (`relate_ir::is_pred_op`, including mirrored comparisons and two-property
 //! comparisons on the same node), null checks (`IS [NOT] NULL`), and
 //! multi-entry property maps over a single node variable into a flat
-//! `Vec<Op>` program. Row-invariant bounds are evaluated lazily once per stage
-//! on the first candidate that reaches the program, and a stage-owned
+//! `Vec<Op>` program. Row-invariant bounds are evaluated lazily once per stage,
+//! when the first `LoadConst` that reads one is reached (a left operand that
+//! decides every row never evaluates, and so never raises, the bound behind
+//! it), and a stage-owned
 //! `Vec<Value>` stack is reused across candidates (zero per-candidate stack
 //! allocation). Every binary and unary operation delegates to the canonical
 //! `eval::binary_pure` and `eval::unary` implementations.
@@ -17,10 +19,11 @@ use relate_ir::{is_pred_op, var_prop_named, BinaryOp, Expr, UnaryOp};
 use relate_names::{NamedToken, SmallName};
 
 use crate::ctx::ExecCtx;
-use crate::eval::{
-    binary_pure, bound_is_row_invariant, eval, flip_cmp, left_decides, predicate_value_holds, unary,
-};
-use crate::row::Row;
+use crate::eval::case_fold::{cmp_case_folded, CaseFold, CaseFoldCmpOp, FoldedSides};
+use crate::eval::function::unwrap_case_fold_expr;
+use crate::eval::ValueScope;
+use crate::eval::{binary_pure, eval, flip_cmp, left_decides};
+use crate::eval::{predicate_value_holds, unary};
 
 /// Maximum instruction count admitted by a single compiled node predicate.
 /// Expressions exceeding this budget decline cleanly to the general walker.
@@ -35,12 +38,23 @@ const MAX_BYTECODE_DEPTH: usize = 32;
 enum Op {
     /// Push `graph.node_prop_resolved(node, &keys[idx]).unwrap_or(Value::Null)`.
     LoadProp(u16),
-    /// Push `prepared_consts[idx].clone()`.
+    /// Push `consts[idx]`, evaluating that row-invariant bound on first use.
     LoadConst(u16),
     /// Pop `(lhs, rhs)` and push `binary_pure(op, lhs, rhs)?`.
     Binary(BinaryOp),
     /// Pop `v` and push `unary(op, v)?`.
     Unary(UnaryOp),
+    /// Validate that the top-of-stack value is `Value::String` or `Value::Null`
+    /// without modifying the stack (preserves left-to-right `toLower`/`toUpper`
+    /// type-error precedence before evaluating a right-hand `LoadConst`).
+    CheckString,
+    /// Pop `v` and push `fold.eval_value(ctx.graph, v)?`.
+    CaseFold(CaseFold),
+    /// Pop `(lhs, rhs)` and push `cmp_case_folded(ctx.graph, op, sides, lhs, rhs)?`.
+    CaseFoldCmp {
+        op: CaseFoldCmpOp,
+        sides: FoldedSides,
+    },
     /// `AND`/`OR` short-circuit: when the left operand on top of the stack
     /// decides the result (false for `AND`, true for `OR` — never null),
     /// replace it with that boolean and jump to the instruction at the
@@ -50,8 +64,10 @@ enum Op {
     JumpIfDecided { decisive: bool, target: u16 },
 }
 
-/// A compiled single-node predicate program over one variable.
-#[derive(Clone, Debug)]
+/// A compiled single-node predicate program over one variable. The
+/// empty program every constructor starts from is [`Self::default`], the
+/// one spelling of the zeroed program.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct NodeBytecode {
     ops: Vec<Op>,
     keys: Vec<NamedToken>,
@@ -63,77 +79,126 @@ pub(crate) struct NodeBytecode {
 /// reusable evaluation stack.
 pub(crate) struct PreparedBytecode<'a> {
     code: Cow<'a, NodeBytecode>,
-    consts: Vec<Value>,
+    consts: Vec<Option<Value>>,
     stack: Vec<Value>,
     prop_buffers: Vec<Vec<Option<Value>>>,
 }
 
 enum Operand<'e> {
-    Prop(NamedToken),
+    Prop {
+        key: NamedToken,
+        fold: Option<CaseFold>,
+    },
     Bound(&'e Expr),
 }
 
-fn operand<'e>(var: &SmallName, expr: &'e Expr) -> Option<Operand<'e>> {
-    if let Some((v, key)) = var_prop_named(expr) {
-        if v == var {
-            Some(Operand::Prop(key))
-        } else {
-            None
+impl Operand<'_> {
+    fn fold(&self) -> Option<CaseFold> {
+        match self {
+            Self::Prop { fold, .. } => *fold,
+            Self::Bound(_) => None,
         }
-    } else if bound_is_row_invariant(expr) {
-        Some(Operand::Bound(expr))
-    } else {
-        None
     }
 }
 
-type PreparedParts = (Vec<Value>, Vec<Value>, Vec<Vec<Option<Value>>>);
+/// One comparison operand: the node's own property (optionally wrapped in
+/// `toLower`/`toUpper`), or a bound the scope admits ([`ValueScope::admits_bound`]
+/// — invariant, and not a VALUE binding of the node's own variable).
+fn operand<'e>(var: &SmallName, expr: &'e Expr, scope: ValueScope<'_>) -> Option<Operand<'e>> {
+    if let Some((v, key)) = var_prop_named(expr) {
+        return (v == var).then_some(Operand::Prop { key, fold: None });
+    }
+    if let Some((fold, inner)) = unwrap_case_fold_expr(expr) {
+        if let Some((v, key)) = var_prop_named(inner) {
+            if v == var {
+                return Some(Operand::Prop {
+                    key,
+                    fold: Some(fold),
+                });
+            }
+        }
+    }
+    scope
+        .admits_bound(expr, var)
+        .then_some(Operand::Bound(expr))
+}
+
+/// The once-evaluated stage parts [`PreparedBytecode`] is assembled
+/// from, as one named record: the lazily-filled row-invariant constants,
+/// the reused evaluation stack, and the per-key scratch buffers.
+struct PreparedParts {
+    consts: Vec<Option<Value>>,
+    stack: Vec<Value>,
+    prop_buffers: Vec<Vec<Option<Value>>>,
+}
+
+/// The value of row-invariant bound `idx`, evaluated on the first read and
+/// cached for the rest of the stage. A raising bound surfaces here, at the
+/// `LoadConst` a row reaches, not when the stage is prepared.
+fn load_const<'c>(
+    ctx: ExecCtx<'_>,
+    exprs: &[Expr],
+    cache: &'c mut [Option<Value>],
+    idx: u16,
+) -> Result<&'c Value> {
+    let slot = &mut cache[usize::from(idx)];
+    if slot.is_none() {
+        *slot = Some(eval(
+            ctx.graph,
+            ctx.scope_seed(),
+            &exprs[usize::from(idx)],
+            ctx.params,
+        )?);
+    }
+    Ok(slot.as_ref().expect("the slot was filled just above"))
+}
 
 impl NodeBytecode {
     /// Compile a list of `(key, value)` property-map equality entries plus
-    /// optional additional conjuncts (all over `var`) into one [`NodeBytecode`].
+    /// optional additional conjuncts (all over `var`) into one
+    /// [`NodeBytecode`], against the VALUE `scope` the clause runs under.
     ///
     /// `var` may be `None` when the node pattern is anonymous and only
     /// property-map entries are present; if any `conjuncts` are supplied
     /// without a variable name, compilation declines (`None`).
-    pub(crate) fn compile_entries_and_exprs<'a>(
+    pub(crate) fn compile_entries_and_exprs_in_scope<'a>(
         var: Option<&SmallName>,
         entries: impl IntoIterator<Item = (NamedToken, &'a Expr)>,
         conjuncts: impl IntoIterator<Item = &'a Expr>,
+        scope: ValueScope<'_>,
     ) -> Option<Self> {
-        let mut code = Self {
-            ops: Vec::new(),
-            keys: Vec::new(),
-            consts: Vec::new(),
-        };
+        let mut code = Self::default();
         for (key, value) in entries {
+            // The entry protocol's one admission: a map entry's bound has
+            // no conjunct variable of its own, so scope-invariance is the
+            // whole proof — stated here, at the protocol's entry, never
+            // re-proven deeper in the compiler.
+            if !scope.bound_invariant(value) {
+                return None;
+            }
             code.emit_conjunct(|c| c.emit_prop_cmp(key, BinaryOp::Eq, value))?;
         }
         for expr in conjuncts {
             let var = var?;
-            code.emit_conjunct(|c| c.emit_bool(var, expr, 0))?;
+            code.emit_conjunct(|c| c.emit_bool(var, expr, 0, scope))?;
         }
         (!code.ops.is_empty()).then_some(code)
     }
 
-    /// Compile a single comparison predicate into bytecode.
+    /// Compile a single comparison predicate into bytecode. The bound
+    /// arrives admission-proven — the kernel's entry collection
+    /// (`exec/kernels/program.rs`) proves
+    /// [`ValueScope::bound_invariant`] once beside the `Prog::Cmp` form
+    /// it compiles to the same bound.
     pub(crate) fn from_cmp(key: NamedToken, op: BinaryOp, bound: &Expr) -> Option<Self> {
-        let mut code = Self {
-            ops: Vec::new(),
-            keys: Vec::new(),
-            consts: Vec::new(),
-        };
+        let mut code = Self::default();
         code.emit_prop_cmp(key, op, bound)?;
         Some(code)
     }
 
     /// Compile a single null-check predicate into bytecode.
     pub(crate) fn from_null(key: NamedToken, is_null: bool) -> Option<Self> {
-        let mut code = Self {
-            ops: Vec::new(),
-            keys: Vec::new(),
-            consts: Vec::new(),
-        };
+        let mut code = Self::default();
         let k = code.intern_key(key)?;
         code.push_op(Op::LoadProp(k))?;
         code.push_op(Op::Unary(if is_null {
@@ -144,39 +209,46 @@ impl NodeBytecode {
         Some(code)
     }
 
-    fn prepare_parts(&self, ctx: ExecCtx<'_>) -> Result<PreparedParts> {
-        let empty = Row::new();
-        let mut consts = Vec::with_capacity(self.consts.len());
-        for expr in &self.consts {
-            consts.push(eval(ctx.graph, &empty, expr, ctx.params)?);
-        }
+    fn prepare_parts(&self) -> PreparedParts {
+        let consts = vec![None; self.consts.len()];
         let mut prop_buffers = Vec::with_capacity(self.keys.len());
         for _ in 0..self.keys.len() {
             prop_buffers.push(Vec::new());
         }
-        Ok((consts, Vec::with_capacity(8), prop_buffers))
+        PreparedParts {
+            consts,
+            stack: Vec::with_capacity(8),
+            prop_buffers,
+        }
     }
 
-    /// Lazily evaluate all row-invariant constant operands once per stage.
-    pub(crate) fn prepare(&self, ctx: ExecCtx<'_>) -> Result<PreparedBytecode<'_>> {
-        let (consts, stack, prop_buffers) = self.prepare_parts(ctx)?;
-        Ok(PreparedBytecode {
-            code: Cow::Borrowed(self),
-            consts,
-            stack,
-            prop_buffers,
-        })
+    /// Prepare stage state; each row-invariant bound is evaluated once, on
+    /// first use, not here.
+    pub(crate) fn prepare(&self, _ctx: ExecCtx<'_>) -> Result<PreparedBytecode<'_>> {
+        Ok(Self::assemble(self.prepare_parts(), Cow::Borrowed(self)))
     }
 
     /// Prepare a stage-owned [`PreparedBytecode`] directly from an owned [`NodeBytecode`].
-    pub(crate) fn prepare_owned(self, ctx: ExecCtx<'_>) -> Result<PreparedBytecode<'static>> {
-        let (consts, stack, prop_buffers) = self.prepare_parts(ctx)?;
-        Ok(PreparedBytecode {
-            code: Cow::Owned(self),
+    pub(crate) fn prepare_owned(self, _ctx: ExecCtx<'_>) -> Result<PreparedBytecode<'static>> {
+        Ok(Self::assemble(self.prepare_parts(), Cow::Owned(self)))
+    }
+
+    /// The one assembly of a prepared stage: the parts a stage's
+    /// predicates prepare once ([`Self::prepare_parts`]) around the code
+    /// they belong to, so the `PreparedParts` destructure and the
+    /// `PreparedBytecode` field set are stated once.
+    fn assemble(parts: PreparedParts, code: Cow<'_, NodeBytecode>) -> PreparedBytecode<'_> {
+        let PreparedParts {
             consts,
             stack,
             prop_buffers,
-        })
+        } = parts;
+        PreparedBytecode {
+            code,
+            consts,
+            stack,
+            prop_buffers,
+        }
     }
 
     fn push_op(&mut self, op: Op) -> Option<()> {
@@ -235,10 +307,15 @@ impl NodeBytecode {
         Some(idx)
     }
 
+    /// Emit one property-vs-bound comparison. The bound arrives
+    /// admission-proven by each protocol at its entry — the entry
+    /// collection ([`Self::compile_entries_and_exprs_in_scope`]) and
+    /// [`Self::from_cmp`] prove
+    /// [`ValueScope::bound_invariant`] once, the comparison arms of
+    /// [`Self::emit_bool`] through [`operand`]'s
+    /// [`ValueScope::admits_bound`] — so the shared emitter states the
+    /// proof's contract and never re-runs it.
     fn emit_prop_cmp(&mut self, key: NamedToken, op: BinaryOp, bound: &Expr) -> Option<()> {
-        if !bound_is_row_invariant(bound) {
-            return None;
-        }
         let k = self.intern_key(key)?;
         let c = self.push_const(bound.clone())?;
         self.push_op(Op::LoadProp(k))?;
@@ -246,7 +323,72 @@ impl NodeBytecode {
         self.push_op(Op::Binary(op))
     }
 
-    fn emit_bool(&mut self, var: &SmallName, expr: &Expr, depth: usize) -> Option<()> {
+    fn emit_raw_operand(&mut self, opd: Operand<'_>) -> Option<()> {
+        match opd {
+            Operand::Prop { key, .. } => {
+                let k = self.intern_key(key)?;
+                self.push_op(Op::LoadProp(k))
+            }
+            Operand::Bound(expr) => {
+                let c = self.push_const(expr.clone())?;
+                self.push_op(Op::LoadConst(c))
+            }
+        }
+    }
+
+    fn emit_operand(&mut self, opd: Operand<'_>) -> Option<()> {
+        let fold = opd.fold();
+        self.emit_raw_operand(opd)?;
+        if let Some(fold) = fold {
+            self.push_op(Op::CaseFold(fold))?;
+        }
+        Some(())
+    }
+
+    fn emit_folded_cmp(
+        &mut self,
+        op: CaseFoldCmpOp,
+        sides: FoldedSides,
+        lhs: Operand<'_>,
+        rhs: Operand<'_>,
+    ) -> Option<()> {
+        self.emit_raw_operand(lhs)?;
+        if sides.left.is_some() {
+            self.push_op(Op::CheckString)?;
+        }
+        self.emit_raw_operand(rhs)?;
+        self.push_op(Op::CaseFoldCmp { op, sides })
+    }
+
+    fn emit_cmp(&mut self, op: BinaryOp, lhs: Operand<'_>, rhs: Operand<'_>) -> Option<()> {
+        if matches!((&lhs, &rhs), (Operand::Bound(_), Operand::Bound(_))) {
+            return None;
+        }
+        if let Some(cmp_op) = CaseFoldCmpOp::from_binary(op) {
+            if let Some(sides) = FoldedSides::from_folds(lhs.fold(), rhs.fold()) {
+                return self.emit_folded_cmp(cmp_op, sides, lhs, rhs);
+            }
+        }
+        match (lhs, rhs) {
+            (Operand::Bound(b), Operand::Prop { key: k, fold: None }) => {
+                let oriented_op = flip_cmp(op)?;
+                self.emit_prop_cmp(k, oriented_op, b)
+            }
+            (lhs, rhs) => {
+                self.emit_operand(lhs)?;
+                self.emit_operand(rhs)?;
+                self.push_op(Op::Binary(op))
+            }
+        }
+    }
+
+    fn emit_bool(
+        &mut self,
+        var: &SmallName,
+        expr: &Expr,
+        depth: usize,
+        scope: ValueScope<'_>,
+    ) -> Option<()> {
         if depth >= MAX_BYTECODE_DEPTH {
             return None;
         }
@@ -256,44 +398,34 @@ impl NodeBytecode {
                 left,
                 right,
             } => {
-                self.emit_bool(var, left, depth + 1)?;
-                self.emit_short_circuit(*op, |c| c.emit_bool(var, right, depth + 1))
+                self.emit_bool(var, left, depth + 1, scope)?;
+                self.emit_short_circuit(*op, |c| c.emit_bool(var, right, depth + 1, scope))
             }
             Expr::Unary {
                 op: UnaryOp::Not,
                 expr: inner,
             } => {
-                self.emit_bool(var, inner, depth + 1)?;
+                self.emit_bool(var, inner, depth + 1, scope)?;
                 self.push_op(Op::Unary(UnaryOp::Not))
             }
             Expr::Unary {
                 op: op @ (UnaryOp::IsNull | UnaryOp::IsNotNull),
                 expr: inner,
-            } => {
-                let (v, key) = var_prop_named(inner)?;
-                if v != var {
-                    return None;
+            } => match operand(var, inner, scope)? {
+                Operand::Prop { key, fold } => {
+                    let k = self.intern_key(key)?;
+                    self.push_op(Op::LoadProp(k))?;
+                    if fold.is_some() {
+                        self.push_op(Op::CheckString)?;
+                    }
+                    self.push_op(Op::Unary(*op))
                 }
-                let k = self.intern_key(key)?;
-                self.push_op(Op::LoadProp(k))?;
-                self.push_op(Op::Unary(*op))
-            }
+                Operand::Bound(_) => None,
+            },
             Expr::Binary { op, left, right } if is_pred_op(*op) => {
-                match (operand(var, left)?, operand(var, right)?) {
-                    (Operand::Prop(lk), Operand::Prop(rk)) => {
-                        let lk_idx = self.intern_key(lk)?;
-                        let rk_idx = self.intern_key(rk)?;
-                        self.push_op(Op::LoadProp(lk_idx))?;
-                        self.push_op(Op::LoadProp(rk_idx))?;
-                        self.push_op(Op::Binary(*op))
-                    }
-                    (Operand::Prop(k), Operand::Bound(b)) => self.emit_prop_cmp(k, *op, b),
-                    (Operand::Bound(b), Operand::Prop(k)) => {
-                        let oriented_op = flip_cmp(*op)?;
-                        self.emit_prop_cmp(k, oriented_op, b)
-                    }
-                    (Operand::Bound(_), Operand::Bound(_)) => None,
-                }
+                let lhs = operand(var, left, scope)?;
+                let rhs = operand(var, right, scope)?;
+                self.emit_cmp(*op, lhs, rhs)
             }
             _ => None,
         }
@@ -302,22 +434,23 @@ impl NodeBytecode {
 
 impl PreparedBytecode<'_> {
     fn eval_program(
-        ops: &[Op],
-        consts: &[Value],
+        ctx: ExecCtx<'_>,
+        code: &NodeBytecode,
+        consts: &mut [Option<Value>],
         stack: &mut Vec<Value>,
         cancel: Option<&CancelToken>,
         mut load_prop: impl FnMut(u16) -> Value,
     ) -> Result<bool> {
         stack.clear();
         let mut pc = 0;
-        while let Some(&op) = ops.get(pc) {
+        while let Some(&op) = code.ops.get(pc) {
             pc += 1;
             match op {
                 Op::LoadProp(idx) => {
                     stack.push(load_prop(idx));
                 }
                 Op::LoadConst(idx) => {
-                    stack.push(consts[idx as usize].clone());
+                    stack.push(load_const(ctx, &code.consts, consts, idx)?.clone());
                 }
                 Op::Binary(bin_op) => {
                     let rhs = stack.pop().expect("bytecode stack underflow (rhs)");
@@ -327,6 +460,19 @@ impl PreparedBytecode<'_> {
                 Op::Unary(un_op) => {
                     let v = stack.pop().expect("bytecode stack underflow (unary)");
                     stack.push(unary(un_op, v)?);
+                }
+                Op::CheckString => {
+                    let v = stack.last().expect("bytecode stack underflow (check)");
+                    CaseFold::admit_arg(v)?;
+                }
+                Op::CaseFold(fold) => {
+                    let v = stack.pop().expect("bytecode stack underflow (case fold)");
+                    stack.push(fold.eval_value(ctx.graph, v)?);
+                }
+                Op::CaseFoldCmp { op: bin_op, sides } => {
+                    let rhs = stack.pop().expect("bytecode stack underflow (rhs)");
+                    let lhs = stack.pop().expect("bytecode stack underflow (lhs)");
+                    stack.push(cmp_case_folded(ctx.graph, bin_op, sides, lhs, rhs)?);
                 }
                 Op::JumpIfDecided { decisive, target } => {
                     let left = stack.last_mut().expect("bytecode stack underflow (jump)");
@@ -349,8 +495,9 @@ impl PreparedBytecode<'_> {
         let keys = &self.code.keys;
         let cancel = ctx.graph.cancel_token();
         Self::eval_program(
-            &self.code.ops,
-            &self.consts,
+            ctx,
+            &self.code,
+            &mut self.consts,
             &mut self.stack,
             cancel,
             |idx| {
@@ -387,7 +534,7 @@ impl PreparedBytecode<'_> {
         if let [Op::LoadProp(k), Op::LoadConst(c), Op::Binary(bin_op)] = self.code.ops.as_slice() {
             if is_pred_op(*bin_op) {
                 let key = &self.code.keys[*k as usize];
-                let lit = &self.consts[*c as usize];
+                let lit = load_const(ctx, &self.code.consts, &mut self.consts, *c)?;
                 if ctx
                     .graph
                     .node_filter_range(ids, key, *bin_op, lit, mask.as_mut_slice())
@@ -410,8 +557,9 @@ impl PreparedBytecode<'_> {
         let snapshot = *mask;
         for idx in snapshot.iter_set(ids.len()) {
             let passed = Self::eval_program(
-                &self.code.ops,
-                &self.consts,
+                ctx,
+                &self.code,
+                &mut self.consts,
                 &mut self.stack,
                 cancel,
                 |k_idx| {

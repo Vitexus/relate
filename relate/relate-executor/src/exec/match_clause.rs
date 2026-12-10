@@ -14,23 +14,24 @@ use std::cell::Cell;
 
 use relate_core::Result;
 use relate_ir::{Clause, Expr, MatchMode, PathPattern};
-use relate_names::SmallName;
 use relate_planner::MatchStrategy;
 
 use crate::ctx::ExecCtx;
 use crate::eval::candidate_passes;
+use crate::exec::order_basis::OrderBasis;
+use crate::exec::ordered_source;
 use crate::frontier_decline::FrontierDeclineReason;
 use crate::metrics::KernelRung;
 use crate::overlay::ExecGraph;
 use crate::row::{Row, RowRung};
 use crate::UsedSet;
 
-use super::batch::try_scan_filter_batch;
-use super::expr_safety::is_bare_node_scan_of;
+use super::batch::try_scan_filter_batch_into;
 use super::frontier::frontier_run::{try_frontier_rows, FrontierRows};
 use super::frontier::ms_bfs::BatchExistsOutcome;
 use super::hash_join::hash_join_answer;
 use super::kernels;
+use super::ladder_facts::{LadderFacts, MatchClauseInputs, MatchOperator};
 use super::match_stage_cache::{MatchStageCache, ScopeCache};
 use super::one_path::{match_one_path, ResolvedPatterns};
 use super::pattern_policies::binds_a_null_in_any;
@@ -44,85 +45,11 @@ use super::sink::{finish_match_row, SinkProjection};
 /// side A.
 const HUB_JOIN_BOUNDARY: usize = 1;
 
-/// Which operator took one `MATCH` clause down the ladder — the one
-/// operator-state vocabulary (LABS-1117). The two facts the dispatcher
-/// records project from this single value: [`MatchOperator::BatchChain`]
-/// is the ADR-0468 `batched` fact, and [`MatchOperator::Rung`] carries
-/// the clause's `KernelRung` (the walker included). The ladder returns
-/// it, so a nested evaluation cannot contribute or overwrite one.
-#[derive(Clone, Copy)]
-pub(crate) enum MatchOperator {
-    /// ADR-0468 (LABS-359): the batch scan/filter/project chain over
-    /// `Chunk`.
-    BatchChain,
-    /// The traversal rung that served the clause: a contracted kernel
-    /// (ADR-0473), the frontier rung (ADR-0478), or the per-row walker
-    /// (every decline's home).
-    Rung(KernelRung),
-}
-
-/// The ladder's two non-row facts, one value the dispatcher carries to the
-/// PROFILE tick: the operator that served the clause, and why the frontier
-/// family did not (LABS-1437: the plan-time gate or the run-time decline).
-/// Like the operator, the decline travels in the return value, so a nested
-/// evaluation's ladder run cannot contribute or overwrite the enclosing
-/// clause's.
-#[derive(Clone, Copy)]
-pub(crate) struct LadderFacts {
-    pub(crate) operator: MatchOperator,
-    pub(crate) frontier_decline: Option<FrontierDeclineReason>,
-}
-
-impl LadderFacts {
-    /// A clause the per-row walker runs without the ladder (a `SEARCH`
-    /// `MATCH`): the walker's rung, no frontier decline.
-    pub(crate) fn walker() -> Self {
-        LadderFacts {
-            operator: MatchOperator::Rung(KernelRung::Walker),
-            frontier_decline: None,
-        }
-    }
-}
-
 /// What the operator ladder returns: the clause's rows and the
 /// [`LadderFacts`] that describe how they were produced.
 pub(crate) struct LadderRun {
     pub(crate) rows: Vec<Row>,
     pub(crate) facts: LadderFacts,
-}
-
-/// The clause inputs the operator ladder reads, bundled so the ladder's
-/// signature carries one value for the `MATCH` clause itself beside the
-/// statement context (the cap, projection, suffix and fold).
-#[derive(Clone, Copy)]
-pub(crate) struct MatchClauseInputs<'a> {
-    pub(crate) optional: bool,
-    pub(crate) match_mode: MatchMode,
-    pub(crate) patterns: &'a [PathPattern],
-    pub(crate) where_clause: Option<&'a Expr>,
-}
-
-impl MatchOperator {
-    /// Whether the operator hands the dispatch layer a finished,
-    /// **uncharged** container (ADR-0463, LABS-1077): the batch chain and
-    /// the contracted chain/hub-star kernels build the whole container
-    /// before returning, so the dispatcher charges its rows at the
-    /// landing — while the walker (`match_clause.rs`) and the frontier
-    /// rung (`frontier_run.rs`) charge every row at their own emission
-    /// points and arrive charged. The one spelling of the
-    /// charge-ownership fact, spelled exhaustively — a later rung fails
-    /// compilation here until its charge owner is decided, never
-    /// inheriting a silent default.
-    pub(crate) fn hands_dispatch_a_finished_container(&self) -> bool {
-        match self {
-            MatchOperator::BatchChain | MatchOperator::Rung(KernelRung::Chain { .. }) => true,
-            // The self-charging rungs: their emission points charge
-            // every row before it lands, so their containers arrive
-            // already charged.
-            MatchOperator::Rung(KernelRung::FrontierNfa)
-            | MatchOperator::Rung(KernelRung::Walker) => false,
-        }
-    }
 }
 
 /// Run one `MATCH` clause the folds declined down the operator ladder:
@@ -292,63 +219,42 @@ pub(crate) fn run_match_operator_ladder(
     // it and the kernel rung passes it as the rows mode's halt — one
     // read, so the two ends cannot drift (the ordered and distinct caps
     // answer `None` and keep the walker with their semantics intact).
-    let plain_want = cap.as_ref().and_then(MatchCap::plain_want);
-    // A bare node scan under an id-ordered window belongs to the walker: its
+    // A bare node scan under an ordered window belongs to the walker: its
     // start-node loop stops once the window is full, where a finished-
     // container rung would build a row for every candidate first.
-    let id_ordered_scan = fold
-        .is_some_and(|fold| is_id_ordered_node_scan(&rows, optional, patterns, where_clause, fold));
-    let chain_eligible =
-        (cap.is_none() || plain_want.is_some()) && projection.is_none() && !id_ordered_scan;
-    // The two finished-container rungs share the gate, and the kernel is
-    // tried only once the chain declined — one decision, so the second
-    // rung cannot drift from the first. A plain cap's want rides as the
-    // chain's halt (LABS-1452) and the kernel's rows-mode halt (LABS-990,
-    // ADR-0524). A rung that returns a finished container hands its rows
-    // to the fold (when one rides) right here, so the clause still
-    // collects nothing.
-    let finished = if chain_eligible {
-        match try_scan_filter_batch(
-            ctx,
+    let ordered_scan = fold.is_some_and(|fold| {
+        ordered_source::is_ordered_node_scan(
+            ctx.graph,
             &rows,
             optional,
-            match_mode,
             patterns,
             where_clause,
-            plain_want,
-        )? {
-            Some(rows) => Some((rows, MatchOperator::BatchChain)),
-            None => kernels::try_match_kernel(
-                ctx,
-                &rows,
-                optional,
-                match_mode,
-                patterns,
-                where_clause,
-                plain_want,
-            )?
-            .map(|(rows, rung)| (rows, MatchOperator::Rung(rung))),
+            fold,
+        )
+    });
+    let mut rung_rows = Vec::new();
+    let emit = |batch: Vec<Row>| -> Result<()> {
+        if let Some(fold) = fold {
+            fold.offer_container(ctx.graph, batch)
+        } else {
+            rung_rows.extend(batch);
+            Ok(())
         }
-    } else {
-        None
     };
-    if let Some((rows, operator)) = finished {
-        let Some(fold) = fold else {
-            return Ok(LadderRun {
-                rows,
-                facts: LadderFacts {
-                    operator,
-                    frontier_decline,
-                },
-            });
-        };
-        fold.offer_container(ctx.graph, rows)?;
+    if let Some(facts) = try_chain_or_kernel_rung(
+        ctx,
+        &rows,
+        clause,
+        cap.as_ref(),
+        ordered_scan,
+        projection,
+        suffix,
+        frontier_decline,
+        emit,
+    )? {
         return Ok(LadderRun {
-            rows: Vec::new(),
-            facts: LadderFacts {
-                operator,
-                frontier_decline,
-            },
+            rows: rung_rows,
+            facts,
         });
     }
     let reduce = build_match_reduce(
@@ -378,23 +284,71 @@ pub(crate) fn run_match_operator_ladder(
             },
         });
     }
-    // Every rung above declined: the walker is this clause's rung, and
-    // the ladder's return value carries it (LABS-1117).
+    // Every rung above declined: the per-row walk is this clause's.
+    walk_clause(
+        ctx,
+        rows,
+        clause,
+        cap.as_mut(),
+        projection,
+        fold,
+        cache,
+        frontier_decline,
+    )
+}
+
+/// The per-row walk of a clause every rung above declined, and the rung its
+/// [`LadderRun`] carries (LABS-1117): the shortest-path route when it took any
+/// of the clause's (pattern, row) evaluations inside that walk (ADR-0814), the
+/// walker otherwise. A standalone clause carries no stage cache, so the one
+/// `match_clause` would resolve for itself is built here, giving the route's
+/// served fact a home the ladder can read.
+#[allow(clippy::too_many_arguments)]
+fn walk_clause(
+    ctx: ExecCtx<'_>,
+    rows: Vec<Row>,
+    clause: MatchClauseInputs<'_>,
+    cap: Option<&mut MatchCap<'_>>,
+    projection: Option<&SinkProjection<'_>>,
+    fold: Option<&dyn RowFold>,
+    cache: Option<&MatchStageCache<'_>>,
+    frontier_decline: Option<FrontierDeclineReason>,
+) -> Result<LadderRun> {
+    let MatchClauseInputs {
+        optional,
+        match_mode,
+        patterns,
+        where_clause,
+    } = clause;
+    let owned_stage;
+    let stage = match cache {
+        Some(stage) => stage,
+        None => {
+            owned_stage = MatchStageCache::new(ctx.graph, patterns, match_mode, where_clause);
+            &owned_stage
+        }
+    };
+    let rows = match_clause(
+        ctx,
+        rows,
+        optional,
+        match_mode,
+        patterns,
+        where_clause,
+        cap,
+        projection,
+        fold,
+        Some(stage),
+    )?;
+    let rung = if stage.resolved.route_served() {
+        KernelRung::ShortestRoute
+    } else {
+        KernelRung::Walker
+    };
     Ok(LadderRun {
-        rows: match_clause(
-            ctx,
-            rows,
-            optional,
-            match_mode,
-            patterns,
-            where_clause,
-            cap.as_mut(),
-            projection,
-            fold,
-            cache,
-        )?,
+        rows,
         facts: LadderFacts {
-            operator: MatchOperator::Rung(KernelRung::Walker),
+            operator: MatchOperator::Rung(rung),
             frontier_decline,
         },
     })
@@ -498,26 +452,52 @@ fn try_join_ladder(
     Ok(None)
 }
 
-/// Whether the clause is one node scan over one input row that `fold`
-/// consumes as a top-k window ordered ascending by that node's id: the shape
-/// whose answer is the first `keep` rows of an id-ascending scan
-/// ([`is_bare_node_scan_of`] owns what a scan the walker may stop is).
-fn is_id_ordered_node_scan(
+/// Try the ADR-0468 scan-filter batch chain, then `kernels::try_match_kernel`
+/// (`MorselPipeline`), delivering produced row batches to `emit`.
+#[allow(clippy::too_many_arguments)]
+fn try_chain_or_kernel_rung(
+    ctx: ExecCtx<'_>,
     rows: &[Row],
-    optional: bool,
-    patterns: &[PathPattern],
-    where_clause: Option<&Expr>,
-    fold: &dyn RowFold,
-) -> bool {
-    let ([_], false, [path]) = (rows, optional, patterns) else {
-        return false;
+    clause: MatchClauseInputs<'_>,
+    cap: Option<&MatchCap<'_>>,
+    ordered_scan: bool,
+    projection: Option<&SinkProjection<'_>>,
+    suffix: &[Clause],
+    frontier_decline: Option<FrontierDeclineReason>,
+    mut emit: impl FnMut(Vec<Row>) -> Result<()>,
+) -> Result<Option<LadderFacts>> {
+    let plain_want = cap.and_then(MatchCap::plain_want);
+    let with_projection =
+        projection.filter(|_| matches!(suffix.first(), Some(Clause::With { .. })));
+    if !((cap.is_none() || plain_want.is_some())
+        && (projection.is_none() || with_projection.is_some())
+        && !ordered_scan)
+    {
+        return Ok(None);
+    }
+    let facts = |operator| LadderFacts {
+        operator,
+        frontier_decline,
     };
-    path.nodes
-        .first()
-        .and_then(|node| node.variable.as_ref())
-        .is_some_and(|var| {
-            is_bare_node_scan_of(patterns, where_clause, var) && fold.is_id_ordered_window(var)
-        })
+    if projection.is_none() && try_scan_filter_batch_into(ctx, rows, clause, plain_want, &mut emit)?
+    {
+        return Ok(Some(facts(MatchOperator::BatchChain)));
+    }
+    let Some((kernel_out, rung)) = kernels::try_match_kernel(
+        ctx,
+        rows,
+        clause.optional,
+        clause.match_mode,
+        clause.patterns,
+        clause.where_clause,
+        plain_want,
+        with_projection,
+    )?
+    else {
+        return Ok(None);
+    };
+    emit(kernel_out)?;
+    Ok(Some(facts(MatchOperator::Rung(rung))))
 }
 
 /// The dispatch layer's finished-container charge (ADR-0463, LABS-781):
@@ -567,12 +547,12 @@ impl RowFold for TrackedFold<'_> {
         self.inner.offer(graph, row)
     }
 
-    fn is_id_ordered_window(&self, var: &SmallName) -> bool {
-        self.inner.is_id_ordered_window(var)
+    fn window_basis(&self) -> Option<OrderBasis> {
+        self.inner.window_basis()
     }
 
-    fn id_order_saturated(&self, var: &SmallName) -> bool {
-        self.inner.id_order_saturated(var)
+    fn order_saturated(&self) -> bool {
+        self.inner.order_saturated()
     }
 }
 
@@ -600,21 +580,21 @@ pub(crate) fn match_clause(
             &owned_conjuncts
         }
     };
-    let sink_filters =
-        super::match_cap::sink_filters_clause(projection, cap.as_deref(), where_clause);
     let tracked = fold.map(|inner| TrackedFold {
         inner,
         emitted: Cell::new(false),
     });
     let active_fold: Option<&dyn RowFold> = tracked.as_ref().map(|t| t as &dyn RowFold);
 
-    let reduce = (sink_filters || active_fold.is_some()).then_some(MatchReduce {
-        sink: ReduceSink::select(projection, active_fold),
+    let reduce = build_match_reduce(
+        params,
         patterns,
         where_clause,
-        params,
-        single_input: rows.len() == 1,
-    });
+        rows.len(),
+        cap.as_deref(),
+        projection,
+        active_fold,
+    );
     let owned_resolved;
     let resolved: &ResolvedPatterns<'_> = match cache {
         Some(c) => &c.resolved,

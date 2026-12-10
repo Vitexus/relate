@@ -15,15 +15,30 @@ use std::sync::Arc;
 use relate_core::file_identity::{self, FileIdentity};
 use relate_core::{parse_positive_memory_limit, Error, Result};
 
-use super::errors::{
-    byte_limit_exceeded, credentials_refused, malformed_url, not_enabled, not_utf8,
-};
+use super::errors::{byte_limit_exceeded, credentials_refused, malformed_url, not_enabled};
 use super::remote::{CsvRemote, RemoteUrl};
 use super::LOAD_CSV_MAX_BYTES_CEILING;
 
 /// The default per-file byte limit (8 MiB, ADR-0081), named here so every
 /// surface's help and spec can cite the one constant.
 pub const DEFAULT_LOAD_CSV_MAX_BYTES: u64 = 8_388_608;
+
+/// The scheme of a local-file URL, the one prefix [`local_url_path`] and
+/// [`reported_source`] share.
+const LOCAL_URL_SCHEME: &str = "file:";
+
+/// The text after a local-file URL's `file://`, or `None` for any other
+/// spelling: the form [`CsvPolicy::classify`] validates.
+fn local_url_path(spelled: &str) -> Option<&str> {
+    spelled.strip_prefix(LOCAL_URL_SCHEME)?.strip_prefix("//")
+}
+
+/// The source `file()` reports (ADR-0861): the spelling the query used minus
+/// the local `file:` scheme, so `file:///a.csv` reads `///a.csv`. Every other
+/// spelling is returned as written; none carries a resolved host path.
+pub(crate) fn reported_source(spelled: &str) -> &str {
+    spelled.strip_prefix(LOCAL_URL_SCHEME).unwrap_or(spelled)
+}
 
 /// The range rule itself (ADR-0081): a cap is `1 <= n <= 64 MiB` — zero
 /// is never unlimited and the ceiling is never lifted. One predicate
@@ -222,7 +237,7 @@ impl CsvPolicy {
     ///   or a parent component; otherwise its one candidate is the path
     ///   joined to `root`.
     fn classify(source: &str, root: &Path) -> Result<Vec<PathBuf>> {
-        if let Some(url_path) = source.strip_prefix("file://") {
+        if let Some(url_path) = local_url_path(source) {
             // The only accepted URL form is file:///absolute/path. In
             // particular, file://localhost and file:////host are rejected.
             if !url_path.starts_with('/')
@@ -302,15 +317,15 @@ impl CsvPolicy {
     }
 
     /// The body of a validated http(s) source through the host's fetcher. The
-    /// engine re-checks the length and the encoding itself: the host's answer
-    /// is not trusted to honour the cap.
+    /// engine re-checks the length itself: the host's answer is not trusted to
+    /// honour the cap.
     pub(super) fn read_remote(&self, target: &RemoteTarget<'_>) -> Result<String> {
         let bytes = target
             .remote
             .fetch(target.url, self.max_bytes)
             .map_err(|failure| failure.into_error(self.max_bytes))?;
         self.within_limit(bytes.len())?;
-        String::from_utf8(bytes).map_err(|_| not_utf8())
+        Ok(decode_lossy(bytes))
     }
 
     pub(super) fn read(&self, target: &VerifiedTarget) -> Result<String> {
@@ -331,8 +346,15 @@ impl CsvPolicy {
             .read_to_end(&mut bytes)
             .map_err(|_| unavailable())?;
         self.within_limit(bytes.len())?;
-        String::from_utf8(bytes).map_err(|_| unavailable())
+        Ok(decode_lossy(bytes))
     }
+}
+
+/// Source bytes as text: valid UTF-8 is taken over without a copy, and each
+/// malformed sequence becomes U+FFFD, as Neo4j reads it.
+fn decode_lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 #[cfg(test)]
@@ -340,6 +362,22 @@ mod tests {
     use super::super::{local_file_url, test_root};
     use super::*;
     use std::fs;
+
+    #[test]
+    fn reported_source_drops_only_the_local_file_scheme() {
+        assert_eq!(reported_source("file:///people.csv"), "///people.csv");
+        assert_eq!(reported_source("file:///a/b.csv"), "///a/b.csv");
+        assert_eq!(reported_source("people.csv"), "people.csv");
+        assert_eq!(
+            reported_source("https://x.example/a.csv"),
+            "https://x.example/a.csv"
+        );
+        assert_eq!(
+            reported_source("http://x.example/a.csv"),
+            "http://x.example/a.csv"
+        );
+        assert_eq!(reported_source("FILE:///a.csv"), "FILE:///a.csv");
+    }
 
     /// `CsvPolicy::new`'s own validation: the byte-limit range and the
     /// existing-directory root rule. The Graph-side surface (defaults,

@@ -88,30 +88,62 @@ fn to_display_string_matches_neo4j_2026_09() {
 #[test]
 fn vector_literal_is_a_value_constructor() {
     let vector = |coord, values: VectorCoords| Value::vector(coord, values);
-    assert_eq!(
-        vector(VectorCoordKind::Int8, VectorCoords::from_int(vec![1, 2])).to_cypher_literal(),
-        "vector([1, 2], 2, INTEGER8)"
-    );
-    assert_eq!(
-        vector(
-            VectorCoordKind::Float32,
-            VectorCoords::from_f32(vec![1.0, 2.5])
-        )
-        .to_cypher_literal(),
-        "vector([1.0, 2.5], 2, FLOAT32)"
-    );
-    // 256.0 is BFLOAT16-exact; the hand-built 257.0 this case used before
-    // ADR-0706 was a shape no engine path could produce (the `vector()`
-    // coercion narrows to the kind), and the checked constructor now
-    // refuses it.
-    assert_eq!(
-        vector(
-            VectorCoordKind::BFloat16,
-            VectorCoords::from_bf16_bits(vec![0x4380u16])
-        )
-        .to_cypher_literal(),
-        "vector([256.0], 1, BFLOAT16)"
-    );
+    for (v, expected) in [
+        (
+            vector(VectorCoordKind::Int8, VectorCoords::from_int(vec![1, 2])),
+            "vector([1, 2], 2, INTEGER8)",
+        ),
+        (
+            vector(VectorCoordKind::Int16, VectorCoords::from_int(vec![1, 2])),
+            "vector([1, 2], 2, INTEGER16)",
+        ),
+        (
+            vector(VectorCoordKind::Int32, VectorCoords::from_int(vec![1, 2])),
+            "vector([1, 2], 2, INTEGER32)",
+        ),
+        (
+            vector(
+                VectorCoordKind::Int64,
+                VectorCoords::from_int(vec![1, 2, 3]),
+            ),
+            "vector([1, 2, 3], 3, INTEGER64)",
+        ),
+        (
+            vector(
+                VectorCoordKind::Float16,
+                VectorCoords::from_f16_bits(vec![0x3c00u16]),
+            ),
+            "vector([1.0], 1, FLOAT16)",
+        ),
+        // 256.0 is BFLOAT16-exact; the hand-built 257.0 this case used before
+        // ADR-0706 was a shape no engine path could produce (the `vector()`
+        // coercion narrows to the kind), and the checked constructor now
+        // refuses it.
+        (
+            vector(
+                VectorCoordKind::BFloat16,
+                VectorCoords::from_bf16_bits(vec![0x4380u16]),
+            ),
+            "vector([256.0], 1, BFLOAT16)",
+        ),
+        (
+            vector(
+                VectorCoordKind::Float32,
+                VectorCoords::from_f32(vec![1.0, 2.5]),
+            ),
+            "vector([1.0, 2.5], 2, FLOAT32)",
+        ),
+        (
+            vector(
+                VectorCoordKind::Float64,
+                VectorCoords::from_f64(vec![1.0, 2.0]),
+            ),
+            "vector([1.0, 2.0], 2, FLOAT64)",
+        ),
+    ] {
+        assert_eq!(v.to_cypher_literal(), expected);
+        assert_eq!(v.to_display_string(), expected);
+    }
 }
 
 /// The one float policy at the old vector-only `1e16` boundary: pinned
@@ -153,7 +185,7 @@ fn float_literal_policy_is_shared_by_scalars_and_vector_coordinates() {
     // pins above.
     assert_eq!(
         vector.to_cypher_literal(),
-        "vector([10000000000000000.0], 1, FLOAT)"
+        "vector([10000000000000000.0], 1, FLOAT64)"
     );
     assert_eq!(vector.to_display_string(), vector.to_cypher_literal());
 }
@@ -578,25 +610,29 @@ fn order_by_temporal_kind_ranks() {
 
 #[test]
 fn uuid_compare_and_order() {
-    // CIP-246: comparison operators do NOT order UUIDs -- only equality is
-    // defined, so a distinct pair is incomparable (NULL), while an equal
-    // pair is `Equal` (so `>=`/`<=` hold). ORDER BY / min / max DO order
-    // them by numeric value.
+    // Comparison operators do NOT order UUIDs -- only equality is
+    // defined, so every pair, equal or not, is incomparable (NULL for
+    // `<`/`>`; `>=`/`<=` hold for an equal pair through equality, see
+    // `cmp_bool`). ORDER BY / min / max DO order them by numeric value.
     let a = Value::Uuid(0x0000_0000_0000_0000_0000_0000_0000_000a);
     let b = Value::Uuid(0x0000_0000_0000_0000_0000_0000_0000_000b);
     assert_eq!(a.compare(&b), None);
     assert_eq!(b.compare(&a), None);
-    assert_eq!(a.compare(&a), Some(Ordering::Equal));
+    assert_eq!(a.compare(&a), None);
     assert!(a.eq_non_null(&a));
-    // A list of incomparable UUIDs is incomparable too.
+    // A list of incomparable UUIDs is incomparable too, equal or not.
     assert_eq!(
         Value::List(vec![a.clone()].into()).compare(&Value::List(vec![b.clone()].into())),
+        None
+    );
+    assert_eq!(
+        Value::List(vec![a.clone()].into()).compare(&Value::List(vec![a.clone()].into())),
         None
     );
     // ORDER BY uses order_by_cmp, which must not fall back to Equal.
     assert_eq!(a.order_by_cmp(&b), Ordering::Less);
     assert_eq!(b.order_by_cmp(&a), Ordering::Greater);
-    // Rank: BOOLEAN < UUID < NUMBER (CIP-246's `true < uuid < 1`).
+    // Rank: BOOLEAN < UUID < NUMBER (`true < uuid < 1`).
     assert_eq!(Value::Bool(true).order_by_cmp(&a), Ordering::Less);
     assert_eq!(
         a.order_by_cmp(&Value::Int(1)),

@@ -52,8 +52,8 @@ pub struct GatedCapability {
 /// drift from the gate.
 pub const GATED_CAPABILITIES: &[GatedCapability] = &[GatedCapability {
     feature: PreviewFeature::Ontology,
-    name: "ontology.supported.version",
-    description: "The latest version of the Neo4j ontology graph spec supported by this DBMS.",
+    name: "ontology.supported_version",
+    description: "The latest version of the Neo4j ontology graph spec supported by this DBMS",
     value: MAX_SUPPORTED_SPEC_VERSION,
 }];
 
@@ -108,12 +108,12 @@ mod tests {
         // it. This pins the one mirrored entry (ADR-0741) — Neo4j's own
         // name for the supported spec version, gated by the feature that
         // gates the rest of the ontology surface. The value's pin
-        // ("1.2.0") is asserted where it is consumed, in the row
+        // ("2.0.0") is asserted where it is consumed, in the row
         // producer's and the facade's tests.
         assert_eq!(GATED_CAPABILITIES.len(), 1);
         let row = &GATED_CAPABILITIES[0];
         assert!(matches!(row.feature, PreviewFeature::Ontology));
-        assert_eq!(row.name, "ontology.supported.version");
+        assert_eq!(row.name, "ontology.supported_version");
         assert!(!row.description.is_empty());
     }
 }

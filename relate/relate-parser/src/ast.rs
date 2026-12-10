@@ -1,3 +1,4 @@
+use relate_model::{HasSpan, SourceSpan, Spanned};
 use relate_names::SmallName;
 
 mod clause;
@@ -84,13 +85,22 @@ pub struct Statement {
     /// the derived and hand-written constructors of un-gated statements
     /// are unchanged.
     pub definitions: Vec<LocalDefinition>,
+    /// Procedure-specification-level `VALUE` definitions, scoping across the
+    /// whole statement block (`clauses`, `union` arms, and `next` stages).
+    pub value_defs: Vec<ValueClause>,
+    /// Brace-isolated `VALUE` definitions on a single-part arm, scoping only
+    /// over `clauses` of this arm.
+    pub arm_value_defs: Vec<ValueClause>,
 }
 
-/// Manual `PartialEq`: deliberately ignores `brace_wrapped`. The unwrap
-/// rule -- and the parser tests pinning it (`test_brace_enclosed_top_level_query_is_transparent` and friends) --
+/// Manual `PartialEq`: every field participates except `brace_wrapped`,
+/// the one deliberate exclusion — a field added to `Statement` joins this
+/// comparison or the omission is a bug. `brace_wrapped` stays out because
+/// the unwrap rule -- and the parser tests pinning it
+/// (`test_brace_enclosed_top_level_query_is_transparent` and friends) --
 /// treat a brace-wrapped `SingleQuery` as producing an AST indistinguishable
-/// from its unbraced spelling; `brace_wrapped` is out-of-band provenance a
-/// couple of CIP-242 composability checks read directly off the field
+/// from its unbraced spelling; it is out-of-band provenance a couple of
+/// CIP-242 composability checks read directly off the field
 /// (`validate_show_composability`), not part of that observable-content
 /// equivalence.
 impl Statement {
@@ -100,6 +110,17 @@ impl Statement {
         let mut stage = self;
         while let Some(next) = &stage.next {
             stage = next;
+        }
+        stage
+    }
+
+    /// The mutable end of this statement's `NEXT` chain — [`Self::tail_stage`]'s
+    /// mutable twin, the one accessor every "walk to the chain's tail and
+    /// append" site routes through.
+    pub fn tail_stage_mut(&mut self) -> &mut Statement {
+        let mut stage = self;
+        while stage.next.is_some() {
+            stage = stage.next.as_deref_mut().expect("next checked is_some");
         }
         stage
     }
@@ -148,6 +169,33 @@ impl Statement {
             _ => false,
         }
     }
+
+    /// Whether this arm carries brace-isolated `VALUE` definitions: the
+    /// arm-scope marker, stated as a named fact rather than inferred from
+    /// `arm_value_defs` emptiness at each reader. Such an arm's constants
+    /// scope over its own clauses only — never over sibling `UNION` arms,
+    /// whose seeds start beneath them.
+    pub fn is_value_isolated_arm(&self) -> bool {
+        !self.arm_value_defs.is_empty()
+    }
+
+    /// This statement's whole VALUE-definition list — the
+    /// procedure-specification-level `value_defs` then the brace-isolated
+    /// `arm_value_defs` — the one enumeration every VALUE pass walks (the
+    /// validators, the lowering and the resolver alike), so the two
+    /// lists' order and pairing are stated once, never re-split per
+    /// consumer.
+    pub fn all_value_defs(&self) -> impl Iterator<Item = &ValueClause> {
+        self.value_defs.iter().chain(&self.arm_value_defs)
+    }
+
+    /// [`Self::all_value_defs`]'s mutable twin — the one enumeration the
+    /// passes that *rewrite* VALUE definitions walk (the local-callable
+    /// resolver's expression rewrite), beside the read side so the pair
+    /// has one home.
+    pub fn all_value_defs_mut(&mut self) -> impl Iterator<Item = &mut ValueClause> {
+        self.value_defs.iter_mut().chain(&mut self.arm_value_defs)
+    }
 }
 
 impl PartialEq for Statement {
@@ -157,7 +205,23 @@ impl PartialEq for Statement {
             && self.preamble == other.preamble
             && self.next == other.next
             && self.definitions == other.definitions
+            && self.value_defs == other.value_defs
+            && self.arm_value_defs == other.arm_value_defs
     }
+}
+
+/// One `<value initializer>` (`<binding variable> = <value expression>`) inside
+/// a GQL `VALUE` definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueBinding {
+    pub name: SmallName,
+    pub expr: Expr,
+}
+
+/// One `VALUE <binding> = <expr> [, <binding> = <expr> ...]` definition clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueClause {
+    pub bindings: Vec<ValueBinding>,
 }
 
 /// CIP-231 `DEFINE` block entry: one local callable definition, parsed at
@@ -236,6 +300,8 @@ pub enum LocalDefinitionBody {
 /// Represents a UNION or UNION ALL between statements.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnionPart {
+    /// Where the `UNION [ALL | DISTINCT]` keywords were written (ADR-0867).
+    pub span: SourceSpan,
     pub all: bool,
     pub statement: Statement,
 }
@@ -243,66 +309,66 @@ pub struct UnionPart {
 /// All clause types in the Cypher language.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Clause {
-    Match(MatchClause),
-    Create(CreateClause),
-    Merge(MergeClause),
-    Delete(DeleteClause),
-    Set(SetClause),
-    Remove(RemoveClause),
-    Return(ReturnClause),
-    With(WithClause),
-    Unwind(UnwindClause),
-    CreateIndex(CreateIndexClause),
-    DropIndex(DropIndexClause),
-    CreateConstraint(CreateConstraintClause),
-    DropConstraint(DropConstraintClause),
-    Foreach(ForeachClause),
-    LoadCSV(LoadCSVClause),
-    CallSubquery(CallSubqueryClause),
-    CallProcedure(CallProcedureClause),
-    ShowFunctions(ShowFunctionsClause),
-    ShowConstraints(ShowConstraintsClause),
-    ShowIndexes(ShowIndexesClause),
+    Match(Spanned<MatchClause>),
+    Create(Spanned<CreateClause>),
+    Merge(Spanned<MergeClause>),
+    Delete(Spanned<DeleteClause>),
+    Set(Spanned<SetClause>),
+    Remove(Spanned<RemoveClause>),
+    Return(Spanned<ReturnClause>),
+    With(Spanned<WithClause>),
+    Unwind(Spanned<UnwindClause>),
+    CreateIndex(Spanned<CreateIndexClause>),
+    DropIndex(Spanned<DropIndexClause>),
+    CreateConstraint(Spanned<CreateConstraintClause>),
+    DropConstraint(Spanned<DropConstraintClause>),
+    Foreach(Spanned<ForeachClause>),
+    LoadCSV(Spanned<LoadCSVClause>),
+    CallSubquery(Spanned<CallSubqueryClause>),
+    CallProcedure(Spanned<CallProcedureClause>),
+    ShowFunctions(Spanned<ShowFunctionsClause>),
+    ShowConstraints(Spanned<ShowConstraintsClause>),
+    ShowIndexes(Spanned<ShowIndexesClause>),
     /// `SHOW DATABASE[S] [<name>] [YIELD ...] [WHERE ...]` / `SHOW DEFAULT
     /// DATABASE` / `SHOW HOME DATABASE` (CIP-68's singular/plural KIND
     /// acceptance; CIP-42's four non-default columns). A minimal virtual
     /// catalog -- Relate is a single-database engine, so this reports a
     /// small set of deterministic built-in databases rather than modeling
     /// real multi-database administration.
-    ShowDatabases(ShowDatabasesClause),
+    ShowDatabases(Spanned<ShowDatabasesClause>),
     /// `SHOW [ALL|POPULATED] ROLE[S] [WITH USER[S]] [YIELD ...] [WHERE ...]`
     /// (CIP-68). A minimal virtual catalog of built-in roles.
-    ShowRoles(ShowRolesClause),
+    ShowRoles(Spanned<ShowRolesClause>),
     /// `SHOW SERVER[S] [YIELD ...] [WHERE ...]` (CIP-68). Reports a single
     /// row, matching a single-process embedded engine.
-    ShowServers(ShowServersClause),
+    ShowServers(Spanned<ShowServersClause>),
     /// `SHOW USER[S] [YIELD ...] [WHERE ...]` / `SHOW CURRENT USER`
     /// (CIP-68). A minimal virtual catalog of a single built-in user.
-    ShowUsers(ShowUsersClause),
+    ShowUsers(Spanned<ShowUsersClause>),
     /// `SHOW PROCEDURE[S] [YIELD ...] [WHERE ...]` (CIP-68 grammar
     /// foundation). Lists the built-in procedure names the engine's `CALL`
     /// handler recognizes.
-    ShowProcedures(ShowProceduresClause),
+    ShowProcedures(Spanned<ShowProceduresClause>),
     /// `SHOW SETTING[S] [<names>] [YIELD ...] [WHERE ...]` (CIP-68 grammar
     /// foundation). Relate has no configurable settings surface, so
     /// this always reports an empty catalog.
-    ShowSettings(ShowSettingsClause),
+    ShowSettings(Spanned<ShowSettingsClause>),
     /// `SHOW TRANSACTION[S] [<ids>] [YIELD ...] [WHERE ...]` (CIP-68
     /// grammar foundation). Relate executes each statement to
     /// completion without exposing concurrent transaction identifiers, so
     /// this always reports an empty catalog.
-    ShowTransactions(ShowTransactionsClause),
+    ShowTransactions(Spanned<ShowTransactionsClause>),
     /// `TERMINATE TRANSACTION[S] <ids> [YIELD ...]` (CIP-68 grammar
     /// foundation). Since `ShowTransactions` never reports a live
     /// transaction, every requested id is reported as not found.
-    TerminateTransactions(TerminateTransactionsClause),
+    TerminateTransactions(Spanned<TerminateTransactionsClause>),
     /// `USE <graph-expr>` (CIP-141 feature-interaction scenarios) -- a
     /// graph-selector clause. Relate is a single-database engine, so
     /// this is parsed and scope-checked (its expression's variables must
     /// be in scope, same as any other clause) but has no runtime effect
     /// beyond that: there is no composite/multi-graph database to switch
     /// to.
-    Use(UseClause),
+    Use(Spanned<UseClause>),
     /// `FINISH` (CIP-140) -- a terminal clause producing a truly empty
     /// result (0 rows, 0 columns) instead of RETURN's projected rows,
     /// while still running any earlier updating clauses. Only the minimal
@@ -310,7 +376,7 @@ pub enum Clause {
     /// implemented: cardinality is preserved (one output row per input
     /// row) but that row carries no columns, so it contributes nothing
     /// when merged back into an enclosing CALL's outer row.
-    Finish,
+    Finish(Spanned<()>),
     /// CIP-168: a standalone `<order by and page statement>` -- e.g.
     /// `ORDER BY n.name SKIP 1 LIMIT 3` appearing as its own clause, not
     /// attached to WITH/RETURN/YIELD. Acts as an implicit `WITH *`
@@ -318,7 +384,7 @@ pub enum Clause {
     /// and may sit between any two other clauses (including two write
     /// clauses). See `StandaloneOrderByClause` for why this is a sequence
     /// of stages rather than three fixed fields.
-    StandaloneOrderBy(StandaloneOrderByClause),
+    StandaloneOrderBy(Spanned<StandaloneOrderByClause>),
     /// CIP-135: a standalone conditional clause chain --
     /// `<when query> ::= <when>, {<when>}, [<else>]`. This is a *sibling*
     /// alternative to `<union query>`/`<single query>` at the `<regular
@@ -326,35 +392,35 @@ pub enum Clause {
     /// mid-statement clause -- so this variant only ever appears as the
     /// sole element of a `Statement.clauses` vec, never alongside other
     /// clauses in the same statement.
-    Conditional(ConditionalClause),
+    Conditional(Spanned<ConditionalClause>),
     /// `ALTER CURRENT GRAPH TYPE SET/ADD/ALTER/DROP { <graph type
     /// specification body> }` (CIP-176/182/183's mechanism; CIP-187's
     /// constraint derivation builds on it). `body` is the full CIP-178
     /// `<graph type specification body>` grammar (node/edge type specs,
     /// property types, and constraint specs) -- see `GraphTypeBody`.
-    AlterCurrentGraphType(AlterCurrentGraphTypeClause),
+    AlterCurrentGraphType(Spanned<AlterCurrentGraphTypeClause>),
     /// `CREATE GRAPH TYPE <name> [AS] { <graph type specification body> }`
     /// (CIP-178 grammar; the `AS` keyword is CIP-180's spelling of the same
     /// body-introducing form). Registers a *named* graph type, independent
     /// of the database's single unnamed "current" graph type that `ALTER
     /// CURRENT GRAPH TYPE` manages.
-    CreateGraphType(CreateGraphTypeClause),
+    CreateGraphType(Spanned<CreateGraphTypeClause>),
     /// `SHOW GRAPH TYPE <name> [YIELD ...]` (CIP-180's SHOW surface): a
     /// single-row catalog whose `name`/`body` columns report the named
     /// graph type's own name and its CIP-180 canonical specification
     /// string.
-    ShowGraphType(ShowGraphTypeClause),
+    ShowGraphType(Spanned<ShowGraphTypeClause>),
     /// `SHOW CURRENT GRAPH TYPE [YIELD ...]` (CIP-176 overview / CIP-184):
     /// the database's persistent current graph type, reported as a single
     /// `specification` column (the CIP-180 canonical body string wrapped in
     /// `{ }`, or the literal `{}` when empty).
-    ShowCurrentGraphType(ShowCurrentGraphTypeClause),
+    ShowCurrentGraphType(Spanned<ShowCurrentGraphTypeClause>),
     /// `ALTER DATABASE <name> [IF EXISTS] SET DEFAULT LANGUAGE CYPHER
     /// <n>` (CIP-170). Under ADR-0116 §2's fixed namespaces this is the
     /// only supported `ALTER DATABASE` form; every other form is
     /// recognized and rejected at parse time with CE's
     /// `UnsupportedAdministrationCommand`.
-    AlterDatabase(AlterDatabaseClause),
+    AlterDatabase(Spanned<AlterDatabaseClause>),
 }
 
 impl Clause {
@@ -420,7 +486,7 @@ impl Clause {
             Clause::ShowTransactions(_) => "SHOW TRANSACTIONS",
             Clause::TerminateTransactions(_) => "TERMINATE TRANSACTIONS",
             Clause::Use(_) => "USE",
-            Clause::Finish => "FINISH",
+            Clause::Finish(_) => "FINISH",
             Clause::StandaloneOrderBy(_) => "ORDER BY",
             Clause::Conditional(_) => "WHEN",
             Clause::AlterCurrentGraphType(_) => "ALTER CURRENT GRAPH TYPE",
@@ -429,6 +495,68 @@ impl Clause {
             Clause::ShowCurrentGraphType(_) => "SHOW CURRENT GRAPH TYPE",
             Clause::AlterDatabase(_) => "ALTER DATABASE",
         }
+    }
+}
+
+/// The one exhaustive match over the clause vocabulary (ADR-0867): every
+/// variant's span slot, for the stamp and the [`HasSpan`] read below.
+macro_rules! with_clause_span {
+    ($clause:expr, $c:ident => $body:expr) => {
+        match $clause {
+            Clause::Match($c) => $body,
+            Clause::Create($c) => $body,
+            Clause::Merge($c) => $body,
+            Clause::Delete($c) => $body,
+            Clause::Set($c) => $body,
+            Clause::Remove($c) => $body,
+            Clause::Return($c) => $body,
+            Clause::With($c) => $body,
+            Clause::Unwind($c) => $body,
+            Clause::CreateIndex($c) => $body,
+            Clause::DropIndex($c) => $body,
+            Clause::CreateConstraint($c) => $body,
+            Clause::DropConstraint($c) => $body,
+            Clause::Foreach($c) => $body,
+            Clause::LoadCSV($c) => $body,
+            Clause::CallSubquery($c) => $body,
+            Clause::CallProcedure($c) => $body,
+            Clause::ShowFunctions($c) => $body,
+            Clause::ShowConstraints($c) => $body,
+            Clause::ShowIndexes($c) => $body,
+            Clause::ShowDatabases($c) => $body,
+            Clause::ShowRoles($c) => $body,
+            Clause::ShowServers($c) => $body,
+            Clause::ShowUsers($c) => $body,
+            Clause::ShowProcedures($c) => $body,
+            Clause::ShowSettings($c) => $body,
+            Clause::ShowTransactions($c) => $body,
+            Clause::TerminateTransactions($c) => $body,
+            Clause::Use($c) => $body,
+            Clause::Finish($c) => $body,
+            Clause::StandaloneOrderBy($c) => $body,
+            Clause::Conditional($c) => $body,
+            Clause::AlterCurrentGraphType($c) => $body,
+            Clause::CreateGraphType($c) => $body,
+            Clause::ShowGraphType($c) => $body,
+            Clause::ShowCurrentGraphType($c) => $body,
+            Clause::AlterDatabase($c) => $body,
+        }
+    };
+}
+
+impl Clause {
+    /// Records where this clause was written: the one place the parser
+    /// stamps a clause's span, after its parse completes.
+    pub(crate) fn stamp_span(&mut self, span: Option<relate_model::Span>) {
+        with_clause_span!(self, c => c.span = SourceSpan(span))
+    }
+}
+
+/// A clause knows where it was written (ADR-0867): the span of its keyword
+/// through its last token.
+impl HasSpan for Clause {
+    fn span(&self) -> Option<relate_model::Span> {
+        with_clause_span!(self, c => c.span.0)
     }
 }
 

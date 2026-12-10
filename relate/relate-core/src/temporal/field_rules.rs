@@ -27,6 +27,10 @@ pub(super) type Fields = crate::value::ValueMap;
 pub(super) const DAY_OF_WEEK_KEYS: &[&str] = &["dayOfWeek", "dayofweek"];
 pub(super) const ORDINAL_DAY_KEYS: &[&str] = &["ordinalDay", "ordinalday"];
 pub(super) const DAY_OF_QUARTER_KEYS: &[&str] = &["dayOfQuarter", "dayofquarter"];
+/// The subsecond digit-group keys, coarsest first — the one ordered
+/// family the presence rule ([`check_time_fields`]), the truncation
+/// merge's consumed keys and the unit→group split all derive from.
+pub(super) const SUBSECOND_KEYS: [&str; 3] = ["millisecond", "microsecond", "nanosecond"];
 /// The epoch field spellings, shared by the form classifier, the exclusion
 /// policy and the reader so the three cannot disagree about what names an
 /// epoch.
@@ -83,10 +87,7 @@ fn is_date_field(key: &str) -> bool {
 
 /// The time-component spellings, shared by every kind that carries a time.
 fn is_time_field(key: &str) -> bool {
-    matches!(
-        key,
-        "hour" | "minute" | "second" | "millisecond" | "microsecond" | "nanosecond"
-    )
+    matches!(key, "hour" | "minute" | "second") || SUBSECOND_KEYS.contains(&key)
 }
 
 /// The epoch-component spellings, derived from the shared families. Only
@@ -432,8 +433,7 @@ fn check_time_fields(m: &Fields, sources: &Sources<'_>) -> Result<()> {
     if !is_time_field_present(m) || sources.has_time() {
         return Ok(());
     }
-    let subsecond =
-        present(m, "millisecond") || present(m, "microsecond") || present(m, "nanosecond");
+    let subsecond = SUBSECOND_KEYS.iter().any(|key| present(m, key));
     if !present(m, "hour") {
         return Err(required("hour"));
     }
@@ -448,8 +448,8 @@ fn check_time_fields(m: &Fields, sources: &Sources<'_>) -> Result<()> {
 
 /// Neo4j's day-of-week range is 1..=7; the weekday selector otherwise maps
 /// modulo seven and would silently accept 0 and negatives. The one range
-/// check, shared by the map constructors and the week-date string reader
-/// ([`check_day_of_week_value`]).
+/// check, shared by the map constructors ([`check_day_of_week_value`])
+/// and the week-date string reader ([`check_day_of_week_text`]).
 fn check_day_of_week(m: &Fields) -> Result<()> {
     for key in DAY_OF_WEEK_KEYS {
         if let Some(Value::Int(day)) = m.get(key) {
@@ -460,14 +460,29 @@ fn check_day_of_week(m: &Fields) -> Result<()> {
 }
 
 /// The one day-of-week value check: 1..=7 or the reference engine's
-/// `Invalid value for DayOfWeek` argument rejection.
-pub(super) fn check_day_of_week_value(day: i64) -> Result<()> {
+/// `Invalid value for DayOfWeek` argument rejection, an `ArgumentError`
+/// for the map constructors.
+fn check_day_of_week_value(day: i64) -> Result<()> {
+    day_of_week_in_range(day).map_err(Error::argument_error)
+}
+
+/// The week-date string reader's day-of-week check: the same range and
+/// text as [`check_day_of_week_value`], on the temporal text family's
+/// parse-fault class ([`Error::ty`], as every unparseable temporal
+/// text in `rejection.rs`) — a literal's compile-time construction
+/// re-classes it to the reference engine's `SyntaxError`, a per-row
+/// value keeps the runtime class.
+pub(super) fn check_day_of_week_text(day: i64) -> Result<()> {
+    day_of_week_in_range(day).map_err(Error::ty)
+}
+
+fn day_of_week_in_range(day: i64) -> std::result::Result<(), String> {
     if (1..=7).contains(&day) {
         return Ok(());
     }
-    Err(Error::argument_error(format!(
+    Err(format!(
         "Invalid value for DayOfWeek (valid values 1 - 7): {day}"
-    )))
+    ))
 }
 
 /// Every key must be one the kind consumes. Non-`datetime` kinds do not

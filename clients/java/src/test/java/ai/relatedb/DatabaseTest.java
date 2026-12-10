@@ -1,10 +1,11 @@
 package ai.relatedb;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
+import static ai.relatedb.PlanTreeAssertions.hasUncountedOperator;
+import static ai.relatedb.PlanTreeAssertions.planWarnings;
 import static org.junit.jupiter.api.Assertions.*;
 
 public class DatabaseTest {
@@ -68,13 +69,12 @@ public class DatabaseTest {
         conn.setNamespace("SYSTEM");
         conn.setNamespace("neo4j");
         assertEquals(1, ((Number) conn.query("RETURN 1 AS n").rows().get(0).get(0)).intValue());
-        // ADR-0593: system_ontologies is invisible without the `ontology`
-        // opt-in (this test process runs ungated), so the switch fails like
-        // an unknown name — and the rejection names the canonical
-        // lowercase spelling whatever case the input carried.
+        // ADR-0830: system_ontologies is hidden whatever the preview set,
+        // so the switch fails exactly like an unknown name — the rejection
+        // echoes the caller's spelling, as it does for any unknown name.
         RelateException e =
                 assertThrows(RelateException.class, () -> conn.setNamespace("System_Ontologies"));
-        assertTrue(e.getMessage().endsWith("Graph not found: system_ontologies"),
+        assertTrue(e.getMessage().endsWith("Graph not found: System_Ontologies"),
                 "unexpected message: " + e.getMessage());
     }
 
@@ -263,6 +263,17 @@ public class DatabaseTest {
     }
 
     @Test
+    void profileLeavesTheRowsOfAnUncountedOperatorNull() {
+        Database db = Database.open(":memory:");
+        Database.Connection conn = db.connect();
+        conn.query("CREATE (:Q)-[:R]->(:Q)");
+        PlanDocument plan = conn.query(
+                "PROFILE MATCH (a:Q)-[:R]->(b:Q) RETURN count(DISTINCT b) > 0 AS any").getPlan();
+        assertTrue(hasUncountedOperator(plan.root),
+                "an existence probe cannot count the rows it matched: Rows is null (ADR-0866)");
+    }
+
+    @Test
     void planActualDecodesEveryWireKey() throws Exception {
         PlanActual a = Json.PLAN.readValue("{\"rows\":1,\"time_ms\":1.5,\"total_time_ms\":2.5,"
                 + "\"db_hits\":3,\"seek_ms\":0.5,\"walk_ms\":0.25,\"loops\":null,"
@@ -359,13 +370,5 @@ public class DatabaseTest {
             }
         }
         throw new AssertionError("no RelateException in the cause chain", t);
-    }
-
-    private static List<Notification> planWarnings(PlanNode node) {
-        List<Notification> out = new ArrayList<>(node.warnings);
-        for (PlanNode child : node.children) {
-            out.addAll(planWarnings(child));
-        }
-        return out;
     }
 }

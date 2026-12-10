@@ -21,7 +21,7 @@ fn facts() -> PlanRow {
         estimated: Some(25),
         metrics: Some(PlanProfiledFacts {
             metrics: PlanMetricsWire {
-                rows: 1,
+                rows: Some(1),
                 time_ns: 1_000,
                 db_hits: 51,
                 memory_bytes: 40,
@@ -67,6 +67,7 @@ fn header_and_cells_walk_the_same_descriptor_list() {
             nodes: true,
             rels: true,
             degree: true,
+            peak_working_set: true,
             memo: true,
         }),
         warnings: true,
@@ -89,6 +90,7 @@ fn header_and_cells_walk_the_same_descriptor_list() {
             "Degree",
             "Memory (Bytes)",
             "Expression Built (Bytes)",
+            "Peak Working Set (Bytes)",
             "Memo",
             "Est/Actual",
             "Warnings",
@@ -116,6 +118,7 @@ fn header_and_cells_walk_the_same_descriptor_list() {
                 nodes: true,
                 rels: true,
                 degree: true,
+                peak_working_set: true,
                 memo: true,
             }),
             ..Default::default()
@@ -131,6 +134,48 @@ fn header_and_cells_walk_the_same_descriptor_list() {
         );
     }
 }
+/// An operator whose rows the engine did not count (ADR-0866) renders the
+/// unavailable `-` in its `Rows` and `Est/Actual` cells — never a number and
+/// never a ratio — and is not marked never-executed even when its input
+/// clause produced no rows: it ran, it just did not count.
+#[test]
+fn an_uncounted_rows_renders_the_unavailable_cell_and_no_ratio() {
+    let flags = PlanColumnFlags {
+        estimate: true,
+        metrics: Some(MetricKinds::default()),
+        executed: true,
+        warnings: false,
+    };
+    let headers = plan_columns(flags);
+    let cell = |row: &PlanRow, header: &str| {
+        let at = headers
+            .iter()
+            .position(|h| *h == header)
+            .unwrap_or_else(|| panic!("a {header} column in {headers:?}"));
+        plan_row_cells(row, flags)[at].clone()
+    };
+    let mut uncounted = facts();
+    uncounted.is_root = false;
+    uncounted.input_rows = Some(0);
+    uncounted
+        .metrics
+        .as_mut()
+        .expect("a profiled row")
+        .metrics
+        .rows = None;
+    assert_eq!(cell(&uncounted, "Rows"), "-");
+    assert_eq!(cell(&uncounted, "Est/Actual"), "-");
+    assert_ne!(
+        cell(&uncounted, "Time (ms)"),
+        "(never executed)",
+        "an uncounted operator ran"
+    );
+    // The counted row keeps its number and its ratio.
+    let counted = facts();
+    assert_eq!(cell(&counted, "Rows"), "1");
+    assert_eq!(cell(&counted, "Est/Actual"), "25.0x !");
+}
+
 /// The `Memo` cell (ADR-0654 §5): `hits/probes`, `*` when any memo of the
 /// operator gave up, empty where the operator has no group; and the column
 /// renders only when some operator carries the group.
@@ -267,4 +312,36 @@ fn in_tx_marks_render_behind_the_details() {
         !plain.contains("in-tx"),
         "a zeroed group marks nothing: {plain}"
     );
+}
+
+/// ADR-0871: `Peak Working Set (Bytes)` appears only when at least one
+/// profiled operator retained nonzero working-set bytes, and renders an
+/// empty cell on sibling operators with zero.
+#[test]
+fn peak_working_set_column_appears_only_when_nonzero() {
+    let zero_row = facts();
+    let mut zero_flags = PlanColumnFlags::default();
+    zero_flags.fold_row(&zero_row);
+    assert!(
+        !plan_columns(zero_flags).contains(&"Peak Working Set (Bytes)"),
+        "column omitted when all operators have 0 peak working set"
+    );
+
+    let mut nonzero_row = facts();
+    nonzero_row
+        .metrics
+        .as_mut()
+        .unwrap()
+        .metrics
+        .peak_working_set_bytes = 8192;
+    let mut flags = PlanColumnFlags::default();
+    flags.fold_row(&zero_row);
+    flags.fold_row(&nonzero_row);
+    let headers = plan_columns(flags);
+    let col = headers
+        .iter()
+        .position(|h| *h == "Peak Working Set (Bytes)")
+        .expect("column present when any operator is nonzero");
+    assert_eq!(plan_row_cells(&nonzero_row, flags)[col], "8192");
+    assert_eq!(plan_row_cells(&zero_row, flags)[col], "");
 }

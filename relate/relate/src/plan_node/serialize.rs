@@ -175,6 +175,11 @@ impl PlanNode {
             self.token_estimate
                 .map(|peak| u128::from(peak.peak_logical_bytes)),
         );
+        put_optional_metric(
+            &mut args,
+            plan_keys::STATEMENT_PEAK_WORKING_SET_BYTES,
+            self.statement_peak_working_set_bytes.map(u128::from),
+        );
         // LABS-1117: the store's static pattern-engine rung on a MATCH
         // operator — the one engagement fact EXPLAIN can state.
         if let Some(engine) = self.pattern_engine {
@@ -429,7 +434,7 @@ mod tests {
     /// The metrics fixture the batch-facts round trip's two arms share.
     fn zeroed_metrics() -> ClauseMetrics {
         ClauseMetrics {
-            rows: 9,
+            rows: Some(9),
             time_ns: 1,
             ..Default::default()
         }
@@ -566,7 +571,10 @@ mod tests {
             | StartReason::IndexZero => (),
         };
         let _ = |rung: KernelRung| match rung {
-            KernelRung::Chain { .. } | KernelRung::FrontierNfa | KernelRung::Walker => (),
+            KernelRung::Chain { .. }
+            | KernelRung::FrontierNfa
+            | KernelRung::ShortestRoute
+            | KernelRung::Walker => (),
         };
         let declines: Vec<&str> = FrontierRunDecline::ALL
             .iter()
@@ -587,6 +595,7 @@ mod tests {
         let rungs: Vec<&str> = [
             KernelRung::Chain { hops: 3 },
             KernelRung::FrontierNfa,
+            KernelRung::ShortestRoute,
             KernelRung::Walker,
         ]
         .iter()

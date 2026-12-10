@@ -178,3 +178,100 @@ fn a_predicate_filtered_shortest_route_walks_on_a_small_stack() {
     );
     assert_eq!(length, 3000);
 }
+
+/// ADR-0843: a trail-mode `ANY SHORTEST` query with an explicit bound above
+/// the default 500-hop DFS limit is admitted without raising
+/// `max_traversal_depth` and runs on a 1 MiB stack.
+#[test]
+fn any_shortest_above_default_limit_runs_on_a_small_stack() {
+    let len = walked(
+        chain(600),
+        "MATCH p = ANY SHORTEST (:C {id: 0}) ((a:C)-[:NEXT_TO]->(b:C)){1,600} (:C {id: 600}) \
+         RETURN length(p)",
+    );
+    assert_eq!(len, 600);
+}
+
+/// ADR-0843: with every walker running on an explicit heap stack, a 3,000-hop
+/// explicit bound (above the retired 2,000 ceiling and the historical ~2,700
+/// debug-WASM abort threshold) completes on a 1 MiB stack.
+#[test]
+fn a_deep_bounded_walk_past_retired_ceiling_runs_on_a_small_stack() {
+    let count = walked_deep(
+        chain(3000),
+        "MATCH (s:C {id: 0})-[:NEXT_TO*1..3000]->(e:C {id: 3000}) RETURN count(*)",
+    );
+    assert_eq!(count, 1);
+}
+
+/// The ceiling `walked_deep` raises the admission limit to, as a chain length.
+fn ceiling_hops() -> i64 {
+    i64::from(relate_core::MAX_TRAVERSAL_DEPTH_CEILING)
+}
+
+/// Every explicit-bound spelling that reaches `pattern_walk::walk_var_length`,
+/// over a `hops`-long chain: the eval-side pattern predicate (`PatternPred`
+/// via `eval_walk::pattern`), the eval-side pattern comprehension, and the
+/// classic var-length expander (`exec::expand::walk`). Each answers 1.
+fn explicit_bound_walks(hops: i64) -> [(&'static str, String); 3] {
+    [
+        (
+            "pattern predicate",
+            format!(
+                "MATCH (a:C {{id: 0}}), (b:C {{id: {hops}}}) \
+                 WHERE (a)-[:NEXT_TO*1..{hops}]->(b) RETURN count(*)"
+            ),
+        ),
+        (
+            "pattern comprehension",
+            format!(
+                "MATCH (a:C {{id: 0}}) \
+                 RETURN size([(a)-[:NEXT_TO*1..{hops}]->(b:C {{id: {hops}}}) | b.id])"
+            ),
+        ),
+        (
+            "classic var-length",
+            format!(
+                "MATCH (a:C {{id: 0}})-[:NEXT_TO*1..{hops}]->(b:C {{id: {hops}}}) \
+                 RETURN count(*)"
+            ),
+        ),
+    ]
+}
+
+/// Each `walk_var_length` spelling walks `hops` hops on a 1 MiB stack.
+fn assert_explicit_bound_walks_stay_flat(hops: i64) {
+    for (label, query) in explicit_bound_walks(hops) {
+        assert_eq!(
+            walked_deep(chain(hops), &query),
+            1,
+            "{label} at {hops} hops"
+        );
+    }
+}
+
+/// A mid-depth bound, past the default 500 but under the retired 2,000 ceiling.
+#[test]
+fn explicit_bound_walks_run_deep_on_a_small_stack() {
+    assert_explicit_bound_walks_stay_flat(1800);
+}
+
+/// ADR-0843: the admission ceiling itself. Every `walk_var_length` spelling
+/// serves a 10,000-hop explicit bound on a 1 MiB stack, so the
+/// depth-independence proof reaches the largest bound an open accepts.
+#[test]
+fn explicit_bound_walks_run_at_the_ceiling_on_a_small_stack() {
+    assert_explicit_bound_walks_stay_flat(ceiling_hops());
+}
+
+/// The GPM walk machine over a ceiling-length chain: an unbounded walk,
+/// which the admission limit does not apply to, so the plain `walked` helper.
+#[test]
+fn the_gpm_walk_runs_a_ceiling_length_chain_on_a_small_stack() {
+    let hops = ceiling_hops();
+    let count = walked(
+        chain(hops),
+        &format!("MATCH (s:C {{id: 0}})-[:NEXT_TO*]->(e:C {{id: {hops}}}) RETURN count(*)"),
+    );
+    assert_eq!(count, 1);
+}

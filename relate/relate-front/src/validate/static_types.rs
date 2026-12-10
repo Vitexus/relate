@@ -8,25 +8,29 @@
 //! non-numeric list literal. The builtin-call
 //! argument rules — `properties()` and the rest — live in
 //! [`super::static_calls`]; page bounds live in [`super::page_bounds`], the
-//! `reduce()` accumulator rule in [`super::static_reduce`]. Everything whose
+//! `reduce()`/`allReduce()` accumulator rules in [`super::static_reduce`]. Everything whose
 //! type depends on runtime data is deliberately left to the runtime evaluator.
 
 use relate_core::PreviewFeatures;
 use relate_error::{EngineError, ErrorKind};
-use relate_parser::{Clause, Expr};
+use relate_parser::{Clause, Expr, ExprKind};
 
 use crate::ast::boolean_slot::{for_each_boolean_slot, BooleanSlot};
 use crate::ast::collect::for_each_pattern_where;
-use crate::ast::tree::{walk_clause_list_tree_with_clauses, SubqueryDescent};
+use crate::ast::stmt_ref::StmtRef;
+use crate::ast::tree::{walk_clause_list_tree_with_clauses, walk_value_def_exprs, SubqueryDescent};
 
 use super::boolean_position::{reject_boolean_operand, reject_boolean_predicate};
 use super::static_arithmetic::check_quantifier_arithmetic;
 use super::static_literal::{
-    is_concat_operator, is_negate_operator, is_regex_operator, reject_static_type_in,
+    at_node, is_concat_operator, is_negate_operator, is_regex_operator, reject_static_type_in,
     reject_temporal_operand, require_list_operand, require_static_type_kind, string_type_mismatch,
     STRING_DENIED, STRING_OR_LIST_OR_NULL, STRING_OR_NULL,
 };
-use super::static_reduce::{check_reduce_accumulator_type, check_reduce_temporal_arithmetic};
+use super::static_reduce::{
+    check_all_reduce_accumulator_type, check_reduce_accumulator_type,
+    check_reduce_temporal_arithmetic,
+};
 
 /// One boolean position's operand contract, stated once: the rules'
 /// authored rejections through the dispatcher
@@ -140,14 +144,29 @@ fn reject_string_slice_operand(operand: &Expr) -> Result<(), EngineError> {
 ///   — a union over operands of unknown type (`WHERE null * 2`: `Float,
 ///   Integer or Duration`) — whatever the row count
 ///   ([`super::static_result`]).
+///
+/// Apply this module's static operator checks to one statement node: the
+/// VALUE-definition binding expressions and the node's clauses — the
+/// pairing the per-statement battery reads once, here, never as two
+/// call-site halves whose order is policy the battery owns.
 pub fn validate_static_operator_types(
-    clauses: &[Clause],
+    stmt: StmtRef<'_>,
     preview: PreviewFeatures,
 ) -> Result<(), EngineError> {
+    // The VALUE-definition expressions first (the historical battery
+    // order): an operand-level gate has already located its own
+    // rejection; the node's span is the fallback for a rule that names
+    // no operand (ADR-0800), the same contract the clause walk keeps.
+    walk_value_def_exprs(stmt.all_value_defs(), &mut |e| {
+        at_node(e, check_static_operator_types(e, preview))
+    })?;
     walk_clause_list_tree_with_clauses(
-        clauses,
+        stmt.clauses(),
         SubqueryDescent::Opaque,
-        &mut |e| check_static_operator_types(e, preview),
+        // An operand-level gate has already located its own rejection; the
+        // node's span is the fallback for a rule that names no operand
+        // (ADR-0800).
+        &mut |e| at_node(e, check_static_operator_types(e, preview)),
         &mut |c| check_where_root(c, preview),
     )
 }
@@ -210,7 +229,7 @@ fn check_static_operator_types(e: &Expr, preview: PreviewFeatures) -> Result<(),
         BooleanSlot::Operand => require_boolean_operand(operand, preview),
         BooleanSlot::Predicate => check_predicate_root(operand, preview),
     })?;
-    match e {
+    match &e.kind {
         // Unary `-` reads a number: the temporal-returning builtin
         // family's declared domain (one temporal value or null) never is
         // one, so negating it is the compile-time mismatch naming the
@@ -218,44 +237,49 @@ fn check_static_operator_types(e: &Expr, preview: PreviewFeatures) -> Result<(),
         // temporal-domain gate the list positions read
         // ([`reject_temporal_operand`]) owns the rejection; this
         // position's sentence names the classified kind.
-        Expr::Unary(u) if is_negate_operator(u.op) => reject_temporal_operand(&u.expr, |kind| {
-            relate_core::negate_mismatch_detail(kind.camel_name())
-        })?,
+        ExprKind::Unary(u) if is_negate_operator(u.op) => {
+            reject_temporal_operand(&u.expr, |kind| {
+                relate_core::negate_mismatch_detail(kind.camel_name())
+            })?
+        }
         // `||` concatenates strings or lists; any other statically-known
         // literal operand is the compile-time type mismatch live Neo4j
         // reports (42001 with cause 22NB1: "expected to be STRING or LIST
         // but was 'INTEGER'").
-        Expr::Binary(b) if is_concat_operator(b.op) => {
+        ExprKind::Binary(b) if is_concat_operator(b.op) => {
             require_string_or_list_literal_operand(&b.left)?;
             require_string_or_list_literal_operand(&b.right)?;
         }
         // `=~` compares strings; a statically-known non-string operand is
         // the compile-time 42001 live Neo4j reports
         // (`WHERE a.age =~ 13`, cause 22NB1).
-        Expr::Comparison(c) if is_regex_operator(c.op) => {
+        ExprKind::Comparison(c) if is_regex_operator(c.op) => {
             require_string_literal_operand(&c.left)?;
             require_string_literal_operand(&c.right)?;
         }
         // The `IN` list rule: one position contract, both halves stated in
         // the shared `require_list_operand` gate.
-        Expr::In(ie) => require_list_operand(&ie.list, "IN requires a list")?,
+        ExprKind::In(ie) => require_list_operand(&ie.list, "IN requires a list")?,
         // The range-subscript string rule: `expr[from..to]` over a
         // statically-known STRING operand is the compile-time list
         // requirement; the single-index form keeps its runtime rejection.
-        Expr::Subscript(s) if s.slice => reject_string_slice_operand(&s.expr)?,
+        ExprKind::Subscript(s) if s.slice => reject_string_slice_operand(&s.expr)?,
         // A list quantifier's arithmetic rule: its decision lives in
         // `static_arithmetic` beside every piece it reads.
-        Expr::Quantifier(q) => check_quantifier_arithmetic(q)?,
+        ExprKind::Quantifier(q) => check_quantifier_arithmetic(q)?,
         // The `reduce` static rules, one arm per policy in
         // `static_reduce`: the temporal-arithmetic fault (probed 2026.10.1,
         // `reduce(a = 1, b in [date()] | a + b)` -> 42001 SyntaxError) and
         // the accumulator/body unification (`reduce(a = 1, b in ['s'] |
         // 's')` -> 22G03). Only statically decidable shapes qualify; every
         // other operand shape keeps the executor's runtime TypeError.
-        Expr::Reduce(r) => {
+        ExprKind::Reduce(r) => {
             check_reduce_temporal_arithmetic(r)?;
             check_reduce_accumulator_type(r)?;
         }
+        // `allReduce`'s reduction step unifies with its accumulator up to
+        // coercion only (`allReduce(r = 1, x IN [] | 1.5, false)` -> 22G03).
+        ExprKind::AllReduce(r) => check_all_reduce_accumulator_type(r)?,
         _ => {}
     }
     Ok(())
@@ -267,7 +291,7 @@ fn check_static_operator_types(e: &Expr, preview: PreviewFeatures) -> Result<(),
 #[cfg(test)]
 pub(super) fn parse_and_check_static_ops(query: &str) -> Result<(), EngineError> {
     let stmt = relate_parser::parse(query).expect("parse");
-    validate_static_operator_types(&stmt.clauses, PreviewFeatures::none())
+    validate_static_operator_types(StmtRef::Real(&stmt), PreviewFeatures::none())
 }
 
 /// The shared contract every static-rule rejection asserts, stated once:

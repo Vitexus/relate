@@ -8,18 +8,18 @@
 //! derived-type model, which import nothing from it; the positions
 //! (`static_types`, `static_calls`) read it.
 
-use relate_core::{builtin_returns_list, PreviewFeatures, StaticArgKind};
+use relate_core::{builtin_returns_list, LiteralValueKind, PreviewFeatures};
 use relate_error::{EngineError, ErrorKind};
-use relate_parser::{Expr, FunctionCallExpr};
+use relate_parser::{Expr, ExprKind, FunctionCallExpr};
 
 use crate::agg::{is_collect_aggregate, misshapen_aggregate};
 use crate::ast::tree::unparen;
 
 use super::aggregation::{aggregate_arity_rejection, AggregateOperands};
 use super::functions::contains_closed_gated_call;
-use super::static_literal::{is_literal_spelling, list_construction};
+use super::static_literal::{at_node, is_literal_spelling, list_construction};
 use super::static_result::{
-    arithmetic_operand_mismatch, derived_type_in, judges_arity, DerivedType, TypeEnv,
+    derived_type_in, judges_arity, operand::arithmetic_operand_mismatch, DerivedType, TypeEnv,
 };
 
 /// The operand-slot rejection one position reads: the classifier
@@ -130,7 +130,10 @@ pub(super) fn reject_boolean_operand(
     preview: PreviewFeatures,
     env: TypeEnv<'_>,
 ) -> Result<(), EngineError> {
-    reject_operand_at(AggregateOperands::PlacementsOwn, expr, preview, env)
+    at_node(
+        expr,
+        reject_operand_at(AggregateOperands::PlacementsOwn, expr, preview, env),
+    )
 }
 
 /// The one position-blind predicate-slot policy: the literal carve-out,
@@ -141,7 +144,10 @@ pub(super) fn reject_boolean_predicate(
     preview: PreviewFeatures,
     env: TypeEnv<'_>,
 ) -> Result<(), EngineError> {
-    reject_predicate_at(AggregateOperands::PlacementsOwn, expr, preview, env)
+    at_node(
+        expr,
+        reject_predicate_at(AggregateOperands::PlacementsOwn, expr, preview, env),
+    )
 }
 
 /// ADR-0715's rejection: the reference server's coercion refusal for a
@@ -229,7 +235,7 @@ pub(super) fn boolean_operand_check_in(
         return BooleanOperandCheck::ListCoercion;
     }
     let operand = unparen(operand);
-    if let Expr::FunctionCall(call) = operand {
+    if let ExprKind::FunctionCall(call) = &operand.kind {
         if let Some(check) = call_operand_check(call) {
             return check;
         }
@@ -238,11 +244,20 @@ pub(super) fn boolean_operand_check_in(
     // carries one (`WITH [1, 2] AS xs … WHERE xs`, a var-length
     // relationship variable passed through a projection), a subscript
     // reading one (`[[1]][0]`, `[1][0..1]`), an element-decided call
-    // (`head([[1]])`) — answers the coercion sentence (live 2026.10.1,
-    // ADR-0789); a literal spelling keeps the literal rule's pinned
-    // sentence.
+    // (`head([[1]])`), the alias-carried `collect` listing over a
+    // property read — answers the coercion sentence (live 2026.10.1,
+    // ADR-0789; live 2026.10.2, ADR-0803: `WITH collect(n.x) AS c
+    // WHERE c` answers it too); a literal spelling keeps the literal
+    // rule's pinned sentence.
     match derived_type_in(operand, env) {
-        Some(DerivedType::Kind(StaticArgKind::List(_))) if !is_literal_spelling(operand) => {
+        // The derived type's own literal kind decides list-ness — the
+        // one place that does (`DerivedType::literal_kind`, a
+        // `Kind(List(..))` and the collect candidates listing alike),
+        // never a re-enumeration of the list-shaped variants here.
+        Some(ty)
+            if ty.literal_kind() == Some(LiteralValueKind::List)
+                && !is_literal_spelling(operand) =>
+        {
             BooleanOperandCheck::ListCoercion
         }
         Some(ty) if !ty.may_be_boolean() => BooleanOperandCheck::NonBoolean(ty),
@@ -288,18 +303,14 @@ fn call_operand_check(call: &FunctionCallExpr) -> Option<BooleanOperandCheck> {
     // fold never evaluates would escape — so the policy surfaces it
     // here, the arithmetic operand error's pass-through shape.
     misshapen_aggregate(call).map(|kind| {
-        BooleanOperandCheck::OperandMismatch(aggregate_arity_rejection(
-            kind.arity(),
-            &name,
-            call.args.len(),
-        ))
+        BooleanOperandCheck::OperandMismatch(aggregate_arity_rejection(kind.arity(), call))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use relate_core::PreviewFeature;
+    use relate_core::{PreviewFeature, StaticArgKind};
     use relate_names::SmallName;
 
     use crate::ast::tree::tests::return_expr_of;

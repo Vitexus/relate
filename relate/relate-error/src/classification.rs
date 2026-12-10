@@ -61,8 +61,9 @@ pub const ARGUMENT_ERROR_CODE: &str = "Neo.ClientError.General.InvalidArguments"
 pub const ARGUMENT_VALUE_ERROR_CODE: &str = "Neo.ClientError.Statement.ArgumentError";
 
 /// The GQLSTATUS of a run-time argument rejection's per-site fault — live's
-/// codes for `point()`'s in-map rejections (probed on 2026.09.0): the one
-/// table a site's code derives from.
+/// codes for `point()`'s in-map rejections (probed on 2026.09.0), duration
+/// overflow (`22N28`), and malformed path (`22G0Z`): the one table a site's
+/// code derives from.
 fn argument_fault_gql_status(fault: ArgumentFault) -> &'static str {
     match fault {
         ArgumentFault::InvalidDimension => "22N20",
@@ -70,6 +71,7 @@ fn argument_fault_gql_status(fault: ArgumentFault) -> &'static str {
         ArgumentFault::InvalidLatitude => "22N23",
         ArgumentFault::NonFiniteCoordinate => "22N24",
         ArgumentFault::Overflow => "22N28",
+        ArgumentFault::MalformedPath => "22G0Z",
         ArgumentFault::WrongType => GQLSTATUS_TYPE,
         ArgumentFault::General(_) => GQLSTATUS_GENERAL,
     }
@@ -198,10 +200,19 @@ pub struct ErrorInfo {
 /// [`INTERNAL_MESSAGE`], because engine-internal, IO, storage and locked
 /// messages can hold file paths and engine internals. A boundary that
 /// wants the original for its own log reads it itself (it has `e`) —
-/// this helper never leaks it.
+/// this helper never leaks it. A located error whose position was resolved
+/// (ADR-0824) carries the Neo4j `(line L, column C (offset: O))` suffix, the
+/// form drivers display; the structured position rides the surface's
+/// metadata.
 pub fn client_message(e: &Error) -> std::borrow::Cow<'_, str> {
     match error_info(e).stage {
-        ErrorStage::Compile | ErrorStage::Runtime => std::borrow::Cow::Owned(e.to_string()),
+        ErrorStage::Compile | ErrorStage::Runtime => match e.position() {
+            Some(position) => std::borrow::Cow::Owned(format!(
+                "{e} {}",
+                crate::position::position_suffix(position)
+            )),
+            None => std::borrow::Cow::Owned(e.to_string()),
+        },
         ErrorStage::Internal => std::borrow::Cow::Borrowed(INTERNAL_MESSAGE),
     }
 }
@@ -261,7 +272,9 @@ pub fn embedded_message(e: &Error) -> String {
     match error_info(e).stage {
         // The caller-facing classes cross at both boundaries.
         ErrorStage::Compile | ErrorStage::Runtime => e.to_string(),
-        ErrorStage::Internal if matches!(e, Error::Internal(_)) => INTERNAL_MESSAGE.to_string(),
+        ErrorStage::Internal if matches!(e.unlocated(), Error::Internal(_)) => {
+            INTERNAL_MESSAGE.to_string()
+        }
         ErrorStage::Internal => e.to_string(),
     }
 }
@@ -327,7 +340,10 @@ pub const INTERNAL_ERROR_INFO: ErrorInfo = ErrorInfo {
 /// ```
 pub fn error_info(e: &Error) -> ErrorInfo {
     use ErrorStage::{Compile, Runtime};
-    match e {
+    // A located error classifies as the error it wraps (ADR-0800): peeled
+    // once here, so no arm below sees the wrapper.
+    match e.unlocated() {
+        Error::Located { .. } => unreachable!("unlocated() peels every Located"),
         // --- Compile class: the statement is rejected before any work. ---
         Error::Syntax(payload) => ErrorInfo {
             neo4j_code: SYNTAX_ERROR_CODE,
@@ -474,6 +490,15 @@ pub fn error_info(e: &Error) -> ErrorInfo {
             stage: Runtime,
             retryable: *retryable,
         },
+        // The typed wrong-kind index error reports what the stringly
+        // `Execution("WrongIndexType: …")` it replaced reported: the
+        // semantic family default, no nested class.
+        Error::WrongIndexType { .. } => ErrorInfo {
+            neo4j_code: SEMANTIC_ERROR_CODE,
+            gql_status: GQLSTATUS_GENERAL,
+            stage: Runtime,
+            retryable: false,
+        },
         Error::Semantic(payload) | Error::Execution(payload) => {
             let nested = nested_error_class(payload);
             ErrorInfo {
@@ -507,10 +532,12 @@ pub fn error_info(e: &Error) -> ErrorInfo {
         // GQLSTATUS; the storage/IO/locked family has always ridden the GQL
         // general code on the HTTP wire, so it does here. ---
         Error::Internal(_) => INTERNAL_ERROR_INFO,
-        Error::Storage(_) | Error::Io(_) | Error::Locked(_) => ErrorInfo {
-            gql_status: GQLSTATUS_GENERAL,
-            ..INTERNAL_ERROR_INFO
-        },
+        Error::Storage(_) | Error::Io(_) | Error::Locked(_) | Error::DestinationExists { .. } => {
+            ErrorInfo {
+                gql_status: GQLSTATUS_GENERAL,
+                ..INTERNAL_ERROR_INFO
+            }
+        }
     }
 }
 

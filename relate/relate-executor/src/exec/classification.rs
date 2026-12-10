@@ -5,18 +5,104 @@
 //! read by `project` and by `post_merge` — which owns the landing
 //! container and the tail — and reads neither of them back.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use relate_core::{Error, Result, Value};
 
 use crate::eval::{is_agg_expr, ClosedSlot};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
-use relate_ir::Expr;
+use relate_ir::{Clause, Expr, OrderItem, Projection};
 
 use super::aggregate::GroupSubclauses;
-use super::order::{resolve_page_bounds, window_capacity, OrderKeys, PageBounds};
-use super::scope::{has_star_item, is_star_item, projection_names, ProjectionFields};
+use super::order::{resolve_page_bounds, OrderKeys, PageBounds};
+use super::scope::{has_star_item, is_star_item, projection_names};
+
+/// One projection's (`RETURN` / `WITH`) borrowed field bundle, so helpers
+/// over a projection read named fields instead of positional parameters
+/// (three of which are the identical `&Option<Expr>`). `where_clause` is
+/// `None` for `RETURN`, the `WITH`'s own filter otherwise.
+#[derive(Clone, Copy)]
+pub(crate) struct ProjectionFields<'a> {
+    pub distinct: bool,
+    pub items: &'a [Projection],
+    pub group_by: Option<&'a [Expr]>,
+    pub order: &'a [OrderItem],
+    pub skip: Option<&'a Expr>,
+    pub limit: Option<&'a Expr>,
+    pub where_clause: Option<&'a Expr>,
+}
+
+impl<'a> ProjectionFields<'a> {
+    /// The one `RETURN`/`WITH` field extraction: the clause's projection
+    /// fields in the shapes every consumer reads (group-by keys and the
+    /// optional expressions as borrows), `None` for any other clause. All
+    /// cap/sink/liveness sites consult this instead of re-destructuring the
+    /// same seven fields.
+    pub(crate) fn from_clause(clause: &'a Clause) -> Option<Self> {
+        let (distinct, group_by, items, order, skip, limit, where_clause) = match clause {
+            Clause::Return {
+                distinct,
+                group_by,
+                items,
+                order,
+                skip,
+                limit,
+            } => (*distinct, group_by, items, order, skip, limit, None),
+            Clause::With {
+                distinct,
+                group_by,
+                items,
+                order,
+                skip,
+                limit,
+                where_clause,
+                ..
+            } => (
+                *distinct,
+                group_by,
+                items,
+                order,
+                skip,
+                limit,
+                where_clause.as_ref(),
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            distinct,
+            items,
+            group_by: group_by.as_deref(),
+            order,
+            skip: skip.as_ref(),
+            limit: limit.as_ref(),
+            where_clause,
+        })
+    }
+
+    /// Whether an `ORDER BY` key or the `WITH` filter aggregates: the
+    /// aggregating subclauses, which make a `DISTINCT` projection
+    /// aggregating and route the filter to `HAVING`.
+    pub(crate) fn subclause_aggregates(&self) -> bool {
+        self.order.iter().any(|o| is_agg_expr(&o.expr))
+            || self.where_clause.is_some_and(is_agg_expr)
+    }
+
+    /// Whether any projected item aggregates.
+    pub(crate) fn items_aggregate(&self) -> bool {
+        self.items.iter().any(|p| is_agg_expr(&p.expr))
+    }
+
+    /// [`Self::from_clause`] for the arm that has already matched a
+    /// `WITH`/`RETURN`: the one place that states the invariant, as a
+    /// typed engine error — never a panic beside the handled `None` of
+    /// the same failure.
+    pub(crate) fn of_projection(clause: &'a Clause) -> Result<Self> {
+        Self::from_clause(clause).ok_or_else(|| {
+            Error::internal("a projection arm was dispatched on a non-projection clause")
+        })
+    }
+}
 
 /// Which merge path owns a `RETURN`/`WITH` projection — the three
 /// exclusive shapes, decided once at classification so no consumer
@@ -96,6 +182,18 @@ impl ProjectionShape {
     pub(crate) fn streams(&self) -> bool {
         let facts = self.facts();
         facts.aggregating && !facts.star
+    }
+
+    /// Whether a feed into this projection folds as rows arrive or
+    /// passes each row through — every shape except the aggregating `*`
+    /// (a `*` groups by every carried variable, which needs the rows'
+    /// shape up front). Derived from the two named predicates over the
+    /// same vocabulary — the aggregation fold alone
+    /// ([`streams`][Self::streams]) plus every non-aggregating shape —
+    /// never re-derived from the raw facts; [`ProjectionClass::folds_feed`]
+    /// reads this, the generated-feed question, over both fold kinds.
+    pub(crate) fn folds_rows(&self) -> bool {
+        self.streams() || !self.aggregating()
     }
 
     /// Whether the shape folds an aggregation — the fact the ordered
@@ -262,6 +360,13 @@ pub(crate) struct ProjectionClass<'a> {
     /// open slots (it names its columns from them and evaluates its keys and
     /// folds itself), so a closed aggregate item is not yet cached.
     pub(crate) value_items: Vec<(String, ClosedSlot<'a>)>,
+    /// The star-excluded VALUE bindings — the names a `*` item does not
+    /// expand. Star-projection state the class already answers for
+    /// ([`ProjectionShape::star`] gates every read), owned here so the
+    /// landing container, the DISTINCT pass and the finish tail read it
+    /// off the one plan instead of threading it through every signature.
+    /// Empty means nothing is excluded.
+    pub(crate) star_excluded: HashSet<String>,
 }
 
 /// Whether a projection takes the eager pre-projection page: `SKIP`/`LIMIT`
@@ -298,11 +403,15 @@ pub(crate) fn streams_distinct(fields: &ProjectionFields<'_>, shape: ProjectionS
 
 impl<'a> ProjectionClass<'a> {
     /// The plan over an already-decided shape — the one construction
-    /// site of the parked-key plan and the output names.
+    /// site of the parked-key plan, the output names and the star
+    /// exclusion (an empty set when the clause runs under no VALUE
+    /// scope: nothing is excluded — the one empty
+    /// [`super::scope::empty_name_set`] states).
     pub(crate) fn new(
         graph: &ExecGraph<'_>,
         fields: &ProjectionFields<'a>,
         shape: ProjectionShape,
+        star_excluded: &HashSet<String>,
     ) -> Self {
         let aggregating = shape.aggregating();
         // ADR-0453's one WHERE split and the HAVING form's parked column
@@ -353,19 +462,27 @@ impl<'a> ProjectionClass<'a> {
             ),
             out_names: value_items.iter().map(|(name, _)| name.clone()).collect(),
             value_items,
+            star_excluded: star_excluded.clone(),
         }
     }
 
     /// The projection's per-group subclause bundle over this plan: the
-    /// parked-key plan, the WHERE mode (HAVING or the plain filter), and
-    /// the import scope — the one derivation both `open_fold` and the
+    /// parked-key plan, the WHERE mode (HAVING or the plain filter), the
+    /// import scope (borrowed or owned, the caller's lifetime choice —
+    /// a streamed fold owns its snapshot), and the class's own star
+    /// exclusion — the one derivation both `open_fold` and the
     /// aggregation merge path hand
-    /// [`super::aggregate::Aggregation::open`].
-    pub(crate) fn group_subclauses<'b>(&'b self, scope: Option<&'b Row>) -> GroupSubclauses<'b> {
+    /// [`super::aggregate::Aggregation::open`], never a hand-built
+    /// literal beside it.
+    pub(crate) fn group_subclauses<'b>(
+        &'b self,
+        import_scope: Option<std::borrow::Cow<'b, Row>>,
+    ) -> GroupSubclauses<'b> {
         GroupSubclauses {
             order: &self.order_keys,
             where_mode: self.where_mode.as_ref(),
-            import_scope: scope,
+            import_scope,
+            star_excluded: &self.star_excluded,
         }
     }
 
@@ -395,7 +512,7 @@ impl<'a> ProjectionClass<'a> {
         if !may_cut(&self.fields) {
             return None;
         }
-        window_capacity(bounds.skip, bounds.limit).and_then(std::num::NonZeroUsize::new)
+        bounds.window()
     }
 
     /// Whether a *generated* feed reaching this projection stays generated:
@@ -408,7 +525,7 @@ impl<'a> ProjectionClass<'a> {
     /// answer. [`prepare_input`][super::project::prepare_input] is its one
     /// reader.
     pub(crate) fn folds_feed(&self) -> bool {
-        self.shape.streams() || !self.shape.aggregating()
+        self.shape.folds_rows()
     }
 
     /// Whether the clause passes its input through as a stream: the shape's

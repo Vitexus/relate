@@ -33,6 +33,7 @@
 //! `RELATE_PREVIEW` enables `local-callables` (the same admission path
 //! as the CIP-278 `hybrid-search` gate).
 
+mod inline;
 mod rewrite;
 mod validate;
 mod visit;
@@ -53,8 +54,7 @@ use relate_error::EngineError;
 use crate::ast::tree::walk_statement_tree;
 use crate::validate::CallSite;
 use relate_parser::{
-    FunctionCallExpr, LocalCallableKind, LocalDefinition, LocalDefinitionBody, LocalParam,
-    Statement,
+    Expr, ExprKind, LocalCallableKind, LocalDefinition, LocalDefinitionBody, LocalParam, Statement,
 };
 
 /// Rewrites every local callable definition and call site in `stmt` away.
@@ -98,6 +98,11 @@ pub fn statement_uses_local_callables(stmt: &Statement) -> std::result::Result<b
 /// One registered local callable: everything a call-site rewrite needs,
 /// cloned out of its frame at lookup (a callable may be called many times,
 /// and each rewrite consumes its own copy of the body).
+///
+/// Local callables are deliberately keyed by verbatim authored spelling
+/// (`SmallName`), for both procedures and functions — distinct from
+/// built-in functions' case-insensitive `FunctionName` identity — so
+/// `frame_callable` and `lookup` compare raw authored text (`&str`).
 #[derive(Clone)]
 struct Callable {
     kind: LocalCallableKind,
@@ -145,12 +150,11 @@ impl Resolver {
     /// call-site validator can no longer see the shape to reject it.
     pub(super) fn resolve_statement(&mut self, stmt: &mut Statement, site: CallSite) -> Result<()> {
         self.frames.push(Vec::new());
-        let definitions = std::mem::take(&mut stmt.definitions);
-        for definition in definitions {
-            self.register_definition(definition)?;
-        }
-        let head_site = site.of_stage(stmt);
-        self.visit_clauses(&mut stmt.clauses, head_site)?;
+        // The head phase runs inside the frame; every exit path below
+        // pops it — an error mid-head leaves no stale frame behind (the
+        // whole resolve aborts on one, but the invariant holds by
+        // construction, not by the abort masking it).
+        let head = self.resolve_framed_block(stmt, site);
         // The frame's extent is the parser-provenance flag, one branch:
         // a brace-wrapped statement's definitions do not escape its
         // braces — the UNION arms and NEXT stages chained *after* a
@@ -161,12 +165,32 @@ impl Resolver {
         // the chain.
         if stmt.brace_wrapped {
             self.frames.pop();
+            let head_site = head?;
             self.resolve_chain(stmt, site, head_site)
         } else {
-            let result = self.resolve_chain(stmt, site, head_site);
+            let result = head.and_then(|head_site| self.resolve_chain(stmt, site, head_site));
             self.frames.pop();
             result
         }
+    }
+
+    /// The block's head phase, inside the pushed frame: register the
+    /// definitions (rewriting each body first, in order), rewrite the
+    /// statement-level VALUE definitions' expressions, then the clauses
+    /// at the head stage site — the site value the chain phase reads.
+    fn resolve_framed_block(&mut self, stmt: &mut Statement, site: CallSite) -> Result<CallSite> {
+        let definitions = std::mem::take(&mut stmt.definitions);
+        for definition in definitions {
+            self.register_definition(definition)?;
+        }
+        for value_clause in stmt.all_value_defs_mut() {
+            for binding in &mut value_clause.bindings {
+                self.visit_expr(&mut binding.expr)?;
+            }
+        }
+        let head_site = site.of_stage(stmt);
+        self.visit_clauses(&mut stmt.clauses, head_site)?;
+        Ok(head_site)
     }
 
     /// The block's chain, below its head clauses: each UNION arm at the
@@ -223,8 +247,9 @@ impl Resolver {
 
     /// The visible local callable of `kind` named `name`, innermost frame
     /// first: the one frame search the call-site validation's predicate and
-    /// [`Resolver::lookup`] both read.
-    fn frame_callable(&self, kind: LocalCallableKind, name: &SmallName) -> Option<&Callable> {
+    /// [`Resolver::lookup`] both read. Matches verbatim authored spelling
+    /// (`&str`) — local callables are spelling-keyed for both kinds.
+    fn frame_callable(&self, kind: LocalCallableKind, name: &str) -> Option<&Callable> {
         self.frames.iter().rev().find_map(|frame| {
             frame
                 .iter()
@@ -232,15 +257,16 @@ impl Resolver {
         })
     }
 
-    /// The visible callable of `kind` named `name`, innermost frame first,
-    /// or `None` when the name is not a visible local callable (the call
-    /// site then falls through to the engine's own named-callable
-    /// handling). A name on the body stack is the recursion error.
-    fn lookup(&mut self, kind: LocalCallableKind, name: &SmallName) -> Result<Option<Callable>> {
+    /// The visible callable of `kind` named `name` (verbatim authored
+    /// spelling), innermost frame first, or `None` when the name is not a
+    /// visible local callable (the call site then falls through to the
+    /// engine's own named-callable handling). A name on the body stack is the
+    /// recursion error.
+    fn lookup(&mut self, kind: LocalCallableKind, name: &str) -> Result<Option<Callable>> {
         if self
             .bodies
             .iter()
-            .any(|(body_kind, body_name)| *body_kind == kind && body_name == name)
+            .any(|(body_kind, body_name)| *body_kind == kind && *body_name == *name)
         {
             return Err(Error::syntax(format!(
                 "Local callable {name}() is not visible from this call site: recursive \
@@ -260,19 +286,49 @@ impl Resolver {
 
     /// The function-invocation rewrite arm of [`Self::visit_expr`] (the
     /// visitor itself lives in `rewrite.rs`): looks the name up and
-    /// replaces the call with the scalar-subquery rewrite. The arguments
-    /// are already visited by the caller.
-    pub(super) fn rewrite_function_call(&mut self, call: &mut FunctionCallExpr) -> Result<()> {
-        if let Some(callable) = self.lookup(LocalCallableKind::Function, &call.name)? {
-            let args = std::mem::take(&mut call.args);
-            *call = self.rewrite_function_invocation(
-                &callable.name,
-                &callable.params,
-                &callable.body,
-                args,
-                call.distinct,
-            )?;
+    /// replaces the call expression -- by the body itself when an
+    /// expression body is [`inline::inlinable`] (REL8-2977), otherwise by
+    /// the scalar-subquery rewrite. The arguments are already visited by
+    /// the caller.
+    pub(super) fn rewrite_function_call(&mut self, expr: &mut Expr) -> Result<()> {
+        let call_span = expr.span;
+        let ExprKind::FunctionCall(call) = &mut expr.kind else {
+            return Ok(());
+        };
+        let Some(callable) = call
+            .name
+            .with_str(|text| self.lookup(LocalCallableKind::Function, text))?
+        else {
+            return Ok(());
+        };
+        let mut args = std::mem::take(&mut call.args);
+        let distinct = call.distinct;
+        // The call-shape rule this arm owns: DISTINCT is an aggregate
+        // modifier and a local function is never one -- rejected here, at
+        // the shape's owner, before either expansion arm runs.
+        if distinct {
+            return Err(relate_core::Error::syntax(format!(
+                "invalid use of DISTINCT with non-aggregate function. DISTINCT cannot be used \
+                 with the {}() function",
+                callable.name
+            )));
         }
+        if let LocalDefinitionBody::Expression(body) = &callable.body {
+            if inline::inlinable(body, &callable.params) {
+                args = rewrite::complete_args(&callable.name, &callable.params, args)?;
+                if let Some(expanded) = self.inline_function_body(&callable.params, body, &args)? {
+                    // The inlined body stands where the call was written.
+                    *expr = Expr::new(expanded.kind, call_span);
+                    return Ok(());
+                }
+            }
+        }
+        *call = self.rewrite_function_invocation(
+            &callable.name,
+            &callable.params,
+            &callable.body,
+            args,
+        )?;
         Ok(())
     }
 }

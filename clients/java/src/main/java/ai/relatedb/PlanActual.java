@@ -10,7 +10,8 @@ import com.fasterxml.jackson.annotation.JsonProperty;
  * (the seed row has no input child; no rung served the walk).
  */
 public class PlanActual {
-    public long rows;
+    /** Rows the operator produced; {@code null} when the engine did not count them (ADR-0866). */
+    public Long rows;
     @JsonProperty("time_ms")
     public double timeMs;
     /** The operator's own time plus every descendant's. */
@@ -30,6 +31,9 @@ public class PlanActual {
     public long memoryBytes;
     @JsonProperty("expression_built_bytes")
     public long expressionBuiltBytes;
+    /** Per-operator peak working-set logical bytes above clause entry baseline (ADR-0871); null when zero. */
+    @JsonProperty("peak_working_set_bytes")
+    public Long peakWorkingSetBytes;
     public long hops;
     @JsonProperty("neighbor_walks")
     public long neighborWalks;

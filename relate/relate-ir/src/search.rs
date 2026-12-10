@@ -2,7 +2,9 @@
 //! index and combined source specs, their expression-slot enumeration,
 //! and the decomposed single-stage filter predicates.
 
-use crate::ast::Expr;
+use std::ops::ControlFlow;
+
+use crate::ast::{Expr, SearchClause};
 
 use crate::BinaryOp;
 use relate_names::SmallName;
@@ -255,18 +257,28 @@ pub struct SearchWeightedSource {
 }
 
 impl SearchSpec {
+    /// Every `<index specification clause>` of this source specification
+    /// tree, in source order: a single-index spec yields itself, and a
+    /// `COMBINE` tree yields every nested leaf index spec.
+    pub fn indexes(&self) -> Vec<&SearchIndexSpec> {
+        let mut out = Vec::new();
+        self.for_each_slot(&mut |slot| {
+            if let SearchSlot::Index(index) = slot {
+                out.push(index);
+            }
+        });
+        out
+    }
+
     /// Every value expression of this source specification tree, in
     /// source order: the index control expressions (FOR, ANALYZER, the
     /// CIP-240 decomposed predicates' RHS, OFFSET, LIMIT) and the combine
     /// tree's WEIGHT/CONSTANT/LIMIT expressions.
     pub fn exprs(&self) -> Vec<&Expr> {
         let mut out = Vec::new();
-        self.for_each_slot(&mut |slot| match slot {
-            SearchSlot::Expr(expr) => out.push(expr),
-            SearchSlot::Pred(pred) => {
-                if let Some(rhs) = pred.rhs() {
-                    out.push(rhs);
-                }
+        self.for_each_slot(&mut |slot| {
+            if let SearchSlot::Expr(expr) = slot {
+                out.push(expr);
             }
         });
         out
@@ -281,32 +293,32 @@ impl SearchSpec {
     /// deprecation occurrence — the same occurrence scope a surviving
     /// `Expr::Function` call site gets.
     pub fn consumed_function_calls(&self) -> Vec<&SmallName> {
-        let mut out = Vec::new();
-        self.for_each_slot(&mut |slot| {
-            if let SearchSlot::Pred(pred) = slot {
-                out.extend(pred.consumed_call());
-            }
-        });
-        out
+        self.indexes()
+            .into_iter()
+            .flat_map(|index| index.filters.iter().filter_map(|pred| pred.consumed_call()))
+            .collect()
     }
 
     /// The one structural descent over this source tree, visiting every
-    /// slot in source order — each value expression and each decomposed
-    /// filter predicate, the combine tree's nested sources and its own
-    /// control expressions included. Every spec-wide enumeration
-    /// ([`Self::exprs`], [`Self::consumed_function_calls`]) derives from
-    /// this walk, so the tree's structure knowledge stays in this single
-    /// match and a new spec-wide need extends it instead of copying the
-    /// recursion.
+    /// slot in source order — each leaf index specification and each value
+    /// expression (including each decomposed filter predicate's RHS and the
+    /// combine tree's nested sources and control expressions). Every
+    /// spec-wide enumeration ([`Self::indexes`], [`Self::exprs`],
+    /// [`Self::consumed_function_calls`]) derives from this walk, so the
+    /// tree's structure knowledge stays in this single match and a new
+    /// spec-wide need extends it instead of copying the recursion.
     fn for_each_slot<'a>(&'a self, f: &mut impl FnMut(SearchSlot<'a>)) {
         match self {
             SearchSpec::Index(index) => {
+                f(SearchSlot::Index(index));
                 f(SearchSlot::Expr(&index.for_expr));
                 if let Some(expr) = &index.analyzer {
                     f(SearchSlot::Expr(expr));
                 }
                 for pred in &index.filters {
-                    f(SearchSlot::Pred(pred));
+                    if let Some(rhs) = pred.rhs() {
+                        f(SearchSlot::Expr(rhs));
+                    }
                 }
                 if let Some(expr) = &index.offset_expr {
                     f(SearchSlot::Expr(expr));
@@ -331,12 +343,49 @@ impl SearchSpec {
     }
 }
 
-/// One slot of a source specification tree: a value expression, or one
-/// decomposed filter predicate (whose right-hand side is an expression
-/// slot of its own, read through [`SearchFilterPred::rhs`]).
+/// One slot of a source specification tree: a leaf index specification or a
+/// value expression (including any decomposed filter predicate's RHS, read
+/// through [`SearchFilterPred::rhs`]).
 enum SearchSlot<'a> {
+    Index(&'a SearchIndexSpec),
     Expr(&'a Expr),
-    Pred(&'a SearchFilterPred),
+}
+
+/// One evaluation-order step of a [`SearchClause`]: a read expression
+/// (`spec` control/filter expressions before binding, or `post_where` after
+/// binding), or the binding boundary where [`SearchClause::bound_names`]
+/// enter scope.
+#[derive(Clone, Copy)]
+pub(crate) enum SearchStep<'a> {
+    Expr(&'a Expr),
+    Bind,
+}
+
+impl SearchClause {
+    /// Variables bound by this `<search clause>` (`binding_var` and optional
+    /// `SCORE AS` variable) after its source specification evaluates and
+    /// before `post_where` runs.
+    pub fn bound_names(&self) -> impl Iterator<Item = &SmallName> {
+        std::iter::once(&self.binding_var).chain(self.score_var.as_ref())
+    }
+
+    /// Walk every expression of this `<search clause>` in evaluation order:
+    /// the source specification's control/filter expressions first, then
+    /// [`SearchStep::Bind`] once [`Self::bound_names`] enter scope, then the
+    /// optional `post_where` predicate (ADR-0678).
+    pub(crate) fn walk_steps<'a, B>(
+        &'a self,
+        f: &mut impl FnMut(SearchStep<'a>) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        for expr in self.spec.exprs() {
+            f(SearchStep::Expr(expr))?;
+        }
+        f(SearchStep::Bind)?;
+        if let Some(post_where) = &self.post_where {
+            f(SearchStep::Expr(post_where))?;
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 impl From<relate_parser::SearchKind> for SearchKind {
@@ -345,5 +394,67 @@ impl From<relate_parser::SearchKind> for SearchKind {
             relate_parser::SearchKind::Vector => SearchKind::Vector,
             relate_parser::SearchKind::Fulltext => SearchKind::Fulltext,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaf(kind: SearchKind, name: &str) -> SearchSpec {
+        SearchSpec::Index(Box::new(SearchIndexSpec {
+            kind,
+            index_name: name.to_string(),
+            for_expr: Expr::Null,
+            analyzer: None,
+            filters: Vec::new(),
+            offset_expr: None,
+            limit_expr: Expr::Int(3),
+        }))
+    }
+
+    #[test]
+    fn indexes_collects_leaf_specs_in_source_order_across_nested_combines() {
+        let single = leaf(SearchKind::Vector, "solo");
+        let names: Vec<&str> = single
+            .indexes()
+            .into_iter()
+            .map(|i| i.index_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["solo"]);
+
+        let nested = SearchSpec::Combine(SearchCombineSpec {
+            sources: vec![
+                SearchWeightedSource {
+                    spec: leaf(SearchKind::Fulltext, "ft_a"),
+                    weight_expr: None,
+                },
+                SearchWeightedSource {
+                    spec: SearchSpec::Combine(SearchCombineSpec {
+                        sources: vec![
+                            SearchWeightedSource {
+                                spec: leaf(SearchKind::Vector, "vec_b"),
+                                weight_expr: None,
+                            },
+                            SearchWeightedSource {
+                                spec: leaf(SearchKind::Vector, "vec_c"),
+                                weight_expr: None,
+                            },
+                        ],
+                        constant_expr: None,
+                        limit_expr: None,
+                    }),
+                    weight_expr: None,
+                },
+            ],
+            constant_expr: None,
+            limit_expr: None,
+        });
+        let names: Vec<&str> = nested
+            .indexes()
+            .into_iter()
+            .map(|i| i.index_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["ft_a", "vec_b", "vec_c"]);
     }
 }

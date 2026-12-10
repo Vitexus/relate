@@ -111,52 +111,7 @@ fn reset_refuses_ambiguous_empty_legacy_wal_without_marking_it() {
 fn offline_adoption_recovers_pre_adr_snapshot_and_wal_without_lock_files() {
     // Captured from origin/main (615306d), before ADR-0097 introduced
     // typed marker files. Ada is checkpointed at LSN 1; Bob is WAL-only.
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pre_adr0084_default_wal");
-    let names = |path: &Path| {
-        let mut names: Vec<_> = std::fs::read_dir(path)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
-    };
-    assert_eq!(names(&fixture), ["graph.json", "manifest.json", "wal"]);
-    assert_eq!(names(&fixture.join("wal")), ["00000001.log"]);
-    assert!(!fixture.join(LOCK_MARKER).exists());
-    assert!(!fixture.join("wal").join(LOCK_MARKER).exists());
-    let manifest = std::fs::read(fixture.join("manifest.json")).unwrap();
-    let snapshot = std::fs::read(fixture.join("graph.json")).unwrap();
-    let frames = std::fs::read(fixture.join("wal/00000001.log")).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&manifest).unwrap(),
-        serde_json::json!({"codec": "json", "checkpoint_lsn": 1, "commit_ts": 1})
-    );
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&snapshot).unwrap()["nodes"],
-        serde_json::json!([{"id": 0, "labels": ["Person"],
-                "properties": {"age": 37, "name": "Ada"}}])
-    );
-    // The fixture is a pre-ADR store: its segment carries the oldest magic.
-    assert_eq!(&frames[..8], crate::version::wal::MIN_READABLE_MAGIC);
-    let mut offset = 8;
-    for (lsn, id, name, age) in [(1, 0, "Ada", 37), (2, 1, "Bob", 42)] {
-        let crc = u32::from_le_bytes(frames[offset..offset + 4].try_into().unwrap());
-        let len = u32::from_le_bytes(frames[offset + 4..offset + 8].try_into().unwrap());
-        offset += 8;
-        let payload = &frames[offset..offset + len as usize];
-        assert_eq!(crc32fast::hash(payload), crc, "legacy WAL frame CRC");
-        let record: serde_json::Value = serde_json::from_slice(payload).unwrap();
-        assert_eq!(
-            record,
-            serde_json::json!({"lsn": lsn, "commit_ts": lsn,
-                    "ops": [{"op": "CreateNode", "id": id, "labels": ["Person"],
-                        "properties": {"age": {"t": "int", "v": age},
-                            "name": {"t": "string", "v": name}}}]})
-        );
-        offset += len as usize;
-    }
-    assert_eq!(offset, frames.len(), "no unverified WAL tail");
+    let (manifest, snapshot, frames) = legacy_fixture::verified_pre_adr0084_bytes();
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("legacy");
@@ -264,10 +219,14 @@ fn offline_adoption_checks_ownership_evidence_and_other_nested_owners() {
     std::fs::remove_file(wal.join("graph.json")).unwrap();
     let child = wal.join("nested.rl");
     std::fs::write(&child, b"independent bundle").unwrap();
-    assert!(matches!(
-        adopt_native_default_wal(&root),
-        Err(Error::Storage(_))
-    ));
+    let adopt_err = adopt_native_default_wal(&root).unwrap_err();
+    assert!(
+        matches!(
+            adopt_err,
+            Error::Storage(ref msg) if msg.starts_with("offline adoption refuses nested .rl bundle ")
+        ),
+        "{adopt_err}"
+    );
     assert!(!root.join(LOCK_MARKER).exists());
     assert!(!wal.join(LOCK_MARKER).exists());
     assert_eq!(std::fs::read(child).unwrap(), b"independent bundle");
@@ -395,35 +354,6 @@ fn reset_refuses_a_wal_aliasing_its_own_root() {
         reset_uri(same.to_str().unwrap(), Some(&same)),
         Err(Error::Storage(_))
     ));
-}
-
-#[test]
-fn wal_segment_magic_evidence_admits_both_readable_magics() {
-    // ADR-0120 §4 / ADR-0090: ownership admission and the WAL scanner share
-    // the registry's one readable-magic classification (ADR-0127 Decision
-    // 5), so any readable segment magic is WAL evidence exactly like the
-    // current one,
-    // and a still-future magic is not.
-    for (magic, adopts) in [
-        (crate::wal::MAGIC, true),
-        (crate::version::wal::ONTOLOGY_MAGIC, true),
-        (crate::version::wal::MIN_READABLE_MAGIC, true),
-        (b"MDBWAL02", true),
-        (b"MDBWAL05", false),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("legacy");
-        let wal = root.join("wal");
-        std::fs::create_dir_all(&wal).unwrap();
-        std::fs::write(root.join("manifest.json"), b"root evidence").unwrap();
-        std::fs::write(wal.join("00000001.log"), magic).unwrap();
-        let result = adopt_native_default_wal(&root);
-        if adopts {
-            result.unwrap();
-        } else {
-            assert!(matches!(result, Err(Error::Storage(_))), "{result:?}");
-        }
-    }
 }
 
 #[test]
@@ -597,6 +527,15 @@ mod reset_refusal;
 
 #[path = "tests_reset_process.rs"]
 mod reset_process;
+
+#[path = "tests_preflight.rs"]
+mod preflight;
+
+#[path = "tests_segment_magic.rs"]
+mod segment_magic;
+
+#[path = "tests_legacy_fixture.rs"]
+mod legacy_fixture;
 
 #[test]
 fn native_writable_files_retain_both_leases_after_vfs_and_target_drop() {

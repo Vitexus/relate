@@ -20,6 +20,9 @@ pub enum KernelRungWire {
     Chain { hops: i64 },
     /// The frontier-NFA rung over the BFS.
     FrontierNfa,
+    /// The shortest-path route (ADR-0186, ADR-0776): the clause's `SHORTEST`
+    /// patterns ran as layered breadth-first searches, not as per-row walks.
+    ShortestRoute,
     /// The per-row walker — every gate's decline.
     Walker,
 }
@@ -30,12 +33,19 @@ impl KernelRungWire {
     pub const CHAIN: &'static str = "chain";
     /// The frontier-NFA rung's wire name.
     pub const FRONTIER_NFA: &'static str = "frontier-nfa";
+    /// The shortest-path route's wire name.
+    pub const SHORTEST_ROUTE: &'static str = "shortest-route";
     /// The per-row walker's wire name.
     pub const WALKER: &'static str = "walker";
     /// Every rung name, in vocabulary order — the wire table's one
     /// spelling. `plan_keys::KERNEL_RUNGS` is this list; the executor's
     /// `KernelRung::as_str` reads the same constants.
-    pub const NAMES: [&'static str; 3] = [Self::CHAIN, Self::FRONTIER_NFA, Self::WALKER];
+    pub const NAMES: [&'static str; 4] = [
+        Self::CHAIN,
+        Self::FRONTIER_NFA,
+        Self::SHORTEST_ROUTE,
+        Self::WALKER,
+    ];
 
     /// The rung's wire name (`const` so the table derives from this match
     /// instead of repeating it).
@@ -43,6 +53,7 @@ impl KernelRungWire {
         match self {
             KernelRungWire::Chain { .. } => Self::CHAIN,
             KernelRungWire::FrontierNfa => Self::FRONTIER_NFA,
+            KernelRungWire::ShortestRoute => Self::SHORTEST_ROUTE,
             KernelRungWire::Walker => Self::WALKER,
         }
     }
@@ -51,7 +62,9 @@ impl KernelRungWire {
     pub const fn hops(self) -> Option<i64> {
         match self {
             KernelRungWire::Chain { hops } => Some(hops),
-            KernelRungWire::FrontierNfa | KernelRungWire::Walker => None,
+            KernelRungWire::FrontierNfa
+            | KernelRungWire::ShortestRoute
+            | KernelRungWire::Walker => None,
         }
     }
 }
@@ -117,13 +130,17 @@ impl EstimateProvenance {
 /// convention.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlanMetricsWire {
-    pub rows: i64,
+    /// `None` when the engine did not count the operator's rows (ADR-0866).
+    pub rows: Option<i64>,
     pub time_ns: i64,
     pub db_hits: i64,
     pub memory_bytes: i64,
     /// Expression allocation bytes charged by the operator's clause
     /// (ADR-0463), beside the row-materialization `memory_bytes`.
     pub expression_built_bytes: i64,
+    /// Peak working-set logical bytes charged above clause entry baseline
+    /// while this operator executed (ADR-0871). `0` on the wire means absent.
+    pub peak_working_set_bytes: i64,
     /// The store-read mix behind `db_hits` (LABS-369).
     pub reads: PlanReadsWire,
     /// The phase times behind the read kinds (LABS-448): the seek's and
@@ -176,6 +193,15 @@ pub struct PlanMetricsWire {
     /// Vector scans by serving path (ADR-0705), `Default` = no vector scan
     /// ran on this operator.
     pub vector_scan: PlanVectorScanWire,
+}
+
+impl PlanMetricsWire {
+    /// Per-operator peak working-set bytes when nonzero (ADR-0871): the one
+    /// presence rule shared by the `relate.plan/v1` document and the CLI plan
+    /// table so neither re-derives `> 0`.
+    pub fn nonzero_peak_working_set_bytes(&self) -> Option<i64> {
+        (self.peak_working_set_bytes > 0).then_some(self.peak_working_set_bytes)
+    }
 }
 
 /// The composable HashJoin and SemiMasker SIP counters a PROFILE node reports:

@@ -369,8 +369,9 @@ fn test_help_describes_read_only_and_follow_scope() {
         "help must say :memory: --read-only creates nothing, got: {stdout}"
     );
     assert!(
-        stdout.contains("--read-only[=FRESH]") && stdout.contains("refused for .rl and :memory:"),
-        "help must say --read-only=live is directory-only, got: {stdout}"
+        stdout.contains("--read-only[=FRESH]")
+            && stdout.contains("refused for .rl, :memory:, and unbootstrapped vaults"),
+        "help must say --read-only=live is bootstrapped-directory-only, got: {stdout}"
     );
 }
 
@@ -550,14 +551,14 @@ fn test_workspace_limit_rejects_zero_and_a_bad_unit_like_the_graph_cap() {
 
 #[test]
 fn test_max_traversal_depth_flag_and_env_reject_out_of_range_values() {
-    // LABS-610: the flag is an integer in 1..=2000. 0 and 2001 exit 2 with
-    // the named usage error, before any store work.
-    for bad in ["0", "2001"] {
+    // ADR-0466 / ADR-0843: the flag is an integer in 1..=10000. 0 and 10001
+    // exit 2 with the named usage error, before any store work.
+    for bad in ["0", "10001"] {
         let (status, _stdout, stderr) =
             run_cli(Opts::new(&["--max-traversal-depth", bad, "RETURN 1 AS n"]));
         assert_eq!(status.code(), Some(2), "{bad}: {stderr}");
         assert!(
-            stderr.contains("Error: invalid --max-traversal-depth: must be between 1 and 2000"),
+            stderr.contains("Error: invalid --max-traversal-depth: must be between 1 and 10000"),
             "{bad}: {stderr}"
         );
         assert!(!stderr.contains("Usage:"), "{bad}: {stderr}");
@@ -569,7 +570,7 @@ fn test_max_traversal_depth_flag_and_env_reject_out_of_range_values() {
     assert_eq!(env_status.code(), Some(2), "{env_stderr}");
     assert!(
         env_stderr
-            .contains("Error: invalid RELATE_MAX_TRAVERSAL_DEPTH: must be between 1 and 2000"),
+            .contains("Error: invalid RELATE_MAX_TRAVERSAL_DEPTH: must be between 1 and 10000"),
         "{env_stderr}"
     );
     assert!(!env_stderr.contains("Usage:"), "{env_stderr}");
@@ -584,7 +585,7 @@ fn test_max_traversal_depth_flag_and_env_reject_out_of_range_values() {
 
     // The flag wins over a bad environment value.
     let (override_status, override_stdout, override_stderr) = run_cli(
-        Opts::new(&["--max-traversal-depth", "2000", "RETURN 1 AS n"])
+        Opts::new(&["--max-traversal-depth", "10000", "RETURN 1 AS n"])
             .with_envs(&[("RELATE_MAX_TRAVERSAL_DEPTH", "1tb")]),
     );
     assert!(
@@ -604,7 +605,7 @@ fn test_max_traversal_depth_admits_and_rejects_statements() {
     assert_eq!(status.code(), Some(6), "{stderr}");
     assert!(stderr.contains("TraversalDepthExceeded"), "{stderr}");
     assert!(stderr.contains("paths up to 1,000,000 hops"), "{stderr}");
-    assert!(stderr.contains("--max-traversal-depth"), "{stderr}");
+    assert!(stderr.contains("traversal-depth limit"), "{stderr}");
 
     // Raising the limit admits the same shape at a bound under it.
     let (ok_status, ok_stdout, ok_stderr) = run_cli(Opts::new(&[

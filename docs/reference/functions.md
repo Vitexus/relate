@@ -256,10 +256,14 @@ truncate toward zero, NaN converts to `0`, and ±Infinity and out-of-range
 values saturate (`range(head([1.5, 'x']), 5)` → `[1,2,3,4,5]`,
 `range(head([0.0/0.0, 'x']), 5)` → `[0,1,2,3,4,5]`). A zero step — a NaN
 step included — raises `NumberOutOfRange: range() step cannot be 0`
-(`range(1, 5, head([0.0/0.0, 'x']))` → error), and a size computation
-that overflows the INTEGER range raises `integer out of range`
-(`range(1, head([-1.0/0.0, 'x']))` → error, while
-`range(5, 1, head([-1.0/0.0, 'x']))` → `[5]`). A float *literal* is
+(`range(1, 5, head([0.0/0.0, 'x']))` → error). A range whose step runs
+away from its end bound is empty before any size is computed, a
+saturated bound included
+([ADR-0886](../adr/0886-range-empty-direction-before-size.md);
+`range(1, head([-1.0/0.0, 'x']))` → `[]`,
+`range(5, 1, head([-1.0/0.0, 'x']))` → `[5]`), and a non-empty range whose
+size overflows the INTEGER range raises `integer out of range`
+(`range(head([-1.0/0.0, 'x']), 5)` → error). A float *literal* is
 rejected before execution (`range(1.5, 5)` → error
 `InvalidArgumentType: range() start`).
 
@@ -292,11 +296,11 @@ The UUID value type: constructors and 64-bit-half accessors.
 | Function | Description | Example |
 |----------|-------------|---------|
 | `uuid()` | Random UUID (v7-shaped) | `RETURN toString(uuid())` |
-| `uuid(s)` | Parse a strict RFC-4122 string | `RETURN uuid('f066ecfc-5151-4121-8a36-b35e00d72918')` |
+| `uuid(s)` | Parse a strict RFC-9562 string | `RETURN uuid('f066ecfc-5151-4121-8a36-b35e00d72918')` |
 | `uuid(msb, lsb)` | Build from two 64-bit halves | `RETURN uuid(0, 0)` |
 | `uuid.mostSignificantBits(u)` | High 64 bits | `RETURN uuid.mostSignificantBits(uuid('...'))` |
 | `uuid.leastSignificantBits(u)` | Low 64 bits | `RETURN uuid.leastSignificantBits(uuid('...'))` |
-| `randomUUID()` | Random UUID **as a STRING** | `RETURN valueType(randomUUID())` |
+| `randomUUID()` | Random UUID (v4) **as a STRING** | `RETURN valueType(randomUUID())` |
 
 `toString` also renders maps, lists, and graph values in
 display form: `toString({a: 1})` → `'{a: 1}'`. The display form is
@@ -371,13 +375,19 @@ RETURN vector_distance(vector([0,0], 2, INT8), vector([3,4], 2, INT8), MANHATTAN
 
 ### Vector constructor
 
-`vector(list, dimensions, coordinateType)` constructs a first-class
-`VECTOR<type>(dim)` value. All **three** arguments are required, and
-`coordinateType` is a **bare keyword** (not a string): one of `INT8`/`INTEGER8`,
-`INT16`/`INTEGER16`, `INT32`/`INTEGER32`, `FLOAT32`, or the 64-bit
-`INT`/`INTEGER`/`FLOAT`.
+`vector(list, dimensions[, coordinateType])` constructs a first-class
+`VECTOR<type>(dim)` value. The coordinate type is **optional**; omitted, the
+vector is stored at the default **FLOAT16** kind and each coordinate rounds at
+ingest (nearest binary16, ties to even), so `0.1` reads back
+`0.0999755859375`. A non-finite or out-of-range coordinate is refused with a
+typed error. When declared, `coordinateType` is a **bare keyword** (not a
+string): one of `INT8`/`INTEGER8`, `INT16`/`INTEGER16`, `INT32`/`INTEGER32`,
+`FLOAT32`, or the 64-bit `INT`/`INTEGER`/`FLOAT`.
 
 ```cypher
+RETURN vector([1, 2], 2)
+-- vector([1, 2], 2, FLOAT16)
+
 RETURN vector([1, 2, 3], 3, INT8)
 -- vector([1, 2, 3], 3, INTEGER8 NOT NULL)
 
@@ -433,12 +443,15 @@ Implemented beyond the openCypher function set (Neo4j Cypher 25 / GQL alignment)
 - `char_length(str)` / `character_length(str)` — GQL aliases for `size()` on strings
 - `nullIf(a, b)` — returns null if `a = b`, else `a`
 - graduated APOC text functions
-- the `||` operator — string and list concatenation
+- the `||` operator — string and list concatenation; also joins two paths at a shared boundary node when preview-gated by `RELATE_PREVIEW=path-concatenation` (ADR-0637; while off, `||` on paths keeps the existing `||` operand type error)
 
 ### Numeric
 
 - IEEE-conformant math (`ceil`, `floor`, `round`, `sign` over Infinity/NaN), `isNaN(x)`
-- hyperbolic trigonometric functions: `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`
+- hyperbolic trigonometric functions: `sinh`, `cosh`, `tanh`, `coth` — exactly
+  the Neo4j Cypher 25 set; the inverse-hyperbolic spellings `asinh`, `acosh`,
+  `atanh` are APOC-only (`apoc.math.*`), not Cypher, and answer as unknown
+  functions here
 - Infinity/NaN literals
 
 ### List
@@ -451,12 +464,12 @@ Implemented beyond the openCypher function set (Neo4j Cypher 25 / GQL alignment)
 - `valueType(x)` — the Cypher type name of a value (e.g. `LIST<INTEGER NOT NULL> NOT NULL`)
 - `x IS :: TYPE` / `x IS NOT :: TYPE` — type-predicate expressions
 - `elementId(n)` — stable element id string
-- `vector(list, dimensions, coordinateType)` — construct a `VECTOR<type>(dim)` value; `valueType` reports the vector type
+- `vector(list, dimensions[, coordinateType])` — construct a `VECTOR<type>(dim)` value, the omitted coordinate type defaulting to FLOAT16; `valueType` reports the vector type
 
 ### Aggregation
 
 - set-quantifiers on aggregates: `count(DISTINCT x)`, `count(ALL x)`, and the same for `sum`/`avg`/`collect`/`stDev`/`percentileCont`/`percentileDisc`
-- GQL aggregate name aliases (e.g. `collect_list`, `percentile_cont`, `stdev_samp`); the `stddev_samp`/`stddev_pop` spellings are not part of the dialect in this build (hidden with their scope, ADR-0497 §4 / ADR-0756) — the engine advertises and dispatches the canonical `stdev_samp`/`stdev_pop` rows only, and the GQL spellings answer as the ordinary unknown-function error
+- GQL aggregate name aliases (e.g. `collect_list`, `percentile_cont`, `stdev_samp`), including the GQL standard-deviation spellings `stddev_samp` (= `stDev`) and `stddev_pop` (= `stDevP`) (ADR-0873); every spelling takes the `DISTINCT`/`ALL` set quantifiers and is listed by `SHOW FUNCTIONS`
 
 ## Unlisted functions
 

@@ -10,6 +10,8 @@ mod encoded;
 mod follow;
 #[path = "tests/lifecycle.rs"]
 mod lifecycle;
+#[path = "tests/older_magic.rs"]
+mod older_magic;
 #[path = "tests/ontology_magic.rs"]
 mod ontology_magic;
 #[path = "tests/open.rs"]
@@ -19,12 +21,54 @@ mod payload_cap;
 #[path = "tests/undecodable.rs"]
 mod undecodable;
 
+/// First eight bytes of a segment file: its identity magic.
+fn segment_magic(vfs: &dyn Vfs, path: &str) -> [u8; 8] {
+    crate::vfs::read_to_vec(vfs, path).unwrap()[..8]
+        .try_into()
+        .unwrap()
+}
+
 fn write_frame(vfs: &dyn Vfs, path: &str, payload: &[u8]) {
     let mut f = vfs.open(path, VfsOpen::append_create()).unwrap();
     f.write_all(&crc32fast::hash(payload).to_le_bytes())
         .unwrap();
     f.write_all(&(payload.len() as u32).to_le_bytes()).unwrap();
     f.write_all(payload).unwrap();
+}
+
+fn ontology_set() -> RedoOp {
+    RedoOp::OntologySet {
+        database: "neo4j".into(),
+        spec: "{}".into(),
+    }
+}
+
+fn ontology_drop() -> RedoOp {
+    RedoOp::OntologyDrop {
+        database: "neo4j".into(),
+    }
+}
+
+/// A `wal/` directory whose one segment heads with the pre-ADR-0735
+/// ontology magic (`MDBWAL02`) and holds a single frame of `ops` at lsn 1.
+fn seed_legacy_mdbwal02(ops: Vec<RedoOp>) -> Arc<MemoryVfs> {
+    let payload = serde_json::to_vec(&WalRecord {
+        lsn: 1,
+        commit_ts: 1,
+        ops,
+    })
+    .unwrap();
+    let vfs = Arc::new(MemoryVfs::new());
+    vfs.create_dir_all("wal").unwrap();
+    write_magic(
+        &*vfs,
+        "wal/00000001.log",
+        SegmentMagic::PrePackedOntology.bytes(),
+        true,
+    )
+    .unwrap();
+    write_frame(&*vfs, "wal/00000001.log", &payload);
+    vfs
 }
 
 fn write_header(vfs: &dyn Vfs, path: &str, len: u32) {

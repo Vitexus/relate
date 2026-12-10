@@ -129,7 +129,7 @@ fn second_statement_work_and_profile_are_flat_across_index_sizes() {
         let warm = c
             .query_with_params(
                 &search_stmt,
-                common::params(&[("q", Value::String("uniquetoken".into()))]),
+                common::values::params(&[("q", Value::String("uniquetoken".into()))]),
             )
             .unwrap();
         assert_eq!(warm.rows.len(), 1);
@@ -141,7 +141,7 @@ fn second_statement_work_and_profile_are_flat_across_index_sizes() {
         let absent_search = c
             .query_with_params(
                 &search_stmt,
-                common::params(&[("q", Value::String("zzqxv_absent".into()))]),
+                common::values::params(&[("q", Value::String("zzqxv_absent".into()))]),
             )
             .unwrap();
         assert_eq!(absent_search.rows.len(), 0);
@@ -154,7 +154,7 @@ fn second_statement_work_and_profile_are_flat_across_index_sizes() {
         let rare_search = c
             .query_with_params(
                 &search_stmt,
-                common::params(&[("q", Value::String("uniquetoken".into()))]),
+                common::values::params(&[("q", Value::String("uniquetoken".into()))]),
             )
             .unwrap();
         assert_eq!(rare_search.rows.len(), 1);
@@ -198,7 +198,7 @@ fn second_statement_work_and_profile_are_flat_across_index_sizes() {
         let absent_proc = c
             .query_with_params(
                 &proc_stmt,
-                common::params(&[("q", Value::String("zzqxv_absent".into()))]),
+                common::values::params(&[("q", Value::String("zzqxv_absent".into()))]),
             )
             .unwrap();
         assert_eq!(absent_proc.rows.len(), 0);
@@ -209,7 +209,7 @@ fn second_statement_work_and_profile_are_flat_across_index_sizes() {
         let rare_proc = c
             .query_with_params(
                 &proc_stmt,
-                common::params(&[("q", Value::String("uniquetoken".into()))]),
+                common::values::params(&[("q", Value::String("uniquetoken".into()))]),
             )
             .unwrap();
         assert_eq!(rare_proc.rows.len(), 1);
@@ -276,9 +276,9 @@ fn node_mutations_invalidate_selectively_and_match_oracle() {
         "CALL db.index.fulltext.queryNodes('ft_node', $q) YIELD node, score RETURN node.id AS id, score";
     let multi_q =
         "CALL db.index.fulltext.queryNodes('ft_multi', $q) YIELD node, score RETURN node.id AS id, score";
-    let p_rust = common::params(&[("q", Value::String("rust".into()))]);
-    let p_search = common::params(&[("q", Value::String("search".into()))]);
-    let p_multi = common::params(&[("q", Value::String("multi".into()))]);
+    let p_rust = common::values::params(&[("q", Value::String("rust".into()))]);
+    let p_search = common::values::params(&[("q", Value::String("search".into()))]);
+    let p_multi = common::values::params(&[("q", Value::String("multi".into()))]);
 
     let check_agree = |c: &mut Connection, stmt: &str, p: &BTreeMap<String, Value>, msg: &str| {
         let got = answer(c, stmt, p);
@@ -430,7 +430,7 @@ fn relationship_mutations_invalidate_selectively_and_match_oracle() {
 
     let proc_q = "CALL db.index.fulltext.queryRelationships('ft_rel', $q) \
                   YIELD relationship, score RETURN relationship.id AS id, score";
-    let p_rust = common::params(&[("q", Value::String("rust".into()))]);
+    let p_rust = common::values::params(&[("q", Value::String("rust".into()))]);
 
     let check_agree = |c: &mut Connection, msg: &str| {
         assert_eq!(
@@ -678,4 +678,62 @@ fn drop_recreate_and_reopen_store_refresh_the_cache() {
         assert_eq!(COUNTER.builds(), 1);
         assert_eq!(COUNTER.serves(), 2);
     }
+}
+
+/// ADR-0832: a cold build at or above the parallel threshold takes the
+/// chunked parallel path exactly once (the graph cache serves the second
+/// statement), and its answers are the serial path's — an absent term
+/// hits nothing, a selective term finds exactly its carriers, and a
+/// two-clause boolean scores identically to the uncommitted-overlay
+/// oracle (which always builds serially through the per-statement memo).
+#[test]
+fn a_large_population_cold_build_runs_parallel_once_with_serial_answers() {
+    use relate_executor::take_fulltext_parallel_corpus_builds;
+
+    const LABEL: &str = "FtParallel";
+    let counter = CorpusCounter::node(&[LABEL], &["body"]);
+    let db = Database::open(":memory:").unwrap();
+    let mut c = db.connect().unwrap();
+    c.query("CREATE FULLTEXT INDEX ft_par FOR (n:FtParallel) ON EACH [n.body]")
+        .unwrap();
+    // 9000 documents: every seventh carries 'raretoken', all carry
+    // 'common', one carries 'uniquetoken'.
+    c.query(
+        "UNWIND range(1, 9000) AS i \
+         CREATE (:FtParallel {id: i, body: 'common filler ' + toString(i) + \
+             CASE WHEN i % 7 = 0 THEN ' raretoken' ELSE '' END + \
+             CASE WHEN i = 4242 THEN ' uniquetoken' ELSE '' END})",
+    )
+    .unwrap();
+
+    counter.drain();
+    let _ = take_fulltext_parallel_corpus_builds();
+    let empty = BTreeMap::new();
+
+    let absent = "MATCH (n:FtParallel) SEARCH n IN (FULLTEXT INDEX ft_par FOR 'zzqxv' LIMIT 10) \
+                  SCORE AS s RETURN n.id AS id, s";
+    assert_eq!(answer(&mut c, absent, &empty), Vec::new());
+    let unique =
+        "MATCH (n:FtParallel) SEARCH n IN (FULLTEXT INDEX ft_par FOR 'uniquetoken' LIMIT 10) \
+                  SCORE AS s RETURN n.id AS id, s";
+    let unique_rows = answer(&mut c, unique, &empty);
+    assert_eq!(unique_rows.len(), 1);
+    let combined = "MATCH (n:FtParallel) SEARCH n IN \
+                    (FULLTEXT INDEX ft_par FOR 'raretoken AND filler' LIMIT 5) \
+                    SCORE AS s RETURN n.id AS id, s";
+    let combined_rows = answer(&mut c, combined, &empty);
+    assert_eq!(combined_rows.len(), 5);
+
+    // One cold build, three serves; the overlay oracle (serial build)
+    // agrees bit-for-bit.
+    assert_eq!(counter.builds(), 1);
+    assert_eq!(counter.serves(), 3);
+    assert_eq!(oracle(&mut c, unique, &empty), unique_rows);
+    assert_eq!(oracle(&mut c, combined, &empty), combined_rows);
+
+    assert_eq!(
+        take_fulltext_parallel_corpus_builds(),
+        u64::from(relate_core::resolve_query_threads() > 1),
+        "the 9000-document cold build takes the parallel path exactly when the pool is multi-threaded"
+    );
 }

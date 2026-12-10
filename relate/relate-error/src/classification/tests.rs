@@ -101,7 +101,7 @@ fn every_engine_variant_carries_its_adr_0307_code_and_stage() {
         ),
         (Error::conflict(), OUTDATED_CODE, Runtime),
         (
-            Error::capacity(7, 5),
+            Error::capacity(7, 5, 1),
             TRANSACTION_OUT_OF_MEMORY_CODE,
             Runtime,
         ),
@@ -161,7 +161,7 @@ fn only_the_transient_classes_are_retryable() {
         Error::arithmetic(ArithmeticFailure::RoundingNecessary),
         Error::uniqueness_violation("u"),
         Error::cancelled(),
-        Error::capacity(7, 5),
+        Error::capacity(7, 5, 1),
         // The non-retryable cap is a client memory refusal: retrying
         // fails again.
         Error::resource_limit(Error::CONCURRENT_LOGICAL_WORKSPACE_LIMIT, 16, false),
@@ -241,7 +241,7 @@ fn gql_status_is_the_code_the_surfaces_emit_today() {
         (Error::uniqueness_violation("u"), GQLSTATUS_GENERAL),
         (Error::cancelled(), GQLSTATUS_GENERAL),
         (Error::conflict(), GQLSTATUS_GENERAL),
-        (Error::capacity(7, 5), GQLSTATUS_GENERAL),
+        (Error::capacity(7, 5, 1), GQLSTATUS_GENERAL),
         (
             Error::resource_limit(Error::CONCURRENT_LOGICAL_WORKSPACE_LIMIT, 16, true),
             GQLSTATUS_GENERAL,
@@ -316,11 +316,13 @@ fn a_nested_class_token_carries_its_own_gql_status() {
 #[test]
 fn schema_condition_tokens_carry_their_documented_gql_status() {
     let rows: Vec<(Error, &str)> = vec![
-        (Error::semantic("ConstraintAlreadyExists"), "22N67"),
+        (Error::semantic("ConstraintAlreadyExists"), "22N65"),
         (
             Error::semantic("ConstraintAlreadyExists: `c` already exists"),
-            "22N67",
+            "22N65",
         ),
+        (Error::semantic("ConstraintWithNameAlreadyExists"), "22N67"),
+        (Error::semantic("IndexWithNameAlreadyExists"), "22N71"),
         (
             Error::semantic("EquivalentConstraintAlreadyExists: equivalent constraint exists"),
             "22N65",
@@ -340,7 +342,7 @@ fn schema_condition_tokens_carry_their_documented_gql_status() {
             "50N12",
         ),
         (Error::semantic("DuplicatedIndexName"), "22N71"),
-        (Error::semantic("IndexAlreadyExists"), "22N71"),
+        (Error::semantic("IndexAlreadyExists"), "22N70"),
         (Error::semantic("EquivalentSchemaRuleAlreadyExists"), "22N70"),
         (
             Error::execution(

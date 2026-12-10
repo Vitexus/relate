@@ -294,10 +294,11 @@ fn verbatim_column(items: &[Projection], expr: &Expr) -> Option<String> {
 
 /// Whether `expr` reads a name the projection does not output — the
 /// deprecated implicit-grouping resolution whose failure sorts null.
-/// Comprehension- and reduce-bound identifiers are excluded
-/// ([`relate_ir::expr_vars`]); a subquery body over-approximates its outer
-/// reads, which only widens the null-on-failure set toward the deprecated
-/// behaviour.
+/// Comprehension- and reduce-bound identifiers are excluded, and a
+/// subquery body contributes only the names it correlates on
+/// ([`relate_ir::all_correlated_vars_satisfy`]): a name its own pattern binds is
+/// the body's, so a pattern comprehension over a projected column fails
+/// the statement instead of sorting null.
 fn reads_unprojected_name(expr: &Expr, items: &[Projection]) -> bool {
     reads_name_outside(expr, &projection_names(items))
 }
@@ -307,10 +308,9 @@ fn reads_unprojected_name(expr: &Expr, items: &[Projection]) -> bool {
 /// null-on-failure decision for the paths that order rows without
 /// projection items.
 fn reads_name_outside(expr: &Expr, columns: &[String]) -> bool {
-    let mut vars = HashSet::new();
-    relate_ir::expr_vars(expr, &mut vars);
-    vars.iter()
-        .any(|name| !columns.iter().any(|column| column == name))
+    !relate_ir::all_correlated_vars_satisfy(expr, |name| {
+        columns.iter().any(|column| column == name)
+    })
 }
 
 /// The resolved ORDER BY of a folded shape: each key's projection item
@@ -564,6 +564,13 @@ impl PageBounds {
     /// empty.
     pub(crate) fn answers_nothing(self) -> bool {
         self.limit == Some(0)
+    }
+
+    /// The bounded top-k sort window (`skip + limit`), or `None` when no
+    /// `LIMIT` is present, `limit == 0`, or the sum overflows. The one
+    /// derivation shared by `ProjectionClass::sort_cut` and `agg_fold`.
+    pub(crate) fn window(self) -> Option<std::num::NonZeroUsize> {
+        window_capacity(self.skip, self.limit).and_then(std::num::NonZeroUsize::new)
     }
 
     /// Whether this page cuts anything at all — a `SKIP`, a `LIMIT`, or

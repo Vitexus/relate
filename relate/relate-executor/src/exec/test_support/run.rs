@@ -1,7 +1,6 @@
 //! The run harness: lower Cypher with the product front-end and execute it at a pinned snapshot.
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::thread::LocalKey;
 
 use relate_core::tokens::{workspace_meter, LedgerGuard, TokenLedger};
@@ -14,9 +13,11 @@ use crate::graph::Graph;
 use crate::metrics::{ClauseMetricsRecord, PlanMetricsSink, StatementMemoRecord};
 use crate::overlay::ExecGraph;
 use crate::pattern_engine::PatternEngine;
-use crate::test_support::PeakPoolDouble;
 
-use super::super::{execute, execute_read_at, ExecRequest, QueryResult, ReadAdmission};
+use super::super::{
+    execute, execute_read_at, execute_read_streaming_at, ExecRequest, QueryResult, ReadAdmission,
+};
+use crate::consumer::StreamSink;
 
 /// Parse a statement into the flat clause list the statement-shape
 /// recognizers take, against the statement's opening stage (one unbound
@@ -24,6 +25,29 @@ use super::super::{execute, execute_read_at, ExecRequest, QueryResult, ReadAdmis
 pub(crate) fn clauses_of(cypher: &str) -> Vec<relate_ir::Clause> {
     let q = parse_and_lower(cypher).unwrap();
     q.parts.into_iter().flat_map(|p| p.clauses).collect()
+}
+
+/// The one `RowConsumer` test double the streamed-read tests share: the
+/// result columns, the batch count, and the row count — a consumer that
+/// counts what a streamed read emitted and never stops early.
+#[derive(Default)]
+pub(crate) struct CountingConsumer {
+    pub(crate) columns: Vec<String>,
+    pub(crate) batches: usize,
+    pub(crate) rows: usize,
+}
+
+impl crate::consumer::RowConsumer for CountingConsumer {
+    fn columns(&mut self, columns: &[String]) -> Result<()> {
+        self.columns = columns.to_vec();
+        Ok(())
+    }
+
+    fn batch(&mut self, rows: Vec<Vec<Value>>) -> Result<crate::consumer::BatchFlow> {
+        self.batches += 1;
+        self.rows += rows.len();
+        Ok(crate::consumer::BatchFlow::Continue)
+    }
 }
 
 /// Run an already-lowered `Query` (tests that hand-build or rewrite IR —
@@ -46,6 +70,29 @@ fn try_exec_lowered(
     run_planned(g, &plan(q, &mut |_| false)?, cypher, params, None)
 }
 
+/// The one pin/schema/admission scaffold every planned run reads: the
+/// snapshot pin and its schema snapshot beside the `ReadAdmission` that
+/// carries them, handed to `run` while both are alive — built once
+/// here, so the materialized entry ([`run_planned`]) and the streamed
+/// entry ([`run_planned_streaming`]) — and every test that pins a route
+/// through either — never re-spell it beside them.
+fn with_planned_admission<T>(
+    g: &Graph,
+    request: ExecRequest<'_>,
+    run: impl FnOnce(&ReadAdmission<'_>) -> Result<T>,
+) -> Result<T> {
+    let pin = g.pin_now()?;
+    let schema = g.schema_snapshot();
+    run(&ReadAdmission {
+        graph: g,
+        snapshot_ts: pin.ts(),
+        schema: &schema,
+        request,
+        cancel: None,
+        ontology_document: None,
+    })
+}
+
 /// The canonical run scaffold over an already-planned query, with a
 /// plan-metrics sink attached — the one spelling [`try_exec_lowered`]
 /// reads with `None` and [`profiled`] with its recorder, so the scaffold
@@ -58,17 +105,25 @@ pub(crate) fn run_planned(
     params: &BTreeMap<String, Value>,
     plan_metrics: Option<&dyn PlanMetricsSink>,
 ) -> Result<QueryResult> {
-    let pin = g.pin_now()?;
-    let schema = g.schema_snapshot();
     let mut request = ExecRequest::new(p, params, cypher);
     request.plan_metrics = plan_metrics;
-    execute_read_at(&ReadAdmission {
-        graph: g,
-        snapshot_ts: pin.ts(),
-        schema: &schema,
-        request,
-        cancel: None,
-        ontology_document: None,
+    with_planned_admission(g, request, execute_read_at)
+}
+
+/// [`run_planned`]'s streaming twin (ADR-0682): the same scaffold over
+/// the streamed-read entry — the terminal `RETURN` hands its batches to
+/// `sink` instead of landing them. The one spelling the streamed-read
+/// tests ride (the plan-grade route pin, the gql-value streamed
+/// terminal), so the admission literal is never rebuilt beside them.
+pub(crate) fn run_planned_streaming(
+    g: &Graph,
+    p: &LogicalPlan,
+    cypher: &str,
+    params: &BTreeMap<String, Value>,
+    sink: &mut StreamSink<'_>,
+) -> Result<QueryResult> {
+    with_planned_admission(g, ExecRequest::new(p, params, cypher), |admission| {
+        execute_read_streaming_at(admission, sink)
     })
 }
 
@@ -234,13 +289,7 @@ fn run_metered_with(
     cypher: &str,
     sink: Option<&dyn PlanMetricsSink>,
 ) -> (QueryResult, u64) {
-    let pool = Arc::new(PeakPoolDouble::new(u64::MAX / 4));
-    assert!(relate_core::tokens::PeakPool::try_grow(pool.as_ref(), 1));
-    let mut ledger = TokenLedger::new(u64::MAX / 4, 1, pool);
-    let _guard = LedgerGuard::install(&mut ledger);
-    let result = run_cypher_with(g, cypher, &BTreeMap::new(), sink);
-    let (_, peak, _) = workspace_meter().expect("ledger installed");
-    (result, peak)
+    metered_peak(|| run_cypher_with(g, cypher, &BTreeMap::new(), sink))
 }
 
 /// Run `cypher` PROFILEd under the same workspace ledger: the result
@@ -256,6 +305,21 @@ pub(crate) fn profiled_metered(g: &Graph, cypher: &str) -> (Vec<Vec<Value>>, u64
 /// the run — the view-bound counterpart of [`exec_cypher`].
 pub(crate) fn exec_cypher_on(graph: &ExecGraph<'_>, cypher: &str) -> QueryResult {
     try_exec_cypher_on(graph, cypher).unwrap()
+}
+
+/// Run `body` under a roomy workspace ledger, returning its value and
+/// the peak workspace bytes charged while it ran: [`run_metered`]'s
+/// closure form — the one meter for a run whose shape the caller
+/// assembles (the MS-BFS workspace-charge legs' batch and per-seed
+/// spellings), so the ledger-install and peak-read scaffolding is
+/// never spelled inline.
+pub(crate) fn metered_peak<R>(body: impl FnOnce() -> R) -> (R, u64) {
+    let mut ledger = crate::test_support::roomy_ledger();
+    let guard = LedgerGuard::install(&mut ledger);
+    let value = body();
+    let (_, peak, _) = workspace_meter().expect("the ledger is installed");
+    drop(guard);
+    (value, peak)
 }
 
 /// The fallible form of [`exec_cypher_on`].
@@ -306,12 +370,17 @@ pub(crate) fn written(matched: &str, rest: &str) -> String {
 }
 
 /// The statement differential's pair: the statement as written (matched
-/// plus what follows it) and its held twin — a `WITH *` barrier between
-/// the match and the aggregation defeating the fold, so the general path
-/// answers. Derived from [`written`]; a barrier elsewhere (between two
-/// `MATCH` clauses) is a different shape and stays with its suite.
+/// plus what follows it) and its held twin — a non-passthrough `WITH`
+/// barrier (`WITH *, 1 AS __held_barrier`) between the match and the
+/// aggregation defeating both pass-through `WITH` elision (ADR-0847) and
+/// the fold, so the general path answers. Derived from [`written`]; a
+/// barrier elsewhere (between two `MATCH` clauses) is a different shape
+/// and stays with its suite.
 pub(crate) fn written_and_held(matched: &str, rest: &str) -> (String, String) {
-    (written(matched, rest), format!("{matched} WITH * {rest}"))
+    (
+        written(matched, rest),
+        format!("{matched} WITH *, 1 AS __held_barrier {rest}"),
+    )
 }
 
 /// A graph with the pattern engine forced to the per-row walker

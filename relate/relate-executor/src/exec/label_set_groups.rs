@@ -23,6 +23,7 @@ use crate::row::Row;
 use crate::store::empty_properties;
 
 use super::order::order_on_columns;
+use super::scope::Scope;
 use super::shortcut_common::{
     finish_grouped_rows, grouped_row, is_node_count, match_return_pattern,
     whole_population_node_var, CountedGroups, GroupedPage,
@@ -209,8 +210,8 @@ fn label_set_retained_bytes((labels, _): &LabelSetCount) -> u64 {
 pub(super) fn label_set_groups_result(
     ctx: ExecCtx<'_>,
     clauses: &[Clause],
-    scope: Option<&Row>,
-) -> Result<Option<(Vec<Row>, QueryResult)>> {
+    scope: Scope<'_>,
+) -> Result<Option<QueryResult>> {
     let graph = ctx.graph;
     let Some(shape) = recognize_label_groups(clauses) else {
         return Ok(None);
@@ -222,7 +223,6 @@ pub(super) fn label_set_groups_result(
         return Ok(None);
     };
     let grouped = group_label_sets(ctx, &shape, sets)?;
-    let (rows, result) =
-        finish_grouped_rows(ctx, clauses, shape.items, shape.page, grouped, scope)?;
-    Ok(Some((rows, result)))
+    let result = finish_grouped_rows(ctx, clauses, shape.items, shape.page, grouped, scope)?;
+    Ok(Some(result))
 }

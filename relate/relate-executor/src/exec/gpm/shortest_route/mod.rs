@@ -26,16 +26,24 @@ use crate::row::Row;
 use crate::workspace::map_entries_bytes;
 
 mod anchor;
+mod counted;
+mod cross_clause_fan;
 mod end_filter;
 mod fan_drivers;
 mod far_set;
 mod filters;
+mod fold;
+mod fold_acc;
 mod guard;
 mod k_select;
+mod ladder;
+mod qpp_filter;
 mod reach_cache;
 mod rel_admission;
 mod route;
 mod trail_walk;
+
+pub(crate) use fold::try_fold_shortest_return;
 
 use reach_cache::ReachCache;
 use route::Route;
@@ -63,9 +71,19 @@ pub(crate) struct RouteCaches {
     /// clause-scoped like the cache that compares it — never a process
     /// global, never an allocation address a later route could reuse.
     admissions: Cell<u64>,
+    /// Whether the route took at least one (pattern, input row) of this
+    /// clause: the fact the clause's PROFILE record reports as its rung. It
+    /// lives with the clause's caches, so a nested evaluation's own routes
+    /// can never mark the enclosing clause.
+    served: Cell<bool>,
 }
 
 impl RouteCaches {
+    /// Whether the route took any evaluation of this clause.
+    pub(crate) fn served(&self) -> bool {
+        self.served.get()
+    }
+
     /// The next admission's serial id: one per route, unique within this
     /// clause — the one scope the reach cache compares keys in.
     pub(super) fn next_admission_id(&self) -> u64 {
@@ -109,6 +127,8 @@ pub(super) fn memoised_verdicts<'a, K: Copy + Eq + std::hash::Hash + 'a>(
 mod anchor_tests;
 #[cfg(test)]
 mod bounded_tests;
+#[cfg(test)]
+mod counted_tests;
 #[cfg(test)]
 mod end_filter_tests;
 #[cfg(test)]
@@ -279,8 +299,7 @@ fn run_route<'a>(
     if FORCE_GPM.with(|c| c.get()) {
         return Ok(false);
     }
-    let Some(shape) = route_shape(path, filters, match_mode, used, row, ctx.params, spelling)
-    else {
+    let Some(shape) = route_shape(path, filters, match_mode, used, row, ctx, spelling) else {
         return Ok(false);
     };
     // The constructor declines (`None`) before the sink is touched, and
@@ -289,9 +308,8 @@ fn run_route<'a>(
     let Some(route) = Route::try_new(ctx, path, row, shape, &sink, caches) else {
         return Ok(false);
     };
-    let taken = route.run(&mut sink)?;
-    if taken {
-        note_route_run();
-    }
-    Ok(taken)
+    route.run(&mut sink)?;
+    caches.served.set(true);
+    note_route_run();
+    Ok(true)
 }

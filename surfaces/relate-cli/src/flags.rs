@@ -10,7 +10,7 @@ use relate_formatter::Mode;
 
 use crate::help::{HelpScope, HelpTopic};
 use crate::params;
-use crate::parse_error::{is_access_sighting, parse_access_sighting, set_access_once};
+use crate::parse_error::{is_access_sighting, parse_access_sighting, set_access_once, Rider};
 use crate::print_error;
 
 mod lifecycle;
@@ -69,8 +69,8 @@ pub(crate) const DEFAULT_DB_TARGET: &str = ":memory:";
 pub(crate) struct Flags {
     /// `-d`/`--database`'s target (ADR-0200): the store a query run
     /// opens, or a lifecycle verb's pre-verb store sighting — the
-    /// supplied-ness is the one fact `rider_conflict` reads (a row with
-    /// a `store_home` redirects the sighting to the verb's own
+    /// supplied-ness is the one fact `rider_conflict` reads (a row that
+    /// homes the store rider redirects the sighting to the verb's own
     /// post-verb spelling, REL8-2959). `None` when the flag
     /// was not given; [`DEFAULT_DB_TARGET`] is the query path's default,
     /// resolved once at the store resolution, never parked here — a bare
@@ -210,6 +210,22 @@ impl Default for Flags {
 }
 
 impl Flags {
+    /// The riders this parse state carries for a lifecycle verb's
+    /// conflict check (REL8-2959): each one's supplied-ness, read where
+    /// the state lives so the parse loop passes one value and a new rider
+    /// adds a line here, not a call-site field.
+    fn rider_sightings(&self) -> Vec<Rider> {
+        Rider::WALK
+            .into_iter()
+            .filter(|rider| match rider {
+                Rider::Access => self.access.is_some(),
+                Rider::Store => self.db_path.is_some(),
+                Rider::Format => self.snapshot_format.is_some(),
+                Rider::Query => self.query.is_some(),
+            })
+            .collect()
+    }
+
     /// The store target's one absent→default resolution (REL8-2959):
     /// `--database`'s slot when given, [`DEFAULT_DB_TARGET`] when not —
     /// the single spelling every in-crate consumer reads ([`Self::open_mode`]'s
@@ -262,6 +278,17 @@ fn take_value<'a>(
         usage_error(scope, &format!("{arg} requires {what}"), None);
     }
     &args[*i]
+}
+
+/// The caller-nameable namespaces joined by `sep` (`neo4j or system`,
+/// `neo4j|system`), derived from [`relate::Namespace::listed`] so a hidden
+/// namespace (ADR-0830) is never advertised — the one vocabulary the
+/// `--namespace` usage errors and its `--help` headline both render.
+pub(crate) fn namespace_names(sep: &str) -> String {
+    relate::Namespace::listed()
+        .map(|ns| ns.as_str())
+        .collect::<Vec<_>>()
+        .join(sep)
 }
 
 /// The single writer of the query slot: `--command` and the positional
@@ -451,7 +478,11 @@ fn apply_session_flag(
             true
         }
         "--max-traversal-depth" => {
-            let value = take_value(args, i, arg, scope, "a hop count (1 through 2000)");
+            let desc = format!(
+                "a hop count (1 through {})",
+                relate::MAX_TRAVERSAL_DEPTH_CEILING
+            );
+            let value = take_value(args, i, arg, scope, &desc);
             // The range decision is the engine's one enforcer; its typed
             // error already carries the full authored line, so this arm
             // prints it through `parse_authored_value` — never re-spelled
@@ -505,20 +536,16 @@ fn apply_session_flag(
         }
         "--namespace" => {
             // ADR-0118: an unknown name fails here, before the store is
-            // opened, with the caller's usage scope.
-            let value = take_value(
-                args,
-                i,
-                arg,
-                scope,
-                "a value (neo4j, system or system_ontologies)",
-            );
+            // opened, with the caller's usage scope. A hidden namespace
+            // (ADR-0830) is unknown to `Namespace::parse` and never listed.
+            let listed = namespace_names(" or ");
+            let value = take_value(args, i, arg, scope, &format!("a value ({listed})"));
             match relate::Namespace::parse(value) {
                 Some(ns) => state.namespace = Some(ns),
                 None => usage_error(
                     scope,
                     &format!(
-                        "invalid --namespace: unknown namespace '{value}' (expected neo4j, system or system_ontologies)"
+                        "invalid --namespace: unknown namespace '{value}' (expected {listed})"
                     ),
                     None,
                 ),
@@ -751,20 +778,22 @@ pub(crate) fn parse(args: &[String]) -> Flags {
                         i += 1;
                         continue;
                     }
-                    // REL8-2959: the rider facts and the pending
-                    // `--version` exit ride the call so the conflict
-                    // runs inside, between the no-side-effect exits and
-                    // the sub-parser (its doc owns the ordering).
+                    // REL8-2959: the rider facts ride the call so the
+                    // conflict runs inside, between the no-side-effect
+                    // exits and the sub-parser (its doc owns the
+                    // ordering). A pending `--version` is a no-side-effect
+                    // exit this parse owns: no rider conflict may precede
+                    // it, so the call carries no riders.
+                    let riders = if state.show_version {
+                        Vec::new()
+                    } else {
+                        state.rider_sightings()
+                    };
                     state.lifecycle = Some(lifecycle::parse_lifecycle_command(
                         word,
                         &args[i + 1..],
                         state.namespace,
-                        lifecycle::RiderSightings {
-                            query: state.query.is_some(),
-                            access: state.access.is_some(),
-                            store: state.db_path.is_some(),
-                        },
-                        state.show_version,
+                        &riders,
                     ));
                     break;
                 }

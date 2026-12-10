@@ -40,10 +40,13 @@ const result = conn.query("RETURN 1 AS n");
 //                                     values (the table below)
 // result.stats: Stats                 the 11 mutation counters, zeros included
 // result.queryType: "r" | "w" | "rw" | "s"
-// result.namespace: "neo4j" | "system" | "system_ontologies"
+// result.namespace: "neo4j" | "system"
 // result.bookmark: string | null      "relate:<n>" after an auto-commit
 //                                     write, null when it committed nothing
-// result.plan: PlanDocument | null   the relate.plan/v1 document
+// result.plan: PlanDocument | null   the relate.plan/v1 document (optional
+//                                     statement_peak_working_set_bytes on root
+//                                     and peak_working_set_bytes on actual,
+//                                     present on PROFILE when nonzero, ADR-0871)
 // result.notifications: Notification[]  [] on a plain run; the plan-time
 //                                     list on EXPLAIN (ADR-0363)
 // result.consume().elapsedMs: number (engine-reported milliseconds, ADR-0221)
@@ -55,6 +58,60 @@ const result = conn.query("RETURN 1 AS n");
 `Database.open(uri, { readOnly: true })` loads once and refuses writes
 and checkpoints (ADR-0136) — a missing store is an error. Omitting the
 options keeps the writable open, which creates a missing store at open.
+
+**Choosing a store form (ADR-0136).** A native **directory** store admits
+one writer plus any number of `{ readOnly: true }` readers in other
+processes. A single-file **`.rl`** bundle admits one process at a time: a
+read-only open beside a live writer throws a `RelateError` with
+`stage: "internal"`, `kind: "StorageError"`, `retryable: false` and the
+engine's `message` (`storage locked: <path>`), and succeeds only once the
+writer closes. Use a directory store when an inspection command must read
+the store while an application holds it open for writing.
+
+A statement error the engine located in the source (ADR-0824) carries
+`error.position` — `{ line, column, offset }`, the 1-based line, the 1-based
+character column and the byte offset of the offending text's start — and
+`null` otherwise (including every client-side refusal). The `message` is
+unchanged; read the place from `position`.
+
+## Opening from `.rl` bundle bytes (ADR-0835)
+
+`Database.openBytes(bytes)` is the ephemeral grammar: `bytes` — a
+`Uint8Array`; a `Buffer` is one — holds the exact contents of a `.rl`
+single-file bundle, a downloaded artifact, an HTTP response body, an
+attachment, opened in memory through the same container validation a
+`.rl` path open runs, with no host file, no lock and no filesystem touch
+on the source side. The snapshot loads and any in-bundle WAL past the
+checkpoint replays; the bytes are released once the load completes, and
+the handle keeps nothing of the buffer. The handle is read-only by
+construction: a write throws the engine's `WriteOnReadOnlyAccessDatabase`
+refusal and `checkpoint()` the same — exactly `open(uri, { readOnly:
+true })`'s behavior — and there is no mode to ask for. A writable store
+from the same bytes is `cloneFromBytes`.
+
+`Database.cloneFromBytes(bytes, dest)` is the durable-target grammar: the
+same bytes, published into a new store at `dest` by the engine's clone
+machinery. `dest` follows the suffix rule of every store destination —
+`.rl` (or the legacy `.cl`) a single-file bundle, anything else a Native
+directory — and must not already exist (an existing destination is
+refused, not adopted); a failure after `dest` is created removes it, and
+a refused source never creates it. The clone is a writable store; the
+call returns no handle — `Database.open(dest)` afterwards.
+
+The bytes are untrusted input, treated exactly as a downloaded file's
+bytes: a malformed container throws a `RelateError` carrying the engine's
+storage classification (`kind: "StorageError"`, message
+`storage error: not a Relate .rl bundle …`), the empty buffer the
+read-only open's `read-only open requires an existing database` — never
+an empty database. The argument rule is the params builder's convention:
+anything that is not a `Uint8Array` — a string, a plain array, an
+`ArrayBuffer`, `null` — throws a `TypeError` naming the call; a view at
+a byte offset into a larger buffer is its own bytes (the pointer and its
+`byteLength` cross together). A `null` destination is the ABI's refused
+call: a `RelateError` with `kind: "InternalError"`, `stage:
+"internal"`, message `null pointer`.
+
+See [`examples/bundle_bytes.js`](examples/bundle_bytes.js).
 
 ## Experimental storage preview (ADR-0703)
 
@@ -164,6 +221,22 @@ silently dropped:
 - `undefined`, functions, symbols, and non-plain objects (`Map`, `Set`,
   class instances) reject — a JS `Date` is deliberately not a datetime
   (its UTC/local reading is ambiguous; construct a `CypherDateTime`)
+
+**Lone surrogates reject.** A string that is not well-formed UTF-16 — a
+lone surrogate, e.g. `"a\udcffb"` (unpaired low, unpaired high, or a
+reversed pair) — rejects with the same `TypeError` whether it is a value
+at any depth, a nested map key, or a parameter name, instead of being
+silently bound as U+FFFD. The statement text, a database URI, a clone
+destination, a namespace name, a `CypherDateTime` zone and a
+`CypherVector` dtype pass the same gate:
+`query("RETURN '\udcff'")` throws `the query text is not well-formed
+UTF-16: a lone surrogate cannot cross to the engine`. A valid surrogate
+pair (an emoji) binds and round-trips unchanged. The gate is typed: a
+non-string URI, clone destination, zone or dtype refuses with the same
+`TypeError` (`… must be a string, got number`) — koffi aborts the
+process on a non-string `str` argument, so the refusal is also the
+crash guard. A null/undefined URI or destination keeps the ABI's own
+boundary refusal (an `InternalError` naming the null pointer).
 
 **A float-typed 1.** `float(1)` (or `new CypherFloat(1)`) binds the FLOAT
 1.0, not the INTEGER 1 — the thing the JSON era could not send. Cypher's
@@ -289,6 +362,10 @@ lands, and the resolved value is the same `Result`.
 - **Errors survive the worker thread.** A statement failure rides the
   result handle and a connection failure the call's error out-param; both
   reject the promise as a `RelateError` with the code.
+- **Argument refusals reject.** The pre-crossing argument checks — the
+  call shapes and the lone-surrogate gate — reject the promise like
+  every other failure; `queryAsync` never throws synchronously for its
+  arguments.
 - **One call at a time per connection** is the ABI's connection contract.
   Overlapping `queryAsync` calls on one connection are serialized through
   a per-connection queue; distinct connections run concurrently. Every
@@ -332,12 +409,9 @@ string).
 ## Namespaces (ADR-0117)
 
 A connection's session namespace is the default graph for statements
-without a `USE` clause. Fixed namespaces: `"neo4j"` (default), `"system"`,
-`"system_ontologies"`, matched case-insensitively. `system_ontologies` is
-visible only under `RELATE_PREVIEW=ontology` (ADR-0593): without the
-opt-in, `connect`/`setNamespace` with it fail with the same `Graph not
-found` rejection as an unknown name, and `SHOW DATABASES` lists the two
-CE rows.
+without a `USE` clause. Fixed namespaces: `"neo4j"` (default) and
+`"system"`, matched case-insensitively; any other name fails with `Graph
+not found: <name>`.
 
 - `db.connect(namespace?)` — omitting `namespace` keeps `"neo4j"` (same as
   the zero-argument `connect()` before ADR-0117). Both forms wrap the
@@ -377,8 +451,8 @@ them during marshalling):
 
 - `result.namespace` (`string`) — the statement's *resolved* namespace
   (ADR-0117 §7): the `USE` target when the statement carries a `USE`
-  clause, else the session namespace. One of `"neo4j"`, `"system"` or
-  `"system_ontologies"` (any other value is an `ABI contract violated: namespace ...`
+  clause, else the session namespace. One of `"neo4j"` or `"system"`
+  (any other value is an `ABI contract violated: namespace ...`
   error, like Go). This is per-statement: a `USE`-routed statement
   reports its target without changing the connection's session
   namespace.

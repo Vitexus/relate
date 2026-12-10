@@ -22,13 +22,16 @@ use relate_ir::{classify_aggregate, AggregateKind, Clause, Expr, MatchMode, Proj
 use relate_names::SmallName;
 
 use crate::ctx::ExecCtx;
-use crate::exec::agg_fold::FoldedReturn;
+use crate::exec::agg_fold::{FoldedResult, FoldedReturn};
 use crate::exec::graph_stats::GraphStats;
-use crate::exec::kernels::matcher::{compile_chain, Chain, CrossSlotFilter, NodeSlotCmpOp};
+use crate::exec::kernels::matcher::{
+    compile_chain_in_scope, Chain, CrossSlotFilter, NodeSlotCmpOp,
+};
 use crate::exec::kernels::memo::Memoized;
 use crate::exec::kernels::program::{NodePred, NodeTarget};
 use crate::exec::match_folds::FoldCtx;
 use crate::exec::pushdown::{flatten_and_owned, match_scope, Residual};
+use crate::exec::scope::seed_is_scope_only;
 use crate::exec::QueryResult;
 use crate::exec::{parallel, parallel_budget};
 use crate::metrics::FrontierCounters;
@@ -37,7 +40,7 @@ use crate::row::Row;
 use crate::store::RelTypes;
 
 use super::super::frontier::{walk_budget_exceeded, FRONTIER_WALK_BUDGET};
-use super::super::frontier_match::{boundary, compile_frontier, BoundaryPair, Consumer};
+use super::super::frontier_match::{compile_frontier, BoundaryPair, Consumer, FrontierContract};
 use super::super::frontier_run::{record_run, seeds, single_quantified};
 use super::super::frontier_tables::arms;
 use super::{
@@ -364,9 +367,12 @@ fn build_return(
         out_row.insert(name.clone(), val);
     }
     Some(FoldedReturn {
-        result: QueryResult::intermediate(cols, vec![vals], graph.stats()),
+        result: FoldedResult::Returned(QueryResult::intermediate(cols, vec![vals], graph.stats())),
         rows: vec![out_row],
         consumed_after: plan.consumed_after,
+        // Reachability bitmasks never count the walks that reach a node.
+        matched_rows: None,
+        operator: None,
     })
 }
 
@@ -378,7 +384,7 @@ pub(crate) fn try_fold_ms_bfs_distinct(ctx: &FoldCtx<'_>) -> Result<Option<Folde
     let [entering] = ctx.rows else {
         return Ok(None);
     };
-    if !entering.is_empty() {
+    if !seed_is_scope_only(entering, ctx.value_scope) {
         return Ok(None);
     }
     let Some(Clause::Match { match_mode, .. }) = ctx.clauses.first() else {
@@ -402,7 +408,7 @@ fn try_fold_quantified(
     let [pattern] = ctx.patterns else {
         return Ok(None);
     };
-    let Some((start_node, target_node)) = boundary(pattern) else {
+    let Some((start_node, target_node)) = pattern.boundary_nodes() else {
         return Ok(None);
     };
     let Some(plan) = decode_distinct_fold(
@@ -432,7 +438,7 @@ fn try_fold_quantified(
         return Ok(None);
     }
 
-    let exec_ctx = ExecCtx::new(ctx.graph, ctx.params);
+    let exec_ctx = ExecCtx::new(ctx.graph, ctx.params).with_value_scope(ctx.value_scope);
     let residual = Residual {
         conjuncts: &conjuncts,
         scope: &match_scope(ctx.graph, entering, ctx.patterns),
@@ -450,7 +456,6 @@ fn try_fold_quantified(
     let resolved = arms(ctx.graph, &contract.nfa);
     let types = &resolved[0][0].types;
     let pair = contract.consumer.pair();
-    let target_pred = Memoized(&contract.target);
 
     #[cfg(test)]
     {
@@ -478,31 +483,17 @@ fn try_fold_quantified(
             let mut acc = PopcountAcc::new(ws.span, &plan.columns)?;
             let mut target_prepared = None;
             source.for_each_chunk(worker_ctx.graph, |chunk| {
-                acc.begin_chunk();
-                let lookup =
-                    (pair == BoundaryPair::Distinct).then(|| SeedLookup::from_seeds(chunk));
-                let _ = sweep_chunk(
+                sweep_distinct_chunk(
+                    worker_ctx,
                     &mut ws,
-                    worker_ctx.graph,
                     &contract,
                     types,
                     chunk,
-                    |_seed| Ok(pair == BoundaryPair::Unconstrained),
-                    |v, mut emit_lanes, _active| {
-                        if let Some(ref lookup) = lookup {
-                            emit_lanes &= !lookup.self_bit(v);
-                            if emit_lanes == 0 {
-                                return Ok(ControlFlow::Continue(()));
-                            }
-                        }
-                        if target_pred.admits(&mut target_prepared, worker_ctx, v)? {
-                            acc.record(v, emit_lanes);
-                        }
-                        Ok(ControlFlow::Continue(()))
-                    },
-                )?;
-                acc.end_chunk();
-                Ok(())
+                    pair,
+                    &contract.target,
+                    &mut target_prepared,
+                    &mut acc,
+                )
             })?;
             Ok(acc)
         },
@@ -522,31 +513,62 @@ fn try_fold_quantified(
     let mut target_prepared = None;
 
     for chunk in seed_list.chunks(LANES) {
-        acc.begin_chunk();
-        let lookup = (pair == BoundaryPair::Distinct).then(|| SeedLookup::from_seeds(chunk));
-        let _ = sweep_chunk(
+        sweep_distinct_chunk(
+            exec_ctx,
             &mut ws,
-            ctx.graph,
             &contract,
             types,
             chunk,
-            |_seed| Ok(pair == BoundaryPair::Unconstrained),
-            |v, mut emit_lanes, _active| {
-                if let Some(ref lookup) = lookup {
-                    emit_lanes &= !lookup.self_bit(v);
-                    if emit_lanes == 0 {
-                        return Ok(ControlFlow::Continue(()));
-                    }
-                }
-                if target_pred.admits(&mut target_prepared, exec_ctx, v)? {
-                    acc.record(v, emit_lanes);
-                }
-                Ok(ControlFlow::Continue(()))
-            },
+            pair,
+            &contract.target,
+            &mut target_prepared,
+            &mut acc,
         )?;
-        acc.end_chunk();
     }
     Ok(build_return(ctx.graph, &plan, |m| acc.metric(m)))
+}
+
+/// One chunk of the quantified arm's distinct fold: the sweep with its
+/// arrival fold recorded into `acc` — a lane's arrival first admitted
+/// per the pair ([`BoundaryPair::lanes`] drops or keeps the lane whose
+/// seed the endpoint is), then through the target's memoized admission —
+/// the one per-chunk body the parallel rung's worker loop and the
+/// sequential fallback share.
+#[allow(clippy::too_many_arguments)]
+fn sweep_distinct_chunk<'a>(
+    ctx: ExecCtx<'_>,
+    ws: &mut MsBfsWorkspace,
+    contract: &FrontierContract<'_>,
+    types: &RelTypes,
+    chunk: &[NodeId],
+    pair: BoundaryPair,
+    target: &'a NodeTarget<'a>,
+    target_prepared: &mut Option<<Memoized<&'a NodeTarget<'a>> as NodePred>::Prepared>,
+    acc: &mut PopcountAcc,
+) -> Result<()> {
+    let target = Memoized(target);
+    acc.begin_chunk();
+    let lookup = SeedLookup::from_seeds(chunk);
+    let _ = sweep_chunk(
+        ws,
+        ctx.graph,
+        contract,
+        types,
+        chunk,
+        |seed| Ok(pair.admits(seed, seed)),
+        |v, mut emit_lanes, _active| {
+            emit_lanes = pair.lanes(emit_lanes, lookup.self_bit(v));
+            if emit_lanes == 0 {
+                return Ok(ControlFlow::Continue(()));
+            }
+            if target.admits(target_prepared, ctx, v)? {
+                acc.record(v, emit_lanes);
+            }
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    acc.end_chunk();
+    Ok(())
 }
 
 /// Arm 2: fixed-length chain (`hops.len() >= 2`) via level-by-level 64-lane
@@ -561,7 +583,7 @@ fn try_fold_fixed_chain(
         return Ok(None);
     }
     let conjuncts = ctx.where_clause.map(flatten_and_owned).unwrap_or_default();
-    let Some(chain) = compile_chain(pattern, &conjuncts) else {
+    let Some(chain) = compile_chain_in_scope(pattern, &conjuncts, ctx.value_scope) else {
         return Ok(None);
     };
     if chain.hops.len() < 2 || chain.hops.iter().any(|h| h.expand_into.is_some()) {
@@ -598,7 +620,7 @@ fn try_fold_fixed_chain(
         return Ok(None);
     }
 
-    let exec_ctx = ExecCtx::new(ctx.graph, ctx.params);
+    let exec_ctx = ExecCtx::new(ctx.graph, ctx.params).with_value_scope(ctx.value_scope);
     let residual = Residual {
         conjuncts: &conjuncts,
         scope: &match_scope(ctx.graph, entering, ctx.patterns),
@@ -766,15 +788,11 @@ fn sweep_fixed_chain_chunk<'a>(
         let prepared = &mut hop_prepared[h];
 
         if h == last_hop {
-            let lookup =
-                (pair == BoundaryPair::Distinct).then(|| SeedLookup::from_seeds(chunk_seeds));
+            let lookup = SeedLookup::from_seeds(chunk_seeds);
             for v in ws.next_nodes.drain(..) {
                 let v_idx = v as usize;
-                let mut mask = ws.next[v_idx];
+                let mask = pair.lanes(ws.next[v_idx], lookup.self_bit(v));
                 ws.next[v_idx] = 0;
-                if let Some(ref lookup) = lookup {
-                    mask &= !lookup.self_bit(v);
-                }
                 if mask == 0 {
                     continue;
                 }

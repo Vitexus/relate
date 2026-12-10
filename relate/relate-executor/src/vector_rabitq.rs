@@ -5,26 +5,29 @@
 //! plus four `f32` scalars, and a search quantizes its query to 4 bits and
 //! estimates every vector's inner product with the query by AND-and-popcount
 //! over the bits ([`crate::vector_popcount`]). The estimate is unbiased with
-//! a stated error bound; callers prune with it and rerank the survivors
-//! exactly, so no returned score is an estimate.
+//! a stated error bound (validated by the tests below); the scan ranks by it
+//! and reranks the overfetch window exactly, so no returned score is an
+//! estimate.
 //!
 //! Deviation from the paper, validated in the tests below: the rotation is a
 //! seeded structured one (sign flips and Walsh-Hadamard blocks over the
 //! padded dimension, two rounds with a permutation between), not a dense
 //! random orthogonal matrix, which would be `D x D` per index.
 
-use crate::vector_popcount::and_popcount;
+use crate::vector_popcount::AndPopcount;
 
 /// Bits of the quantized query (the paper's `B_q`).
 const QUERY_BITS: usize = 4;
 /// The paper's confidence parameter: the bound fails with probability
 /// `2 exp(-c0 eps0^2)`; the paper fixes `eps0 = 1.9`.
+#[cfg(test)]
 const EPS0: f64 = 1.9;
 /// Safety multiplier on the stated bound. Measured on this implementation
 /// (structured rotation, 4-bit query) the paper's bound at `eps0 = 1.9` was
 /// exceeded by 1.5% of (row, query) pairs on isotropic data at 384
 /// dimensions, with a worst miss of 1.4x the bound and no bias, so the bound
-/// the scan uses is widened until the tests' violation rate is negligible.
+/// the tests validate is widened until the violation rate is negligible.
+#[cfg(test)]
 const BOUND_MARGIN: f64 = 1.6;
 
 /// `splitmix64`: the seeded stream every deterministic choice here draws
@@ -253,6 +256,9 @@ pub(crate) struct CompanionQuery {
     norm_qa: f64,
     q_dot_c: f64,
     q_norm: f64,
+    /// The AND-popcount tier resolved once for this search: the scan calls it
+    /// once per plane per row, so the CPU probe must not repeat there.
+    popcount: AndPopcount,
 }
 
 /// The estimator's output for one row, in the ranking's units (higher is
@@ -260,6 +266,10 @@ pub(crate) struct CompanionQuery {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Estimate {
     pub(crate) rank: f64,
+    /// The stated error bound (ADR-0424), read by the estimator's
+    /// bound-contract tests. The default scan reranks the overfetch window
+    /// and stops (ADR-0801), so production neither carries nor computes it.
+    #[cfg(test)]
     pub(crate) err: f64,
 }
 
@@ -338,17 +348,18 @@ impl CompanionQuery {
             norm_qa,
             q_dot_c,
             q_norm,
+            popcount: AndPopcount::detect(),
         })
     }
 
     /// The estimate of the unit inner product `<o, q>` (centered, unit
     /// vectors) from one row's bits and correction factor.
     fn unit_inner_product(&self, bits: &[u64], factor: f32) -> f64 {
-        let ones = f64::from(and_popcount(bits, bits));
+        let ones = self.popcount.count(bits, bits) as f64;
         let mut weighted = 0.0f64;
         for j in 0..QUERY_BITS {
             let plane = &self.planes[j * self.words..(j + 1) * self.words];
-            weighted += f64::from(and_popcount(bits, plane)) * f64::from(1u32 << j);
+            weighted += (self.popcount.count(bits, plane) as f64) * f64::from(1u32 << j);
         }
         let sum_signed = 2.0 * (self.v_l * ones + self.delta * weighted)
             - (self.dp as f64 * self.v_l + self.delta * self.sum_qu);
@@ -357,7 +368,9 @@ impl CompanionQuery {
 
     /// The error bound on the unit inner product estimate: the paper's
     /// `sqrt((1 - f^2) / f^2) * eps0 / sqrt(D - 1)` plus the query
-    /// quantization's contribution.
+    /// quantization's contribution. Read by the estimator's bound-contract
+    /// tests only — the scan stops at the overfetch rerank (ADR-0801).
+    #[cfg(test)]
     fn unit_error(&self, factor: f32) -> f64 {
         let f = f64::from(factor);
         let paper =
@@ -374,6 +387,7 @@ impl CompanionQuery {
         let dot = na * self.norm_qa * ip + f64::from(s.a_dot_c) + self.q_dot_c;
         Estimate {
             rank: dot / denom,
+            #[cfg(test)]
             err: na * self.norm_qa * self.unit_error(s.factor) / denom,
         }
     }
@@ -386,6 +400,7 @@ impl CompanionQuery {
         let d2 = na * na + self.norm_qa * self.norm_qa - 2.0 * na * self.norm_qa * ip;
         Estimate {
             rank: -d2,
+            #[cfg(test)]
             err: 2.0 * na * self.norm_qa * self.unit_error(s.factor),
         }
     }

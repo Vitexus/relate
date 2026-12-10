@@ -7,7 +7,7 @@
 //! local-file root and the http(s) target validation, each behind its own
 //! read), [`remote`] (the host-supplied fetcher hook and the source
 //! classification, ADR-0723), [`errors`] (the wording both share) and
-//! [`parse`] (RFC 4180 record/field splitting and row values); this root
+//! [`parse`] (CSV record/field splitting and row values); this root
 //! keeps the per-statement [`CsvReader`] memoization that composes them.
 
 mod errors;
@@ -23,9 +23,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use relate_core::Result;
+use relate_core::{strip_leading_bom, Result};
 
-pub(crate) use parse::{field_terminator_char, record_value, split_csv_line, RecordCursor};
+pub(crate) use parse::{
+    field_terminator_char, record_value, split_csv_header, split_csv_line, RecordCursor,
+};
+pub(crate) use policy::reported_source;
 pub use policy::{
     parse_load_csv_max_bytes, require_load_csv_max_bytes, CsvPolicy, DEFAULT_LOAD_CSV_MAX_BYTES,
 };
@@ -53,9 +56,9 @@ pub const LOAD_CSV_MAX_BYTES_CEILING: u64 = 67_108_864;
 /// so it is an internal key — never projected, never listed by `*`.
 pub(crate) const LINE_KEY: &str = "__load_csv_line";
 
-/// The hidden row column carrying the source the clause read, spelled as
-/// the query spelled it (never the resolved host path, ADR-0081).
-/// `file()` reads it back.
+/// The hidden row column carrying the source the clause read, as the query
+/// spelled it minus a local `file:` scheme (never the resolved host path,
+/// ADR-0081, ADR-0861). `file()` reads it back.
 pub(crate) const FILE_KEY: &str = "__load_csv_file";
 
 /// The hidden position columns, the one spelling of the set: the stamp
@@ -150,7 +153,9 @@ impl<'a> CsvReader<'a> {
         let target = self.policy.remote_target(url, canonical)?;
         #[cfg(test)]
         self.reads.set(self.reads.get() + 1);
-        Ok(self.policy.read_remote(&target)?.into())
+        Ok(Arc::from(strip_leading_bom(
+            &self.policy.read_remote(&target)?,
+        )))
     }
 
     /// A local file under the policy's root, memoized by canonical target.
@@ -162,7 +167,7 @@ impl<'a> CsvReader<'a> {
         }
         #[cfg(test)]
         self.reads.set(self.reads.get() + 1);
-        let text: Arc<str> = self.policy.read(&target)?.into();
+        let text: Arc<str> = Arc::from(strip_leading_bom(&self.policy.read(&target)?));
         self.canonical_memo
             .borrow_mut()
             .insert(target.path, text.clone());
@@ -196,9 +201,7 @@ pub(crate) fn local_file_url(path: &std::path::Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::errors::{
-        byte_limit_exceeded, credentials_refused, malformed_url, not_enabled, not_utf8,
-    };
+    use super::errors::{byte_limit_exceeded, credentials_refused, malformed_url, not_enabled};
     use super::policy::unavailable;
     use super::*;
     use std::fs;
@@ -389,12 +392,41 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_body_that_is_not_utf8_is_refused() {
-        let policy = CsvPolicy::default().with_remote(StubRemote::serving(&[0xff, 0xfe, b'\n']));
-        let error = CsvReader::new(&policy)
+    fn a_remote_body_that_is_not_utf8_is_decoded_lossily() {
+        let policy = CsvPolicy::default().with_remote(StubRemote::serving(b"a\xff\xfeb,\xc3\n"));
+        let text = CsvReader::new(&policy)
             .load("https://example.org/binary.csv")
-            .unwrap_err();
-        assert_eq!(error, not_utf8());
+            .unwrap();
+        assert_eq!(text.as_ref(), "a\u{FFFD}\u{FFFD}b,\u{FFFD}\n");
+    }
+
+    #[test]
+    fn a_local_file_that_is_not_utf8_is_decoded_lossily() {
+        let dir = test_root();
+        let root = dir.path();
+        fs::write(root.join("bad.csv"), b"id,name\n1,\xff\xfe\n2,ok\n").unwrap();
+        let policy = CsvPolicy::new(Some(root.to_path_buf()), None).unwrap();
+        let text = CsvReader::new(&policy).load("bad.csv").unwrap();
+        assert_eq!(text.as_ref(), "id,name\n1,\u{FFFD}\u{FFFD}\n2,ok\n");
+    }
+
+    #[test]
+    fn a_local_file_loses_its_leading_bom() {
+        let dir = test_root();
+        let root = dir.path();
+        std::fs::write(root.join("bom.csv"), b"\xEF\xBB\xBFid\n1\n").unwrap();
+        let policy = CsvPolicy::new(Some(root.to_path_buf()), None).unwrap();
+        let text = CsvReader::new(&policy).load("bom.csv").unwrap();
+        assert_eq!(text.as_ref(), "id\n1\n");
+    }
+
+    #[test]
+    fn a_remote_body_loses_its_leading_bom() {
+        let policy = CsvPolicy::default().with_remote(StubRemote::serving(b"\xEF\xBB\xBFid\n1\n"));
+        let text = CsvReader::new(&policy)
+            .load("https://example.org/bom.csv")
+            .unwrap();
+        assert_eq!(text.as_ref(), "id\n1\n");
     }
 
     #[test]

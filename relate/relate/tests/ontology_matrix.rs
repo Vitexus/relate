@@ -20,9 +20,8 @@ use std::sync::Arc;
 use relate::{Database, Value};
 use relate_storage::{MemoryVfs, SnapshotCodecKind, Vfs};
 
-use common::ce_errors::NOT_QUERYABLE_SUFFIX;
 use common::checkpoint::{assert_checkpoint_format, ExpectedOntology};
-use common::err_text;
+use common::namespace::assert_system_ontologies_hidden;
 use common::ontology::{canonical, get_doc, set_doc};
 use common::store::{magics, opts, segment_magics};
 
@@ -71,17 +70,12 @@ fn close(db: Database) {
     drop(db);
 }
 
-/// ADR-0229 §1/§3: after a reopen the `system_ontologies` namespace stays
-/// not queryable — no graph is derived from the stored document — while
-/// the procedures against `neo4j` still reach it.
-fn assert_namespace_stays_not_queryable(conn: &mut relate::Connection) {
-    for query in [
-        "USE system_ontologies MATCH (n) RETURN count(n) AS c",
-        "USE system_ontologies MATCH ()-[r]->() RETURN count(r) AS c",
-    ] {
-        let err = err_text(conn.query(query));
-        assert!(err.ends_with(NOT_QUERYABLE_SUFFIX), "{query}: {err}");
-    }
+/// ADR-0830: after a reopen of a store holding a document the
+/// `system_ontologies` namespace stays hidden — its durable catalog entry
+/// lists nowhere and resolves by no name — while the procedures against
+/// `neo4j` still reach the document.
+fn assert_namespace_stays_hidden(db: &Database, conn: &mut relate::Connection) {
+    assert_system_ontologies_hidden(db);
     let Value::String(document) = get_doc(conn, GET_YAML) else {
         panic!("the procedures still reach the stored document")
     };
@@ -98,7 +92,7 @@ fn assert_namespace_stays_not_queryable(conn: &mut relate::Connection) {
 ///    across reopens.
 /// 2. `apply` on the reopened store → close → reopen: `get()` still
 ///    serves the same bytes, the applied graph type survives, and the
-///    `system_ontologies` namespace stays not queryable (ADR-0229).
+///    `system_ontologies` namespace stays hidden (ADR-0830).
 /// 3. `drop` → close → reopen: `get()` returns null.
 /// 4. JSON `set` (the vendored example) → close → reopen: `get('json')`
 ///    serves the codec's canonical form of the pretty-printed original,
@@ -134,7 +128,7 @@ fn matrix_cell(reopen: &dyn Fn() -> Database) {
         Value::String(stored_yaml.clone()),
         "the canonical rendering survives apply + close/reopen unchanged"
     );
-    assert_namespace_stays_not_queryable(&mut conn);
+    assert_namespace_stays_hidden(&db, &mut conn);
     conn.query("CALL db.ontology.drop()").unwrap();
     drop(conn);
     close(db);
@@ -247,7 +241,7 @@ fn bundle_procedure_matrix_compiled_codecs() {
 /// ADR-0120 §4/§8 through the procedure path: the first `db.ontology.set`
 /// rotates the active WAL segment to `MDBWAL04`; segments created while
 /// the ontology is held stay `MDBWAL04`; after `db.ontology.drop()` +
-/// checkpoint + WAL recycle the manifest is format_version 7 (Parquet) /
+/// checkpoint + WAL recycle the manifest is format_version 9 (Parquet) /
 /// graph.json carries no `ontology` field at value_encoding 4 (JSON), the
 /// markdown sidecar manifest publishing the ontology by the JSON
 /// envelope's inline rule (ADR-0406 §3), and new segments are `MDBWAL03`

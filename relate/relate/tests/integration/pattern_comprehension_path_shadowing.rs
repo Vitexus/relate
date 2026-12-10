@@ -10,7 +10,9 @@
 
 use crate::common;
 
-use common::{connection, first_column, int, ints, run};
+use common::fixtures::connection;
+use common::rows::{first_column, run};
+use common::values::{int, ints};
 
 /// The store the live-verified shadowing case runs on.
 fn shadow_store() -> relate::Connection {
@@ -28,7 +30,7 @@ fn shadow_store() -> relate::Connection {
 #[test]
 fn a_path_variable_shadows_an_outer_name_of_the_same_spelling() {
     let mut c = shadow_store();
-    let row = common::row(
+    let row = common::rows::row(
         &mut c,
         "MATCH p = (n:X)-->(b) \
          RETURN n.n AS n, [x IN nodes(p) | size([p=(x)-->(:Y) | p])] AS list",
@@ -65,4 +67,22 @@ fn a_pattern_element_variable_joins_instead_of_shadowing() {
         "MATCH (n:X)-[:T]->(m:Y) RETURN [(n)-[:T]->(m) | m.v] AS l",
     ));
     assert_eq!(l, vec![ints(&[1])], "the outer m joined");
+}
+
+/// An emptiness test over a path-shadowing comprehension rewrites to
+/// `EXISTS` and keeps the shadow: the inner `p` binds fresh per match,
+/// so each answer is the inner pattern's own, exactly as the counted
+/// comprehension answers.
+#[test]
+fn an_emptiness_test_keeps_the_path_shadow() {
+    let mut c = shadow_store();
+    let src = "MATCH p = (n:X)-->(m:Y) \
+               RETURN size([p = (m)-[:T]->(:Y) | p]) AS c, \
+                      size([p = (m)-[:T]->(:Y) | 1]) > 0 AS some, \
+                      size([p = (n)-[:T]->(:X) | 1]) = 0 AS none";
+    let row = common::rows::row(&mut c, src);
+    assert_eq!(
+        row,
+        vec![int(2), relate::Value::Bool(true), relate::Value::Bool(true)]
+    );
 }

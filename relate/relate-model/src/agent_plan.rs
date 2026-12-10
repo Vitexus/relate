@@ -63,13 +63,13 @@ pub fn plan_document(
     // metrics, which is exactly `profiled` — never a second pass and never
     // a caller-supplied flag that could disagree with the `actual` objects.
     // It also counts the notifications that joined a node.
-    let mut joined = 0;
-    let (root, profiled) = node_json(
-        &plan_node_wire(tree),
-        &totals,
-        &warnings_by_operator,
-        &mut joined,
-    );
+    let root_wire = plan_node_wire(tree);
+    let statement_peak_working_set_bytes = root_wire.statement_peak_working_set_bytes;
+    let NodeProjection {
+        json: root,
+        profiled,
+        joined,
+    } = node_json(&root_wire, &totals, &warnings_by_operator);
     // Every operator-scoped notification belongs to a node of the walked
     // tree; a stamp that matches no node (or matches two) is a
     // wire-contract break that fails loudly, never a warning silently
@@ -79,12 +79,15 @@ pub fn plan_document(
         "every operator-scoped notification joins exactly one plan node (ADR-0363, ADR-0381): \
          {operator_scoped} stamped, {joined} joined"
     );
-    json!({
-        "schema": SCHEMA,
-        "profiled": profiled,
-        "statement": statement,
-        "root": root,
-    })
+    let mut doc = serde_json::Map::new();
+    doc.insert("schema".to_string(), json!(SCHEMA));
+    doc.insert("profiled".to_string(), json!(profiled));
+    doc.insert("statement".to_string(), json!(statement));
+    if let Some(peak) = statement_peak_working_set_bytes {
+        doc.insert("statement_peak_working_set_bytes".to_string(), json!(peak));
+    }
+    doc.insert("root".to_string(), root);
+    Value::Object(doc)
 }
 
 /// The flat notification list grouped by the operator id each entry
@@ -103,31 +106,38 @@ fn operator_warnings(notifications: &[Notification]) -> crate::IndexMap<usize, V
     by_operator
 }
 
+/// What one walk of a node's subtree reports: the node's document, whether
+/// the subtree carries runtime metrics (the fact `profiled` is derived
+/// from) and how many notifications joined a node of the subtree.
+struct NodeProjection {
+    json: Value,
+    profiled: bool,
+    joined: usize,
+}
+
 /// One operator node's document: the display facts, the estimate, the
 /// runtime metrics when the tree is profiled, the typed warnings, and the
 /// children — each read from the validated typed view, never a raw match.
 /// One node's document plus whether its subtree carries runtime metrics
-/// (the fact `profiled` is derived from, reported by the same walk).
+/// (the fact `profiled` is derived from, reported by the same walk) and the
+/// count of notifications that joined a node of its subtree.
 fn node_json(
     node: &PlanNodeWire<'_>,
     totals: &crate::IndexMap<i64, i64>,
     warnings_by_operator: &crate::IndexMap<usize, Vec<&Notification>>,
-    joined: &mut usize,
-) -> (Value, bool) {
+) -> NodeProjection {
     // The children walk first: each child reports whether its subtree
     // carries runtime metrics (the fact `profiled` derives from), by the
     // same single walk.
     let mut profiled = node.metrics.is_some();
-    let children: Vec<Value> = node
-        .children
-        .iter()
-        .map(|child| {
-            let (child_json, child_profiled) =
-                node_json(&plan_node_wire(child), totals, warnings_by_operator, joined);
-            profiled |= child_profiled;
-            child_json
-        })
-        .collect();
+    let mut joined = 0;
+    let mut children = Vec::with_capacity(node.children.len());
+    for child in node.children {
+        let walked = node_json(&plan_node_wire(child), totals, warnings_by_operator);
+        profiled |= walked.profiled;
+        joined += walked.joined;
+        children.push(walked.json);
+    }
     // LABS-448: the arm's iteration count — the input clause's rows (the
     // child operator's `Rows`, the number the table shows one cell up),
     // named here for consumers that do not walk children. `None` when the
@@ -171,10 +181,7 @@ fn node_json(
     // `null` on every node of the statement's own pipeline (the same one
     // absence spelling as `fused_into`), so a consumer can tell a body
     // operator from the pipeline's data-flow child.
-    out.insert(
-        "body_of".to_string(),
-        node.body_of.map_or(Value::Null, |parent| json!(parent)),
-    );
+    out.insert("body_of".to_string(), json!(node.body_of));
     out.insert("children".to_string(), Value::Array(children));
     // The operator's warnings: the remedy-bearing notifications raised for
     // it (ADR-0363), looked up by the operator id the engine stamps — the
@@ -191,7 +198,7 @@ fn node_json(
         .get(&operator_id)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    *joined += warnings.len();
+    joined += warnings.len();
     out.insert(
         "warnings".to_string(),
         Value::Array(
@@ -201,7 +208,11 @@ fn node_json(
                 .collect(),
         ),
     );
-    (Value::Object(out), profiled)
+    NodeProjection {
+        json: Value::Object(out),
+        profiled,
+        joined,
+    }
 }
 
 /// The fused-child pair of a node's document: the parent operator's id and
@@ -264,6 +275,9 @@ fn actual_json(metrics: &PlanMetricsWire, subtree_ns: i64, loops: Option<u64>) -
         "expression_built_bytes".to_string(),
         json!(metrics.expression_built_bytes),
     );
+    if let Some(peak) = metrics.nonzero_peak_working_set_bytes() {
+        out.insert("peak_working_set_bytes".to_string(), json!(peak));
+    }
     out.insert("hops".to_string(), json!(metrics.reads.hops));
     out.insert(
         "neighbor_walks".to_string(),
@@ -482,6 +496,7 @@ mod tests {
             db_hits: _,
             memory_bytes: _,
             expression_built_bytes: _,
+            peak_working_set_bytes: _,
             reads: _,
             phases: _,
             start: _,
@@ -545,6 +560,22 @@ mod tests {
         for key in ["vector_scan", "expand_into", "hash_join", "memo", "in_tx"] {
             assert!(bare.get(key).is_none(), "{key} is presence-only");
         }
+    }
+
+    /// ADR-0866: an operator whose rows the engine did not count carries its
+    /// other metrics and a `null` `rows`, never a fabricated number.
+    #[test]
+    fn actual_rows_is_null_when_the_engine_did_not_count_them() {
+        let mut scan = plan_wire_node("NodeByLabelScan", 1, Some(3_000_000), vec![]);
+        crate::wire::plan_test_fixtures::args_mut(&mut scan)
+            .shift_remove(crate::wire::plan_keys::ROWS);
+        let root = plan_wire_node("ProduceResults", 0, Some(10_000_000), vec![scan]);
+        let doc = plan_document(&root, Some("MATCH (n) RETURN n"), &[]);
+        let counted = &doc["root"]["actual"];
+        assert_eq!(counted["rows"], 1, "a counted operator keeps its rows");
+        let uncounted = &doc["root"]["children"][0]["actual"];
+        assert!(uncounted["rows"].is_null(), "{uncounted}");
+        assert_eq!(uncounted["time_ms"], 3.0, "its other metrics stay measured");
     }
 
     #[test]

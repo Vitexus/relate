@@ -7,7 +7,6 @@ use std::str::FromStr;
 
 use relate_catalog::{rule_disposition, ConstraintDef, RuleDisposition};
 use relate_core::{Error, Result, Value};
-use relate_error::NestedErrorClass;
 use relate_model::ConstraintType;
 
 use crate::overlay::ExecGraph;
@@ -15,10 +14,13 @@ use crate::redo::RedoOp;
 use crate::row::Row;
 
 use super::catalog::schema_name_value;
-use super::ddl::{
-    index_conflict_gate, push_index_detail, skip_existing, ExistingRule, Gate, IndexFacts,
-};
+use super::ddl::push_index_detail;
 use super::ddl_options::{index_label, resolve_index_options, validate_constraint_options};
+use super::default_lookup::{effective_index_rules, index_rule_named};
+use super::schema_conflict::{
+    blocked_create, index_conflict_gate, serving_pair_index_error, skip_existing, Collision,
+    ExistingRule, Gate, Holder, IndexFacts,
+};
 
 pub(crate) fn catalog_create_index(
     graph: &ExecGraph<'_>,
@@ -173,7 +175,7 @@ fn equivalent_rule_skip(
 ) -> Result<Gate> {
     skip_existing(
         c.if_not_exists,
-        Error::semantic(NestedErrorClass::EquivalentConstraintAlreadyExists.as_str()),
+        blocked_create(Collision::OtherNameEquivalent, Holder::Constraint),
         rule,
     )
 }
@@ -192,18 +194,23 @@ pub(crate) fn constraint_create_gate(
     params: &BTreeMap<String, Value>,
 ) -> Result<Gate> {
     validate_constraint_options(graph, c, constraint_type, params)?;
-    // One catalog snapshot for the two views this gate reads (the current
-    // graph type and the index details); the effective-constraint view
-    // below resolves its own derived records from the same snapshot shape.
-    let schema = graph.show_schema()?;
-    if let Some(existing) = graph.named_constraint(&def.name) {
+    // One catalog capture shared across every view this gate reads (stored
+    // constraints, effective constraints, current graph type, index details,
+    // and effective index rules).
+    let captured = graph.capture_schema()?;
+    if let Some(existing) = captured
+        .constraints
+        .iter()
+        .find(|existing| existing.name == def.name)
+    {
+        let collision = Collision::same_name(existing.schema_equivalent(def));
         return skip_existing(
             c.if_not_exists,
-            Error::semantic("ConstraintAlreadyExists"),
-            ExistingRule::Constraint(existing),
+            blocked_create(collision, Holder::Constraint),
+            ExistingRule::Constraint(existing.clone()),
         );
     }
-    let constraints = graph.effective_constraints_in(&schema);
+    let constraints = captured.effective_constraints();
     match rule_disposition(&constraints, &def.schema()) {
         // Two outcomes, flat: `IF NOT EXISTS` accepts the existing rule;
         // every other form gets the duplicate-schema reply. The earlier
@@ -228,7 +235,7 @@ pub(crate) fn constraint_create_gate(
         constraint_type,
         ConstraintType::Exists | ConstraintType::PropertyType
     ) && crate::graph_type::label_identifies_type(
-        &schema.data.current_graph_type.to_body(),
+        &captured.show.data.current_graph_type.to_body(),
         def.relationship,
         &def.label,
     ) {
@@ -241,25 +248,23 @@ pub(crate) fn constraint_create_gate(
         .iter()
         .any(|existing| def.claims_backing_subject_of(existing))
     {
-        return Err(Error::semantic("ConstraintConflict"));
+        return Err(blocked_create(
+            Collision::OtherNameEquivalent,
+            Holder::Constraint,
+        ));
     }
     // ADR-0372: an existing RANGE index on the constraint's own schema is a
     // hard conflict, not an `IF NOT EXISTS` no-op -- Neo4j rejects the create
     // with "There already exists an index (...)" whether or not the flag is
     // present (live corpus: `Create*ConstraintCommandsPart3`, 22N73).
-    if serving_pair_range_conflict(&schema.data.index_details, backed, def) {
-        let schema_text = if def.relationship {
-            format!("()-[:{} {{{}}}]-()", def.label, def.properties.join(", "))
-        } else {
-            format!("(:{} {{{}}})", def.label, def.properties.join(", "))
-        };
-        return Err(Error::semantic(format!(
-            "AlreadyExists: there already exists an index {schema_text}. A constraint cannot \
-             be created until the index has been dropped."
-        )));
+    if let Some(index_name) =
+        serving_pair_range_conflict(&captured.show.data.index_details, backed, def)
+    {
+        return Err(serving_pair_index_error(def, index_name));
     }
-    if graph.named_index(&def.name).is_some() {
-        return Err(Error::semantic("DuplicatedIndexName"));
+    let indexes = effective_index_rules(&captured);
+    if index_rule_named(&indexes, &def.name).is_some() {
+        return Err(blocked_create(Collision::SameNameOther, Holder::Index));
     }
     Ok(Gate::Proceed)
 }
@@ -273,12 +278,12 @@ pub(crate) fn constraint_create_gate(
 /// [`crate::redo::serving_pair_conflicts`] owns the whole match,
 /// including the `backed` conjunct — this probe states that fact once,
 /// through the payload. Consults the schema the gate captured.
-fn serving_pair_range_conflict(
-    index_details: &BTreeMap<String, crate::redo::IndexDetailSpec>,
+fn serving_pair_range_conflict<'a>(
+    index_details: &'a BTreeMap<String, crate::redo::IndexDetailSpec>,
     backed: bool,
     def: &ConstraintDef,
-) -> bool {
-    index_details.values().any(|detail| {
+) -> Option<&'a str> {
+    index_details.iter().find_map(|(name, detail)| {
         crate::redo::serving_pair_conflicts(
             crate::redo::ServingPairIndex {
                 kind: detail.kind,
@@ -293,6 +298,7 @@ fn serving_pair_range_conflict(
                 properties: &def.properties,
             },
         )
+        .then_some(name.as_str())
     })
 }
 
@@ -338,12 +344,10 @@ pub(crate) fn catalog_alter_database(
     let name = schema_name_value(&c.name, params)?;
     // ADR-0116 §1/§2: namespace names match case-insensitively; an
     // unknown name fails with CE's text unless `IF EXISTS` makes the
-    // command a no-op. ADR-0593: a namespace invisible under the
-    // store's preview set is indistinguishable from an unknown name
-    // here — same branch, same text, same `IF EXISTS` no-op.
-    let Some(ns) =
-        relate_core::Namespace::parse(&name).filter(|ns| ns.visible_under(graph.preview()))
-    else {
+    // command a no-op. ADR-0830: a hidden namespace does not resolve,
+    // so it is indistinguishable from an unknown name here — same
+    // branch, same text, same `IF EXISTS` no-op.
+    let Some(ns) = relate_core::Namespace::parse(&name) else {
         if c.if_exists {
             return Ok(rows);
         }

@@ -12,8 +12,8 @@ use crate::Value;
 
 /// One node `(label, property)` pair a RANGE index serves — the typed fact
 /// the `MissingIndex` notification reads (ADR-0363). The label and the bare
-/// property are separate fields, so no caller re-parses an `index_text()`
-/// string.
+/// property are separate fields, so no caller re-parses a
+/// `:Label(property)` schema-text string.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RangeIndexedProperty {
     pub(crate) label: String,
@@ -48,6 +48,20 @@ pub(crate) trait PlanStats: PatternStats {
         self.range_indexed_properties()
             .iter()
             .any(|pair| pair.label == label && pair.property == property)
+    }
+
+    /// The POINT-index seek one `WHERE` conjunct on `var` expresses over
+    /// `label` (ADR-0838), with the indexed property and the R-tree's
+    /// candidate count — the live graph answers through the executor
+    /// funnel's own recognizer; test fakes decline (`None`) unless they
+    /// carry a spatial table.
+    fn spatial_rows(
+        &self,
+        _label: &str,
+        _var: &SmallName,
+        _conjunct: &Expr,
+    ) -> Option<relate_executor::SpatialRows> {
+        None
     }
 
     /// The store's active pattern-engine rung (LABS-1117), stamped on
@@ -137,6 +151,17 @@ impl PlanStats for GraphPatternStats<'_> {
             .into_iter()
             .map(|(label, property)| RangeIndexedProperty { label, property })
             .collect()
+    }
+
+    /// The POINT-index window rides the executor's one recognizer and
+    /// count (ADR-0838).
+    fn spatial_rows(
+        &self,
+        label: &str,
+        var: &SmallName,
+        conjunct: &Expr,
+    ) -> Option<relate_executor::SpatialRows> {
+        relate_executor::GraphStats::new(self.graph, self.params).spatial_rows(label, var, conjunct)
     }
 
     /// The store's static pattern-engine rung (LABS-1117): the

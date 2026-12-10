@@ -4,7 +4,7 @@
 
 use std::sync::OnceLock;
 
-use crate::flags::codec_names;
+use crate::flags::{codec_names, namespace_names};
 
 /// One entry of the query-run options block: the headline line and its
 /// continuation lines, kept together so a mid-block insertion cannot
@@ -151,7 +151,7 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         flags: &["--fetch-params"],
     },
     OptionEntry {
-        headline: "  --snapshot-format F  Snapshot codec ({formats}); empty directory only",
+        headline: "  --snapshot-format F  Snapshot codec ({formats}); empty dir or unbootstrapped vault",
         continuation: &[],
         flags: &["--snapshot-format"],
     },
@@ -191,7 +191,10 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
     },
     OptionEntry {
         headline: "  --logical-graph-size-limit SIZE  Live graph + index cap (bytes or mb/mib/gb/gib)",
-        continuation: &[],
+        continuation: &[
+            "                       Refuses growing writes only; reads and --read-only",
+            "                       opens are not refused",
+        ],
         flags: &["--logical-graph-size-limit"],
     },
     OptionEntry {
@@ -213,14 +216,13 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         flags: &["--concurrent-logical-workspace-limit"],
     },
     OptionEntry {
-        headline: "  --max-traversal-depth N  Largest explicit traversal hop bound (1-2000; default 500)",
+        headline: "  --max-traversal-depth N  Largest explicit traversal hop bound (1-10000; default 500)",
         continuation: &[
-            "                       A query whose explicit hop bound exceeds this fails at",
-            "                       admission with TraversalDepthExceeded. This is a safety",
-            "                       limit, not a database limit: var-length MATCH walks are",
-            "                       stack-safe at any admitted depth; the classic",
-            "                       pattern-predicate walker still recurses per hop, so",
-            "                       raising it towards 2000 on WASM is deliberate.",
+            "                       A general enumeration query whose explicit hop bound",
+            "                       exceeds this fails at admission with",
+            "                       TraversalDepthExceeded (trail-mode shortest-path",
+            "                       queries are exempt). This is a safety limit against",
+            "                       excessive traversal work, not a database limit.",
             "                       RELATE_MAX_TRAVERSAL_DEPTH sets the default",
         ],
         flags: &["--max-traversal-depth"],
@@ -240,7 +242,7 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
     OptionEntry {
         headline: "  --vortex-store      Attach the experimental Vortex columnar property store",
         continuation: &[
-            "                       (ADR-0665/0703) at open: point reads and the equality and",
+            "                       at open: point reads and the equality and",
             "                       aggregate lookups route to it, writes publish through",
             "                       its delta overlay; answers and the Cypher dialect are",
             "                       unchanged. Needs the vortex-store build feature; the",
@@ -266,6 +268,7 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         continuation: &[
             "                       Default: 100 under a detected agent harness with stdout",
             "                       not a terminal, unlimited otherwise (RELATE_MAX_ROWS)",
+            "                       Agent runs also stop at 64 KiB (RELATE_MAX_OUTPUT_BYTES)",
         ],
         flags: &["--max-rows"],
     },
@@ -294,8 +297,8 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         continuation: &[
             "                       FRESH is snapshot (default: a frozen snapshot at open) or",
             "                       live (tail the WAL and follow the writer's commits;",
-            "                       refused for .rl and :memory:). Attach the value",
-            "                       (--read-only=live); once per run.",
+            "                       refused for .rl, :memory:, and unbootstrapped vaults).",
+            "                       Attach the value (--read-only=live); once per run.",
             "                       A native directory can be open beside a writer. A .rl file",
             "                       opens only while no writer holds it. :memory: rejects writes",
             "                       and creates nothing",
@@ -319,19 +322,8 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         flags: &["--load-csv-remote"],
     },
     OptionEntry {
-        headline: "  --namespace NAME     Session namespace (neo4j|system|system_ontologies; default neo4j)",
-        continuation: &[
-            "                       system_ontologies is visible only under the",
-            "                       ontology preview opt-in (RELATE_PREVIEW,",
-            "                       --preview, or the store's relate.yaml):",
-            "                       without it the store opens but the session",
-            "                       connect fails with",
-            "                       'Graph not found: system_ontologies' (exit 6) and",
-            "                       SHOW DATABASES lists the two Community Edition",
-            "                       rows; with it the namespace is visible but not",
-            "                       queryable (only the administration commands run",
-            "                       from there)",
-        ],
+        headline: "  --namespace NAME     Session namespace ({namespaces}; default neo4j)",
+        continuation: &[],
         flags: &["--namespace"],
     },
     OptionEntry {
@@ -457,6 +449,8 @@ pub(crate) const PLACEHOLDERS: &[(&str, PlaceholderProvider)] = &[
     // The flag's values — the codec names, from the one vocabulary list
     // (flags::snapshot_format).
     ("{formats}", |_| codec_names("|")),
+    // The listed namespaces (ADR-0830: a hidden one is never named).
+    ("{namespaces}", |_| namespace_names("|")),
 ];
 
 /// Fill an entry line's build- and caller-dependent placeholders from

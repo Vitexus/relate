@@ -21,12 +21,23 @@ use std::sync::Arc;
 /// FLOAT16 range, or non-finite, is the existing typed inexact-coordinate
 /// error — never a saturation or a silent widening (ADR-0736 §3).
 ///
-/// No producer in the tree today omits a kind (`vector()` requires its third
-/// argument, the importer's `vector<kind,dim>` header requires the kind, a
-/// driver's typed vector and an Arrow vector marker carry it, and a list
-/// column with no vector header is a list), so the constant is the contract
-/// the first undeclared producer reads; flipping the stored default back is
-/// this one line.
+/// An in-range coordinate FLOAT16 cannot hold exactly is narrowed, not
+/// refused: the producer-facing [`VectorCoordKind::coerce`] rounds it to
+/// the nearest binary16 (round to nearest, ties to even), so `0.1` stores
+/// `0.0999755859375` and reads back that rounded value — the one way an
+/// undeclared vector's coordinates can change on round trip. The packing
+/// rule stays exact — [`VectorCoords::from_coords`] refuses the unrounded
+/// value — so a producer narrows through `coerce` first and packs the
+/// result.
+///
+/// Three in-tree producers read it: the two-argument `vector()` constructor
+/// (ADR-0822), the importer's `vector{dimensions:N}` header when
+/// `coordinateType` is omitted, and the Arrow reader's legacy unkinded
+/// `vector-v1` marker over a float child (an integer child keeps its integer
+/// kind, which is legal under every kind and exact). The rest still declare
+/// or are not vectors: a declared kind is honored exactly, a driver's typed
+/// vector carries its kind, and a list write stays a list — the engine never
+/// infers a stored type. Flipping the stored default back is this one line.
 ///
 /// ```
 /// use relate_model::{VectorCoordKind, DEFAULT_STORED_VECTOR_KIND};
@@ -211,24 +222,6 @@ fn coord_conforms(kind: crate::value::VectorCoordKind, c: Coord) -> Result<(), S
     }
 }
 
-/// The family a kind's coordinates are packed into, the pairing fact the
-/// invariant checks (ADR-0706, ADR-0736): the half-width kinds each hold
-/// their own 16-bit family, FLOAT32 `F32`, FLOAT `F64`, the integer kinds
-/// `I64`.
-fn kind_family(kind: crate::value::VectorCoordKind) -> VectorFamily {
-    use crate::value::VectorCoordKind;
-    match kind {
-        VectorCoordKind::Float16 => VectorFamily::F16,
-        VectorCoordKind::BFloat16 => VectorFamily::Bf16,
-        VectorCoordKind::Float32 => VectorFamily::F32,
-        VectorCoordKind::Float64 => VectorFamily::F64,
-        VectorCoordKind::Int8
-        | VectorCoordKind::Int16
-        | VectorCoordKind::Int32
-        | VectorCoordKind::Int64 => VectorFamily::I64,
-    }
-}
-
 impl VectorCoords {
     /// The `f32` family: `Float32`. (`Float16` and `BFloat16` hold their own
     /// 16-bit families, [`VectorCoords::from_f16_bits`] and
@@ -299,10 +292,10 @@ impl VectorCoords {
         self.len() == 0
     }
 
-    /// The packed buffer when the family is `f32` (FLOAT32), else `None`: the
-    /// one slice a scan kernel can run over without widening per coordinate.
-    /// The two-byte families (ADR-0736) and the `f64` and integer families
-    /// widen each coordinate through the reader.
+    /// The packed buffer when the family is `f32` (FLOAT32), else `None`.
+    /// A consumer that must score every family widens the other families
+    /// itself; the packed scan kernel's widening per family lives in
+    /// `similarity_coords` in `relate-executor`.
     pub fn as_f32(&self) -> Option<&[f32]> {
         match self {
             VectorCoords::F32(xs) => Some(xs),
@@ -315,7 +308,7 @@ impl VectorCoords {
 
     /// The family of this buffer — the one mapping from the buffer's
     /// variant to the crate's family type.
-    pub(crate) fn family(&self) -> VectorFamily {
+    pub fn family(&self) -> VectorFamily {
         match self {
             VectorCoords::F32(_) => VectorFamily::F32,
             VectorCoords::F64(_) => VectorFamily::F64,
@@ -325,13 +318,10 @@ impl VectorCoords {
         }
     }
 
-    /// Whether this buffer's family may be held under `kind`: the kind's own
-    /// family, or the `Int` family, which is legal under every kind (its
-    /// equality with the float spelling is the exact numeric rule). The one
-    /// pairing predicate, read by the invariant check and the durable
-    /// decoder alike.
+    /// Whether this buffer's family may be held under `kind`: delegates to
+    /// [`VectorFamily::pairs_with`].
     pub(crate) fn family_pairs_with(&self, kind: crate::value::VectorCoordKind) -> bool {
-        self.family() == kind_family(kind) || self.family() == VectorFamily::I64
+        self.family().pairs_with(kind)
     }
 
     /// The family's element width in bytes — read from the family's one
@@ -509,7 +499,7 @@ impl VectorCoords {
         coord: crate::value::VectorCoordKind,
         coords: impl Iterator<Item = Coord>,
     ) -> Result<VectorCoords, PackError> {
-        let family = kind_family(coord);
+        let family = VectorFamily::of_kind(coord);
         let mut ints: Vec<i64> = Vec::new();
         let mut floats: Vec<f64> = Vec::new();
         // One pass, one verdict per coordinate — `coord_conforms` owns the
@@ -535,6 +525,81 @@ impl VectorCoords {
             // a crafted document.
             (false, false) => Err(PackError::MixedFamilies),
         }
+    }
+
+    /// A producer's `f64` coordinates coerced to `kind` and packed — the
+    /// `Float`-only spelling of [`VectorCoords::coerce_coords`], the one loop
+    /// (ADR-0706, ADR-0736). Each coordinate goes through
+    /// [`VectorCoordKind::coerce`] (rounding a float kind, checking an
+    /// integer kind's width) and the first failure carries its index and
+    /// reason, so the calling boundary keeps only its own sentence.
+    ///
+    /// ```
+    /// use relate_model::{VectorCoordKind, VectorCoords};
+    ///
+    /// let v = VectorCoords::coerce_f64s(VectorCoordKind::Float16, [0.5, 0.1]).unwrap();
+    /// assert_eq!(v.to_f64_vec(), vec![0.5, 0.0999755859375]);
+    /// assert!(VectorCoords::coerce_f64s(VectorCoordKind::Float16, [70_000.0]).is_err());
+    /// ```
+    pub fn coerce_f64s(
+        kind: crate::value::VectorCoordKind,
+        coords: impl IntoIterator<Item = f64>,
+    ) -> Result<VectorCoords, (usize, crate::CoordError)> {
+        Self::coerce_coords(kind, coords.into_iter().map(Coord::F))
+    }
+
+    /// [`VectorCoords::coerce_f64s`]'s sibling for a producer that parses
+    /// both coordinate shapes (`Int` or `Float` tokens). An integer stays an
+    /// `Int` coordinate under an integer kind (its width checked); under a
+    /// float kind it widens only when the `f64` denotes it exactly
+    /// ([`crate::canonical_key::eq_i64_f64`], the engine's canonical Int/Float
+    /// rule), so an `i64` past 2^53 is the typed error instead of a silently
+    /// shifted value. A float token runs [`VectorCoordKind::coerce`]. The
+    /// first failure carries its index and reason, and the packing policy is
+    /// the same one every bridge reads.
+    ///
+    /// ```
+    /// use relate_model::{Coord, VectorCoordKind, VectorCoords};
+    ///
+    /// let v = VectorCoords::coerce_coords(
+    ///     VectorCoordKind::Float64,
+    ///     [Coord::I(9_007_199_254_740_992), Coord::F(0.5)].into_iter(),
+    /// )
+    /// .unwrap();
+    /// assert_eq!(v.to_f64_vec(), vec![9_007_199_254_740_992.0, 0.5]);
+    /// assert!(VectorCoords::coerce_coords(
+    ///     VectorCoordKind::Float64,
+    ///     [Coord::I(9_007_199_254_740_993)].into_iter(),
+    /// )
+    /// .is_err());
+    /// ```
+    pub fn coerce_coords(
+        kind: crate::value::VectorCoordKind,
+        coords: impl IntoIterator<Item = Coord>,
+    ) -> Result<VectorCoords, (usize, crate::CoordError)> {
+        let mut tokens = Vec::new();
+        for (at, coord) in coords.into_iter().enumerate() {
+            let token = match coord {
+                Coord::I(n) if kind.is_integer() => {
+                    if kind.holds_int(n) {
+                        Coord::I(n)
+                    } else {
+                        return Err((at, crate::CoordError::Overflow));
+                    }
+                }
+                Coord::I(n) => {
+                    let wide = n as f64;
+                    if !crate::canonical_key::eq_i64_f64(n, wide) {
+                        return Err((at, crate::CoordError::Inexact));
+                    }
+                    kind.coerce(wide).map_err(|reason| (at, reason))?
+                }
+                Coord::F(f) => kind.coerce(f).map_err(|reason| (at, reason))?,
+            };
+            tokens.push(token);
+        }
+        Ok(Self::from_coords(kind, tokens.into_iter())
+            .expect("VectorCoordKind::coerce yields coordinates the kind holds"))
     }
 
     /// The empty vector of `family` — the one empty-buffer table.
@@ -674,6 +739,24 @@ mod tests {
             VectorCoords::from_int(vec![1]),
             VectorCoords::from_f64(vec![1.0])
         );
+    }
+
+    /// ADR-0772: under the no-declaration kind, an in-range value FLOAT16
+    /// cannot hold exactly is narrowed at the producer boundary and stored
+    /// rounded, so it reads back changed. The packing rule itself stays
+    /// exact, and the out-of-range / non-finite cases stay typed errors.
+    #[test]
+    fn the_default_stored_kind_rounds_in_range_inexact_values_before_packing() {
+        let kind = DEFAULT_STORED_VECTOR_KIND;
+        let narrowed = kind.coerce(0.1).expect("0.1 is in FLOAT16 range");
+        assert_eq!(narrowed, Coord::F(0.0999755859375));
+        let packed = VectorCoords::from_coords(kind, [narrowed].into_iter())
+            .expect("the narrowed coordinate conforms");
+        assert_eq!(packed.coord_f64(0), 0.0999755859375);
+        // Only the producer boundary rounds: packing the raw value refuses it.
+        assert!(VectorCoords::from_coords(kind, [Coord::F(0.1)].into_iter()).is_none());
+        assert!(kind.coerce(65520.0).is_err());
+        assert!(kind.coerce(f64::NAN).is_err());
     }
 
     #[test]

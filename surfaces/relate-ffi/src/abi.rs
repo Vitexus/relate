@@ -104,6 +104,14 @@ struct ErrorShape<'a> {
     retryable: bool,
     kind: &'a str,
     message: &'a str,
+    /// The located error's resolved position (ADR-0824), after `message`;
+    /// absent, never null, when the error is unlocated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    column: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<usize>,
 }
 
 /// Render the one error shape of ABI v2 (ADR-0502 §2, ADR-0745): the
@@ -113,7 +121,12 @@ struct ErrorShape<'a> {
 /// [`RenderedError`] — both renderers below return its value directly,
 /// so the type's construction set is exactly the rendering of the
 /// shape.
-pub(crate) fn error_shape_json(info: &ErrorInfo, kind: &str, message: &str) -> RenderedError {
+pub(crate) fn error_shape_json(
+    info: &ErrorInfo,
+    kind: &str,
+    message: &str,
+    position: Option<&relate_core::Position>,
+) -> RenderedError {
     RenderedError(
         serde_json::to_string(&ErrorShape {
             code: info.neo4j_code,
@@ -122,6 +135,9 @@ pub(crate) fn error_shape_json(info: &ErrorInfo, kind: &str, message: &str) -> R
             retryable: info.retryable,
             kind,
             message,
+            line: position.map(|p| p.line),
+            column: position.map(|p| p.column),
+            offset: position.map(|p| p.offset),
         })
         .expect("serializing the error shape cannot fail"),
     )
@@ -147,7 +163,7 @@ pub(crate) fn engine_error_json(e: &Error) -> RenderedError {
         log_internal_original(e, "ffi");
     }
     let (kind, _) = binding_error_metadata(e);
-    error_shape_json(&error_info(e), kind, &embedded_message(e))
+    error_shape_json(&error_info(e), kind, &embedded_message(e), e.position())
 }
 
 /// Render the error shape for an FFI-boundary failure — a null or
@@ -159,7 +175,7 @@ pub(crate) fn engine_error_json(e: &Error) -> RenderedError {
 /// kind ([`INTERNAL_ERROR_KIND`], ADR-0745), beside the boundary's own
 /// message.
 pub(crate) fn boundary_error_json(message: &str) -> RenderedError {
-    error_shape_json(&INTERNAL_ERROR_INFO, INTERNAL_ERROR_KIND, message)
+    error_shape_json(&INTERNAL_ERROR_INFO, INTERNAL_ERROR_KIND, message, None)
 }
 
 /// Read a C string argument, mapping null/invalid-UTF-8 to an error message.
@@ -208,6 +224,37 @@ pub(crate) unsafe fn read_cstr_bounded(
         }
     }
     Err(format!("{what} exceeds the {cap}-byte limit"))
+}
+
+/// Read a length-bounded buffer argument — the one buffer decode the
+/// bundle-bytes grammars (ADR-0835) and the params builder's string and
+/// vector arguments share — under the trusted-length contract: the
+/// buffer behind `ptr` must hold `len` elements, and a short buffer is
+/// undefined behaviour Rust cannot detect. The NULL rule has one home
+/// here: an empty read never touches the pointer, and a NULL pointer
+/// with elements to read fails with `null {what}` (the refusal's noun,
+/// like [`read_cstr_bounded`]'s) — a NULL pointer with no elements is
+/// the canonical C spelling of the empty buffer. The returned slice
+/// borrows the caller's buffer and is valid exactly as long as this
+/// function's safety contract holds.
+///
+/// # Safety
+/// `ptr` must be null, or non-null and valid for `len` elements for the
+/// duration of the returned borrow.
+pub(crate) unsafe fn read_bytes<'a, T>(
+    ptr: *const T,
+    len: usize,
+    what: &str,
+) -> Result<&'a [T], String> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(format!("null {what}"));
+    }
+    // SAFETY: `ptr` is non-null (checked above) and valid for `len`
+    // elements per the trusted-length contract.
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
 /// Report a guarded call's outcome on the v2 error channel (ADR-0502 §2):

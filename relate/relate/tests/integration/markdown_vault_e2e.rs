@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use relate::SnapshotCodecKind;
 use relate::{Database, Value};
 
+use common::rows::row;
 use common::store::opts;
-use common::{row, string};
+use common::values::string;
 
 /// The set-but-ignored refusal assertion the two contract tests share:
 /// the error names the ignored-configuration refusal.
@@ -233,6 +234,54 @@ fn body_properties_flow_through_the_public_api() {
     );
 }
 
+/// An empty-string body property sits in the frontmatter (a blank section
+/// re-parses as absent). A section written for it by hand collides with
+/// that key; the open refuses and says which key to remove, and removing
+/// it makes the section the property's one source (REL8-2997).
+#[test]
+fn a_hand_written_section_for_an_empty_body_property_names_the_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let uri = relate_test_support::uri(&vault);
+    let configured = relate::OpenOptions {
+        markdown_body_properties: Some(
+            relate::MarkdownBodyProperties::parse("summary,extra").unwrap(),
+        ),
+        ..opts(SnapshotCodecKind::Markdown)
+    };
+    {
+        let db = Database::open_with(uri, configured).unwrap();
+        let mut conn = db.connect().unwrap();
+        conn.query("CREATE (:Note {name: 'a', summary: 'hello', extra: ''})")
+            .unwrap();
+        db.checkpoint().unwrap();
+    }
+    let note = vault.join("Note/a.md");
+    let written = std::fs::read_to_string(&note).unwrap();
+    assert!(written.contains("extra: \"\""), "{written}");
+
+    let edited = format!("{written}\n## extra\n\nadded by hand\n");
+    std::fs::write(&note, &edited).unwrap();
+    let err = Database::open_with(uri, opts(SnapshotCodecKind::Markdown))
+        .err()
+        .expect("the collision must refuse the open")
+        .to_string();
+    assert!(err.contains("property 'extra' arrives twice"), "{err}");
+    assert!(err.contains("remove the `extra` frontmatter key"), "{err}");
+
+    // Following the advice — dropping the key — leaves the section as the
+    // property's one source.
+    let fixed = edited.replace("extra: \"\"\n", "");
+    assert_ne!(fixed, edited);
+    std::fs::write(&note, fixed).unwrap();
+    let db = Database::open_with(uri, opts(SnapshotCodecKind::Markdown)).unwrap();
+    let mut conn = db.connect().unwrap();
+    assert_eq!(
+        row(&mut conn, "MATCH (n:Note) RETURN n.extra AS extra"),
+        vec![string("added by hand")]
+    );
+}
+
 /// A set body-property configuration on a non-markdown store fails the
 /// open (the set-but-ignored contract), not a silent no-op.
 #[test]
@@ -368,4 +417,124 @@ fn a_dual_property_note_with_explicit_first_section_headings() {
          King of Ithaca, renowned for his cunning and endurance.\n\n\
          ## content\n\nAfter the fall of Troy, Odysseus wandered for ten years.\n"
     );
+}
+
+#[test]
+fn bootstrapped_markdown_vault_readonly_still_replays_uncheckpointed_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = relate_test_support::markdown_vault::seed_markdown_wikilink_vault(dir.path());
+    let vault_uri = relate_test_support::uri(&vault);
+
+    // Open writable once (bootstrapping `.relate/` and WAL) with auto-checkpoint off.
+    let writer = Database::open_with(vault_uri, opts(SnapshotCodecKind::Markdown)).unwrap();
+    assert!(
+        vault
+            .join(
+                SnapshotCodecKind::Markdown
+                    .engine_dir()
+                    .expect("markdown codec declares an engine dir")
+            )
+            .is_dir(),
+        "writable open must bootstrap markdown engine dir sidecar"
+    );
+
+    // Commit a new node strictly to the WAL (no checkpoint).
+    writer
+        .connect()
+        .unwrap()
+        .execute("CREATE (:Person {name: 'Margaret'})")
+        .unwrap();
+    assert!(
+        !vault.join("Person/Margaret.md").exists(),
+        "uncheckpointed commit must live only in the WAL, not yet in .md files"
+    );
+
+    // Read-only open beside the live writer must replay the uncheckpointed WAL
+    // rather than bypassing `.relate/` and the WAL.
+    let reader = Database::open_read_only(vault_uri).unwrap();
+    let names = reader
+        .connect()
+        .unwrap()
+        .query("MATCH (p:Person) RETURN p.name AS name ORDER BY name")
+        .unwrap();
+    assert_eq!(
+        names.rows,
+        vec![
+            vec![string("Ada")],
+            vec![string("Grace")],
+            vec![string("Margaret")],
+        ]
+    );
+    drop((reader, writer));
+}
+
+/// ADR-0406 §2/§3: a property named by a vector index lives in the
+/// sidecar's embeddings map, never in the note's frontmatter — and it
+/// survives a reopen.
+#[test]
+fn a_vector_indexed_property_stays_out_of_the_note_and_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let uri = relate_test_support::uri(&vault);
+
+    {
+        let db = Database::open_with(uri, opts(SnapshotCodecKind::Markdown)).unwrap();
+        let mut conn = db.connect().unwrap();
+        conn.query(
+            "CREATE VECTOR INDEX doc_embedding FOR (n:Doc) ON (n.embedding) \
+             OPTIONS {indexConfig: {`vector.dimensions`: 3, \
+             `vector.similarity_function`: 'cosine'}}",
+        )
+        .unwrap();
+        conn.query("CREATE (:Doc {name: 'x', embedding: [0.1, 0.2, 0.3]})")
+            .unwrap();
+    }
+
+    let note = std::fs::read_to_string(vault.join("Doc").join("x.md")).unwrap();
+    assert!(
+        !note.contains("embedding"),
+        "vector leaked into note:\n{note}"
+    );
+    assert!(!note.contains("0.1"), "vector leaked into note:\n{note}");
+
+    let db = Database::open_with(uri, opts(SnapshotCodecKind::Markdown)).unwrap();
+    let mut conn = db.connect().unwrap();
+    let kept = conn
+        .query("MATCH (d:Doc {name: 'x'}) RETURN d.embedding IS NOT NULL AS has")
+        .unwrap();
+    assert_eq!(kept.rows, vec![vec![Value::Bool(true)]]);
+}
+
+/// ADR-0406 §2: a label's learned key is an implicit uniqueness
+/// constraint — a CREATE that duplicates it is refused at write time and
+/// commits nothing, so later writes still reach the vault.
+#[test]
+fn a_duplicate_label_key_is_refused_at_write_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let uri = relate_test_support::uri(&vault);
+
+    {
+        let db = Database::open_with(uri, opts(SnapshotCodecKind::Markdown)).unwrap();
+        let mut conn = db.connect().unwrap();
+        conn.query("CREATE (:Person {name: 'Ann'}), (:Person {name: 'Bob'})")
+            .unwrap();
+    }
+    {
+        let db = Database::open_with(uri, opts(SnapshotCodecKind::Markdown)).unwrap();
+        let mut conn = db.connect().unwrap();
+        let err = conn
+            .query("CREATE (:Person {name: 'Ann', body: 'second Ann'})")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("ConstraintValidationFailed"),
+            "{err}"
+        );
+        conn.query("CREATE (:Person {name: 'Cy'})").unwrap();
+        assert_eq!(
+            row(&mut conn, "MATCH (p:Person) RETURN count(p) AS n"),
+            vec![Value::Int(3)]
+        );
+    }
+    assert!(vault.join("Person").join("Cy.md").exists());
 }

@@ -1,6 +1,7 @@
 //! LABS-1117: the PROFILE plan tree names the traversal rung that served
 //! a `MATCH` clause — the chain kernel with its hop count, the hub-star,
-//! the frontier-NFA rung, or the per-row walker — and the wire args carry
+//! the frontier-NFA rung, the shortest-path route, or the per-row walker —
+//! and the wire args carry
 //! it on the same operator row. EXPLAIN carries the one static rung fact,
 //! the store's `RELATE_PATTERN_ENGINE` mode.
 //!
@@ -10,8 +11,9 @@
 
 use crate::common;
 
+use common::fixtures::connection;
+use common::plan::wire_arg;
 use common::plan::{plan, rung, served};
-use common::{connection, wire_arg};
 use relate_model::wire::plan_keys;
 
 /// A six-node bidirectional ring: an unbounded quantifier's trail
@@ -80,13 +82,45 @@ fn profile_names_the_frontier_rung_for_a_varlen_pattern() {
     );
 }
 
+/// ADR-0186 / ADR-0776: a `SHORTEST` pair the layered search answers names
+/// the shortest-route rung, and the same pattern the route declines (an
+/// `ACYCLIC` match mode keeps the walk) still names the walker: the record
+/// is the rung that ran, never the pattern's spelling.
+#[test]
+fn profile_names_the_shortest_route_rung_and_not_for_a_decline() {
+    let mut conn = connection();
+    ring(&mut conn);
+    let result = conn
+        .query(
+            "PROFILE MATCH p = ANY SHORTEST (a:Geo {id:'n0'})-[:LINK*]-(b:Geo {id:'n3'}) \
+             RETURN [n IN nodes(p) | n.id] AS ids",
+        )
+        .unwrap();
+    let node = served(plan(&result)).expect("a rung served the MATCH clause");
+    assert_eq!(rung(node), Some(relate::KernelRung::ShortestRoute));
+    assert_eq!(
+        wire_arg(node, "KernelRung"),
+        Some(relate::Value::String("shortest-route".into())),
+    );
+    assert_eq!(wire_arg(node, "KernelHops"), None);
+
+    let declined = conn
+        .query(
+            "PROFILE MATCH p = ANY SHORTEST ACYCLIC (a:Geo {id:'n0'})-[:LINK*]-(b:Geo {id:'n3'}) \
+             RETURN [n IN nodes(p) | n.id] AS ids",
+        )
+        .unwrap();
+    let node = served(plan(&declined)).expect("a rung served the MATCH clause");
+    assert_eq!(rung(node), Some(relate::KernelRung::Walker));
+}
+
 /// EXPLAIN cannot name the runtime rung, but it names the one static
 /// choice: the store's pattern-engine mode, on the MATCH operator.
 /// The first node (pre-order) carrying the pattern-engine arg — the
 /// MATCH operator, wherever it sits in the tree.
 fn pattern_engine(node: &relate::PlanNode) -> Option<relate::Value> {
     common::plan::find_map_node(node, |node| {
-        common::wire_arg(node, plan_keys::PATTERN_ENGINE)
+        common::plan::wire_arg(node, plan_keys::PATTERN_ENGINE)
     })
 }
 
@@ -133,5 +167,63 @@ fn a_search_match_reports_the_walker() {
     assert_eq!(
         wire_arg(node, "KernelRung"),
         Some(relate::Value::String("walker".into())),
+    );
+}
+
+/// REL8-1441: the single-`MATCH` fan spelling of all-pairs shortest-path
+/// (`MATCH path = shortestPath((p:Prompt)-[*1..k]-(n)) WHERE n <> p`) runs on
+/// `KernelRung::ShortestRoute` with one source read per `:Prompt` node (not
+/// `|Prompt| * |V|` pair reads) and agrees with the two-`MATCH` pair spelling.
+#[test]
+fn profile_fan_shortest_path_uses_shortest_route_per_source() {
+    let mut conn = connection();
+    conn.query(
+        "CREATE (p1:Prompt {id: 1}), (p2:Prompt {id: 2}), \
+                (a:Node {id: 3}), (b:Node {id: 4}), (c:Node {id: 5}) \
+         CREATE (p1)-[:R]->(a)-[:R]->(b)-[:R]->(c), (p2)-[:R]->(b)",
+    )
+    .unwrap();
+
+    let fan_rows = conn
+        .query(
+            "MATCH path = shortestPath((p:Prompt)-[*1..3]-(n)) \
+             WHERE n <> p \
+             RETURN p.id AS src, n.id AS dst, length(path) AS hops \
+             ORDER BY src, dst",
+        )
+        .unwrap();
+    let pair_rows = conn
+        .query(
+            "MATCH (p:Prompt), (n) \
+             WHERE n <> p \
+             MATCH path = shortestPath((p)-[*1..3]-(n)) \
+             RETURN p.id AS src, n.id AS dst, length(path) AS hops \
+             ORDER BY src, dst",
+        )
+        .unwrap();
+    assert_eq!(fan_rows.rows, pair_rows.rows);
+    assert_eq!(fan_rows.rows.len(), 8);
+
+    let profiled = conn
+        .query(
+            "PROFILE MATCH path = shortestPath((p:Prompt)-[*1..3]-(n)) \
+             WHERE n <> p \
+             RETURN path",
+        )
+        .unwrap();
+    let node = served(plan(&profiled)).expect("fan shortestPath records its serving rung");
+    assert_eq!(
+        rung(node),
+        Some(relate::KernelRung::ShortestRoute),
+        "fan spelling must stay on ShortestRoute"
+    );
+    assert_eq!(
+        wire_arg(node, "KernelRung"),
+        Some(relate::Value::String("shortest-route".into())),
+    );
+    let reads = node.metrics.as_ref().expect("operator metrics").reads;
+    assert_eq!(
+        reads.node_reads, 2,
+        "fan route reads only the 2 :Prompt sources, not |Prompt| * |V| pairs"
     );
 }

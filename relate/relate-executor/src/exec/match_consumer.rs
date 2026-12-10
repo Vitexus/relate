@@ -2,7 +2,8 @@
 //! (ADR-0555 §3, ADR-0660): the ordered top-k window of a following
 //! `ORDER BY … LIMIT`, the pass-through page of a following named
 //! `DISTINCT` (first-seen gate, page, then the trailing plain `WHERE` on the
-//! answered page), or the count-only sink of a provably empty page. One type
+//! answered page), or the count-only sink of a provably empty page or a
+//! `FINISH`-discarded run. One type
 //! over the projection's one landing container policy — the container owns
 //! the selection, the seen-set keying, the page and the charge; the sink
 //! supplies the sink projection and the charge for a rung's finished
@@ -18,20 +19,20 @@ use std::collections::BTreeMap;
 
 use relate_core::{Result, Value};
 use relate_ir::Clause;
-use relate_names::SmallName;
 
 use crate::ctx::ExecCtx;
-use crate::eval::bound_is_row_invariant;
+use crate::eval::page_bounds_are_row_invariant;
+use crate::exec::order_basis::OrderBasis;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
-use super::classification::{ProjectionClass, ProjectionShape};
+use super::classification::{ProjectionClass, ProjectionFields, ProjectionShape};
 use super::match_chain::{Landing, LandingKind};
 use super::match_clause::charge_and_fold;
 use super::pattern_policies::RowFold;
 use super::post_merge::{LandedTail, OutputContainer};
-use super::project::RowSource;
-use super::scope::ProjectionFields;
+use super::project::{classed_with_shape, RowSource};
+use super::scope::Scope;
 use super::sink::{finish_match_row, SinkProjection};
 
 /// A `MATCH`'s emitted rows folded straight into the projection's bounded
@@ -96,12 +97,16 @@ impl RowFold for BoundedSink<'_> {
         charge_and_fold(self, graph, rows)
     }
 
-    fn is_id_ordered_window(&self, var: &SmallName) -> bool {
-        self.projection.orders_ascending_by_id_of(var) && self.container.borrow().is_window()
+    fn window_basis(&self) -> Option<OrderBasis> {
+        if self.container.borrow().is_window() {
+            self.projection.basis().cloned()
+        } else {
+            None
+        }
     }
 
-    fn id_order_saturated(&self, var: &SmallName) -> bool {
-        self.is_id_ordered_window(var) && self.container.borrow().window_is_full()
+    fn order_saturated(&self) -> bool {
+        self.container.borrow().window_is_full()
     }
 
     fn offer(&self, graph: &ExecGraph<'_>, row: Row) -> Result<()> {
@@ -128,14 +133,15 @@ impl RowFold for BoundedSink<'_> {
     }
 }
 
-/// The count-only sink for a provably empty page (`LIMIT 0`): the answer
-/// needs no rows, so it counts what it is offered and stores nothing — no
-/// container, no projection, no keying.
-pub(crate) struct EmptySink {
+/// The count-only sink for an answer that needs no rows — a provably empty
+/// page (`LIMIT 0`) or a run whose rows a `FINISH` discards: it counts
+/// what it is offered and stores nothing — no container, no projection,
+/// no keying.
+pub(crate) struct CountingSink {
     offered: Cell<u64>,
 }
 
-impl EmptySink {
+impl CountingSink {
     fn new() -> Self {
         Self {
             offered: Cell::new(0),
@@ -155,7 +161,7 @@ impl EmptySink {
     }
 }
 
-impl RowFold for EmptySink {
+impl RowFold for CountingSink {
     fn offer(&self, _: &ExecGraph<'_>, _: Row) -> Result<()> {
         self.offered.set(self.offered.get() + 1);
         Ok(())
@@ -170,32 +176,39 @@ impl RowFold for EmptySink {
 }
 
 /// The bounded sink the admission chose: a container fold, or the count-only
-/// sink of a provably empty page.
+/// sink of an answer that needs no rows.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Sink<'a> {
     Bounded(BoundedSink<'a>),
-    Empty(EmptySink),
+    Counting(CountingSink),
 }
 
 impl<'a> Sink<'a> {
+    /// The count-only sink: a provably empty page, or a run whose rows a
+    /// `FINISH` discards. Every row is still produced (so its errors raise)
+    /// and none is retained.
+    pub(crate) fn count_only() -> Self {
+        Sink::Counting(CountingSink::new())
+    }
+
     pub(crate) fn as_fold(&self) -> &dyn RowFold {
         match self {
             Sink::Bounded(sink) => sink,
-            Sink::Empty(sink) => sink,
+            Sink::Counting(sink) => sink,
         }
     }
 
     pub(crate) fn finish(self) -> Landing<'a> {
         match self {
             Sink::Bounded(sink) => sink.finish(),
-            Sink::Empty(sink) => sink.finish(),
+            Sink::Counting(sink) => sink.finish(),
         }
     }
 
     pub(crate) fn retained_bytes(&self) -> u64 {
         match self {
             Sink::Bounded(sink) => sink.retained_bytes(),
-            Sink::Empty(_) => 0,
+            Sink::Counting(_) => 0,
         }
     }
 }
@@ -235,15 +248,20 @@ pub(crate) fn open_sink<'a>(
     }
     // A non-provable bound (a `rand()` limit) is the held path's: the sink
     // and the projection must resolve one page.
-    if !bounds_are_provable(&fields) {
+    if !page_bounds_are_row_invariant(fields.skip, fields.limit) {
         return Ok(None);
     }
-    let class = class_slot.get_or_init(|| ProjectionClass::new(graph, &fields, shape));
+    // The class construction rides the one seam
+    // ([`super::project::classed_with_shape`], threading the shape this
+    // gate already decided) with no scope: the sink's landing facts
+    // describe a named projection — the `*` shape declined above — so
+    // no VALUE scope's star exclusion applies to it.
+    let class = class_slot.get_or_init(|| classed_with_shape(graph, &fields, shape, Scope::None));
     let bounds = class.page_bounds(graph, params)?;
     // A provably empty page needs no rows: the count-only sink, so no input
     // row is projected or keyed for an answer known to be empty.
     if bounds.answers_nothing() {
-        return Ok(Some(Sink::Empty(EmptySink::new())));
+        return Ok(Some(Sink::count_only()));
     }
     // The page here is the named-`DISTINCT` form alone: the plain page's rows
     // are the projection path's.
@@ -267,12 +285,4 @@ pub(crate) fn open_sink<'a>(
 enum SinkLanding {
     Window(std::num::NonZeroUsize),
     Page,
-}
-
-/// Whether the clause's page bounds resolve to one value: a literal or
-/// parameter does, a nondeterministic call (`rand()`) does not — the sink
-/// resolves them here and the projection resolves them again when it runs.
-fn bounds_are_provable(fields: &ProjectionFields<'_>) -> bool {
-    fields.limit.is_none_or(bound_is_row_invariant)
-        && fields.skip.is_none_or(bound_is_row_invariant)
 }

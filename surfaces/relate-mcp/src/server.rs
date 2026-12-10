@@ -78,6 +78,10 @@ pub struct McpServerConfig {
     /// the call's `timeout_seconds`. Default
     /// [`relate::TimeoutPolicy::SERVED`] (30 s, no ceiling).
     pub statement_timeout: relate::TimeoutPolicy,
+    /// The default result cap of `read_cypher` / `write_cypher` (ADR-0880):
+    /// 100 rows or 64 KiB of rendered rows, whichever binds first. A call's
+    /// own `max_rows` can only lower it.
+    pub result_cap: crate::result_cap::ResultCap,
 }
 
 impl McpServerConfig {
@@ -103,6 +107,7 @@ impl Default for McpServerConfig {
             connection_cap: None,
             body_deadline: relate_serve::DEFAULT_BODY_DEADLINE,
             statement_timeout: relate::TimeoutPolicy::SERVED,
+            result_cap: crate::result_cap::ResultCap::shipped(),
         }
     }
 }
@@ -250,6 +255,11 @@ impl McpServer {
         self.config.statement_timeout
     }
 
+    /// The result cap tool calls run under (ADR-0880).
+    pub(crate) fn result_cap(&self) -> crate::result_cap::ResultCap {
+        self.config.result_cap
+    }
+
     /// The absolute body deadline on HTTP connections (zero = disabled).
     pub(crate) fn body_deadline(&self) -> std::time::Duration {
         self.config.body_deadline
@@ -269,9 +279,17 @@ impl McpServer {
                 );
             }
         };
-        let outcome = match &request.params {
-            Some(params) => self.dispatch(&request.method, params),
-            None => self.dispatch(&request.method, &Value::Null),
+        // ADR-0860: the integer check needs the text, so it runs on the raw
+        // body once the envelope decoded, and answers under the request's id.
+        let outcome = match relate_model::serde_value::check_integer_tokens(body.as_bytes()) {
+            Err(message) => Err(RpcError {
+                code: relate_wire::mcp::INVALID_PARAMS,
+                message: message.to_string(),
+            }),
+            Ok(()) => self.dispatch(
+                &request.method,
+                request.params.as_ref().unwrap_or(&Value::Null),
+            ),
         };
         // The notification rule frames the whole response: no id, no answer.
         request.id.map(|id| match outcome {
@@ -427,6 +445,25 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("resources/list"));
+    }
+
+    #[test]
+    fn an_integer_outside_i64_is_refused_with_invalid_params() {
+        let server = memory_server();
+        let response = server
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","arguments":{"parameters":{"n":18446744073709551616}}}}"#,
+            )
+            .unwrap();
+        let value: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            value["error"]["code"],
+            json!(relate_wire::mcp::INVALID_PARAMS)
+        );
+        assert!(value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("integer exceeds i64 range"));
     }
 
     #[test]

@@ -11,15 +11,16 @@
 use relate_core::LiteralValueKind;
 use relate_error::{EngineError, ErrorKind};
 use relate_names::SmallName;
-use relate_parser::{Expr, QuantifierExpr};
+use relate_parser::{Expr, ExprKind, QuantifierExpr};
 
 use crate::agg::contains_misshapen_aggregate;
 use crate::ast::collect::{walk_expr_scoped, BinderStack, ScopedExprVisitor};
 use crate::ast::tree::unparen;
 
 use super::aggregation::AggregateOperands;
-use super::static_literal::{is_arithmetic_op, non_numeric_leaf_class, static_list_element_kinds};
-use super::static_result::{arithmetic_node_mismatch, TypeEnv};
+use super::static_literal::{non_numeric_leaf_class, static_list_element_kinds, ArithmeticOp};
+use super::static_result::operand::arithmetic_node_mismatch;
+use super::static_result::TypeEnv;
 
 /// One expression node's arithmetic operand rule, wherever the node sits
 /// ([`arithmetic_node_mismatch`]): a decided operand no valid pair admits
@@ -51,17 +52,17 @@ pub(super) fn reject_arithmetic_node(
 }
 
 /// The arithmetic operators that raise a type error for *every* non-numeric,
-/// non-null operand. `+` is deliberately excluded from the
-/// arithmetic-operator set ([`is_arithmetic_op`]): it is also string concatenation (`'a' + 1` →
+/// non-null operand. `+` is deliberately excluded
+/// ([`ArithmeticOp::is_concatenating`]): it is also string concatenation (`'a' + 1` →
 /// `'a1'`) and list append (`[1] + 2`), both valid for STRING/LIST operands,
 /// so `+` is never a *guaranteed* compile-time type error and is left for the
 /// runtime evaluator.
 fn is_failing_arithmetic_op(op: &str) -> bool {
-    op != "+" && is_arithmetic_op(op)
+    ArithmeticOp::of(op).is_some_and(|op| !op.is_concatenating())
 }
 
 /// True if `list`, ignoring wrapping parentheses, is a non-empty list *literal*
-/// (`Expr::List`) whose every element is a statically-typed, non-null,
+/// (`ExprKind::List`) whose every element is a statically-typed, non-null,
 /// NON-NUMERIC literal (STRING / BOOLEAN / nested LIST / MAP). When this holds,
 /// a quantifier binding a variable to the list's elements gives that variable a
 /// value on which the [`is_failing_arithmetic_op`] operators must raise, and
@@ -122,7 +123,7 @@ fn non_empty_all_non_numeric(classes: impl IntoIterator<Item = Option<LiteralVal
 /// True if `e`, ignoring wrapping parentheses, is exactly the bare variable
 /// `var`.
 pub(super) fn expr_is_bare_var(e: &Expr, var: &SmallName) -> bool {
-    matches!(unparen(e), Expr::Variable(v) if v == var)
+    matches!(&unparen(e).kind, ExprKind::Variable(v) if v == var)
 }
 
 /// True if `expr` applies an operator `is_op` accepts *directly* to the bare
@@ -136,7 +137,8 @@ pub(super) fn expr_is_bare_var(e: &Expr, var: &SmallName) -> bool {
 /// is a different binding. Both static rules that search a body for the
 /// shape use this finder; they differ only in the operator policy they
 /// pass: the quantifier rule excludes `+` ([`is_failing_arithmetic_op`]),
-/// the `reduce`/temporal rule includes it ([`is_arithmetic_op`]).
+/// the `reduce`/temporal rule includes it
+/// ([`super::static_literal::is_arithmetic_op`]).
 pub(super) fn applies_arithmetic_to_var(expr: &Expr, var: &str, is_op: fn(&str) -> bool) -> bool {
     /// Records the `var <op> …` shape wherever the binder stack open at
     /// that point does not shadow `var`.
@@ -148,7 +150,7 @@ pub(super) fn applies_arithmetic_to_var(expr: &Expr, var: &str, is_op: fn(&str) 
     }
     impl ScopedExprVisitor for ArithVarSearch<'_> {
         fn enter_expr(&mut self, expr: &Expr) -> Result<(), EngineError> {
-            if let Expr::Binary(b) = expr {
+            if let ExprKind::Binary(b) = &expr.kind {
                 if (self.is_op)(b.op)
                     && !self.binders.shadows(self.var)
                     && (expr_is_bare_var(&b.left, self.var) || expr_is_bare_var(&b.right, self.var))

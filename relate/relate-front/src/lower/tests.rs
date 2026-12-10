@@ -2,12 +2,10 @@
 //! clause family, the fold's declines, and the error texts — the sibling of
 //! the lowering code they exercise.
 
+use super::test_support::lower;
 use super::*;
+use relate_model::Spanned;
 use relate_test_support::run_with_big_stack;
-
-fn lower(query: &str) -> mdb::Query {
-    lower_statement(&cl::parse(query).unwrap()).unwrap()
-}
 
 fn lower_err(query: &str) -> String {
     lower_statement(&cl::parse(query).unwrap())
@@ -112,6 +110,57 @@ fn preserves_dynamic_label_and_property_ir() {
             target: mdb::Expr::DynamicProperty { .. }
         }
     ));
+}
+
+/// A pattern-position label expression lowers with its positive base in
+/// the retained list and the complete expression beside it: a static
+/// conjunction's base is its whole operand list (a grouped spelling
+/// flattened exactly a flat chain's), a mixed expression's base is the
+/// `And` spine's plain leaves — the names every matching node carries,
+/// which a seek keys on — and a bare negation or disjunction answers an
+/// empty base, its requirement staying in the expression alone.
+#[test]
+fn pattern_label_expression_lowers_with_its_positive_base() {
+    let lowered = |cypher: &str| -> (Vec<String>, Option<String>) {
+        let query = lower(cypher);
+        let mdb::Clause::Match { patterns, .. } = &query.parts[0].clauses[0] else {
+            panic!("{cypher}: expected MATCH");
+        };
+        let node = &patterns[0].nodes[0];
+        (
+            node.label_names().map(|label| label.to_string()).collect(),
+            node.label_expr.as_ref().map(|expr| format!("{expr:?}")),
+        )
+    };
+    assert_eq!(
+        lowered("MATCH (n:A&B) RETURN n"),
+        (
+            vec!["A".to_string(), "B".to_string()],
+            Some("And([Label(A), Label(B)])".to_string())
+        )
+    );
+    assert_eq!(
+        lowered("MATCH (n:Cell&!Symbol) RETURN n"),
+        (
+            vec!["Cell".to_string()],
+            Some("And([Label(Cell), Not(Label(Symbol))])".to_string())
+        )
+    );
+    assert_eq!(
+        lowered("MATCH (n:!Symbol) RETURN n"),
+        (Vec::new(), Some("Not(Label(Symbol))".to_string()))
+    );
+    assert_eq!(
+        lowered("MATCH (n:A|B) RETURN n"),
+        (Vec::new(), Some("Or([Label(A), Label(B)])".to_string()))
+    );
+    assert_eq!(
+        lowered("MATCH (n:C&(A|B)) RETURN n"),
+        (
+            vec!["C".to_string()],
+            Some("And([Label(C), Or([Label(A), Label(B)])])".to_string())
+        )
+    );
 }
 
 #[test]
@@ -288,24 +337,27 @@ fn var_length_chain_keeps_interior_nodes_as_group_targets() {
 /// applies its own accounting before these ever reach lowering).
 fn wrap_in_call(stmt: cl::Statement) -> cl::Statement {
     cl::Statement {
-        clauses: vec![cl::Clause::CallSubquery(cl::CallSubqueryClause {
-            statement: stmt,
-            scope: cl::CallScope::None,
-            optional: false,
-            in_transactions: None,
-            origin: relate_parser::CallOrigin::Written,
-        })],
+        clauses: vec![cl::Clause::CallSubquery(Spanned::synthetic(
+            cl::CallSubqueryClause {
+                statement: stmt,
+                scope: cl::CallScope::None,
+                optional: false,
+                in_transactions: None,
+                origin: relate_parser::CallOrigin::Written,
+            },
+        ))],
         ..cl::Statement::default()
     }
 }
 
 fn return_one_statement() -> cl::Statement {
     cl::Statement {
-        clauses: vec![cl::Clause::Return(cl::ReturnClause {
+        clauses: vec![cl::Clause::Return(Spanned::synthetic(cl::ReturnClause {
             group_by: None,
             distinct: false,
             items: vec![cl::ReturnItem {
-                expr: cl::Expr::Literal(cl::LiteralValue::Integer(1)),
+                alias_span: Default::default(),
+                expr: cl::Expr::unspanned(cl::ExprKind::Literal(cl::LiteralValue::Integer(1))),
                 // Aliased: this statement is also wrapped in `CALL { … }`
                 // bodies by `nested_call_statement`, and a CALL-subquery
                 // RETURN item must be aliased (Neo4j 42N21).
@@ -316,7 +368,7 @@ fn return_one_statement() -> cl::Statement {
             order_by: vec![],
             skip: None,
             limit: None,
-        })],
+        }))],
         ..cl::Statement::default()
     }
 }
@@ -339,6 +391,7 @@ fn union_chain_statement(arms: usize) -> cl::Statement {
         stmt = cl::Statement {
             clauses: return_one_statement().clauses,
             union: Some(Box::new(cl::UnionPart {
+                span: Default::default(),
                 all: false,
                 statement: stmt,
             })),

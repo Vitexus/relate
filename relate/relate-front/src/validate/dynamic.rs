@@ -45,13 +45,15 @@
 //! as a list member.
 
 use crate::ident_hash::{IdentHashMap, IdentHashSet};
+use relate_model::Spanned;
 use std::collections::BTreeMap;
 
 use relate_core::{bare_type_name, DynamicAccessError, DynamicNameToken, LiteralValueKind, Value};
 use relate_error::EngineError;
 use relate_names::SmallName;
 use relate_parser::{
-    Clause, Expr, LabelExpr, PatternElement, PatternPath, PropertyAccess, SetItem, Statement,
+    Clause, Expr, ExprKind, LabelExpr, PatternElement, PatternPath, PropertyAccess, SetItem,
+    Statement,
 };
 
 use super::static_literal::{constant_value, static_literal_type, FoldedConstant};
@@ -168,24 +170,48 @@ pub(crate) fn validate_scoped_operands(
 /// [`walk_clause_operands`]) the WHEN/ELSE bodies of a top-level
 /// `Conditional`. Every one of them is lowered and executed, so a write site
 /// inside one must be admitted by the same rule — the clause-only walk
-/// silently skipped them.
+/// silently skipped them. The statement-body ladder itself is the one
+/// payload-generic [`walk_statement_scoped`](crate::ast::collect::walk_statement_scoped)
+/// the scope-ordered walks ride, so this pass and theirs cannot drift on
+/// statement shape.
 fn walk_statement_operands(stmt: &Statement, env: &mut OperandEnv<'_>) -> Result<(), EngineError> {
-    walk_clause_operands(&stmt.clauses, env)?;
-    // Each UNION arm is its own statement scope, seeing the head's bindings;
-    // the arm's own `union` chain recurses here.
-    if let Some(union) = stmt.union.as_deref() {
-        let mut arm_env = env.clone();
-        walk_statement_operands(&union.statement, &mut arm_env)?;
-    }
-    // A NEXT stage sees the previous stage's bindings.
-    if let Some(next) = &stmt.next {
-        let mut next_env = env.clone();
-        walk_statement_operands(next, &mut next_env)?;
-    }
+    *env = crate::ast::collect::walk_statement_scoped(
+        stmt,
+        env,
+        &|defs, env| {
+            bind_value_defs_operands(defs, env);
+            Ok(())
+        },
+        &walk_clause_operands,
+    )?;
     Ok(())
 }
 
+fn bind_value_defs_operands(value_defs: &[relate_parser::ValueClause], env: &mut OperandEnv<'_>) {
+    for vc in value_defs {
+        let mut next_bindings = Vec::with_capacity(vc.bindings.len());
+        for binding in &vc.bindings {
+            let operand = static_operand(&binding.expr, env).map(BoundOperand::from);
+            next_bindings.push((binding.name.clone(), operand));
+        }
+        for (name, operand) in next_bindings {
+            env.vars.remove(&name);
+            if let Some(operand) = operand {
+                env.vars.insert(name, operand);
+            }
+        }
+    }
+}
+
 fn check_operand(
+    expr: &Expr,
+    token: DynamicNameToken,
+    env: &OperandEnv<'_>,
+) -> Result<(), EngineError> {
+    super::static_literal::at_node(expr, check_operand_at(expr, token, env))
+}
+
+fn check_operand_at(
     expr: &Expr,
     token: DynamicNameToken,
     env: &OperandEnv<'_>,
@@ -240,10 +266,10 @@ fn check_bound_operand(token: DynamicNameToken, value: &Value) -> Result<(), Eng
 /// `env` for a variable or parameter and from the expression itself
 /// otherwise.
 fn static_operand(expr: &Expr, env: &OperandEnv<'_>) -> Option<StaticOperand> {
-    match expr {
-        Expr::Paren(inner) => static_operand(inner, env),
-        Expr::Variable(name) => env.vars.get(name).map(|bound| bound.clone().into()),
-        Expr::Parameter(name) => env
+    match &expr.kind {
+        ExprKind::Paren(inner) => static_operand(inner, env),
+        ExprKind::Variable(name) => env.vars.get(name).map(|bound| bound.clone().into()),
+        ExprKind::Parameter(name) => env
             .params
             .and_then(|params| params.get(name.as_str()))
             .map(|value| StaticOperand::Bound(value.clone())),
@@ -288,7 +314,7 @@ fn fixed_function_type_name(name: &str) -> Option<&'static str> {
 /// per-row semantics and its own argument-type errors (`point(n.p)` reports
 /// the bad argument, not a bad operand, exactly as Neo4j does).
 fn constant_function_type_name(expr: &Expr) -> Option<&'static str> {
-    let Expr::FunctionCall(call) = expr else {
+    let ExprKind::FunctionCall(call) = &expr.kind else {
         return None;
     };
     let name = call.name.with_str(fixed_function_type_name)?;
@@ -425,7 +451,7 @@ fn walk_clause_operands(clauses: &[Clause], env: &mut OperandEnv<'_>) -> Result<
             | Clause::ShowTransactions(_)
             | Clause::TerminateTransactions(_)
             | Clause::Use(_)
-            | Clause::Finish
+            | Clause::Finish(_)
             | Clause::StandaloneOrderBy(_) => {}
         }
     }
@@ -467,7 +493,10 @@ fn check_label_operands(label: &LabelExpr, env: &OperandEnv<'_>) -> Result<(), E
 }
 
 /// One clause's pattern paths: every element's label/type operands, in order.
-fn check_pattern_operands(paths: &[PatternPath], env: &OperandEnv<'_>) -> Result<(), EngineError> {
+fn check_pattern_operands(
+    paths: &[Spanned<PatternPath>],
+    env: &OperandEnv<'_>,
+) -> Result<(), EngineError> {
     paths
         .iter()
         .flat_map(|path| &path.elements)
@@ -499,7 +528,7 @@ fn check_element_operands(
 }
 
 /// Drop the operand types of every variable a pattern binds.
-fn rebind_paths(paths: &[PatternPath], env: &mut OperandEnv<'_>) {
+fn rebind_paths(paths: &[Spanned<PatternPath>], env: &mut OperandEnv<'_>) {
     let mut bound = IdentHashSet::default();
     bind_pattern_vars(paths, &mut bound);
     for name in bound {

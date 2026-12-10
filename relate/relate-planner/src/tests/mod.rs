@@ -2,6 +2,8 @@
 //! The helpers they share (`plan_of`, `rejection`) live in the crate root.
 
 mod function_args;
+mod gql_value;
+mod hit_veto_fold;
 mod next_stage_aggregation;
 mod semantic_error_corpus;
 mod set_label_target;
@@ -292,7 +294,9 @@ fn group_by_key_in_aggregate_expr_is_valid() {
     // with an optional explicit grouping-key set.
     fn query(group_by: Option<Vec<Expr>>) -> relate_ir::Query {
         relate_ir::Query {
+            value_defs: vec![],
             parts: vec![relate_ir::SingleQuery {
+                value_defs: vec![],
                 clauses: vec![
                     Clause::Unwind {
                         expression: Expr::List(vec![Expr::Int(1), Expr::Int(1), Expr::Int(2)]),
@@ -469,6 +473,35 @@ fn distinct_order_by_key_outside_the_projection_is_the_planners_rejection() {
     );
 }
 
+/// REL8-3145: an ORDER BY key restating a projection item is that column,
+/// checked over the incoming scope — a scalar alias shadowing its
+/// variable (`1 AS c1`) does not re-type it. Any other key, and every key
+/// under an explicit `GROUP BY`, still reads the projected scalar.
+#[test]
+fn order_by_restated_item_ignores_a_shadowing_scalar_alias() {
+    for src in [
+        "MATCH (c1) RETURN c1.title AS t, 1 AS c1 ORDER BY c1.title",
+        "MATCH (c1) RETURN c1.title AS t, 1 AS c1 ORDER BY (c1.title)",
+        "MATCH (c1) RETURN DISTINCT c1.title AS t, 1 AS c1 ORDER BY c1.title",
+        "MATCH (c1) WITH c1.title AS t, 1 AS c1 ORDER BY c1.title RETURN t",
+        "MATCH (c1) RETURN count(c1.title) AS n, 1 AS c1 ORDER BY count(c1.title)",
+        "MATCH (c1) RETURN c1.title AS t, 1 AS c1 ORDER BY c1",
+    ] {
+        plan_of(src);
+    }
+    for src in [
+        "MATCH (c1) RETURN c1.title AS t, 1 AS c1 ORDER BY c1.title + 'x'",
+        "MATCH (c1) RETURN 1 AS c1 ORDER BY c1.title",
+        "MATCH (c1) RETURN c1.title AS t, 1 AS c1 GROUP BY ALL ORDER BY c1.title",
+    ] {
+        let err = rejection(src);
+        assert!(
+            err.contains("property access on a non-map value"),
+            "{src}: {err}"
+        );
+    }
+}
+
 #[test]
 fn merge_already_bound_node_is_error() {
     let err = rejection("MATCH (a) MERGE (a)");
@@ -504,6 +537,7 @@ fn with_star_keeps_create_variables() {
 
 fn first_match(p: &LogicalPlan) -> &relate_ir::Clause {
     p.parts[0]
+        .clauses
         .iter()
         .find(|c| matches!(c, Clause::Match { .. }))
         .expect("MATCH")

@@ -48,6 +48,16 @@ forms; the inline element predicate (`(WHERE 1 = 1)`); and `IS NOT`
 negation (`n IS Not`, ADR-0169). Non-ASCII names are always re-emitted
 backtick-quoted by the formatter.
 
+`INF`, `INFINITY` and `NAN` (any case) are float literals in every
+expression position, even when a variable of that name is in scope — the
+same as Neo4j. `UNWIND [1] AS inf RETURN inf` returns `Infinity`, and
+`MATCH (inf:X) RETURN inf.id` fails with a type error because `inf` is a
+float. Binding the name is legal and silent; backticks select the variable:
+`` UNWIND [1] AS `inf` RETURN `inf` `` returns `1`. A property or map key
+named `inf` after a dot or inside a map literal is unaffected, and
+`DELETE inf` is rejected with a message that names the backtick form
+([ADR-0280](../adr/0280-inf-nan-variable-semantics.md)).
+
 ## Reading clauses
 
 ### MATCH
@@ -89,13 +99,17 @@ RETURN n;
 ```
 
 An explicit upper bound above the traversal-depth admission limit
-(500 hops by default) is rejected at admission with
-`TraversalDepthExceeded`, a safety limit protecting against a stack
-overflow rather than a database limit. Raise it with
-`--max-traversal-depth N` (1 through 2000) or
+(500 hops by default) on a general enumeration pattern is rejected at
+admission with `TraversalDepthExceeded`, a traversal-work safety limit
+rather than a database limit. Trail-or-stricter shortest-path selectors
+and `shortestPath()` / `allShortestPaths()` expressions are exempt. Raise
+the limit with `--max-traversal-depth N` (1 through 10000) or
 `RELATE_MAX_TRAVERSAL_DEPTH`; an unbounded upper bound (`*`, `*1..`)
-is exempt because a classic walk already stops at 32 hops. See
-[ADR-0466](https://github.com/relatedb/relate/blob/main/docs/adr/0466-traversal-depth-admission-limit.md)
+is exempt: a classic walk is not capped at a hop count, it runs to the
+live relationship count (see
+[Limitations](../limitations.md#traversal-depth)). See
+[ADR-0466](https://github.com/relatedb/relate/blob/main/docs/adr/0466-traversal-depth-admission-limit.md),
+[ADR-0843](https://github.com/relatedb/relate/blob/main/docs/adr/0843-engine-aware-traversal-depth-limit.md),
 and [Limitations](../limitations.md#traversal-depth).
 
 #### Named paths
@@ -140,20 +154,25 @@ RETURN p.name;
 | `<=` | Less than or equal |
 | `>=` | Greater than or equal |
 
-#### Chronological comparisons (not supported)
+#### Chronological comparisons (preview)
 
-Cypher 25's four temporal comparison operators (mirroring Neo4j's own
-toggle) are registered but not supported in this build: a statement
-using one fails closed with a plain not-supported error before anything
-of it plans, and there is no opt-in (ADR-0756). They are recorded here
-for the day they return:
+Cypher 25's four temporal comparison operators sit behind the
+`RELATE_PREVIEW=chronological-comparisons` preview gate (ADR-0371, ADR-0467,
+reopened per ADR-0756); without it a statement using one fails closed with the
+authored preview error before anything of it plans:
 
 | Operator | Meaning |
 |----------|---------|
 | `IS [NOT] BEFORE` | left instant strictly precedes the right |
 | `IS [NOT] AFTER` | left instant strictly follows the right |
 | `IS [NOT] SAME INSTANT` | both denote the same UTC instant |
-| `IS [NOT] SAME REPRESENTATION` | equal under `=` (local clock plus zone identity) |
+| `IS [NOT] SAME REPRESENTATION` | same temporal instant type and equal under `=` (local clock plus zone identity) |
+
+All four operators compare same-family temporal instants (`DATE`, `LOCAL TIME`,
+`ZONED TIME`, `LOCAL DATETIME`, `ZONED DATETIME`). Mixed families,
+non-temporals, and `DURATION` values return `null` for `BEFORE`/`AFTER` and
+`false` for `SAME INSTANT`/`SAME REPRESENTATION` (`true` when negated with
+`NOT`).
 
 ```cypher
 RETURN datetime('2020-01-01T12:00+01:00') IS SAME INSTANT datetime('2020-01-01T11:00Z');
@@ -250,14 +269,14 @@ constraint the index definition already implies (its own labels or types)
 restricts nothing, so such patterns keep the unrestricted window. Every
 row of a kept entity rides along: the window counts entities, not rows.
 
-#### Hybrid search (COMBINE, not supported)
+#### Hybrid search (COMBINE, preview)
 
 Two or more index searches can be fused into a single ranking with weighted
-reciprocal rank fusion (`COMBINE`). `COMBINE` is not supported in this
-build: a statement whose `SEARCH` clause uses a combined source fails
-closed with a plain not-supported error before anything of it plans —
-the construct is registered but has no opt-in (ADR-0756). The grammar is
-recorded here for the day it returns:
+reciprocal rank fusion (`COMBINE`), behind the `RELATE_PREVIEW=hybrid-search`
+preview gate (`--preview hybrid-search`, `OpenOptions.preview`, or
+`relate.yaml`, ADR-0371 / ADR-0379); without the opt-in, a statement whose
+`SEARCH` clause uses a combined source fails closed with the authored
+preview error before anything of it lowers or plans:
 
 ```cypher
 MATCH (n:Movie)
@@ -414,6 +433,16 @@ UNWIND [1, 2, 3] AS x
 RETURN x;
 ```
 
+A list generator bound through `WITH` streams the same way when every
+read of the variable is an `UNWIND`: `WITH range(1, 50000000) AS xs
+UNWIND xs AS i RETURN count(i)` never builds the list — the generator is
+inlined into the `UNWIND` and answers under the default expression cap,
+exactly like the direct form. The list is still built (and the cap still
+applies) when the variable is read anywhere else (`RETURN xs`,
+`size(xs)`), when the generator is volatile (`rand()` in its arguments)
+or reads a row variable, or when the alias is rebound before the
+`UNWIND`.
+
 #### FOR
 
 The GQL-compliant successor spelling of UNWIND, with the binding variable
@@ -533,52 +562,58 @@ DROP CONSTRAINT name IF EXISTS;
 
 Show the query execution plan without running the query. Nothing is
 executed — writes, procedures, and `LOAD CSV` are only planned. The result
-is a single `plan` column with one row per plan line (the clause pipeline;
-`UNION` parts and `NEXT` stages are labelled):
+is the plan tree as an operator table (`Operator`, `Id`, `Details`) under a
+`Query:` / `Plan:` header, and the machine modes carry the structured plan
+(`relate.plan/v1`); see [EXPLAIN and PROFILE output](../api/cli/spec.md#explain-and-profile-output-adr-0344adr-0345):
 
 ```cypher
-EXPLAIN MATCH (p:Person)-[:KNOWS]->(f) RETURN p.name, f.name;
+EXPLAIN MATCH (n) RETURN n;
 ```
 
 ```text
-+---------------------------------------------------------------+
-| plan                                                          |
-+---------------------------------------------------------------+
-| "Query: MATCH (p:Person)-[:KNOWS]->(f) RETURN p.name, f.name" |
-| "Plan:"                                                       |
-| "1. MATCH (1 patterns)"                                       |
-| "2. RETURN (2 items)"                                         |
-+---------------------------------------------------------------+
+Query: MATCH (n) RETURN n
+Plan:
++------------------+----+-------------------------------+
+| Operator         | Id | Details                       |
++------------------+----+-------------------------------+
+| + ProduceResults | 0  | 1 item(s)                     |
++------------------+----+-------------------------------+
+| | + AllNodesScan | 1  | (n), strategy: MorselPipeline |
++------------------+----+-------------------------------+
 ```
 
 ### PROFILE
 
-Execute the query and show profiling statistics (execution time, rows returned, etc.).
-The result is the query's own rows plus four profiling columns:
-`_profile_plan` (the plan rendered on one line), `_profile_time`
-(wall-clock execution time), `_profile_rows` (rows returned), and
-`_profile_mutations` (a summary of graph changes, `none` for a read):
+Execute the query and show profiling statistics. The query's own rows
+print first, then the same operator table with measured columns (`Rows`,
+`Time (ms)`, `Total (ms)`, `Db Hits`, `Memory (Bytes)`,
+`Expression Built (Bytes)`); there are no extra columns on the query's
+rows:
 
 ```cypher
-PROFILE MATCH (p:Person) RETURN p.name;
+PROFILE UNWIND [1, 2] AS x RETURN x;
 ```
-
-With two `Person` nodes present (`Alice`, `Bob`):
 
 ```text
-+---------+-----------------------------------------------------------------------------------------------+---------------+---------------+--------------------+
-| p.name  | _profile_plan                                                                                 | _profile_time | _profile_rows | _profile_mutations |
-+---------+-----------------------------------------------------------------------------------------------+---------------+---------------+--------------------+
-| "Alice" | "Query: MATCH (p:Person) RETURN p.name | Plan: | 1. MATCH (1 patterns) | 2. RETURN (1 items)" | "0.146ms"     | 2             | "none"             |
-| "Bob"   | "Query: MATCH (p:Person) RETURN p.name | Plan: | 1. MATCH (1 patterns) | 2. RETURN (1 items)" | "0.146ms"     | 2             | "none"             |
-+---------+-----------------------------------------------------------------------------------------------+---------------+---------------+--------------------+
++---+
+| x |
++---+
+| 1 |
+| 2 |
++---+
+Query: UNWIND [1,2] AS x RETURN x
+Plan:
++------------------+----+-----------+------+-----------+------------+---------+----------------+--------------------------+
+| Operator         | Id | Details   | Rows | Time (ms) | Total (ms) | Db Hits | Memory (Bytes) | Expression Built (Bytes) |
++------------------+----+-----------+------+-----------+------------+---------+----------------+--------------------------+
+| + ProduceResults | 0  | 1 item(s) | 2    | 0.029     | 0.040      | 0       | 50             | 120                      |
++------------------+----+-----------+------+-----------+------------+---------+----------------+--------------------------+
+| | + Unwind       | 1  | AS x      | 2    | 0.011     | 0.011      | 0       | 25             | 0                        |
++------------------+----+-----------+------+-----------+------------+---------+----------------+--------------------------+
 ```
 
-When the query returns no rows (for example a write-only statement such as
-`PROFILE CREATE (:Person {name: 'Alice'})`), the result still carries one
-row with the four profiling columns — `_profile_mutations` then reports
-what the statement changed (e.g. `created 1 node(s), set 1 properties,
-added 1 labels`).
+A write-only statement such as `PROFILE CREATE (:Person {name: 'Alice'})`
+returns no rows, so only the plan table prints.
 
 ## Expressions
 
@@ -601,6 +636,13 @@ null:
 ```cypher
 RETURN s'Hello {name}!';          -- with name = 'World': 'Hello World!'
 ```
+
+A `\uXXXX` escape names one UTF-16 code unit. A high surrogate escape
+immediately followed by a low one is the single supplementary code point
+(`'\uD83D\uDE00'` is one character); a surrogate escape with no partner is
+one U+FFFD replacement character, as in Neo4j
+([ADR-0865](../adr/0865-lone-surrogate-escape-in-string-literals.md)), so
+`size('\uD83D')` is `1`.
 
 ### Arithmetic
 
@@ -755,9 +797,7 @@ require `RELATE_PREVIEW=ontology` (ADR-0378; ADR-0371's opt-in): with it
 off, every call fails with `SemanticError: preview feature 'ontology' is not
 enabled: set RELATE_PREVIEW=ontology` and `SHOW PROCEDURES` omits them;
 the stored document and the store's open/replay path are unaffected. The
-same opt-in gates the `system_ontologies` namespace's visibility
-(ADR-0593 — see below). The procedures
-act on the session or `USE`-target database, which must be `neo4j`:
+procedures act on the session or `USE`-target database, which must be `neo4j`:
 
 ```cypher
 CALL db.ontology.set($ontology);        -- validate + store a JSON or YAML document (a null or empty argument clears)
@@ -772,23 +812,12 @@ CALL db.ontology.drop();                -- remove the stored ontology (succeeds 
 is `must_exist`, and `constraints` is an id-keyed map with `type: EXISTS |
 KEY | UNIQUE | PROPERTY_TYPE`. A pre-bump document (including the 1.0.0
 main dialect) fails at `set`; there is no dual gate or migration.
-The `system_ontologies` namespace is visible only under the same
-`RELATE_PREVIEW=ontology` opt-in (ADR-0593): without it the namespace is
-invisible — `SHOW DATABASES` lists the two CE rows, and `USE
-system_ontologies …` (the `rl-onto` element-id route included), session
-connect and `ALTER DATABASE system_ontologies` all fail with the site's
-ordinary unknown-database rejection (42N00 `Graph not found:
-system_ontologies` for `USE` and connect), never the authored preview
-error. With the opt-in the namespace is visible but not queryable
-(ADR-0229): every statement routed to it — `USE
-system_ontologies MATCH (n) RETURN n` included, `EXPLAIN`-wrapped included —
-fails with 42N17 `This database is not queryable. Use the db.ontology.*
-procedures on the user database 'neo4j' instead.`; only the ADR-0116 §2
-database-administration commands still run from there, and the stored
-document is reachable only through the procedures. See the
+The stored document is reachable only through the procedures: the opt-in
+adds no database, and `SHOW DATABASES` lists the two CE rows with it set
+as without it (ADR-0830). See the
 [ontology procedures reference](ontology-procedures.md) for the preview
-and namespace gates, the accepted document shape, the storage behavior
-and runnable examples.
+gate, the accepted document shape, the storage behavior and runnable
+examples.
 
 `db.schema.nodeTypeProperties()` infers the property schema of the stored node
 categories by scanning the data (ADR-0112). `nodeType` is the full sorted label
@@ -880,6 +909,30 @@ RETURN size(relationships) AS relationshipCount;
 These procedures report no counts; use plain Cypher
 (`MATCH (n:Label) RETURN count(n)`) for aggregates.
 
+`apoc.meta.schema()` (ADR-0846) answers the APOC meta-schema map Neo4j's
+MCP server (`mcp-neo4j-cypher`) reads for `get_neo4j_schema`: one row
+whose `value` is a map keyed by label and relationship type. A label entry
+carries `type: "node"`, an exact `count`, an empty `labels` list,
+`properties` (per key: `type` as a bare `valueType()` name — `LIST<…>`
+collapses to `"LIST"` with `array: true` — plus `existence`, `indexed`
+and `unique` read from the catalog's constraints and indexes), and a
+`relationships` block keyed by relationship type with the exact
+per-direction `count`, the `direction` from the label's perspective, the
+other end's `labels`, and the type's `properties` repeated. A
+relationship-type entry carries `type: "relationship"`, `count` and
+`properties` (no `unique` flag). The optional `config` map (`{sample:
+1000}`, …) is accepted and ignored — unlike upstream's sampling, every
+count is exact.
+
+| Name | Type |
+|------|------|
+| `value` | `MAP` |
+
+```cypher
+CREATE (:Person {name: 'Alice'})-[:KNOWS {since: 2020}]->(:Person {name: 'Bob'});
+CALL apoc.meta.schema({sample: 1000}) YIELD value RETURN value;
+```
+
 `db.stats.retrieve('GRAPH COUNTS')` (ADR-0497, ADR-0696) returns one row of
 `section` (the argument echoed back) and `data`, a map with three lists:
 `constraints` and `indexes` (one entry per named constraint or index, the
@@ -925,6 +978,41 @@ are empty after a restart until a consult asks again. The procedure is the
 same row of `SHOW PROCEDURES`; only its payload grew. These behaviours are
 pinned by the executor tests in `graph_counts/key_statistics_tests.rs` and the
 `Connection` tests in `tests/key_statistics_counts.rs`.
+
+#### Transaction metadata: `tx.setMetaData` and `tx.getMetaData`
+
+`CALL tx.setMetaData(map)` attaches a map to the current transaction and
+`CALL tx.getMetaData()` reads it back. The map is per-transaction state:
+
+- A statement outside an explicit transaction is its own transaction, so the
+  map set by one statement is visible to the rest of that statement and gone
+  afterwards.
+- Inside an explicit transaction (`.begin` … `.commit`/`.rollback` in the
+  shell, or a client's `begin()`) the map stays for every later statement of the
+  transaction; `COMMIT` or `ROLLBACK` ends it, and the next transaction
+  starts with the empty map.
+- `tx.setMetaData` **replaces** the map, it does not merge: `{b: 2}` after
+  `{a: 1}` leaves `{b: 2}`; `{}` clears it. Nested values (lists, maps,
+  `null` entries) round-trip unchanged.
+- With nothing set, `tx.getMetaData()` returns the empty map `{}`.
+- A non-map argument is the type error `InvalidArgumentType`; `null` is
+  `InvalidArgumentValue: tx.setMetaData expects a MAP, got NULL`.
+
+```cypher
+-- inside one explicit transaction (`.begin` in the shell, `begin()` in a client)
+CALL tx.setMetaData({job: 'nightly-import', batch: 7});
+CALL tx.getMetaData() YIELD metadata RETURN metadata;   -- {job: "nightly-import", batch: 7}
+CALL tx.setMetaData({job: 'cleanup'});
+CALL tx.getMetaData() YIELD metadata RETURN metadata;   -- {job: "cleanup"}
+-- after `.commit`, in the next transaction:
+CALL tx.getMetaData() YIELD metadata RETURN metadata;   -- {}
+```
+
+Limits of this support: `SHOW TRANSACTIONS` does not report the map, there is
+no query log to insert it into, and the Bolt `tx_metadata` extra a driver can
+send is not read — the map is only ever what a `tx.setMetaData` call put
+there. Neo4j's default map also carries the driver's own entries (`app`,
+`type`); Relate's default is the empty map.
 
 ### EXISTS subquery
 
@@ -985,9 +1073,10 @@ As a `MATCH` pattern, `shortestPath` returns one row for each connected
 (start, end) pair and `allShortestPaths` one row per shortest path; a
 pair with no path gives no row. In the expression form above, each
 input row gets one value (`null` when unreachable). A classic (non-shortest)
-`MATCH` walk caps an unbounded `[*]` at 32 hops; the
-`MATCH p = shortestPath(...)` route explores without a hop cap (bounded by
-the relationship count). The expression form stops at 32 hops.
+`MATCH` walk has no hop cap on an unbounded `[*]` (on a 40-node chain it
+reaches 39 hops), and the `MATCH p = shortestPath(...)` route explores
+without a hop cap too (both bounded by the relationship count). Only the
+expression form stops at 32 hops.
 
 ```cypher
 MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Dave'})
@@ -1111,6 +1200,10 @@ MATCH p = ANY SHORTEST (a)-[:R]->+(b) RETURN p;   -- selector: ANY / ALL / SHORT
 MATCH p = SHORTEST 3 (a)-[:R]->+(b) RETURN p;
 ```
 
+The `SIMPLE` path mode (only a path's first and last node may repeat) is
+behind the `RELATE_PREVIEW=simple-path-mode` preview gate (ADR-0857);
+without it a statement writing `SIMPLE` fails with the preview error.
+
 Where a `WHERE` that reads the path applies depends on the spelling, as in
 Neo4j. For a keyword selector (`SHORTEST k`, `ANY SHORTEST`, `ALL SHORTEST`,
 `SHORTEST k GROUPS`) a `MATCH`-clause `WHERE` over the path filters the
@@ -1202,9 +1295,50 @@ MATCH (n) CALL { WITH n DETACH DELETE n } IN TRANSACTIONS OF 100 ROWS;
 CALL { MATCH (n:Row) RETURN n } IN TRANSACTIONS;
 ```
 
-`ON ERROR RETRY`, `IN n CONCURRENT TRANSACTIONS` (adapted to sequential batching in the embedded engine), and per-batch rollback are supported. Each batch commits independently (ADR-0210): a committed batch stays committed and durable even when a later batch fails under `ON ERROR FAIL`, and live memory during the statement is bounded by the batch size rather than the total write volume. This independent-commit behavior applies to auto-commit statements; inside an explicit transaction the batches accumulate in the statement's overlay and commit with the enclosing transaction (ADR-0210 Consequences).
+`ON ERROR RETRY` parses but does not retry yet: a failed batch is handled as under its `THEN` fallback (`FAIL` when none is given), never re-run, and the `FOR` duration is unused. `IN n CONCURRENT TRANSACTIONS` (adapted to sequential batching in the embedded engine), and per-batch rollback are supported. Each batch commits independently (ADR-0210): a committed batch stays committed and durable even when a later batch fails under `ON ERROR FAIL`, and live memory during the statement is bounded by the batch size rather than the total write volume. This independent-commit behavior applies to auto-commit statements; inside an explicit transaction the batches accumulate in the statement's overlay and commit with the enclosing transaction (ADR-0210 Consequences).
 
 Within a batch, each execution of the body observes the writes of the earlier executions of the same batch — and nothing of the later ones — matching Neo4j's nested loop at every batch size (ADR-0748). A body whose graph reads and writes sit in different clauses — in either order — runs one execution per row; reads and writes inside one same clause are coincident when the read is the clause's own pattern matching (a lone `MERGE` upsert keeps the batch pass), while a graph-reading expression inside a write clause (a pattern comprehension, an `EXISTS`/`COUNT`/`COLLECT` subquery) is never coincident — the batch evaluates the clause's expressions for every row before its writes land — so it runs per row. A body carrying a procedure call runs per row. `EXPLAIN` names which path a body takes on the `CallSubquery` operator (`batch pass` / `per-row`).
+
+#### Loops that end on an error: the final round rolls back
+
+A fixed-point loop — run the body until nothing is left to do — is commonly
+written as `CALL { … } IN TRANSACTIONS OF 1 ROW ON ERROR BREAK`, with a
+deliberate error (`1 / 0`) as the exit. The round that raises the error is a
+failed batch: **everything it wrote is rolled back**, the rounds before it
+stay committed, and `ON ERROR BREAK` stops the remaining rows (they report
+`committed: false`). A body that writes first and fails last therefore leaves
+the last round's writes undone:
+
+```cypher
+CREATE (:C {todo: 3, done: 0});
+
+-- writes, then fails when todo reaches 0 (1 / 0): the 3rd round is rolled back
+UNWIND range(1, 1000000) AS x
+CALL (x) { MATCH (c:C) SET c.todo = c.todo - 1, c.done = c.done + 1
+           WITH c RETURN 1 / c.todo AS q }
+  IN TRANSACTIONS OF 1 ROW ON ERROR BREAK REPORT STATUS AS s
+RETURN s.committed, s.errorMessage;
+-- c.todo = 1, c.done = 2   (the round that took todo to 0 did not commit)
+```
+
+Test for termination **before** the body writes, so the failing round has
+nothing to undo, and count the work after the loop rather than trusting the
+last round:
+
+```cypher
+UNWIND range(1, 1000000) AS x
+CALL (x) { MATCH (c:C) WITH c, 1 / c.todo AS guard
+           SET c.todo = c.todo - 1, c.done = c.done + 1 }
+  IN TRANSACTIONS OF 1 ROW ON ERROR BREAK REPORT STATUS AS s
+RETURN s.committed;
+-- c.todo = 0, c.done = 3
+```
+
+The same applies to labels and relationships: a loop that moves a label from
+one node per round leaves the last node's old label in place if that round
+failed, so a `MATCH` after the loop must not assume the loop finished every
+item. A loop ported from a runner that commits the round that ends it needs
+this reordering.
 
 ### Clause annotations (`@name(params)`, not supported)
 
@@ -1263,6 +1397,13 @@ Rules (CIP-231):
   invocation. A function with a query body is an implicit scalar subquery:
   the body must have a single return item and either `LIMIT 1` or a total
   aggregation; zero rows yield `null`
+- cost: a function with an expression body that uses only its parameters
+  and plain scalar forms (operators, `CASE`, property access, built-in
+  non-aggregate functions) expands into the call site, so a call costs about
+  what the written expression costs and spends no nested-evaluation budget
+  (ADR-0813). Any other body (a query body, a comprehension, a subquery,
+  an aggregate) and every procedure runs as a nested subquery per call and
+  counts two passes of the per-statement nested-evaluation budget
 - parameter/output/return types are parsed and validated (no `NOT NULL`
   anywhere in a signature type; a literal default must match its parameter
   type) but not enforced at runtime (this engine has no static expression
@@ -1275,6 +1416,58 @@ Rules (CIP-231):
 - every return item of a procedure body's emitting `RETURN` must be aliased;
   `YIELD` maps the body's columns (a `FINISH` body needs none). `YIELD …
   WHERE` on a local procedure call is not supported yet (an authored error)
+
+### GQL VALUE definitions (VALUE, preview)
+
+`VALUE` names a query's own constants (GQL's value variable
+definitions, behind the `RELATE_PREVIEW=gql-value` preview gate,
+ADR-0371 / ADR-0811). One or more `VALUE` clauses head a statement
+block — the top level, or a braced body (`CALL { … }` / `CALL (…) { … }`,
+a conditional arm, a subquery expression, a braced `NEXT` statement) —
+ahead of every clause including `USE`:
+
+```cypher
+VALUE minAge = 18, scale = 2
+MATCH (p:Person)
+WHERE p.age >= minAge
+RETURN p.age * scale AS scaled;
+```
+
+Bindings are scope constants, evaluated once per scope entry: a
+statement-level `VALUE` evaluates once for the whole statement — shared
+across `UNION` arms and the `NEXT` chain, so `VALUE x = rand() RETURN x
+UNION RETURN x` yields one value — while a `VALUE` inside a braced body
+evaluates on every entry (per outer row for a correlated `CALL`), and a
+binding inside a braced statement crosses `NEXT` only through that
+stage's `RETURN`. From their clause onward, bindings read like
+parameters: usable inside aggregating projections without grouping by
+them, and a later `VALUE` clause can read an earlier binding
+(`VALUE x = 1 VALUE y = x + 1`; `VALUE x = 1, y = x` is rejected —
+bindings of one clause cannot read each other).
+
+Rules:
+
+- `VALUE` sits only at the head, before every clause (`USE g VALUE x = 1`
+  and `RETURN 1 NEXT VALUE y = 2` are syntax errors; `VALUE x = 1 USE
+  neo4j RETURN x` is fine)
+- binding names must be new — a collision with a name already in scope,
+  or within the same clause, is rejected; inside a `CALL () { … }` body
+  a `VALUE` binding may shadow a descoped outer name
+- an initializer may not directly contain an aggregating function; any
+  other expression runs, including graph-reading subquery expressions
+  (`VALUE x = EXISTS { (:A)-[:R]->(:B) }`)
+- `RETURN *` / `WITH *` never expand `VALUE` bindings — name them
+  explicitly (`RETURN *, x`), or let a projection that lists them carry
+  them (`WITH x RETURN *` expands `x`)
+- the deprecated importing-`WITH` subquery call and `VALUE` cannot be
+  combined, from either side; `CALL { … } IN TRANSACTIONS` cannot sit
+  directly in a statement block carrying `VALUE` (a `VALUE` inside such
+  a call's inner body is fine)
+- `EXPLAIN`/`PROFILE` show the definitions as a `Value` plan node
+  naming the bindings
+
+A `VALUE` initializer may call a local function
+([above](#local-callables-define-preview)) when both gates are on.
 
 ### Vector type
 
@@ -1289,7 +1482,7 @@ CALL db.index.vector.queryNodes('embIdx', 5, $query) YIELD node, score RETURN no
 ### UUID type
 
 A first-class 128-bit UUID value (CIP-246) with `uuid()` (random,
-v7-shaped), `uuid('...')` (strict RFC-4122 parse), and
+v7-shaped), `uuid('...')` (strict RFC-9562 parse), and
 `uuid(mostSigBits, leastSigBits)` constructors plus the
 `uuid.mostSignificantBits`/`uuid.leastSignificantBits` accessors; usable in
 `IS :: UUID` predicates, `valueType()` (`UUID NOT NULL`), `toString`, and
@@ -1308,6 +1501,14 @@ CREATE GRAPH TYPE socialGT {
 ALTER CURRENT GRAPH TYPE SET { (:City => {name :: STRING NOT NULL}) };
 SHOW CURRENT GRAPH TYPE YIELD specification RETURN specification;
 ```
+
+`ALTER CURRENT GRAPH TYPE SET` replaces the whole graph type, and, as in
+Neo4j, it also drops every constraint created with `CREATE CONSTRAINT` before
+installing the constraints the new body derives — including a uniqueness
+constraint on the same label and property. `ADD`, `ALTER` and `DROP` leave
+independent constraints alone. After a `SET`, re-run `CREATE CONSTRAINT` for
+any rule you still need, or declare it in the body, and check with
+`SHOW CONSTRAINTS`.
 
 Property declarations also accept the GQL `IS [::]` spelling instead of
 `::` (ADR-0211). The `=>` (or `IMPLIES`) marker after the label stays
@@ -1427,45 +1628,52 @@ narrowed by ADR-0584).
 
 Beyond the openCypher function set, Relate adds GQL string functions (`trim(BOTH/LEADING/TRAILING x FROM s)`, `normalize(s, NFC)`, `char_length`), IEEE-conformant and hyperbolic math, the `||` string/list concatenation operator, `NULLIF`, `allReduce()`, `elementId()`, `valueType()`, aggregate set-quantifiers (`count(DISTINCT x)`), and many GQL function aliases. See the [Functions reference](./functions.md).
 
-Two further function names the engine has implemented are not part of
-the dialect in this build (ADR-0497 §4, hidden with their scopes,
-ADR-0756): the `coll.hasAnyOf`/`coll.hasAllOf`/`coll.hasNoneOf`
-family and the GQL `stddev_samp`/`stddev_pop` spellings. Each answers as
-the ordinary unknown-function error (42N48), and the default dialect lists
-none of them in `SHOW FUNCTIONS`. The implemented `coll.zip` is
+The GQL standard-deviation spellings `stddev_samp` and `stddev_pop` are
+default dialect (ADR-0873): aliases of `stDev` and `stDevP`, with the
+`DISTINCT`/`ALL` set quantifiers, and listed by `SHOW FUNCTIONS`.
+
+One further function family the engine has implemented is not part of
+the dialect in this build (ADR-0497 §4, hidden with its scope,
+ADR-0756): `coll.hasAnyOf`/`coll.hasAllOf`/`coll.hasNoneOf`. Each answers
+as the ordinary unknown-function error (42N48), and the default dialect
+lists none of them in `SHOW FUNCTIONS`. The implemented `coll.zip` is
 preview-gated instead (ADR-0497 §4's name gate):
 `RELATE_PREVIEW=coll-zip` makes it callable and `SHOW FUNCTIONS`-listed,
 and without the opt-in the name answers as the ordinary unknown-function
 error (42N48) with no catalogue row.
 
-### Path construction and concatenation (not supported)
+### Path construction and concatenation
 
-Build a path from parts with `PATH [ ... ]`, and join two paths with `||`
-(ADR-0637). Both constructs are registered but not supported in this
-build, with no opt-in (ADR-0756): a statement using the constructor
-fails closed with a plain not-supported error, and `||` on paths keeps
-the existing `||` operand type error. `||` on strings and lists is
-unaffected. The forms are recorded here for the day they return:
+Build a path value from alternating node and relationship expressions with
+`PATH [n1, r1, n2, ...]` behind the `path-construction` preview gate
+(`RELATE_PREVIEW=path-construction`, `--preview path-construction`,
+`OpenOptions.preview`, or `relate.yaml`; ADR-0637, ADR-0872), and join two
+paths with `||` behind `path-concatenation`
+(`RELATE_PREVIEW=path-concatenation`, ADR-0637). Without `path-construction`,
+a statement using `PATH [ ... ]` fails closed with the authored preview error;
+without `path-concatenation`, `||` on paths keeps the existing `||` operand
+type error (`||` on strings and lists is never gated).
 
 ```cypher
 MATCH (a:Person)-[r:KNOWS]->(b:Person)
 RETURN PATH [a, r, b] AS p;
 
-MATCH p1 = (a:Person)-[:KNOWS]->(b), p2 = (b)-[:LIKES]->(c)
+MATCH p1 = (a:Person)-[:KNOWS]->(b:Person),
+      p2 = (b)-[:WORKS_AT]->(c:Company)
 RETURN p1 || p2 AS joined;
 ```
 
-The list alternates node, relationship, node, ... and starts and ends with a
-node; anything else, or a relationship that does not connect its neighbours,
-is an error. A one-element `PATH [n]` builds a zero-length path, provided the
-statement uses the word `path` (any case) nowhere else, not even as a label
-or property name, and the constructor is not inside an interpolated-string
-embed; otherwise it stays a subscript. A relationship matches in
-either stored direction and keeps it. A null element or list gives `null`.
-`p1 || p2` requires the last node of `p1` to be the first node of `p2` (same
-node id), shared once in the result; otherwise it is an error. A null operand
-gives `null`; a non-path operand is an invalid argument type error.
+The constructor list requires an odd number of at least three elements
+alternating node, relationship, ..., node: even element counts fail with a
+syntax error, `PATH []` is a syntax error, and a one-element `PATH [x]` always
+parses as a subscript on the variable `PATH`. A relationship matches in either
+stored direction and retains its stored direction; cycles and repeated
+relationships are accepted. Any `null` element or a relationship that does not
+connect its neighbouring nodes raises a malformed-path error (`22G0Z`), and a
+non-node or non-relationship element raises a type mismatch. Path concatenation
+joins two paths at their shared boundary node (raising a malformed-path error
+`22G0Z` when boundaries do not match) and propagates `null`.
 
 ### Scope note
 
-Server- and multi-user-oriented Cypher (RBAC & privileges, user auth, remote/composite/sharded databases, clustering) is intentionally **not** implemented — Relate is a single-process embedded engine. Multi-database surface follows Neo4j Community Edition over three fixed namespaces (`neo4j`, `system`, `system_ontologies`; ADR-0116): `USE` routes a statement to one of them (unknown names fail with 42N00), composite forms (`USE graph.byName`, composite databases) fail with 42N72/51N27, and `SHOW DATABASES` lists the fixed rows — two by default, since `system_ontologies` is visible only under `RELATE_PREVIEW=ontology` (ADR-0593: CE's own listing is exactly the two). `SHOW` commands are supported over local metadata with a stable column subset. The CIP-derived evaluation suite in the spec harness tracks this scope per CIP (`features/cip-eval`, ADR-0482, ADR-0520).
+Server- and multi-user-oriented Cypher (RBAC & privileges, user auth, remote/composite/sharded databases, clustering) is intentionally **not** implemented — Relate is a single-process embedded engine. Multi-database surface follows Neo4j Community Edition over two fixed namespaces (`neo4j`, `system`; ADR-0116, ADR-0830): `USE` routes a statement to one of them (unknown names fail with 42N00), composite forms (`USE graph.byName`, composite databases) fail with 42N72/51N27, and `SHOW DATABASES` lists the two fixed rows, as CE does. `SHOW` commands are supported over local metadata with a stable column subset. The CIP-derived evaluation suite in the spec harness tracks this scope per CIP (`features/cip-eval`, ADR-0482, ADR-0520).

@@ -18,10 +18,11 @@ use serde_json::Value as Json;
 
 use super::super::convert::props_from_cypher_json;
 use super::super::model::{seal_loaded, SealTail, INSTALL_SLICE_ROWS, READ_ONLY_SNAPSHOT_REFUSED};
+use super::exclude::VaultExclusions;
 use super::journal;
 use super::manifest::{read_manifest, write_manifest, LearnedSchema, VaultManifest};
 use super::ontology;
-use super::vault::{vault_stats, walk_vault, VaultFile, WalkedPath};
+use super::vault::{vault_stats, VaultFile, VaultWalk, WalkedPath};
 use super::MarkdownBodyProperties;
 use super::VAULT_LABEL;
 use crate::codec::SnapshotCodecKind;
@@ -508,15 +509,19 @@ fn restore_embeddings(
 }
 
 /// The load's resolved schema-and-configuration half, recorded into the
-/// sidecar expectation together (ADR-0406 §2, ADR-0460): the regenerated
-/// learned schema and the body-property configuration in the form the
-/// sidecar records — the **pre-materialization** form, so an unchanged
-/// vault's `bodies` compares equal (a pre-0460 sidecar stays untouched)
-/// and unconfigured stores keep omitting the field. The materialized
+/// sidecar expectation together (ADR-0406 §2, ADR-0460, ADR-0804): the
+/// regenerated learned schema and the body-property configuration in the
+/// form the sidecar records — the **pre-materialization** form, so an
+/// unchanged vault's `bodies` compares equal (a pre-0460 sidecar stays
+/// untouched) and unconfigured stores keep omitting the field — plus
+/// the exclusion list the load's walk resolved. The materialized
 /// view the phases parsed with stays a local of the open walk.
 struct LoadSchema {
     learned: LearnedSchema,
     recorded: MarkdownBodyProperties,
+    /// The resolved `markdown.exclude` patterns (ADR-0804), carried to
+    /// the expectation beside the stats they produced.
+    exclude: Vec<String>,
 }
 
 /// Resolve the vault manifest's `value_encoding` into the decode encoding
@@ -546,32 +551,35 @@ fn resolve_value_encoding(
 /// the bootstrap skeleton when the store has none), then the
 /// publication decision below.
 fn record_expectation(
-    target: &StoreTarget,
     manifest: &VaultManifest,
     had_sidecar: bool,
     files: &[VaultFile],
     ids: IdAssignment,
     rels: RelAssignment,
     schema: LoadSchema,
-) -> Result<Option<DeferredOpenAction>> {
+) -> Option<DeferredOpenAction> {
     // Record this load's expectation (ADR-0406 §2/§5) — one step, the
     // shared fields applied once: the base is the sidecar this load
     // read (or the bootstrap skeleton the caller resolved when the
     // store has none), updated with what the load now knows — the
     // walked vault's stats, the ids it assigned or restored, the
     // learned schema, and the next free ids.
-    // A bootstrap publishes immediately: hidden engine state under
-    // `.relate/`, so the explicit schema — not a re-derivation —
-    // governs every later load and checkpoint; the vault files stay
-    // untouched. A drifted manifest is ADR-0406 §5's edit-while-closed
-    // re-baseline, and publishing it is DEFERRED — the writable open's
-    // dirty-WAL guard must first prove no WAL deltas are pending (a
-    // read-only open never publishes at all); publishing here would
-    // let pending deltas replay over an externally-edited base, the
-    // exact corruption the guard refuses.
+    // Publication is always DEFERRED — both for a bootstrap (no sidecar
+    // yet) and for a drifted manifest (ADR-0406 §5's edit-while-closed
+    // re-baseline): the writable open's `finish_open` publishes once
+    // the dirty-WAL guard proves no WAL deltas are pending, while a
+    // read-only open drops the deferred action so loading an
+    // unbootstrapped vault leaves zero sidecar state on disk.
     let stats = vault_stats(files);
     let mut expectation = manifest.clone();
     expectation.files = stats;
+    // The exclusion set this load resolved (ADR-0804), recorded beside
+    // the stats it produced — the record's one consumer is the cold
+    // byte accounting; the load and the dirty-WAL guard read the open's
+    // resolved admission set, and the checkpoint's census and the
+    // journal compile their own session/intent copies (the canonical
+    // statement lives on `VaultManifest.exclude`).
+    expectation.exclude = schema.exclude;
     // The allocator's final next-free id, read before the id map's
     // by-value handoff consumes the assignment below.
     let next_fresh_id = ids.next_fresh_id();
@@ -587,31 +595,26 @@ fn record_expectation(
     expectation.bodies = schema.recorded;
     expectation.next_node_id = next_fresh_id;
     expectation.next_rel_id = next_fresh_rel_id;
-    Ok(match had_sidecar {
-        false => {
-            write_manifest(&*target.vfs(), &expectation)?;
-            None
-        }
-        // An unchanged vault keeps the sidecar it has: the expectation
-        // is this manifest plus exactly the overwrites above, so one
-        // whole-value comparison is the drift decision — every
-        // overwritten field participates by construction (a future
-        // eighth overwrite joins the gate for free), and every field
-        // left untouched compares equal because it was cloned. The
-        // bodies stay in the raw recording form, so a pre-0460 sidecar
-        // compares equal and is never rewritten for that field alone.
-        true if &expectation == manifest => None,
-        // The re-baseline's publication is deferred: `finish_open`'s
-        // dirty-WAL guard must first prove no WAL deltas are pending.
-        true => Some(DeferredOpenAction::new(move |target| {
-            write_manifest(&*target.vfs(), &expectation)
-        })),
-    })
+    // An unchanged vault keeps the sidecar it has: the expectation is
+    // this manifest plus exactly the overwrites above, so one
+    // whole-value comparison is the drift decision — every overwritten
+    // field participates by construction (a future eighth overwrite
+    // joins the gate for free), and every field left untouched compares
+    // equal because it was cloned. The bodies stay in the raw recording
+    // form, so a pre-0460 sidecar compares equal and is never rewritten
+    // for that field alone.
+    if had_sidecar && &expectation == manifest {
+        return None;
+    }
+    Some(DeferredOpenAction::new(move |target| {
+        write_manifest(&*target.vfs(), &expectation)
+    }))
 }
 
 pub(crate) fn load_with_checkpoint_lsn<G: relate_engine_api::SnapshotGraph>(
     target: &StoreTarget,
     ontology_locator: Option<&str>,
+    exclusions: &VaultExclusions,
 ) -> Result<LoadedSnapshot<G>> {
     journal::recover(target)?;
     let sidecar = read_manifest(target)?;
@@ -636,7 +639,15 @@ pub(crate) fn load_with_checkpoint_lsn<G: relate_engine_api::SnapshotGraph>(
     if manifest.read_only {
         return Err(md::vault_error(READ_ONLY_SNAPSHOT_REFUSED));
     }
-    let files = walk_vault(&*target.vfs())?;
+    // The open's resolved admission set (ADR-0804) arrives compiled —
+    // one compile per open, shared by the load's walk here and the
+    // open tail's dirty-WAL guard, never a re-compile per role — with
+    // the declared spellings kept beside the compilations so the
+    // expectation below records what the file said. Excluded paths are
+    // never read: a drop with malformed frontmatter under one cannot
+    // refuse this open (ADR-0746's refusal is scoped to admitted
+    // files).
+    let files = VaultWalk::new(&*target.vfs(), exclusions).vault()?;
     // One frontmatter parse per file, shared by every pass below.
     let frontmatter: Vec<Frontmatter<'_>> = files
         .iter()
@@ -722,14 +733,17 @@ pub(crate) fn load_with_checkpoint_lsn<G: relate_engine_api::SnapshotGraph>(
     )?;
 
     let deferred = record_expectation(
-        target,
         manifest,
         sidecar.is_some(),
         &files,
         ids,
         rels,
-        LoadSchema { learned, recorded },
-    )?;
+        LoadSchema {
+            learned,
+            recorded,
+            exclude: exclusions.declared(),
+        },
+    );
     Ok(LoadedSnapshot {
         graph,
         checkpoint_lsn: manifest.checkpoint_lsn,

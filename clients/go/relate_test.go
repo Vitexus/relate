@@ -9,9 +9,6 @@ import (
 	"github.com/relatedb/relate/clients/go"
 )
 
-// notQueryableSuffix is the pinned ADR-0229 42N17 text.
-const notQueryableSuffix = "This database is not queryable. Use the db.ontology.* procedures on the user database 'neo4j' instead."
-
 func TestQueryParams(t *testing.T) {
 	conn := openConn(t)
 	res, err := conn.QueryParams("RETURN $n AS n", map[string]any{"n": 7})
@@ -77,36 +74,52 @@ func TestExplicitTransaction(t *testing.T) {
 }
 
 func TestConnectNamespace(t *testing.T) {
-	// ADR-0229 under the `ontology` opt-in (ADR-0593): `system_ontologies`
-	// is visible, stays selectable, but every non-administration
-	// statement routed to it — reads included — fails with the 42N17
-	// text; SHOW DATABASES still runs from there (ADR-0116 §2). Without
-	// the opt-in the namespace is invisible and the connect fails as an
-	// unknown name.
-	t.Setenv("RELATE_PREVIEW", "ontology")
 	db, err := relate.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	conn, err := db.ConnectNamespace("system_ontologies")
+	conn, err := db.ConnectNamespace("system")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	res, err := conn.Query("SHOW DATABASES")
+	res, err := conn.Query("SHOW DATABASES YIELD name RETURN name")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Rows) != 3 {
-		t.Fatalf("expected the three SHOW DATABASES rows, got %#v", res.Rows)
+	if res.Namespace != relate.NamespaceSystem {
+		t.Fatalf("expected the system namespace, got %q", res.Namespace)
 	}
-	_, err = conn.Query("MATCH (n) RETURN count(n) AS n")
-	if err == nil {
-		t.Fatal("expected the not-queryable error for a data query")
+	if len(res.Rows) != 2 || res.Rows[0][0] != "neo4j" || res.Rows[1][0] != "system" {
+		t.Fatalf("expected the two listed SHOW DATABASES rows, got %#v", res.Rows)
 	}
-	if !strings.HasSuffix(err.Error(), notQueryableSuffix) {
-		t.Fatalf("got %q", err.Error())
+}
+
+// ADR-0830: a hidden namespace fails connect and SetNamespace exactly
+// like an unknown name, with or without the `ontology` opt-in.
+func TestHiddenNamespaceIsUnknown(t *testing.T) {
+	for _, preview := range []string{"", "ontology"} {
+		t.Setenv("RELATE_PREVIEW", preview)
+		db, err := relate.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"system_ontologies", "SYSTEM_ONTOLOGIES"} {
+			want := "Graph not found: " + name
+			if _, err := db.ConnectNamespace(name); err == nil || !strings.HasSuffix(err.Error(), want) {
+				t.Fatalf("preview %q: ConnectNamespace(%q): got %v", preview, name, err)
+			}
+			conn, err := db.Connect()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.SetNamespace(name); err == nil || !strings.HasSuffix(err.Error(), want) {
+				t.Fatalf("preview %q: SetNamespace(%q): got %v", preview, name, err)
+			}
+			conn.Close()
+		}
+		db.Close()
 	}
 }
 
@@ -152,21 +165,18 @@ func TestStatementTimeoutCancelsAndClears(t *testing.T) {
 }
 
 func TestSetNamespaceCaseInsensitive(t *testing.T) {
-	// ADR-0593: the system_ontologies leg needs the `ontology` opt-in —
-	// without it the switch fails as an unknown name.
-	t.Setenv("RELATE_PREVIEW", "ontology")
 	conn := openConn(t)
-	if err := conn.SetNamespace("SYSTEM_ONTOLOGIES"); err != nil {
+	if err := conn.SetNamespace("SYSTEM"); err != nil {
 		t.Fatal(err)
 	}
-	// The case-insensitive switch landed on system_ontologies, which is
-	// not queryable (ADR-0229): a read fails with the 42N17 text.
-	_, err := conn.Query("MATCH (n) RETURN count(n) AS n")
-	if err == nil {
-		t.Fatal("expected the not-queryable error for a read")
+	// The case-insensitive switch landed on system: a statement without
+	// USE reports it as its resolved namespace.
+	res, err := conn.Query("SHOW DATABASES")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.HasSuffix(err.Error(), notQueryableSuffix) {
-		t.Fatalf("got %q", err.Error())
+	if res.Namespace != relate.NamespaceSystem {
+		t.Fatalf("expected the system namespace, got %q", res.Namespace)
 	}
 	if err := conn.SetNamespace("Neo4j"); err != nil {
 		t.Fatal(err)
@@ -503,6 +513,75 @@ func TestPlanDocument(t *testing.T) {
 	if plain.Plan != nil {
 		t.Fatalf("a plain run carries no plan: got %#v", plain.Plan)
 	}
+}
+
+// TestPlanActualRowsCounted pins the present case of an operator's Rows: a
+// scan the engine counted reports a pointer to its rows (ADR-0866).
+func TestPlanActualRowsCounted(t *testing.T) {
+	conn := openConn(t)
+	if _, err := conn.Query("CREATE (:Person), (:Person)"); err != nil {
+		t.Fatal(err)
+	}
+	profiled, err := conn.Query("PROFILE MATCH (p:Person) RETURN p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan := findNode(profiled.Plan.Root, "NodeByLabelScan")
+	if scan == nil || scan.Actual == nil || scan.Actual.Rows == nil {
+		t.Fatalf("a counted operator reports its rows: %#v", profiled.Plan.Root)
+	}
+	if *scan.Actual.Rows != 2 {
+		t.Fatalf("the scan counted two nodes: got %d", *scan.Actual.Rows)
+	}
+}
+
+// TestPlanActualRowsZero pins the zero case: a scan that counted no rows
+// reports a present Rows of zero, never nil (ADR-0866: absent means the
+// engine did not count).
+func TestPlanActualRowsZero(t *testing.T) {
+	conn := openConn(t)
+	profiled, err := conn.Query("PROFILE MATCH (p:Nobody) RETURN p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan := findNode(profiled.Plan.Root, "NodeByLabelScan")
+	if scan == nil || scan.Actual == nil || scan.Actual.Rows == nil {
+		t.Fatalf("a scan that counted zero rows still reports Rows: %#v", profiled.Plan.Root)
+	}
+	if *scan.Actual.Rows != 0 {
+		t.Fatalf("the scan counted no nodes: got %d", *scan.Actual.Rows)
+	}
+}
+
+// TestPlanActualRowsAbsentWhenUncounted pins the absent case: an existence
+// probe stops at the first match and cannot count the rows it matched, so
+// the operator's Rows is nil, not the folded row (ADR-0866).
+func TestPlanActualRowsAbsentWhenUncounted(t *testing.T) {
+	conn := openConn(t)
+	if _, err := conn.Query("CREATE (:Q)-[:R]->(:Q)"); err != nil {
+		t.Fatal(err)
+	}
+	probed, err := conn.Query("PROFILE MATCH (a:Q)-[:R]->(b:Q) RETURN count(DISTINCT b) > 0 AS any")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasUncountedOperator(probed.Plan.Root) {
+		t.Fatalf("an uncounted operator leaves Rows nil: %#v", probed.Plan.Root)
+	}
+}
+
+// hasUncountedOperator reports whether any profiled operator in the tree
+// carries metrics with no Rows.
+func hasUncountedOperator(node relate.PlanNode) bool {
+	if node.Actual != nil && node.Actual.Rows == nil {
+		return true
+	}
+	for _, child := range node.Children {
+		if hasUncountedOperator(child) {
+			return true
+		}
+	}
+	return false
 }
 
 // findNode returns the first operator with the given name, pre-order.

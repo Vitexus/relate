@@ -16,11 +16,11 @@ use relate_core::{CapacityKind, Error, Value};
 use relate_front::parse_and_lower;
 use relate_ir::Clause;
 
+use super::ladder_facts::MatchClauseInputs;
 use super::match_chain::CHAIN_BATCH;
-use super::match_clause::{
-    charge_finished_container, run_match_operator_ladder, MatchClauseInputs,
-};
+use super::match_clause::{charge_finished_container, run_match_operator_ladder};
 use super::pattern_policies::RowFold;
+use super::scope::Scope;
 use super::test_support::{
     assert_agrees_with_held, build, error_of, exec_cypher, profiled, record_for, run_metered,
     same_rows, try_exec_cypher, Built,
@@ -224,8 +224,8 @@ fn profiled_rows_terminal_reports_its_retained_bytes() {
     );
     let terminal = record_for(&records, 1);
     assert!(
-        terminal.rows > 0 && terminal.memory_bytes > 0,
-        "the terminal stage emits and retains: rows {}, bytes {}",
+        terminal.rows.is_some_and(|rows| rows > 0) && terminal.memory_bytes > 0,
+        "the terminal stage emits and retains: rows {:?}, bytes {}",
         terminal.rows,
         terminal.memory_bytes
     );
@@ -508,7 +508,7 @@ fn a_finished_container_is_charged_only_when_the_fold_asks() {
         .configure_expression_memory_limit(Some(8 * 1024));
     let query = parse_and_lower("MATCH (n:N) WHERE n.id > 3 RETURN count(*) AS c").unwrap();
     let plan = relate_planner::plan(query, &mut |_| false).unwrap();
-    let clauses = &plan.parts[0];
+    let clauses = &plan.parts[0].clauses;
     let Clause::Match {
         match_mode,
         patterns,
@@ -592,14 +592,20 @@ fn rung_container_refused(query: &str) -> bool {
         .configure_expression_memory_limit(Some(64 * 1024));
     let query = parse_and_lower(query).unwrap();
     let plan = relate_planner::plan(query, &mut |_| false).unwrap();
-    let clauses = &plan.parts[0];
+    let clauses = &plan.parts[0].clauses;
     let view = ExecGraph::read(&built.graph);
     let params = BTreeMap::new();
     let slots = ClassSlots::for_part(clauses.len());
-    let consumer =
-        open_match_consumer(ExecCtx::new(&view, &params), clauses, &slots, 0, None, None)
-            .unwrap()
-            .expect("the follower opens a sink");
+    let consumer = open_match_consumer(
+        ExecCtx::new(&view, &params),
+        clauses,
+        &slots,
+        0,
+        Scope::None,
+        None,
+    )
+    .unwrap()
+    .expect("the follower opens a sink");
     let names = RowNames::new(&["n".to_string()]);
     let pad = "p".repeat(1024);
     let rows: Vec<Row> = (0..300)
@@ -649,14 +655,21 @@ fn a_cancelled_statement_stops_at_the_next_batch() {
     )
     .unwrap();
     let plan = relate_planner::plan(query, &mut |_| false).unwrap();
-    let clauses = &plan.parts[0];
+    let clauses = &plan.parts[0].clauses;
     let token = CancelToken::new();
     let view = ExecGraph::read(&built.graph).with_cancel(Some(&token));
     let params = BTreeMap::new();
     let slots = ClassSlots::for_part(clauses.len());
-    let chain = open_match_chain(ExecCtx::new(&view, &params), clauses, &slots, 0, None, None)
-        .unwrap()
-        .expect("the second MATCH streams");
+    let chain = open_match_chain(
+        ExecCtx::new(&view, &params),
+        clauses,
+        &slots,
+        0,
+        Scope::None,
+        None,
+    )
+    .unwrap()
+    .expect("the second MATCH streams");
     for _ in 0..CHAIN_BATCH - 1 {
         chain.offer(&view, Row::new()).unwrap();
     }
@@ -776,7 +789,7 @@ fn multi_batch_match_chain_reuses_stage_cache_and_matches_held() {
     //    1 start-plan miss and (n_a - 1) hits across all batches.
     let query = parse_and_lower("MATCH (b:B)<-[:R]-(a:A) RETURN b").unwrap();
     let plan = relate_planner::plan(query, &mut |_| false).unwrap();
-    let clauses = &plan.parts[0];
+    let clauses = &plan.parts[0].clauses;
     let Clause::Match {
         match_mode,
         patterns,

@@ -8,6 +8,7 @@ mod commit_timing;
 mod committed;
 mod connection;
 mod engines;
+mod execute_options;
 mod explain;
 mod follow;
 mod gate;
@@ -60,14 +61,19 @@ pub use relate_storage::{
 pub use binding::{
     binding_error_metadata, classify_wire, execute_wire, params_from_json, params_from_map,
     params_from_map_with, params_from_value, plain_param_value, plan_wire_json,
-    query_result_to_cypher_rows, query_result_to_wire, query_stats_to_wire, run_script_wire,
-    timing_stamp_ms, INTERNAL_ERROR_KIND,
+    query_result_row_to_cypher, query_result_to_cypher_rows, query_result_to_wire,
+    query_stats_to_wire, run_script_wire, timing_stamp_ms, INTERNAL_ERROR_KIND,
 };
 pub use clone::CloneOptions;
 pub use connection::{AccessMode, Connection, Executed, ExecutionFailure, StreamEvent};
+pub use execute_options::execute_wire_with_options;
 pub use relate_core::deadline::{
     Limit as StatementLimit, TimeoutPolicy, DEFAULT_STATEMENT_TIMEOUT_SECS,
 };
+/// The host's cancel flag for a running statement on the wasm32 build
+/// (ADR-0870); see [`Connection::set_cancel_signal`].
+#[cfg(target_arch = "wasm32")]
+pub use relate_core::CancelSignal;
 /// A cooperative cancellation flag for a running query (ADR-0111).
 ///
 /// A transport (or any caller) holds a handle and calls [`CancelToken::cancel`]
@@ -98,6 +104,7 @@ pub use relate_core::{
     MAX_TRAVERSAL_DEPTH_CEILING,
 };
 pub use relate_core::{ExecutionReceipt, TokenEstimate, TokenOutcome};
+pub use relate_core::{Position, Span};
 pub use relate_core::{PreviewFeature, PreviewFeatures};
 /// The engine's one error classification (ADR-0502 §2): the Neo4j status
 /// code, the GQLSTATUS, the compile/runtime/internal stage (ADR-0319) and
@@ -106,7 +113,8 @@ pub use relate_core::{PreviewFeature, PreviewFeatures};
 /// exit-code classifier, Python and the C ABI derive from, never a second
 /// table.
 pub use relate_error::{
-    client_message, embedded_message, error_info, log_internal_original, ErrorInfo, ErrorStage,
+    client_message, embedded_message, error_info, log_internal_original, position_echo,
+    position_suffix, sanitize_with_column, ErrorInfo, ErrorStage, PositionEcho,
     INTERNAL_ERROR_INFO, INTERNAL_MESSAGE,
 };
 pub use relate_executor::{
@@ -158,8 +166,9 @@ pub use relate_executor::REARRIVAL_WORK_BUDGET;
 /// `relate_model::wire`, the one wire-encoding module every surface
 /// shares.
 pub use relate_model::wire::{
-    notification_to_neo4j_json, notification_to_wire_json, notifications_to_wire_json,
-    EstimateProvenance, Notification, NotificationCategory, NotificationKind, NotificationSeverity,
+    error_envelope, notification_to_neo4j_json, notification_to_wire_json,
+    notifications_to_wire_json, EstimateProvenance, Notification, NotificationCategory,
+    NotificationKind, NotificationSeverity,
 };
 pub use relate_planner::QueryType;
 // LABS-1120: the plan-cache outcome rides the result header — the one
@@ -173,6 +182,7 @@ pub use token_budget::TokenPoolSnapshot;
 
 use checkpoint::Trigger;
 use commit_timing::{format_commit_timing, CommitTimingBuf};
+use relate_core::ListedNamespace;
 /// The redo vocabulary a replicated record carries — the element type of
 /// [`Database::apply_replicated`]'s argument, so it needs the public path a
 /// public signature requires.
@@ -305,7 +315,9 @@ pub struct OpenOptions {
     /// to `<dir>/wal`.
     pub wal_dir: Option<PathBuf>,
     /// Timer period. `None` uses `RELATE_CHECKPOINT_INTERVAL_SECS` (default
-    /// 300). `Some(Duration::ZERO)` disables the timer.
+    /// 300 when unset or blank; a set value that is not a whole number of
+    /// seconds fails the open naming the variable).
+    /// `Some(Duration::ZERO)` disables the timer.
     pub checkpoint_interval: Option<Duration>,
     /// Commit durability policy (ADR-0077, ADR-0470). `Some(mode)` wins;
     /// `None` uses `RELATE_DURABILITY_MODE`
@@ -339,15 +351,14 @@ pub struct OpenOptions {
     /// how many large commits may be in flight — this bounds how large
     /// each may be.
     pub wal_payload_limit: Option<u64>,
-    /// The largest explicit traversal hop bound a statement may ask for
-    /// (LABS-610, ADR-0466): `*1..N`, `*..N` and a CIP-28 quantifier
-    /// `{1,N}` above this fail at admission with `TraversalDepthExceeded`,
-    /// before the walker runs. Valid values are 1 through
-    /// [`MAX_TRAVERSAL_DEPTH_CEILING`] (2000); 0 and larger values fail
-    /// open. `None` uses `RELATE_MAX_TRAVERSAL_DEPTH` (default
-    /// [`MAX_TRAVERSAL_DEPTH`], 500). Raising it is a deliberate act: the
-    /// recursive walker risks a stack overflow on small-stack platforms
-    /// above the ceiling.
+    /// The largest explicit traversal hop bound a general enumeration
+    /// statement may ask for (ADR-0466, ADR-0843): `*1..N`, `*..N`, and a
+    /// group quantifier `{1,N}` above this fail at admission with
+    /// `TraversalDepthExceeded`. Trail-or-stricter shortest-path selectors
+    /// and `shortestPath()` / `allShortestPaths()` expressions are exempt.
+    /// Valid values are 1 through [`MAX_TRAVERSAL_DEPTH_CEILING`] (10000);
+    /// 0 and larger values fail open. `None` uses
+    /// `RELATE_MAX_TRAVERSAL_DEPTH` (default [`MAX_TRAVERSAL_DEPTH`], 500).
     pub max_traversal_depth: Option<u32>,
 
     /// Per-allocation expression cap in bytes (ADR-0463). One value an
@@ -493,9 +504,19 @@ pub enum OpenMode {
 }
 
 impl OpenMode {
+    /// Storage-layer open mode: every read-only shape (frozen, follow,
+    /// ephemeral) constructs and loads through
+    /// `relate_storage::OpenMode::ReadOnly`.
+    pub(crate) fn storage_mode(self) -> relate_storage::OpenMode {
+        match self {
+            Self::Writable => relate_storage::OpenMode::OpenOrCreate,
+            Self::ReadOnly | Self::Follow | Self::Ephemeral => relate_storage::OpenMode::ReadOnly,
+        }
+    }
+
     /// Frozen reader, follower, or the ephemeral turn-into.
     pub fn is_read_only(self) -> bool {
-        !matches!(self, Self::Writable)
+        matches!(self.storage_mode(), relate_storage::OpenMode::ReadOnly)
     }
 
     /// WAL follower.
@@ -520,20 +541,18 @@ impl Database {
     }
 
     /// Connect with a typed session namespace (ADR-0117 §2, ADR-0150): no
-    /// name parsing — a typed [`Namespace`] always exists. A namespace
-    /// whose gating preview feature is disabled (ADR-0593: today
-    /// `system_ontologies` behind `ontology`) refuses the connect with
-    /// the ordinary unknown-database rejection, so a hidden namespace is
-    /// indistinguishable from an unknown one.
+    /// name parsing. A hidden namespace (ADR-0830: today
+    /// `system_ontologies`) refuses the connect with the ordinary
+    /// unknown-database rejection, so it is indistinguishable from an
+    /// unknown one.
     ///
     /// ```
     /// # use relate::{Database, Namespace};
-    /// # relate::test_opts::assert_preview_unset();
     /// let db = Database::open(":memory:").unwrap();
     /// let conn = db.connect_typed(Namespace::System).unwrap();
     /// assert_eq!(conn.namespace(), Namespace::System);
-    /// // system_ontologies is invisible without the `ontology` opt-in
-    /// // (ADR-0593): the connect fails with the ordinary rejection.
+    /// // system_ontologies is hidden (ADR-0830): the connect fails with
+    /// // the ordinary rejection.
     /// // `.err().expect` over `unwrap_err`: `Connection` is not `Debug`.
     /// let err = db
     ///     .connect_typed(Namespace::SystemOntologies)
@@ -542,15 +561,21 @@ impl Database {
     /// assert!(err.to_string().contains("Graph not found: system_ontologies"));
     /// ```
     pub fn connect_typed(&self, namespace: Namespace) -> Result<Connection> {
-        // ADR-0593, through the one guarded spelling both connect paths
-        // share (which also checks store health under its guard).
-        self.inner.require_namespace_visible(namespace)?;
+        // The one entry a namespace reaches without `Namespace::resolve`
+        // (ADR-0830: a hidden one fails as unknown).
+        self.connect_listed(namespace.require_listed()?)
+    }
+
+    /// The connect both public forms end in: store health, then a fresh
+    /// connection in an already-listed session namespace.
+    fn connect_listed(&self, namespace: ListedNamespace) -> Result<Connection> {
+        self.inner.check_healthy()?;
         Ok(connection::fresh(Arc::clone(&self.inner), namespace))
     }
 
-    /// Connect with a session namespace (ADR-0117 §2): `neo4j`, `system` or
-    /// `system_ontologies` (ADR-0116 §1). Names match case-insensitively;
-    /// any other name fails with `DatabaseNotFound` and CE's live text
+    /// Connect with a session namespace (ADR-0117 §2): `neo4j` or `system`
+    /// (ADR-0116 §1, ADR-0830). Names match case-insensitively; any other
+    /// name fails with `DatabaseNotFound` and CE's live text
     /// `Graph not found: <name>` (ADR-0146).
     ///
     /// ```
@@ -561,13 +586,11 @@ impl Database {
     /// assert!(db.connect_namespace("movies").is_err());
     /// ```
     pub fn connect_namespace(&self, name: &str) -> Result<Connection> {
-        let namespace = connection::parse_session_namespace(name)?;
-        self.connect_typed(namespace)
+        self.connect_listed(connection::parse_session_namespace(name)?)
     }
 
     pub fn checkpoint(&self) -> Result<()> {
-        ensure_writable(&self.inner)?;
-        checkpoint::checkpoint_with(&self.inner, Trigger::Explicit)
+        checkpoint::explicit(&self.inner)
     }
 
     /// The close path's checkpoint shape (ADR-0646): the automatic
@@ -634,8 +657,7 @@ impl Database {
         if self.is_read_only() {
             Ok(())
         } else {
-            ensure_writable(&self.inner)?;
-            checkpoint::checkpoint_with(&self.inner, trigger)
+            checkpoint::writable(&self.inner, trigger)
         }
     }
 

@@ -76,11 +76,8 @@ graph properties (statement-scoped only, ADR-0327), UTF-8 identifier quirks.
 
 ### Namespace selection (ADR-0117)
 
-Every store has the fixed namespaces `neo4j`, `system` and
-`system_ontologies` (ADR-0116) — the latter visible only under
-`RELATE_PREVIEW=ontology` (ADR-0593: the server process must be started
-with the opt-in for drivers to select it; `SHOW DATABASES` lists the two
-CE rows without it). Neo4j drivers select one through session or
+Every store has the fixed namespaces `neo4j` and `system` (ADR-0116,
+ADR-0830). Neo4j drivers select one through session or
 query configuration (`session(database=…)`, `execute_query(database_=…)`),
 which Bolt 4.x sends as `db` in the `BEGIN` extra and in the auto-commit
 `RUN` extra:
@@ -157,7 +154,9 @@ number, `Details` the one-line details string, `EstimatedRows` when the
 estimate phase filled it — a float, Neo4j's form — with `EstimateProvenance`
 (`measured`, `sampled`, `statistic` or `defaulted`, ADR-0708) beside it, and on PROFILE trees the
 metrics set `Rows` + `TimeNs` + `DbHits` + `MemoryBytes` +
-`ExpressionBuiltBytes`, always together, and — only on an operator whose
+`ExpressionBuiltBytes`, always together, plus `PeakWorkingSetBytes` when
+nonzero (and `StatementPeakWorkingSetBytes` on the root when nonzero, ADR-0871),
+and — only on an operator whose
 expression memos (ADR-0640) were probed (ADR-0654) — the memo group
 `MemoProbes` + `MemoHits` + `MemoInserts` + `MemoRefused` + `MemoBytes` +
 `MemoDisabledCount`, together, with the root's `MemoKinds` (list of
@@ -167,11 +166,12 @@ when admission produced a receipt the same args also carry `PeakLogicalBytes`
 (ADR-0501); on a `MATCH` operator `PatternEngine` names the store's
 `RELATE_PATTERN_ENGINE` mode, and a PROFILE tree's served `MATCH` clause
 also carries `KernelRung` — `chain` (with `KernelHops`), `hub-star`,
-`frontier-nfa`, or `walker` — the ADR-0538 traversal-rung fact; and on an
+`frontier-nfa`, `shortest-route`, or `walker` — the ADR-0538 traversal-rung fact; and on an
 operator that ran a vector similarity scan, `VectorScanValue` +
 `VectorScanCompanion` together — the scans the exact `Value` sweep and the
-binary companion's prune-and-rerank each served, ADR-0424; the packed matrix
-was deleted, ADR-0786),
+binary companion's prune-and-rerank each served, ADR-0424 (approximate ids,
+exact scores, recall set by the expansion factor, ADR-0801); the packed
+matrix was deleted, ADR-0786),
 `identifiers` (list of strings, possibly empty), `children` (list of child
 dicts, absent when the operator has none), and `warnings` (list of warning
 names — `EstimationMiss`, `CartesianProduct`, `AllNodesScan`,
@@ -204,7 +204,11 @@ is a row expression, or a label disjunction's per-arm union — the
 `Details` string reading `RANGE INDEX <var>:<Label>(<prop>)`, one target
 per arm, with no count of its own), the `Details` string of the counted
 seeks reading `RANGE INDEX <var>:<Label>(<prop>) WHERE <prop> <op> <bound>` and
-`EstimatedRows` carrying the seek's own count. A plain run (no
+`EstimatedRows` carrying the seek's own count. A POINT-indexed `point.distance`
+(`<`/`<=`/`>`/`>=`) or `point.withinBBox` window narrates the same
+`NodeIndexSeekByRange` with the details reading `POINT INDEX
+<var>:<Label>(<prop>) WHERE <predicate>` and the window's candidate count as
+`EstimatedRows` (ADR-0838). A plain run (no
 `EXPLAIN`/`PROFILE` preamble) carries neither key. A statement whose plan
 tree nests past
 packstream's container depth limit (128) cannot pack: the summary then
@@ -229,7 +233,10 @@ The SUCCESS that ends a result — the final PULL, or a DISCARD that drains it
 pair, the list rides the **ended result's** summary, never RUN SUCCESS, so a
 client that reads only the drained summary sees it. The key is **omitted
 when the list is empty**; a notification-free statement's ending summary is
-unchanged. Each entry is a map with exactly five keys, in this order:
+unchanged. A schema statement that applied nothing (`CREATE … IF NOT EXISTS`
+over an existing object, `DROP … IF EXISTS` of a missing one) carries its
+`IndexOrConstraintAlreadyExists`/`IndexOrConstraintDoesNotExist` entry on a
+plain RUN too (ADR-0876). Each entry is a map with exactly five keys, in this order:
 
 | key | value |
 | --- | --- |
@@ -468,6 +475,12 @@ leaves that connection usable for the next statement.
 
 ### Failure codes (ADR-0307)
 
+An error the engine raised at a source position (ADR-0824) ends its FAILURE
+`message` with the Neo4j suffix `(line L, column C (offset: O))` — what
+drivers display — and the FAILURE metadata carries the same numbers as a
+`position` map `{line, column, offset}` (Integers, statement-relative). An
+error with no position carries no `position` key.
+
 Every FAILURE carries a Neo4j status code, so drivers classify it as Neo4j
 would: the classification segment decides whether a managed transaction
 retries, and the category picks the exception type. The message is the
@@ -486,11 +499,12 @@ engine's own text, verbatim. An engine error maps by its typed
 | `Arithmetic` (`/ by zero`, `% by zero`, `ArithmeticError: rounding necessary`) | `Neo.ClientError.Statement.ArithmeticError` |
 | `DatabaseNotFound` (unknown `db` extra or `USE` target) | `Neo.ClientError.Database.DatabaseNotFound` |
 | `UniquenessViolation` | `Neo.ClientError.Schema.ConstraintValidationFailed` |
+| `WrongIndexType` (a `SEARCH` names an index of another kind, e.g. a uniqueness constraint's backing range index; carries the index name, both kinds and the owning constraint, ADR-0878) | `Neo.ClientError.Statement.SemanticError` |
 | `TimedOut` (the statement's deadline passed, ADR-0692) | `Neo.ClientError.Transaction.TransactionTimedOut` (the server default or ceiling set the budget) or `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration` (the request's `tx_timeout` did) |
 | `Semantic` carrying the `AccessMode:` token (a write, read-write or schema statement under a READ access mode, ADR-0742) | `Neo.ClientError.Statement.AccessMode` |
 | `Cancelled` (the caller's own `CancelToken`) | `Neo.ClientError.Transaction.TransactionTimedOut` |
 | `Conflict` (`write-write conflict`) | `Neo.TransientError.Transaction.Outdated` (retryable) |
-| `Capacity` — the `--logical-graph-size-limit` cap (`capacity exceeded: used=… limit=…`), the per-allocation 256 MiB expression cap (ADR-0463, plain-language detail line), or the per-commit 64 MiB WAL payload cap (ADR-0494, plain-language detail line naming the record and the cap; inside an explicit transaction the refusal arrives with the statement that takes the transaction's redo over it, ADR-0604) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
+| `Capacity` — the `--logical-graph-size-limit` cap (`capacity exceeded: used=… limit=… requested=… (raise --logical-graph-size-limit)`, ADR-0817), the per-allocation 256 MiB expression cap (ADR-0463, plain-language detail line), or the per-commit 64 MiB WAL payload cap (ADR-0494, plain-language detail line naming the record and the cap; inside an explicit transaction the refusal arrives with the statement that takes the transaction's redo over it, ADR-0604) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
 | every other `Semantic` and `Execution` | `Neo.ClientError.Statement.SemanticError` |
 | `Internal`, `Storage`, `Io`, `Locked` | `Neo.DatabaseError.General.UnknownError`, message `internal error` |
 
@@ -572,10 +586,10 @@ retain their own error messages.
 | --- | --- | --- |
 | `--bind <ADDR>` | `127.0.0.1:7687` | Listen address |
 | `--uri <URI>` | `:memory:` | Database URI (`:memory:`, path, `file://`) |
-| `--read-only` | off | Open an existing database without writing, checkpointing, or creating a missing store (ADR-0136). Reads succeed; writes fail with `database is read-only`. |
+| `--read-only` | off | Open an existing database without writing, checkpointing, or creating a missing store (ADR-0136). Reads succeed; a write fails with the engine's read-only refusal — `Neo.ClientError.Statement.SemanticError`, message `semantic error: WriteOnReadOnlyAccessDatabase: No write operations are allowed on this database. …`. |
 | `--wal-dir <PATH>` | unset | Local WAL directory (ignored for `:memory:`) |
 | `--checkpoint-interval-secs <N>` | `300` (`RELATE_CHECKPOINT_INTERVAL_SECS`) | Seconds between timed checkpoints when the WAL has work (ADR-0041). `0` disables the timer. Persistent URIs only. |
-| `--logical-graph-size-limit <SIZE>` | unset (`RELATE_LOGICAL_GRAPH_SIZE_LIMIT`; `0` or omit is unlimited) | Live graph + index cap in logical bytes (ADR-0042). `SIZE` is an integer (bytes) or an integer plus `b`/`bytes`/`mb`/`mib`/`gb`/`gib` (case-insensitive; optional space). `mb`/`gb` are SI; `mib`/`gib` are IEC. A `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` value that does not parse is rejected at startup the same way as a bad `--logical-graph-size-limit`. Growing writes are FAILURE `capacity exceeded: used=… limit=…` under `Neo.ClientError.General.TransactionOutOfMemoryError` (ADR-0307). |
+| `--logical-graph-size-limit <SIZE>` | unset (`RELATE_LOGICAL_GRAPH_SIZE_LIMIT`; `0` or omit is unlimited) | Live graph + index cap in logical bytes (ADR-0042). `SIZE` is an integer (bytes) or an integer plus `b`/`bytes`/`mb`/`mib`/`gb`/`gib` (case-insensitive; optional space). `mb`/`gb` are SI; `mib`/`gib` are IEC. A `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` value that does not parse is rejected at startup the same way as a bad `--logical-graph-size-limit`. Growing writes are FAILURE `capacity exceeded: used=… limit=… requested=… (raise --logical-graph-size-limit)` under `Neo.ClientError.General.TransactionOutOfMemoryError` (ADR-0307). |
 | `--load-csv-dir <PATH>` | denied (`RELATE_LOAD_CSV_DIR` fallback) | Allow local `LOAD CSV` only under this canonical directory; flag wins over environment. Regular files only (ADR-0081). |
 | `--load-csv-max-bytes <SIZE>` | `8 MiB` (`RELATE_LOAD_CSV_MAX_BYTES` fallback) | Per-file byte cap for a `LOAD CSV` source (ADR-0081): an integer (bytes) or a size with `mb`/`mib`/`gb`/`gib`, `1` through 64 MiB. An over-cap source is a Bolt FAILURE naming the configured cap and the raise-spellings; `0`, an over-ceiling value, and a bad SIZE are rejected at startup naming the flag. The flag wins over the environment; a decided flag never reads the variable. |
 | `--tls-cert <PATH>` | unset | PEM certificate chain to present to TLS clients (server cert + intermediates; requires `--tls-key`). |
@@ -583,10 +597,10 @@ retain their own error messages.
 | `--tls-client-ca <PATH>` | unset | PEM CA bundle; when set, TLS clients must present a CA-signed certificate (mTLS; requires `--tls-cert` and `--tls-key`). |
 | `--allow-plaintext` | off | Allow plaintext Bolt on a non-loopback bind (insecure; prints a warning). |
 | `--no-websocket` | off (WebSocket served) | Disable Bolt-over-WebSocket serving (default on; ADR-0266); a WebSocket upgrade request then closes like any other unrecognized first byte. |
-| `--ws-allow-origin <ORIGIN>` | auth-dependent (loopback plus `https://browser.neo4j.io` and `https://console.neo4j.io` with auth on; loopback Origins only with `--auth none`) | Allow this Origin on WebSocket upgrades (repeatable; an `http(s)://` origin URL or `*` for any Origin). The value is validated by the shared origin grammar and stored canonically (scheme and host lowercased, RFC 3986 §3.1/§3.2.2); an out-of-shape value is a usage error. Overrides the auth-dependent default: loopback plus the hosted Neo4j Browser and Console with auth on (ADR-0459; ADR-0266's any-Origin default is replaced), loopback Origins only with `--auth none`. |
+| `--ws-allow-origin <ORIGIN>` | auth-dependent (loopback plus `https://browser.neo4j.io` and `https://console.neo4j.io` with auth on; loopback Origins only with `--auth none`) | Allow this Origin on WebSocket upgrades (repeatable; an `http(s)://` origin URL or `*` for any Origin). The value is validated by the shared origin grammar and stored canonically (scheme and host lowercased, RFC 3986 §3.1/§3.2.2); an out-of-shape value is a usage error. Overrides the auth-dependent default: loopback plus the hosted Neo4j Browser and Console with auth on (ADR-0459; ADR-0266's any-Origin default is replaced), loopback Origins only with `--auth none`. The hosted pages are https-only and connect over `bolt+s://`, `neo4j+s://` or `https://`; `serve` has no TLS, so allowing their Origin only admits the page — reaching a `serve` instance from them needs a TLS-terminating proxy in front of it (a local or self-hosted Browser, a desktop client or a driver connects directly). |
 | `--max-connections <N>` | unlimited (`0`; `RELATE_MAX_CONNECTIONS`) | Maximum concurrent connections in this process (ADR-0110, ADR-0333). Each accepted connection holds one permit for its lifetime; an over-cap connection is accepted then immediately closed (accept-then-close) and never queued. `0`, omit, or an unset env is unlimited. On `relate serve`, Bolt, HTTP, and MCP share this one cap. |
 | `--ws-max-connections <N>` | unlimited (`0`; `RELATE_WS_MAX_CONNECTIONS`) | Opt-in cap on concurrent **WebSocket** sessions (ADR-0459), applied on top of `--max-connections`: the permit is taken before the upgrade read and held for the session, and an over-cap upgrade is accepted then immediately closed with no HTTP response. `0`, omit, or an unset env is unlimited — the default, because bulk data-transfer workloads legitimately run many parallel sessions. Available on `relate serve` as the same flag. |
-| `--max-traversal-depth <N>` | unset (`RELATE_MAX_TRAVERSAL_DEPTH`, else 500) | Largest explicit traversal hop bound a statement may ask for (LABS-610, ADR-0466). Values 1 through 2000. An `*1..N` / `{1,N}` bound above it returns FAILURE `TraversalDepthExceeded` under `Neo.ClientError.Statement.SyntaxError` at RUN, before the statement plans or walks. A safety limit protecting against a stack-overflow abort, not a database limit. |
+| `--max-traversal-depth <N>` | unset (`RELATE_MAX_TRAVERSAL_DEPTH`, else 500) | Largest explicit traversal hop bound a general enumeration statement may ask for (ADR-0466, ADR-0843). Values 1 through 10000. An `*1..N` / `{1,N}` bound above it returns FAILURE `TraversalDepthExceeded` under `Neo.ClientError.Statement.SyntaxError` at RUN, before the statement plans or walks; trail-or-stricter shortest-path queries are exempt. A safety limit protecting against excessive traversal work, not a database limit. |
 | `--safe` / `--no-safe` | off (`RELATE_SAFE_MODE=1/0`) | Opt-in safe mode for the served store (LABS-680, ADR-0477), passed to the open: a refused statement shape (a new named node without a label, or an unbounded `MATCH` read) returns FAILURE `SafeModeViolation` under `Neo.ClientError.Statement.SyntaxError` at RUN. The standalone `relate-bolt` crate's `Args` carries no flag; an embedding host opts in through `OpenOptions::safe_mode`. |
 | `--concurrent-logical-workspace-limit <SIZE>` | unset (`RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT`; omit leaves admission off) | Pool capacity in logical bytes (ADR-0452). A positive value turns admission on; the engine does not default a pool. `SIZE` uses the `--logical-graph-size-limit` grammar. `0` is rejected. Off, overlap is not refused and responses carry no workspace receipt fields. On, charges round up to 4096-byte quanta (`CHARGE_QUANTUM_BYTES`); a new admission reserves at least 4096 logical bytes. A new reservation must leave one eighth of the pool free (`reserved + cost + tail <= capacity`, `tail = capacity / 8`). The next reservation that does not fit returns retryable `resource limit exceeded: concurrent-logical-workspace-limit limit=<N>`. A running query may grow into that tail. A set `RELATE_TOKEN_ADMISSION` fails open. |
 | `--handshake-timeout-secs <N>` | `5` | Seconds for the whole connection negotiation: one wall-clock deadline computed at accept, spanning the first-byte read, TLS handshake, post-TLS first-byte peek, WebSocket upgrade read, and Bolt magic/version exchange (ADR-0110, ADR-0141); every read in those loops re-arms the remaining budget, so a client trickling a byte per read window still dies at the deadline. After the version exchange it discharges into the idle timeout. `0` disables the bound. |
@@ -619,7 +633,7 @@ results keep their string encodings (ADR-0272, CIP-246).
 | LocalTime | `0x74` | `[nanoseconds: Int]` — nanoseconds since midnight |
 | LocalDateTime | `0x64` | `[seconds: Int, nanoseconds: Int]` — epoch seconds of the wall clock read as UTC (floored), sub-second nanoseconds `0..=999_999_999` |
 | DateTime (legacy, 4.4 without the utc patch) | `0x46` | `[seconds: Int, nanoseconds: Int, tz_offset_seconds: Int]` — UTC epoch seconds plus the offset (the local wall clock), for a datetime whose zone is an offset (no zone, `Z`, `+01:00`, …) |
-| DateTimeZoneId (legacy, 4.4 without the utc patch) | `0x66` | `[seconds: Int, nanoseconds: Int, tz_id: String]` — UTC epoch seconds plus the offset, for a datetime whose zone is a named zone id (an IANA region or a `UTC`/`GMT`-prefixed zone) |
+| DateTimeZoneId (legacy, 4.4 without the utc patch) | `0x66` | `[seconds: Int, nanoseconds: Int, tz_id: String]` — UTC epoch seconds plus the offset, for a datetime whose zone is a named zone id (a tz-database region (`Europe/Berlin`, or a single-word name such as `Japan`) or a `UTC`/`GMT`-prefixed zone) |
 | DateTime (utc patch at 4.4, every 5.x connection) | `0x49` | `[seconds: Int, nanoseconds: Int, tz_offset_seconds: Int]` — UTC epoch seconds, offset zones |
 | DateTimeZoneId (utc patch at 4.4, every 5.x connection) | `0x69` | `[seconds: Int, nanoseconds: Int, tz_id: String]` — UTC epoch seconds, named zone ids |
 | Duration | `0x45` | `[months: Int, days: Int, seconds: Int, nanoseconds: Int]` — `seconds` = total nanoseconds `div_euclid` 10^9, `nanoseconds` = `rem_euclid` 10^9 |
@@ -1339,7 +1353,7 @@ work is done** with FAILURE `Neo.ClientError.Statement.AccessMode`,
 message `Writing in read access mode not allowed. Attempted write to
 <db>`, and nothing is written. The
 gate keys on that mutation fact, never the result metadata's `type` (a
-read-only top-level `CALL { … }` classifies `w` as metadata but runs
+read-only top-level `CALL { … }` classifies `r` (ADR-0820) and runs
 unchanged under READ mode; a writing subquery body is refused; a
 store-registered procedure call runs — a registered procedure is a
 static row table). This is the guarantee official drivers rely on for

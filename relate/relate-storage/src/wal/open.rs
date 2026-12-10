@@ -145,8 +145,16 @@ impl Wal {
         ))
     }
 
+    /// Seed a fresh in-memory WAL VFS with its empty first segment via the one
+    /// [`Wal::open`] path, returning the open handle so [`Wal::memory`] hands
+    /// out the handle and [`empty_memory_wal_vfs`] hands out its backing VFS.
+    fn open_memory() -> Result<Self> {
+        Self::open(Arc::new(MemoryVfs::new()), MEMORY_WAL_PREFIX, 0)
+    }
+
     pub fn memory() -> Self {
-        Self::open(Arc::new(MemoryVfs::new()), "wal", 0).expect("memory WAL")
+        Self::open_memory()
+            .expect("invariant: a fresh MemoryVfs cannot fail to seed and open an empty WAL")
     }
 
     /// The one handle construction from a completed segment scan: both
@@ -176,11 +184,24 @@ impl Wal {
             // ontology state: an active ontology-magic segment (`MDBWAL04`,
             // or `MDBWAL02` before ADR-0735) means the WAL holds (or held)
             // an ontology op, so keep writing ontology-magic segments.
-            ontology_held: is_ontology_magic(&scan.current_magic),
+            new_segment_magic: SegmentMagic::written_for(scan.current_magic.holds_ontology()),
             active_magic: scan.current_magic,
             source_released: false,
             #[cfg(test)]
             barrier_calls: 0,
         }
     }
+}
+
+/// The WAL prefix inside an in-memory virtual WAL VFS.
+const MEMORY_WAL_PREFIX: &str = "wal";
+
+/// An in-memory VFS pre-seeded with one empty WAL segment paired with its
+/// prefix — derived from the same [`Wal::open_memory`] bootstrap as
+/// [`Wal::memory`] so a read-only open of a never-bootstrapped markdown vault
+/// succeeds through [`Wal::open_readonly`] with zero disk I/O and no
+/// special-casing in `open_store_readonly_once`.
+pub(crate) fn empty_memory_wal_vfs() -> Result<(Arc<dyn Vfs>, &'static str)> {
+    let wal = Wal::open_memory()?;
+    Ok((wal.inner.vfs, MEMORY_WAL_PREFIX))
 }

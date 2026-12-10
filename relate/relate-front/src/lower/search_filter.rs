@@ -9,22 +9,22 @@
 //! check already works for the outer CIP-224 `SEARCH` surface.
 
 use crate::ident_hash::IdentHashMap;
-use relate_names::SmallName;
+use relate_names::{FunctionName, SmallName};
 
 use relate_core::{Error, Result};
 use relate_error::{EngineError, ErrorKind};
 use relate_ir::{expr_vars, SearchFilterPred, SearchKind, SearchOp};
-use relate_parser::Expr;
+use relate_parser::{Expr, ExprKind};
 
-use super::expr::{cmp_op, flatten_and, unary_op};
+use super::expr::{cmp_op, unary_op};
 use super::lower_expr;
-use crate::ast::tree::{unparen, var_property};
+use crate::ast::tree::{flatten_binary, unparen, var_property};
 
 /// Decompose and lower a `SEARCH` clause's inner `WHERE <search condition>`
 /// into its predicate list against the clause's `binding_var` and
 /// the index source's `FOR <expr>`. Which grammar runs is the `kind`'s
 /// (ADR-0714): a `VECTOR` window takes the vector predicate forms —
-/// flattened top-level `AND` (the one canonical [`flatten_and`]), the
+/// flattened top-level `AND` (the one canonical [`flatten_binary`]), the
 /// `NOT <property>` and flipped-operand rewrites (the short-form-range
 /// rewrite, e.g. `a < x.prop <= b`, needs no extra work here -- the
 /// parser's own chained-comparison desugaring, `Parser::parse_comparison`,
@@ -66,7 +66,7 @@ pub(super) fn lower_search_filters(
 }
 
 /// The shared term walk, the scaffold stated once: flatten the one
-/// canonical `AND` ([`flatten_and`]), lower each term through the kind's
+/// canonical `AND` ([`flatten_binary`]), lower each term through the kind's
 /// per-term lowering — a closure over the grammar's own context — then
 /// the kind's combination rule, in that order. [`to_predicate`] with the
 /// vector window's `FOR` entity variable and [`validate_and_combination`]
@@ -79,7 +79,7 @@ fn lower_terms(
     validate: fn(&[SearchFilterPred]) -> Result<()>,
 ) -> Result<Vec<SearchFilterPred>> {
     let mut terms = Vec::new();
-    flatten_and(where_expr, &mut terms);
+    flatten_binary(where_expr, "AND", &mut terms);
     let mut predicates = Vec::with_capacity(terms.len());
     for term in terms {
         predicates.push(lower_term(term)?);
@@ -109,11 +109,11 @@ fn lower_match_filter_term(binding_var: &SmallName, term: &Expr) -> Result<Searc
 /// classification, when the term is one of the two match-filter forms —
 /// the entity-set form ([`InLhs::EntityVar`]) or its id-spelled twin
 /// ([`InLhs::IdCall`]); `None` for every other term. Terms arrive
-/// unparenthesized ([`flatten_and`]'s contract), so the one
+/// unparenthesized ([`flatten_binary`]'s contract), so the one
 /// classification walk answers for the whole term.
 fn classify_match_filter(term: &Expr) -> Option<(&relate_parser::InExpr, InLhs<'_>)> {
-    match term {
-        Expr::In(in_expr) => match classify_in_lhs(&in_expr.expr) {
+    match &term.kind {
+        ExprKind::In(in_expr) => match classify_in_lhs(&in_expr.expr) {
             lhs @ (InLhs::IdCall(..) | InLhs::EntityVar(..)) => Some((in_expr, lhs)),
             InLhs::Property(..) | InLhs::Other => None,
         },
@@ -156,8 +156,8 @@ fn for_entity_var(for_expr: &Expr) -> Option<&SmallName> {
 /// else (`id(r.prop)`, `id(id(r))`, a literal) is not the id-spelled
 /// match filter's LHS.
 fn id_argument_variable(arg: &Expr) -> Option<&SmallName> {
-    match unparen(arg) {
-        Expr::Variable(var) => Some(var),
+    match &unparen(arg).kind {
+        ExprKind::Variable(var) => Some(var),
         _ => None,
     }
 }
@@ -167,7 +167,7 @@ fn id_argument_variable(arg: &Expr) -> Option<&SmallName> {
 enum InLhs<'a> {
     /// `id(<variable>)`, the id-spelled entity-set match filter: the
     /// call's own name beside the variable it wraps.
-    IdCall(&'a SmallName, &'a SmallName),
+    IdCall(&'a FunctionName, &'a SmallName),
     /// A bare variable: the entity-set match filter.
     EntityVar(&'a SmallName),
     /// A variable property: the property-in-set filter.
@@ -177,25 +177,24 @@ enum InLhs<'a> {
 }
 
 /// Classify an `IN` predicate's LHS with one paren-transparent walk: the
-/// `id(<one argument>)` call (the `id` name through the registry's
-/// lowercase-then-compare idiom, `validate/index_hint.rs`'s spelling)
-/// whose argument is a bare variable, a bare variable itself, or a
-/// variable property. Anything else is [`InLhs::Other`]. The id-call
-/// form carries the call's own name — the one site that recognizes it
-/// is also the one site that spells it.
+/// `id(<one argument>)` call (matched through [`FunctionName`]'s
+/// case-insensitive equality) whose argument is a bare variable, a bare
+/// variable itself, or a variable property. Anything else is
+/// [`InLhs::Other`]. The id-call form carries the call's own name — the one
+/// site that recognizes it is also the one site that spells it.
 fn classify_in_lhs(lhs: &Expr) -> InLhs<'_> {
     let lhs = unparen(lhs);
-    if let Expr::FunctionCall(call) = lhs {
-        if call.name.with_str(str::to_ascii_lowercase) == "id" && call.args.len() == 1 {
+    if let ExprKind::FunctionCall(call) = &lhs.kind {
+        if call.name == "id" && call.args.len() == 1 {
             return match id_argument_variable(&call.args[0]) {
                 Some(var) => InLhs::IdCall(&call.name, var),
                 None => InLhs::Other,
             };
         }
     }
-    match lhs {
-        Expr::Variable(var) => InLhs::EntityVar(var),
-        other => match var_property(other) {
+    match &lhs.kind {
+        ExprKind::Variable(var) => InLhs::EntityVar(var),
+        _ => match var_property(lhs) {
             Some((var, prop)) => InLhs::Property(var, prop),
             None => InLhs::Other,
         },
@@ -315,12 +314,12 @@ fn to_predicate(
     // Each arm recognizes one accepted `VectorFilterExpression` form; the
     // binding-variable rule is then stated once per LHS kind before the
     // single predicate construction.
-    match term {
+    match &term.kind {
         // The `NOT <property>` rewrite: `NOT <property>` ->
         // `<property> = FALSE`. Anything else under a `NOT` (an equality,
         // a range, an arbitrary expression) isn't rewritable and is
         // rejected.
-        Expr::Unary(u) if matches!(unary_op(u.op), Ok(relate_ir::UnaryOp::Not)) => {
+        ExprKind::Unary(u) if matches!(unary_op(u.op), Ok(relate_ir::UnaryOp::Not)) => {
             let Some((var, prop)) = var_property(&u.expr) else {
                 return Err(invalid_predicate_error());
             };
@@ -334,7 +333,7 @@ fn to_predicate(
                 rhs: relate_ir::Expr::Bool(false),
             })
         }
-        Expr::Comparison(c) => {
+        ExprKind::Comparison(c) => {
             // Only a `<simple comp op>` serves (`<>` and `=~` are
             // typed ops the canonical lowering recognizes, declined here
             // at the one construction site).
@@ -379,7 +378,7 @@ fn to_predicate(
         }
         // `<property> IS [NOT] NULL`: existence on the indexed entity's
         // additional property.
-        Expr::IsNull(i) => {
+        ExprKind::IsNull(i) => {
             let Some((var, prop)) = var_property(&i.expr) else {
                 return Err(invalid_predicate_error());
             };
@@ -398,7 +397,7 @@ fn to_predicate(
         // [`InLhs`]) — the one home of the three accepted forms'
         // construction, shared with the fulltext gate (which carries the
         // classification it gated on, so a term is classified once).
-        Expr::In(i) => lower_in_predicate(binding_var, for_var, i, classify_in_lhs(&i.expr)),
+        ExprKind::In(i) => lower_in_predicate(binding_var, for_var, i, classify_in_lhs(&i.expr)),
         _ => Err(invalid_predicate_error()),
     }
 }
@@ -424,7 +423,7 @@ fn lower_in_predicate(
             let rhs = lower_expr(&in_expr.list)?;
             validate_property_rule(var, binding_var, None, Some(&rhs))?;
             Ok(SearchFilterPred::IdInSet {
-                call: call.clone(),
+                call: call.with_str(SmallName::from_name),
                 rhs,
             })
         }

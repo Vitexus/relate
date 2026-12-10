@@ -422,6 +422,9 @@ pub enum KernelRung {
     Chain { hops: usize },
     /// The frontier-NFA rung over the BFS (ADR-0478).
     FrontierNfa,
+    /// The shortest-path route (ADR-0186, ADR-0776): the clause's `SHORTEST`
+    /// patterns ran as layered breadth-first searches, not as per-row walks.
+    ShortestRoute,
     /// The per-row walker — every gate's decline.
     Walker,
 }
@@ -436,6 +439,7 @@ impl KernelRung {
         match self {
             KernelRung::Chain { .. } => relate_model::wire::KernelRungWire::CHAIN,
             KernelRung::FrontierNfa => relate_model::wire::KernelRungWire::FRONTIER_NFA,
+            KernelRung::ShortestRoute => relate_model::wire::KernelRungWire::SHORTEST_ROUTE,
             KernelRung::Walker => relate_model::wire::KernelRungWire::WALKER,
         }
     }
@@ -657,8 +661,9 @@ pub struct ClauseMetricsRecord {
     pub stage: usize,
     pub part: usize,
     pub clause: usize,
-    /// Rows the operator produced.
-    pub rows: u64,
+    /// Rows the operator produced; `None` when the engine did not count
+    /// them (a fold that cannot know its matched rows, ADR-0866).
+    pub rows: Option<u64>,
     /// Row-materialization bytes: the summed logical size
     /// (`Value::logical_bytes`, ADR-0042, plus each key's string bytes)
     /// of the rows the operator produced. Stateful operators'
@@ -670,6 +675,11 @@ pub struct ClauseMetricsRecord {
     /// [`ClauseMetricsRecord::reads`]. Zero for a clause that builds no
     /// containers or strings.
     pub expression_built_bytes: u64,
+    /// Peak working-set logical bytes charged above clause entry baseline
+    /// while this operator executed (ADR-0871), derived from ADR-0463
+    /// retaining-container charges. Zero when the operator held no charged
+    /// workspace.
+    pub peak_working_set_bytes: u64,
     /// The operator's elapsed time, nanoseconds.
     pub time_ns: u128,
     /// The store-read mix (LABS-369) behind the operator's `Db Hits`
@@ -684,8 +694,8 @@ pub struct ClauseMetricsRecord {
     /// (LABS-369) — `None` for clauses that walk nothing.
     pub start: Option<WalkStart>,
     /// Which rung served the clause's `MATCH` walk (LABS-1117): the
-    /// chain kernel, the hub-star kernel, the frontier-NFA rung, or the
-    /// per-row walker — the operator the clause's `MATCH` ladder (or, for
+    /// chain kernel, the hub-star kernel, the frontier-NFA rung, the
+    /// shortest-path route (ADR-0814), or the per-row walker — the operator the clause's `MATCH` ladder (or, for
     /// a `SEARCH` `MATCH`, its direct walker call) returned. `None`
     /// exactly when no `MATCH` operator ran: a non-`MATCH` clause; a
     /// `MATCH` a fold answered (`try_match_folds`, a boolean or walk

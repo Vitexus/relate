@@ -3,13 +3,15 @@
 use std::collections::HashSet;
 
 use relate_core::{NodeId, RelId, Result, Value};
-use relate_ir::{classify_aggregate, var_prop_named, AggregateKind, Expr};
+use relate_ir::{classify_aggregate, var_prop_named, AggregateKind, Expr, Projection};
 use relate_names::{NamedToken, SmallName};
 
 use crate::distinct_set::DistinctSet;
 use crate::eval::{expr_vars, extreme_offer, Aggregate, Extreme, SumAcc};
 use crate::overlay::{ExecGraph, RetainedTotal};
+use crate::row::Row;
 
+use super::agg_fold::{project_ranked_row, Rank};
 use super::kernels::matcher::Chain;
 
 #[derive(Clone, Copy, Debug)]
@@ -18,35 +20,49 @@ pub(super) enum VarSlot {
     Rel(usize),
 }
 
+/// The chain's binding table in pattern order — the start
+/// (`Node(0)`), then each hop `j`'s rel (`Rel(j)`) and target
+/// (`Node(j + 1)`) — the one walk of "what the chain binds and where":
+/// `resolve_var`'s lookup, the name set, and the sink's ordered bindings
+/// all read it.
+pub(super) fn chain_variables<'c>(
+    chain: &'c Chain<'_>,
+) -> impl Iterator<Item = (&'c SmallName, VarSlot)> {
+    chain
+        .start
+        .pattern
+        .variable
+        .as_ref()
+        .map(|var| (var, VarSlot::Node(0)))
+        .into_iter()
+        .chain(chain.hops.iter().enumerate().flat_map(|(j, hop)| {
+            [
+                hop.rel.variable.as_ref().map(|var| (var, VarSlot::Rel(j))),
+                hop.target
+                    .pattern
+                    .variable
+                    .as_ref()
+                    .map(|var| (var, VarSlot::Node(j + 1))),
+            ]
+            .into_iter()
+            .flatten()
+        }))
+}
+
+/// The slot `name` binds at — its first occurrence in the binding table.
+/// (A node and a relationship never share a name, so the table's
+/// rel-before-target order within a hop answers every name exactly as a
+/// target-first search would.)
 pub(super) fn resolve_var(chain: &Chain<'_>, name: &SmallName) -> Option<VarSlot> {
-    if chain.start.pattern.variable.as_ref() == Some(name) {
-        return Some(VarSlot::Node(0));
-    }
-    for (j, hop) in chain.hops.iter().enumerate() {
-        if hop.target.pattern.variable.as_ref() == Some(name) {
-            return Some(VarSlot::Node(j + 1));
-        }
-        if hop.rel.variable.as_ref() == Some(name) {
-            return Some(VarSlot::Rel(j));
-        }
-    }
-    None
+    chain_variables(chain)
+        .find(|(var, _)| *var == name)
+        .map(|(_, slot)| slot)
 }
 
 pub(super) fn chain_var_names(chain: &Chain<'_>) -> HashSet<String> {
-    let mut names = HashSet::new();
-    if let Some(v) = chain.start.pattern.variable.as_ref() {
-        names.insert(v.to_string());
-    }
-    for hop in &chain.hops {
-        if let Some(v) = hop.target.pattern.variable.as_ref() {
-            names.insert(v.to_string());
-        }
-        if let Some(v) = hop.rel.variable.as_ref() {
-            names.insert(v.to_string());
-        }
-    }
-    names
+    chain_variables(chain)
+        .map(|(var, _)| var.to_string())
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +150,38 @@ impl AggSpec {
             | Self::CollectNode { distinct, .. }
             | Self::CollectNodeProp { distinct, .. } => *distinct,
         }
+    }
+
+    /// Heap bytes owned by boxed `DistinctAcc` allocations created when
+    /// constructing an `AggAccum` for this spec (0 for non-distinct or
+    /// `HashSet`-backed specs).
+    pub(super) fn boxed_distinct_bytes(&self) -> u64 {
+        let boxed = matches!(
+            self,
+            Self::CountNodeProp { distinct: true, .. }
+                | Self::CountExpr { distinct: true, .. }
+                | Self::SumNodeProp { distinct: true, .. }
+                | Self::AvgNodeProp { distinct: true, .. }
+                | Self::CollectNode { distinct: true, .. }
+                | Self::CollectNodeProp { distinct: true, .. }
+        );
+        if boxed {
+            std::mem::size_of::<DistinctAcc>() as u64
+        } else {
+            0
+        }
+    }
+
+    /// Whether this aggregate is any `count(...)` variant (including
+    /// `count(*)`, `count(DISTINCT ...)`, and `count(n.prop)`).
+    pub(super) fn is_count(&self) -> bool {
+        matches!(
+            self,
+            Self::CountStar
+                | Self::CountNode { .. }
+                | Self::CountNodeProp { .. }
+                | Self::CountRel { .. }
+        )
     }
 
     /// Whether this aggregate only counts matched rows without inspecting
@@ -281,10 +329,11 @@ impl DistinctAcc {
     /// The one `bool` → optional-distinct-seed mapping the aggregate
     /// specs share — a `DISTINCT` spelling seeds the seen-set, a plain
     /// call keeps none — so the Sum, Avg and Collect constructions
-    /// cannot drift apart on it.
-    fn maybe(distinct: bool) -> Option<Self> {
+    /// cannot drift apart on it. Boxed so non-distinct `AggAccum` seats
+    /// stay compact.
+    fn maybe(distinct: bool) -> Option<Box<Self>> {
         if distinct {
-            Some(Self::default())
+            Some(Box::default())
         } else {
             None
         }
@@ -296,14 +345,14 @@ pub(super) enum AggAccum {
     Count(i64),
     CountDistinctNode(HashSet<NodeId>),
     CountDistinctRel(HashSet<RelId>),
-    CountDistinctVal(DistinctAcc),
+    CountDistinctVal(Box<DistinctAcc>),
     Sum {
         acc: SumAcc,
-        distinct: Option<DistinctAcc>,
+        distinct: Option<Box<DistinctAcc>>,
     },
     Avg {
         acc: SumAcc,
-        distinct: Option<DistinctAcc>,
+        distinct: Option<Box<DistinctAcc>>,
     },
     Extreme {
         kind: Extreme,
@@ -311,7 +360,7 @@ pub(super) enum AggAccum {
     },
     Collect {
         vals: Vec<Value>,
-        distinct: Option<DistinctAcc>,
+        distinct: Option<Box<DistinctAcc>>,
     },
 }
 
@@ -345,9 +394,7 @@ impl AggAccum {
                 distinct: false, ..
             } => Self::Count(0),
             AggSpec::CountNodeProp { distinct: true, .. }
-            | AggSpec::CountExpr { distinct: true, .. } => {
-                Self::CountDistinctVal(DistinctAcc::default())
-            }
+            | AggSpec::CountExpr { distinct: true, .. } => Self::CountDistinctVal(Box::default()),
             AggSpec::CountExpr {
                 distinct: false, ..
             } => Self::Count(0),
@@ -496,6 +543,22 @@ impl AggAccum {
         if let Self::Extreme { best: Some(v), .. } = self {
             retained.add_owned(graph, v)?;
         }
+        let boxed = match self {
+            Self::CountDistinctVal(_)
+            | Self::Sum {
+                distinct: Some(_), ..
+            }
+            | Self::Avg {
+                distinct: Some(_), ..
+            }
+            | Self::Collect {
+                distinct: Some(_), ..
+            } => std::mem::size_of::<DistinctAcc>() as u64,
+            _ => 0,
+        };
+        if boxed > 0 {
+            retained.add_bytes(graph, boxed)?;
+        }
         Ok(())
     }
 
@@ -589,6 +652,41 @@ fn offer_extreme(
         if let Some(v) = best.as_ref() {
             retained.add_owned(graph, v)?;
         }
+    }
+    Ok(())
+}
+
+/// Finish one group's accumulators and project them beside `key_vals` into a
+/// single output [`Row`].
+///
+/// Every `SinkStorage` and `TableStorage` finish path routes through this
+/// helper (directly or via [`push_finished_group_rows`]).
+pub(super) fn finish_accum_row(
+    items: &[Projection],
+    ranks: &[Rank],
+    key_vals: &[Value],
+    accs: Vec<AggAccum>,
+) -> Result<Row> {
+    let vals = accs
+        .into_iter()
+        .map(AggAccum::finish)
+        .collect::<Result<Vec<Value>>>()?;
+    Ok(project_ranked_row(items, ranks, key_vals, |a| {
+        vals[a].clone()
+    }))
+}
+
+/// Finish each `(key_vals, accs)` group into `out` via [`finish_accum_row`].
+pub(super) fn push_finished_group_rows(
+    items: &[Projection],
+    ranks: &[Rank],
+    groups: impl IntoIterator<Item = (Vec<Value>, Vec<AggAccum>)>,
+    out: &mut Vec<Row>,
+) -> Result<()> {
+    let iter = groups.into_iter();
+    out.reserve(iter.size_hint().0);
+    for (key_vals, accs) in iter {
+        out.push(finish_accum_row(items, ranks, &key_vals, accs)?);
     }
     Ok(())
 }

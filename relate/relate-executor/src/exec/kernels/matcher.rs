@@ -38,15 +38,18 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use relate_ir::{
-    pattern_node_anchor_variables, single_var_of, BinaryOp, Clause, Direction, Expr, MatchMode,
-    NodePattern, PathPattern, PatternElement, RelPattern, UnaryOp,
+    pattern_node_anchor_variables, BinaryOp, Clause, Direction, Expr, MatchMode, NodePattern,
+    PathPattern, PatternElement, RelPattern, UnaryOp,
 };
 use relate_names::SmallName;
 use relate_planner::seed_on_rel_start;
 
+use crate::eval::ValueScope;
+use crate::exec::pushdown::and_conjuncts;
+use crate::exec::scope::seed_is_scope_only;
 use crate::row::Row;
 
-use super::program::{compile_node, labels_servable, NodeTarget};
+use super::program::{compile_node_in_scope, NodeTarget};
 
 /// The most hops an exact `*k` pattern may unroll before declining to the
 /// general walker or frontier NFA (guarding against OOM on massive `*1000000` hops).
@@ -148,7 +151,6 @@ impl NodeSlotCmpOp {
 
 /// Cross-slot predicate evaluated over bound node columns in `MorselPipeline`
 /// as soon as both referenced slots are populated.
-#[derive(Clone, Copy)]
 pub(crate) enum CrossSlotFilter<'a> {
     /// `a <> b` / `a = b`, `elementId(a) <> elementId(b)`, or `id(a) <op> id(b)`
     /// (including `NOT` wrappers) between two bound node slots.
@@ -169,6 +171,19 @@ pub(crate) enum CrossSlotFilter<'a> {
         /// `true` for `NOT (a)-[:T]-(b)` / `NOT EXISTS { ... }`.
         negated: bool,
     },
+    /// Correlated 1-hop semi-join: `[NOT] EXISTS { MATCH (a)-[:T]->(g:L) [WHERE P(g)] }`
+    /// or `[NOT] (a)-[:T]->(g:L)` where `a` is a bound outer node slot and `g` is a
+    /// fresh local target node compiled into [`NodeTarget`] (`NodeBytecode`, ADR-0720).
+    HopExists {
+        slot_a: usize,
+        rel: &'a RelPattern,
+        /// Traversal direction from `slot_a` to `target`.
+        dir: Direction,
+        node_a: &'a NodePattern,
+        target: Box<NodeTarget<'a>>,
+        /// `true` for `NOT EXISTS { ... }` / `NOT (a)-[:T]->(...)`.
+        negated: bool,
+    },
 }
 
 impl<'a> CrossSlotFilter<'a> {
@@ -178,6 +193,7 @@ impl<'a> CrossSlotFilter<'a> {
             Self::NodeSlotCmp { slot_a, slot_b, .. } | Self::EdgeExists { slot_a, slot_b, .. } => {
                 [slot_a, slot_b]
             }
+            Self::HopExists { slot_a, .. } => [slot_a, slot_a],
         }
     }
 
@@ -203,25 +219,52 @@ pub(crate) struct Chain<'a> {
 
 /// Recognize a contracted family over the planned patterns — the
 /// plan-time half of engagement (ADR-0473). `None` declines: the shape is
-/// not one of the families, the driving row carries bindings (a mid-statement
-/// clause keeps the walker's per-row semantics), or the mode is not
-/// `DIFFERENT RELATIONSHIPS` (relationship uniqueness would not apply).
+/// not one of the families, the driving row carries bindings beyond the
+/// VALUE scope (a mid-statement clause keeps the walker's per-row
+/// semantics), or the mode is not `DIFFERENT RELATIONSHIPS` (relationship
+/// uniqueness would not apply). `scope` carries the VALUE constants the
+/// clause runs under — [`ValueScope::none`] at every scope-free site.
 ///
 /// Linear in pattern size: one pass over nodes and rels per pattern, plus
 /// one pass over the conjuncts. Nothing here reads the graph.
-pub(crate) fn compile<'a>(
+pub(crate) fn compile_in_scope<'a>(
     patterns: &'a [PathPattern],
     match_mode: MatchMode,
     row: &Row,
     conjuncts: &'a [Expr],
+    scope: ValueScope<'_>,
 ) -> Option<Contract<'a>> {
-    if match_mode != MatchMode::DifferentRelationships || !row.is_empty() {
+    if match_mode != MatchMode::DifferentRelationships || !seed_is_scope_only(row, scope) {
+        return None;
+    }
+    // `seed_is_scope_only` has proven the driving row carries nothing
+    // beyond this scope's constants, so "a pattern name pre-bound in the
+    // row" is "a pattern name the VALUE scope binds" — the scope's one
+    // predicate for that question (`ValueScope::binds`), never a second
+    // membership walk over the row (and no row-emptiness guard to skip:
+    // an empty scope binds nothing).
+    if pattern_binds_value(patterns, scope) {
         return None;
     }
     match patterns.len() {
-        1 => compile_chain(&patterns[0], conjuncts).map(|c| Contract::Chain(Box::new(c))),
+        1 => compile_chain_in_scope(&patterns[0], conjuncts, scope)
+            .map(|c| Contract::Chain(Box::new(c))),
         _ => None,
     }
+}
+
+/// Whether any name a pattern BINDS is already a VALUE binding of this
+/// scope — a VALUE binding is a value, not a store node, so no kernel
+/// can match it. [`ValueScope::binds`] is the one predicate; this walk
+/// only reaches every pattern-bound name to it.
+fn pattern_binds_value(patterns: &[PathPattern], scope: ValueScope<'_>) -> bool {
+    patterns.iter().any(|path| {
+        let mut hit = false;
+        crate::exec::scope::for_each_pattern_bound_name(path, &mut |name| {
+            hit |= scope.binds(&SmallName::from_name(name));
+        });
+        hit
+    })
 }
 
 /// The rel-spelling facts the pattern gates share: no quantified
@@ -246,7 +289,10 @@ fn plain_pattern(path: &PathPattern) -> Option<()> {
         return None;
     }
     for node in &path.nodes {
-        if node.where_clause.is_some() || !labels_servable(node) {
+        // The exactness proof alone: an inline element `WHERE` already
+        // declined above (`needs_gpm`'s sweep), so this loop states only
+        // the label-servability fact it adds.
+        if !node.scan_answers_exactly() {
             return None;
         }
     }
@@ -284,6 +330,57 @@ pub(crate) fn chain_spelling(patterns: &[PathPattern]) -> Cow<'_, [PathPattern]>
     })
 }
 
+/// Build a compact fixed-hop [`PathPattern`] by repeating each relationship in
+/// `src_rels` `copies[i]` times (with anonymous interior nodes) and validating
+/// it through [`plain_pattern`]. Shared by [`unroll_fixed`] and bounded
+/// var-length unrolling (`morsel_agg_varlen`).
+pub(crate) fn build_unrolled_path(
+    template: &PathPattern,
+    src_nodes: &[NodePattern],
+    src_rels: &[RelPattern],
+    copies: &[u32],
+) -> Option<PathPattern> {
+    if src_nodes.len() != src_rels.len() + 1 || src_rels.len() != copies.len() {
+        return None;
+    }
+    let total = copies
+        .iter()
+        .fold(0usize, |sum, &c| sum.saturating_add(c as usize));
+    if !(1..=MAX_UNROLL_HOPS).contains(&total) {
+        return None;
+    }
+    let mut nodes = vec![src_nodes[0].clone()];
+    let mut rels = Vec::with_capacity(total);
+    for ((rel, next), &count) in src_rels.iter().zip(&src_nodes[1..]).zip(copies) {
+        // `count - 1` anonymous hops, then the written end node — the
+        // unrolled chain's real shape, no loop index special-casing the
+        // last copy (callers guarantee `count >= 1`).
+        let mut single = rel.clone();
+        single.var_length = false;
+        single.quantified = false;
+        single.min_hops = 1;
+        single.max_hops = Some(1);
+        for _ in 0..count - 1 {
+            rels.push(single.clone());
+            nodes.push(NodePattern::anonymous());
+        }
+        rels.push(single);
+        nodes.push(next.clone());
+    }
+    let mut elements = vec![PatternElement::Node(nodes[0].clone())];
+    for (rel, node) in rels.iter().zip(&nodes[1..]) {
+        elements.push(PatternElement::Relationship(rel.clone()));
+        elements.push(PatternElement::Node(node.clone()));
+    }
+    let unrolled = PathPattern {
+        elements,
+        nodes,
+        rels,
+        ..template.clone()
+    };
+    plain_pattern(&unrolled).is_some().then_some(unrolled)
+}
+
 /// The pattern with every exact `*k` relationship spelled out as `k`
 /// anonymous single hops (`(a)-[:R*3]->(b)` becomes
 /// `(a)-[:R]->()-[:R]->()-[:R]->(b)`), or `None` when no relationship is
@@ -311,45 +408,7 @@ pub(super) fn unroll_fixed(path: &PathPattern) -> Option<PathPattern> {
     // `*4` does not) must land in the chain's own range — one gate
     // before any allocation.
     let copies: Vec<u32> = path.rels.iter().map(fixed_copies).collect::<Option<_>>()?;
-    let total = copies
-        .iter()
-        .fold(0usize, |sum, &c| sum.saturating_add(c as usize));
-    if !(1..=MAX_UNROLL_HOPS).contains(&total) {
-        return None;
-    }
-    let mut nodes = vec![path.nodes[0].clone()];
-    let mut rels = Vec::new();
-    for ((rel, next), &count) in path.rels.iter().zip(&path.nodes[1..]).zip(&copies) {
-        // `count - 1` anonymous hops, then the written end node — the
-        // unrolled chain's real shape, no loop index special-casing the
-        // last copy (`fixed_copies` guarantees `count >= 1`).
-        let mut single = rel.clone();
-        single.var_length = false;
-        single.min_hops = 1;
-        single.max_hops = Some(1);
-        for _ in 0..count - 1 {
-            rels.push(single.clone());
-            nodes.push(NodePattern::anonymous());
-        }
-        rels.push(single);
-        nodes.push(next.clone());
-    }
-    // The built pattern is closed with the same shape proof the compile
-    // applies, so "unrolled implies chain-shaped" holds at the return,
-    // never by the downstream compile's grace (no behaviour change:
-    // `compile` already applies exactly this proof to this pattern).
-    let mut elements = vec![PatternElement::Node(nodes[0].clone())];
-    for (rel, node) in rels.iter().zip(&nodes[1..]) {
-        elements.push(PatternElement::Relationship(rel.clone()));
-        elements.push(PatternElement::Node(node.clone()));
-    }
-    let unrolled = PathPattern {
-        elements,
-        nodes,
-        rels,
-        ..path.clone()
-    };
-    plain_pattern(&unrolled).is_some().then_some(unrolled)
+    build_unrolled_path(path, &path.nodes, &path.rels, &copies)
 }
 
 /// One rel's fixed-hop count when the spelling unrolls exactly: `k` for a
@@ -401,10 +460,13 @@ fn node_identity_var(expr: &Expr) -> Option<(NodeIdentityForm, &SmallName)> {
 /// Recognize a cross-slot predicate over already-bound node slots:
 /// - `a <> b` / `a = b`, `id(a) <> id(b)`, `elementId(a) <> elementId(b)` (and `NOT` wrappers)
 /// - `[NOT] (a)-[:T]-(b)` (`Expr::PatternPred`, anonymous relationship)
-/// - `[NOT] EXISTS { (a)-[:T]-(b) }` (`Expr::ExistsSubquery`, anonymous relationship)
+/// - `[NOT] EXISTS { MATCH (a)-[:T]-(b) }` (both ends bound)
+/// - `[NOT] EXISTS { MATCH (a)-[:T]->(g:L) [WHERE P(g)] }` (one end bound, fresh target `g`
+///   whose labels/properties/`WHERE` compile to `NodeBytecode`, ADR-0720)
 fn try_compile_cross_filter<'a>(
     conjunct: &'a Expr,
     node_var_slots: &BTreeMap<&SmallName, usize>,
+    scope: ValueScope<'_>,
 ) -> Option<CrossSlotFilter<'a>> {
     let mut expr = conjunct;
     let mut negated = false;
@@ -449,9 +511,9 @@ fn try_compile_cross_filter<'a>(
         return None;
     }
 
-    let sub_path: &'a PathPattern = match expr {
-        Expr::PatternPred { path } => path,
-        Expr::ExistsSubquery { query } => {
+    let (sub_path, sub_where): (&'a PathPattern, Option<&'a Expr>) = match expr {
+        Expr::PatternPred { path } => (path, None),
+        Expr::ExistsSubquery { query, .. } => {
             if !query.is_single_flat_part()
                 || relate_planner::query_any_clause(query, &mut crate::exec::mutates_store)
             {
@@ -460,7 +522,7 @@ fn try_compile_cross_filter<'a>(
             let [Clause::Match {
                 optional: false,
                 patterns,
-                where_clause: None,
+                where_clause,
                 search: None,
                 ..
             }] = query.parts[0].clauses.as_slice()
@@ -470,7 +532,7 @@ fn try_compile_cross_filter<'a>(
             let [path] = patterns.as_slice() else {
                 return None;
             };
-            path
+            (path, where_clause.as_ref())
         }
         _ => return None,
     };
@@ -487,21 +549,97 @@ fn try_compile_cross_filter<'a>(
     }
     let node_a = &sub_path.nodes[0];
     let node_b = &sub_path.nodes[1];
-    // `plain_pattern(sub_path)` already enforced `where_clause.is_none()` and
-    // `labels_serve_by_name()` (which implies static labels).
-    if node_a.properties.is_some() || node_b.properties.is_some() {
+    let bound_a = node_a
+        .variable
+        .as_ref()
+        .and_then(|v| node_var_slots.get(v).copied());
+    let bound_b = node_b
+        .variable
+        .as_ref()
+        .and_then(|v| node_var_slots.get(v).copied());
+
+    match (bound_a, bound_b) {
+        (Some(slot_a), Some(slot_b)) => {
+            // Existing two-bound-endpoint EdgeExists: no subquery WHERE or inline props.
+            if sub_where.is_some() || node_a.properties.is_some() || node_b.properties.is_some() {
+                return None;
+            }
+            Some(CrossSlotFilter::EdgeExists {
+                slot_a,
+                slot_b,
+                rel,
+                dir: rel.direction,
+                node_a,
+                node_b,
+                negated,
+            })
+        }
+        (Some(slot_a), None) => compile_hop_exists(
+            slot_a,
+            rel,
+            rel.direction,
+            node_a,
+            node_b,
+            sub_where,
+            scope,
+            negated,
+        ),
+        (None, Some(slot_b)) => compile_hop_exists(
+            slot_b,
+            rel,
+            rel.direction.flip(),
+            node_b,
+            node_a,
+            sub_where,
+            scope,
+            negated,
+        ),
+        (None, None) => None,
+    }
+}
+
+/// Compile a 1-hop correlated semi-join (`slot_a` bound outer anchor,
+/// `target_node` fresh local endpoint) into [`CrossSlotFilter::HopExists`].
+#[allow(clippy::too_many_arguments)]
+fn compile_hop_exists<'a>(
+    slot_a: usize,
+    rel: &'a RelPattern,
+    dir: Direction,
+    anchor_node: &'a NodePattern,
+    target_node: &'a NodePattern,
+    sub_where: Option<&'a Expr>,
+    scope: ValueScope<'_>,
+    negated: bool,
+) -> Option<CrossSlotFilter<'a>> {
+    // Anchor node carries at most static labels (no inline props/WHERE).
+    if anchor_node.properties.is_some() || anchor_node.where_clause.is_some() {
         return None;
     }
-    let slot_a = *node_var_slots.get(node_a.variable.as_ref()?)?;
-    let slot_b = *node_var_slots.get(node_b.variable.as_ref()?)?;
-
-    Some(CrossSlotFilter::EdgeExists {
+    // Target node must be fresh (not already bound in outer scope).
+    if let Some(var) = target_node.variable.as_ref() {
+        if scope.binds(var) {
+            return None;
+        }
+    }
+    let mut grouped: BTreeMap<SmallName, Vec<&'a Expr>> = BTreeMap::new();
+    if let Some(expr) = sub_where {
+        let mut sub_conjuncts: Vec<&'a Expr> = Vec::new();
+        and_conjuncts(expr, &mut sub_conjuncts);
+        let target_var = target_node.variable.as_ref()?;
+        for &c in &sub_conjuncts {
+            if scope.sole_pattern_var(c).as_ref() != Some(target_var) {
+                return None;
+            }
+        }
+        grouped.insert(target_var.clone(), sub_conjuncts);
+    }
+    let target = Box::new(compile_node_in_scope(target_node, &grouped, scope)?);
+    Some(CrossSlotFilter::HopExists {
         slot_a,
-        slot_b,
         rel,
-        dir: rel.direction,
-        node_a,
-        node_b,
+        dir,
+        node_a: anchor_node,
+        target,
         negated,
     })
 }
@@ -517,15 +655,16 @@ struct PartitionedConjuncts<'a> {
 fn partition_conjuncts<'a>(
     node_var_slots: &BTreeMap<&SmallName, usize>,
     conjuncts: &'a [Expr],
+    scope: ValueScope<'_>,
 ) -> Option<PartitionedConjuncts<'a>> {
     let mut node_exprs: BTreeMap<SmallName, Vec<&'a Expr>> = BTreeMap::new();
     let mut cross_filters: Vec<CrossSlotFilter<'a>> = Vec::new();
     for conjunct in conjuncts {
-        if let Some(filter) = try_compile_cross_filter(conjunct, node_var_slots) {
+        if let Some(filter) = try_compile_cross_filter(conjunct, node_var_slots, scope) {
             cross_filters.push(filter);
             continue;
         }
-        let var = single_var_of(conjunct)?;
+        let var = scope.sole_pattern_var(conjunct)?;
         if !node_var_slots.contains_key(&var) {
             return None;
         }
@@ -568,13 +707,15 @@ fn rel_vars_unique(patterns: &[PathPattern]) -> bool {
 /// The chain family: one pattern, fixed single hops (k >= 1), every
 /// node variable occurring at most once per slot or repeating an earlier slot (cycles / ExpandInto),
 /// every conjunct compiled.
-pub(crate) fn compile_chain<'a>(path: &'a PathPattern, conjuncts: &'a [Expr]) -> Option<Chain<'a>> {
+pub(crate) fn compile_chain_in_scope<'a>(
+    path: &'a PathPattern,
+    conjuncts: &'a [Expr],
+    scope: ValueScope<'_>,
+) -> Option<Chain<'a>> {
     plain_pattern(path)?;
     if path.rels.is_empty() || path.rels.len() > MAX_UNROLL_HOPS {
         return None;
     }
-    // Track node variable bindings: a variable repeating an earlier node
-    // is an ExpandInto hop targeting that earlier node slot.
     let mut node_var_slots: BTreeMap<&SmallName, usize> = BTreeMap::new();
     if let Some(var) = path.nodes[0].variable.as_ref() {
         node_var_slots.insert(var, 0);
@@ -598,8 +739,8 @@ pub(crate) fn compile_chain<'a>(path: &'a PathPattern, conjuncts: &'a [Expr]) ->
     let PartitionedConjuncts {
         node_exprs: grouped,
         cross_filters,
-    } = partition_conjuncts(&node_var_slots, conjuncts)?;
-    let start = compile_node(&path.nodes[0], &grouped)?;
+    } = partition_conjuncts(&node_var_slots, conjuncts, scope)?;
+    let start = compile_node_in_scope(&path.nodes[0], &grouped, scope)?;
     let hops = path
         .rels
         .iter()
@@ -607,10 +748,8 @@ pub(crate) fn compile_chain<'a>(path: &'a PathPattern, conjuncts: &'a [Expr]) ->
         .map(|(j, rel)| {
             Some(Hop {
                 rel,
-                // The chain walks the pattern as written, from the
-                // planner-oriented selective end.
                 traverse: rel.direction,
-                target: compile_node(&path.nodes[j + 1], &grouped)?,
+                target: compile_node_in_scope(&path.nodes[j + 1], &grouped, scope)?,
                 seed: &path.nodes[j],
                 seed_on_start: seed_on_rel_start(rel, false),
                 expand_into: expand_intos[j],
@@ -621,49 +760,6 @@ pub(crate) fn compile_chain<'a>(path: &'a PathPattern, conjuncts: &'a [Expr]) ->
         start,
         hops,
         cross_filters,
-    })
-}
-
-fn push_missing<T: PartialEq + Clone>(dst: &mut Vec<T>, src: &[T]) {
-    for item in src {
-        if !dst.contains(item) {
-            dst.push(item.clone());
-        }
-    }
-}
-
-pub(crate) fn merge_nodes(
-    n0: &relate_ir::NodePattern,
-    n1: &relate_ir::NodePattern,
-) -> Option<relate_ir::NodePattern> {
-    if n0.where_clause.is_some() || n1.where_clause.is_some() {
-        return None;
-    }
-    let properties = match (&n0.properties, &n1.properties) {
-        (None, None) => None,
-        (Some(p), None) => Some(p.clone()),
-        (None, Some(p)) => Some(p.clone()),
-        (Some(_), Some(_)) => return None,
-    };
-    let mut labels = n0.labels.clone();
-    push_missing(&mut labels, &n1.labels);
-    let mut prop_keys = n0.prop_keys.clone();
-    push_missing(&mut prop_keys, &n1.prop_keys);
-    let label_expr = match (&n0.label_expr, &n1.label_expr) {
-        (None, None) => None,
-        (Some(e), None) => Some(e.clone()),
-        (None, Some(e)) => Some(e.clone()),
-        (Some(e0), Some(e1)) if e0 == e1 => Some(e0.clone()),
-        (Some(e0), Some(e1)) => Some(relate_ir::LabelExpr::And(vec![e0.clone(), e1.clone()])),
-    };
-    Some(relate_ir::NodePattern {
-        variable: n0.variable.clone().or_else(|| n1.variable.clone()),
-        labels,
-        label_expr,
-        properties,
-        prop_keys,
-        where_clause: None,
-        force_scan: n0.force_scan || n1.force_scan,
     })
 }
 
@@ -695,7 +791,7 @@ pub(crate) fn merge_two_one_hop_patterns(
     }
 
     if m_10 {
-        let shared = merge_nodes(&p0.nodes[1], &p1.nodes[0])?;
+        let shared = p0.nodes[1].merged_with(&p1.nodes[0])?;
         let mut merged = p0.clone();
         merged.elements.clear();
         merged.nodes[1] = shared;
@@ -704,7 +800,7 @@ pub(crate) fn merge_two_one_hop_patterns(
         return Some(merged);
     }
     if m_11 {
-        let shared = merge_nodes(&p0.nodes[1], &p1.nodes[1])?;
+        let shared = p0.nodes[1].merged_with(&p1.nodes[1])?;
         let mut merged = p0.clone();
         merged.elements.clear();
         merged.nodes[1] = shared;
@@ -715,7 +811,7 @@ pub(crate) fn merge_two_one_hop_patterns(
         return Some(merged);
     }
     if m_00 {
-        let shared = merge_nodes(&p0.nodes[0], &p1.nodes[0])?;
+        let shared = p0.nodes[0].merged_with(&p1.nodes[0])?;
         let mut merged = relate_ir::PathPattern {
             nodes: vec![p0.nodes[1].clone(), shared, p1.nodes[1].clone()],
             rels: vec![
@@ -732,7 +828,7 @@ pub(crate) fn merge_two_one_hop_patterns(
         return Some(merged);
     }
     if m_01 {
-        let shared = merge_nodes(&p0.nodes[0], &p1.nodes[1])?;
+        let shared = p0.nodes[0].merged_with(&p1.nodes[1])?;
         let mut merged = p1.clone();
         merged.elements.clear();
         merged.nodes[1] = shared;

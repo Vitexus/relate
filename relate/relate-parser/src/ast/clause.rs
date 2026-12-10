@@ -132,7 +132,7 @@ pub struct MatchClause {
     /// default `DIFFERENT RELATIONSHIPS`) is enforced across the whole
     /// comma-separated graph pattern, or relaxed (`REPEATABLE ELEMENTS`).
     pub match_mode: MatchMode,
-    pub pattern: Vec<PatternPath>,
+    pub pattern: Vec<Spanned<PatternPath>>,
     /// CIP-79 variables named by a `USING SCAN <var>:<Label>` hint.
     /// Relate's planner is not cost-based, but a scan hint is not a
     /// mere plan preference here: an indexed equality seek and a label
@@ -172,104 +172,55 @@ pub struct MatchClause {
 /// one shape; the planner's scan fork keys on the variable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanHint {
+    /// Where the hint (`USING ...`) and its variable were written (ADR-0867).
+    pub span: SourceSpan,
+    pub variable_span: SourceSpan,
     pub variable: SmallName,
     pub label: SmallName,
 }
 
 /// The index kind a `USING INDEX`-family hint names: the plain
-/// `USING INDEX [SEEK]` form, the range-typed `USING RANGE INDEX` form,
-/// or the text-typed `USING TEXT INDEX` form. The kinds share one
-/// fulfillability policy — the front end validates the variable, label
-/// and WHERE predicate for every kind, exactly as it does for the plain
-/// hint — and differ in the spelling rendered back to the user and in three
-/// capabilities, [`IndexHintKind::serves_is_not_null`],
-/// [`IndexHintKind::serves_point_seek`] and
-/// [`IndexHintKind::serves_only_strings`].
+/// `USING INDEX` form, the explicit-seek `USING INDEX SEEK` form, the
+/// range-typed `USING RANGE INDEX` form, the text-typed `USING TEXT INDEX`
+/// form, or the point-typed `USING POINT INDEX` form. The kinds differ in
+/// the spelling rendered back to the user via [`IndexHintKind::as_written`]
+/// and in the predicate-serving and conflict rules enforced by the front end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexHintKind {
     Index,
+    IndexSeek,
     RangeIndex,
     TextIndex,
+    PointIndex,
 }
 
 impl IndexHintKind {
     /// The kind as written between `USING` and the variable — `INDEX`,
-    /// `RANGE INDEX`, or `TEXT INDEX` — the one spelling the front
-    /// end's unfulfillable-hint error (42N76), the plan-time `01N31`
-    /// description and the parser's after-USING expected-list render;
-    /// every consumer reads it here, none re-stores it.
+    /// `INDEX SEEK`, `RANGE INDEX`, `TEXT INDEX`, or `POINT INDEX` — the
+    /// one spelling the front end's unfulfillable-hint error (42N76), the
+    /// plan-time `01N31` description and the parser's after-USING
+    /// expected-list render; every consumer reads it here, none re-stores it.
     pub fn as_written(&self) -> &'static str {
         match self {
             IndexHintKind::Index => "INDEX",
+            IndexHintKind::IndexSeek => "INDEX SEEK",
             IndexHintKind::RangeIndex => "RANGE INDEX",
             IndexHintKind::TextIndex => "TEXT INDEX",
+            IndexHintKind::PointIndex => "POINT INDEX",
         }
-    }
-
-    /// The kind's capability record — the one table deciding, per kind,
-    /// which predicate shapes an index of that kind can serve; the three
-    /// capability predicates below each read one field.
-    fn capabilities(&self) -> HintCapabilities {
-        match self {
-            IndexHintKind::Index => HintCapabilities {
-                is_not_null: true,
-                point_seek: true,
-                only_strings: false,
-            },
-            IndexHintKind::RangeIndex => HintCapabilities {
-                is_not_null: true,
-                point_seek: false,
-                only_strings: false,
-            },
-            IndexHintKind::TextIndex => HintCapabilities {
-                is_not_null: false,
-                point_seek: false,
-                only_strings: true,
-            },
-        }
-    }
-
-    /// Whether an index of this kind serves an `IS NOT NULL` predicate on
-    /// the hinted property: a plain or RANGE index does, a TEXT index does
-    /// not (live Neo4j 2026.10.1: a `TEXT INDEX` hint with only `IS NOT
-    /// NULL` is 42N77/42N76). The front end's hint fulfillability rule
-    /// reads it here.
-    pub fn serves_is_not_null(&self) -> bool {
-        self.capabilities().is_not_null
-    }
-
-    /// Whether an index of this kind serves a `point.withinBBox` seek on
-    /// the hinted property: only the plain hint can name a point index; a
-    /// RANGE or TEXT hint names an index kind that holds no spatial
-    /// ordering.
-    pub fn serves_point_seek(&self) -> bool {
-        self.capabilities().point_seek
-    }
-
-    /// Whether an index of this kind serves only a predicate comparing the
-    /// hinted property against a STRING: a TEXT index holds string values
-    /// only, so a comparison or `IN` whose value is known not to be a
-    /// string (`n.age = 30`, `n.name IN ['a', null]`) cannot be served,
-    /// while a plain or RANGE index serves every value type.
-    pub fn serves_only_strings(&self) -> bool {
-        self.capabilities().only_strings
     }
 }
 
-/// What an index of one [`IndexHintKind`] can serve — the fields of
-/// [`IndexHintKind::capabilities`], one record per kind.
-struct HintCapabilities {
-    is_not_null: bool,
-    point_seek: bool,
-    only_strings: bool,
-}
-
-/// One index hint — `USING INDEX`, `USING RANGE INDEX`, or `USING TEXT
-/// INDEX` — naming `<variable>:<Label>(<property>[, …])`; the `[SEEK]`
-/// modifier belongs to the plain spelling only (`USING INDEX SEEK`; the
-/// RANGE and TEXT spellings take no modifier).
+/// One index hint — `USING INDEX [SEEK]`, `USING RANGE INDEX`, `USING TEXT
+/// INDEX`, or `USING POINT INDEX` — naming
+/// `<variable>:<Label>(<property>[, …])`; the `SEEK` modifier belongs to
+/// the plain spelling only (`IndexHintKind::IndexSeek`; the RANGE, TEXT,
+/// and POINT spellings take no modifier).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexHint {
+    /// Where the hint (`USING ...`) and its variable were written (ADR-0867).
+    pub span: SourceSpan,
+    pub variable_span: SourceSpan,
     pub kind: IndexHintKind,
     pub variable: SmallName,
     pub label: SmallName,
@@ -297,6 +248,8 @@ impl IndexHint {
 /// identifiers, in written order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinHint {
+    /// Where the hint (`USING ...`) was written (ADR-0867).
+    pub span: SourceSpan,
     pub variables: Vec<SmallName>,
 }
 
@@ -335,6 +288,32 @@ pub enum PathMode {
     /// Like `Acyclic`, but the very first and very last node of the path may
     /// coincide (an equijoin on the endpoints).
     Simple,
+}
+
+impl PathMode {
+    /// The one path-mode table: every mode, declaration order, beside its
+    /// keyword as written. Iteration ([`Self::modes`]) and the spelling
+    /// ([`Self::keyword`]) both read it.
+    const TABLE: &'static [(PathMode, &'static str)] = &[
+        (PathMode::Walk, "WALK"),
+        (PathMode::Trail, "TRAIL"),
+        (PathMode::Acyclic, "ACYCLIC"),
+        (PathMode::Simple, "SIMPLE"),
+    ];
+
+    /// Every path mode, declaration order.
+    pub fn modes() -> impl Iterator<Item = PathMode> {
+        Self::TABLE.iter().map(|(mode, _)| *mode)
+    }
+
+    /// The mode's keyword as written (`WALK`, `TRAIL`, `ACYCLIC`, `SIMPLE`).
+    pub fn keyword(self) -> &'static str {
+        Self::TABLE
+            .iter()
+            .find(|(mode, _)| *mode == self)
+            .map(|(_, keyword)| *keyword)
+            .expect("every PathMode variant has a TABLE row")
+    }
 }
 
 /// The `<number of paths>`/`<number of groups>` non-terminal (extended
@@ -376,7 +355,7 @@ pub enum PathSelector {
 /// CREATE clause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateClause {
-    pub pattern: Vec<PatternPath>,
+    pub pattern: Vec<Spanned<PatternPath>>,
     /// True when this clause was written as `INSERT` (CIP-114) rather than
     /// `CREATE` -- executed identically in every other respect, but the
     /// `+labels` side-effect stat is *not* subject to CREATE's row-scoped
@@ -388,7 +367,7 @@ pub struct CreateClause {
 /// MERGE clause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergeClause {
-    pub pattern: PatternPath,
+    pub pattern: Spanned<PatternPath>,
     pub on_create: Vec<SetItem>,
     pub on_match: Vec<SetItem>,
 }
@@ -409,6 +388,8 @@ pub struct SetClause {
 /// A single item in a SET clause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetItem {
+    /// Where the item was written (ADR-0867).
+    pub span: SourceSpan,
     pub property: Option<PropertyAccess>,
     pub variable: Option<SmallName>,
     /// Each element is a `LabelExpr::Label` (static, `SET n:A`) or
@@ -446,6 +427,7 @@ impl SetItem {
             merge: false,
             is_keyword: false,
             labels_function: None,
+            span: SourceSpan::default(),
         }
     }
 
@@ -460,6 +442,7 @@ impl SetItem {
             merge,
             is_keyword: false,
             labels_function: None,
+            span: SourceSpan::default(),
         }
     }
 
@@ -473,6 +456,7 @@ impl SetItem {
             merge: false,
             is_keyword,
             labels_function: None,
+            span: SourceSpan::default(),
         }
     }
 
@@ -486,6 +470,7 @@ impl SetItem {
             merge: false,
             is_keyword: false,
             labels_function: Some((target, op)),
+            span: SourceSpan::default(),
         }
     }
 }
@@ -510,6 +495,8 @@ pub struct RemoveClause {
 /// A single item in a REMOVE clause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoveItem {
+    /// Where the item was written (ADR-0867).
+    pub span: SourceSpan,
     pub property: Option<PropertyAccess>,
     pub variable: Option<SmallName>,
     /// See `SetItem::labels` (CIP-162 dynamic-label atoms allowed here too).
@@ -534,6 +521,8 @@ pub struct ReturnClause {
 pub struct ReturnItem {
     pub expr: Expr,
     pub alias: Option<SmallName>,
+    /// Where the alias name was written (ADR-0867).
+    pub alias_span: SourceSpan,
     pub all: bool,
     pub source_text: Option<String>,
 }
@@ -543,9 +532,10 @@ impl ReturnItem {
     /// the variable a map projection is a view of (both paren-transparent).
     /// The one derivation of the implicit-name vocabulary.
     pub fn implicit_name(&self) -> Option<&SmallName> {
-        match self.expr.unparen() {
-            Expr::Variable(v) => Some(v),
-            other => other.map_projection_var(),
+        let expr = self.expr.unparen();
+        match &expr.kind {
+            ExprKind::Variable(v) => Some(v),
+            _ => expr.map_projection_var(),
         }
     }
 
@@ -565,6 +555,8 @@ impl ReturnItem {
 /// An item in ORDER BY.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderByItem {
+    /// Where the item was written (ADR-0867).
+    pub span: SourceSpan,
     pub expr: Expr,
     pub descending: bool,
 }
@@ -645,6 +637,8 @@ pub struct StandaloneOrderByClause {
 pub struct UnwindClause {
     pub expr: Expr,
     pub alias: SmallName,
+    /// Where the alias name was written (ADR-0867).
+    pub alias_span: SourceSpan,
     /// True when the clause was written `FOR <variable> IN <expression>`
     /// (CIP-250) rather than `UNWIND <expression> AS <variable>`.
     pub for_syntax: bool,
@@ -654,6 +648,8 @@ pub struct UnwindClause {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForeachClause {
     pub variable: SmallName,
+    /// Where the loop variable was written (ADR-0867).
+    pub variable_span: SourceSpan,
     pub list_expr: Expr,
     pub clauses: Vec<Clause>,
 }
@@ -664,6 +660,8 @@ pub struct LoadCSVClause {
     pub with_headers: bool,
     pub source: Expr,
     pub alias: SmallName,
+    /// Where the alias name was written (ADR-0867).
+    pub alias_span: SourceSpan,
     pub field_terminator: Option<String>,
 }
 
@@ -844,6 +842,35 @@ pub enum CallScope {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UseClause {
     pub graph_expr: Expr,
+}
+
+impl UseClause {
+    /// The static catalog name the graph expression spells, or `None` for a
+    /// computed one: a bare name (`neo4j`), a string literal, or a dotted
+    /// chain of names (`composite.constituent`), however parenthesized —
+    /// rendered as the dotted text. A static name names a graph and carries
+    /// no row variable to read (the planner's `static_graph_name` rule over
+    /// the IR, ADR-0116 §3); a computed expression (`graph.byName(x)`, a
+    /// dynamic `a[k]` key) is not one. The one reading of how a parsed `USE`
+    /// carries its target over the parser AST: the scope walk's variable
+    /// check and the front-end's `USE system` composability rule both ask
+    /// it, so every spelling the planner routes on (its rule, over the
+    /// lowered IR, which has no parenthesis node) is judged alike — pinned
+    /// end to end by `use_routing.rs`.
+    pub fn static_graph_name(&self) -> Option<String> {
+        fn name(expr: &Expr) -> Option<String> {
+            match &expr.kind {
+                ExprKind::Variable(name) => Some(name.to_string()),
+                ExprKind::Literal(LiteralValue::String(text)) => Some(text.clone()),
+                ExprKind::Paren(inner) => name(inner),
+                ExprKind::Property(access) if access.key_expr.is_none() => {
+                    Some(format!("{}.{}", name(&access.expr)?, access.property))
+                }
+                _ => None,
+            }
+        }
+        name(&self.graph_expr)
+    }
 }
 
 /// CALL db.procedure() YIELD ... clause.

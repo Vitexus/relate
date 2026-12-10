@@ -5,6 +5,8 @@ Module: `github.com/relatedb/relate/clients/go` (`clients/go`).
 ```go
 db, err := relate.Open(":memory:")
 reader, err := relate.OpenReadOnly(":memory:")
+view, err := relate.OpenBytes(bundle)              // ADR-0835; a read-only view from .rl bundle bytes, no host file
+err = relate.CloneFromBytes(bundle, "./restored")  // ADR-0835; a new writable store from the same bytes
 conn, err := db.Connect()
 conn, err := db.ConnectNamespace("system") // ADR-0117; Connect is ConnectNamespace("neo4j")
 err = conn.SetNamespace("neo4j")           // case-insensitive; only between transactions
@@ -18,7 +20,7 @@ result, err := conn.QueryParams("RETURN $n AS n", map[string]any{"n": 1})
 // result.Columns []string
 // result.Rows [][]any            — decoded cells, see "Values" below
 // result.QueryType QueryType     — QueryTypeRead | QueryTypeWrite | QueryTypeReadWrite | QueryTypeSchema (ADR-0162)
-// result.Namespace Namespace     — NamespaceNeo4j | NamespaceSystem | NamespaceSystemOntologies (ADR-0117)
+// result.Namespace Namespace     — NamespaceNeo4j | NamespaceSystem (ADR-0117)
 // result.Bookmark string         — auto-commit bookmark, or "" (ADR-0502 §7)
 // result.Stats Stats             — the 11 mutation counters, zeros included (ADR-0216)
 // result.Plan *PlanDocument      — the relate.plan/v1 document (ADR-0381), nil on a plain run
@@ -29,6 +31,36 @@ result, err := conn.QueryParams("RETURN $n AS n", map[string]any{"n": 1})
 (ADR-0136) — a missing store is an error. `Open` stays writable: it creates
 a missing store at open, in both target forms (a Native directory and a
 `.rl` bundle).
+
+## Bundle bytes (ADR-0835)
+
+`OpenBytes(bundle)` is the ephemeral grammar: `bundle` holds the exact
+contents of a `.rl` single-file bundle — a downloaded file, an
+attachment, an in-process buffer — and opens the store those bytes carry
+as a read-only view with no host file, no lock and no filesystem touch
+on the source side. The snapshot loads and any in-bundle WAL past the
+checkpoint replays, exactly as a `.rl` path open does; reads answer,
+while writes and checkpoints fail with the engine's read-only refusal
+(kind `WriteOnReadOnlyAccessDatabase`) exactly like `OpenReadOnly`. The bytes are read-only input, released once the load
+completes: the `Database` keeps nothing of the buffer, which the caller
+may reuse or free once `OpenBytes` returns. A nil or empty slice is the
+empty buffer — the engine refuses it as a store, as it refuses bytes
+that are not a bundle, with a typed `*Error` on the call's own error
+channel; a malformed source is never an empty database.
+
+`CloneFromBytes(bundle, dest)` is the durable-target grammar: the same
+bytes published into a new writable store at `dest` through the engine's
+clone machinery. `dest` follows the suffix rule of every store
+destination — a path ending `.rl` (or the legacy `.cl`) is a single-file
+bundle, anything else a Native directory — and must not already exist.
+A refused source never creates a destination, a failure after `dest` is
+created removes it, and `:memory:` is refused as a destination. The
+clone's next commit is the loaded sequence plus one, so its first
+bookmark continues the source's. A `dest` holding an interior NUL is a
+client-side refusal (the `cString` policy every NUL-terminated port
+shares), like the `Open` uri.
+
+See [`examples/bundle_bytes.go`](examples/bundle_bytes.go).
 
 ## Errors (ADR-0502 §2, §3; ADR-0745)
 
@@ -49,6 +81,7 @@ type Error struct {
     Stage     Stage  // StageCompile | StageRuntime | StageInternal
     Retryable bool   // true exactly when re-running the same work may succeed
     Kind      string // the binding kind (ADR-0745): "StorageError", "SyntaxError", "WriteConflict" — the class to branch on
+    Position  *Position // where a located error points in the statement (ADR-0824), nil otherwise: Line, Column (1-based), Offset (bytes)
     Message   string // the engine's own text for every engine error but Error::Internal (the internal stage's storage/locked/IO messages name the store the caller supplied, ADR-0745; the engine-internal variant keeps the fixed text); the boundary's for StageInternal
 }
 func (e *Error) Error() string // returns Message
@@ -211,8 +244,7 @@ alive:
   reports `QueryTypeWrite` and creates nothing.
 - `Result.Namespace` — the statement's *resolved* namespace (ADR-0117 §7)
   as the typed `Namespace` vocabulary: exactly `NamespaceNeo4j`
-  (`"neo4j"`), `NamespaceSystem` (`"system"`) or
-  `NamespaceSystemOntologies` (`"system_ontologies"`); the decoder refuses
+  (`"neo4j"`) or `NamespaceSystem` (`"system"`); the decoder refuses
   any other value as an ABI contract violation. This is the `USE`
   target when the statement carries a `USE` clause, otherwise the session
   namespace; a `USE`-routed statement reports its target without changing
@@ -230,9 +262,11 @@ alive:
   missing one is an ABI contract violation, never a zero value in its
   place.
 - `Result.Plan` — the statement's structured plan (LABS-418, ADR-0381) as typed
-  values: `*PlanDocument` (`Schema`, `Profiled`, `Statement`, `Root`), `PlanNode`
+  values: `*PlanDocument` (`Schema`, `Profiled`, `Statement`,
+  `StatementPeakWorkingSetBytes` — `*int64`, `nil` when zero or `EXPLAIN`,
+  ADR-0871 — `Root`), `PlanNode`
   (`Operator`, `Details`, `Identifiers`, `EstimatedRows`, `EstimateProvenance`, `Actual`, `Children`,
-  `Warnings`), `PlanActual` (the PROFILE metrics) and `PlanStart`; `nil` on a plain
+  `Warnings`), `PlanActual` (the PROFILE metrics; `Rows` is a `*int64`, `nil` when the engine did not count the operator's rows, ADR-0866; `PeakWorkingSetBytes` is a `*int64`, `nil` when zero, ADR-0871) and `PlanStart`; `nil` on a plain
   run. Each node's `Warnings` carry the operator's remedy-bearing notifications
   (ADR-0363), joined by operator id.
 - `Result.Notifications` — the statement's query notifications (ADR-0363) in
@@ -293,13 +327,10 @@ See [`examples/classify.go`](examples/classify.go).
 
 **Byte arrays (ADR-0327).** The engine's statement-scoped byte array enters only through Bolt or a Rust `Value::Bytes` parameter, never through this surface's own parameters. A result value holding one renders as a list of integers 0–255 (the `value_to_cypher` crossing) and its column stamps `BINARY`; byte arrays cannot be stored as properties.
 
-Namespaces (ADR-0117) are the fixed set `neo4j`, `system`,
-`system_ontologies`, matched case-insensitively; the namespace is the session
-default for statements without a `USE` clause. An unknown name fails with a
-message ending `Graph not found: <name>` (ADR-0146). `system_ontologies` is
-visible only under `RELATE_PREVIEW=ontology` (ADR-0593): without the opt-in
-`ConnectNamespace`/`SetNamespace` with it fail with the same rejection, and
-`SHOW DATABASES` lists the two CE rows.
+Namespaces (ADR-0117) are the fixed set `neo4j` and `system`, matched
+case-insensitively; the namespace is the session default for statements
+without a `USE` clause. Any other name fails with a message ending `Graph
+not found: <name>` (ADR-0146).
 `SetNamespace` fails while an explicit transaction is open with a message
 ending `Cannot change the namespace while a transaction is open.`
 

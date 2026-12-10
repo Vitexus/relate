@@ -10,15 +10,28 @@
 //! shards and encodes the rest. Kept parts outside every unit are kept as
 //! is, and an incremental rewrite absorbs no neighbour at all.
 
+mod columns;
+#[cfg(test)]
+pub(in crate::snapshot::native) use columns::walk_counts;
+mod pool;
+#[cfg(test)]
+pub(in crate::snapshot::native) use pool::with_pool_width;
 mod unit;
 
 use super::layout::{lay_out, Slot};
 use super::*;
 
 use std::ops::Range;
+use std::sync::Arc;
 
-use crate::codec::parquet::{file_ceiling, DecodedBudget};
-use unit::UnitWriter;
+use crate::codec::parquet::{file_ceiling, ColumnType, DecodedBudget};
+use columns::{decide_kind_columns, read_footers, sample_parts};
+use unit::{Inputs, UnitWriter};
+
+/// The column sets of the previous parts whose footers the checkpoint
+/// already read, by part path: the decision and every unit read a part's
+/// columns from here, so a footer is opened once per checkpoint.
+pub(super) type Footers = std::collections::HashMap<String, Vec<(String, ColumnType)>>;
 
 /// Rewrite one kind's previous `parts`, in any order, around its sorted
 /// `dirty` ids: lay them out over the sorted live `all_ids` with new
@@ -32,22 +45,132 @@ pub(super) fn rewrite(
     dirty: &[i64],
     w: i64,
 ) -> Result<(Vec<ShardPart>, Vec<String>)> {
+    // ADR-0864: a coalescing checkpoint reads clean shards anyway, so it
+    // also samples a few previous parts' footers for the columns the store
+    // promoted; an incremental one reads none beyond the parts it rewrites.
+    // The sample is taken before the layout consumes the parts.
+    let sample = if ctx.rewrite.absorbs() {
+        sample_parts(&parts)
+    } else {
+        Vec::new()
+    };
     // Decision 1: from here on the slots are disjoint.
     let (slots, mut retired) = lay_out(parts, all_ids, w);
+    // Every footer read on the way is kept: the hysteresis reads them and
+    // the units' carried columns reuse them.
+    let mut footers = Footers::new();
+    // The kind's promoted columns are decided once, before planning — the
+    // page envelope a file is cut for depends on how many columns it
+    // carries (ADR-0864) — and only when some slot is rewritten: a
+    // checkpoint that keeps every part never reads the counts. The parts
+    // about to be rewritten are read anyway, so their footers inform the
+    // hysteresis at no cost.
+    let rewrites = slots.iter().any(|slot| clean(slot, dirty).is_none());
+    if !rewrites {
+        // Every slot is a clean kept part (decision 4): all are reused
+        // verbatim, in id order, and nothing is decided or read.
+        let kept = slots.iter().filter_map(Slot::kept).cloned().collect();
+        return Ok((kept, retired));
+    }
+    let rewritten: Vec<&ShardPart> = slots
+        .iter()
+        .filter(|slot| clean(slot, dirty).is_none())
+        .filter_map(Slot::kept)
+        .collect();
+    read_footers(ctx, kind, rewritten, &mut footers)?;
+    let sample: Vec<&ShardPart> = sample.iter().collect();
+    let decision = decide_kind_columns(ctx, kind, &sample, &mut footers, all_ids)?;
+    let steps = plan_units(ctx, kind, &slots, all_ids, dirty, decision.planning_columns)?;
+    // Each unit's inputs are read once and shared by its file tasks; the
+    // files of every unit are one flat task list (ADR-0844). The paths of
+    // the kept parts a unit rewrites are retired with it: on a failure the
+    // whole rewrite is dropped, so none is retired.
+    let mut inputs = Vec::new();
+    let mut tasks = Vec::new();
+    for step in &steps {
+        if let Step::Rewrite(unit) = step {
+            let kept: Vec<&ShardPart> = slots[unit.slots.clone()]
+                .iter()
+                .filter_map(Slot::kept)
+                .collect();
+            retired.extend(kept.iter().map(|part| part.path.clone()));
+            let unit_index = inputs.len();
+            inputs.push(Inputs::new(
+                ctx,
+                kind,
+                &kept,
+                dirty,
+                &mut footers,
+                Arc::clone(&decision),
+            )?);
+            tasks.extend(unit.files.iter().map(|file| FileTask {
+                unit: unit_index,
+                file,
+            }));
+        }
+    }
+    let mut written = write_files(ctx, &tasks, &inputs, all_ids)?.into_iter();
     let mut out = Vec::with_capacity(slots.len());
-    for step in plan_units(ctx, kind, &slots, all_ids, dirty)? {
+    for step in steps {
         match step {
             // Decision 4: a part outside every unit is reused verbatim.
             Step::Keep(part) => out.push(part.clone()),
             Step::Rewrite(unit) => {
-                let kept: Vec<&ShardPart> =
-                    slots[unit.slots].iter().filter_map(Slot::kept).collect();
-                out.extend(UnitWriter::new(ctx, kind, &kept, dirty)?.write(&unit.files, all_ids)?);
-                retired.extend(kept.into_iter().map(|part| part.path.clone()));
+                for _ in &unit.files {
+                    out.extend(written.next().expect("one result per planned file"));
+                }
             }
         }
     }
     Ok((out, retired))
+}
+
+/// One planned file and the unit (an index into the units' inputs) it
+/// belongs to.
+struct FileTask<'a> {
+    unit: usize,
+    file: &'a Range<i64>,
+}
+
+/// Write every task's file on the pool (ADR-0844) and return each file's
+/// parts in task order. Every candidate any task created is owned by `ctx`,
+/// in task order, whether or not a later task failed: the caller removes
+/// them on error. The earliest failing task's error is the one returned.
+fn write_files(
+    ctx: &mut ShardWrite<'_>,
+    tasks: &[FileTask<'_>],
+    inputs: &[Inputs<'_>],
+    all_ids: &[i64],
+) -> Result<Vec<Vec<ShardPart>>> {
+    let (target, graph, ts, target_bytes, rewrite) =
+        (ctx.target, ctx.graph, ctx.ts, ctx.target_bytes, ctx.rewrite);
+    let results = pool::map_ordered(tasks.len(), |task| {
+        let FileTask { unit, file } = &tasks[task];
+        let mut owned = Vec::new();
+        let mut local = ShardWrite::new(target, graph, ts, target_bytes, rewrite, &mut owned);
+        let parts = UnitWriter::new(&mut local, &inputs[*unit]).write(file, all_ids);
+        // A failure stops the pool from claiming more files, and the
+        // candidates this task created are owned either way.
+        parts
+            .map(|parts| (parts, std::mem::take(&mut owned)))
+            .map_err(|error| (error, owned))
+    });
+    let mut written = Vec::with_capacity(tasks.len());
+    let mut failure = None;
+    for result in results {
+        match result {
+            Some(Ok((parts, owned))) => {
+                ctx.owned.extend(owned);
+                written.push(parts);
+            }
+            Some(Err((error, owned))) => {
+                ctx.owned.extend(owned);
+                failure.get_or_insert(error);
+            }
+            None => {}
+        }
+    }
+    failure.map_or(Ok(written), Err)
 }
 
 /// What planning does with each slot, in id order.
@@ -125,13 +248,14 @@ pub(super) fn plan_units<'s>(
     slots: &'s [Slot],
     all_ids: &[i64],
     dirty: &[i64],
+    columns: usize,
 ) -> Result<Vec<Step<'s>>> {
     let live = |range: &Range<i64>| ids_in(all_ids, range);
     // The id width of the union of `slots[lo..hi]`.
     let width = |lo: usize, hi: usize| slots[hi - 1].span().end - slots[lo].span().start;
     // One file's page envelope rows and byte cap.
     let max = Published {
-        rows: kind.page_envelope_rows() as u64,
+        rows: kind.page_envelope_rows(columns) as u64,
         bytes: ctx.file_cap(),
     };
     let mut steps = Vec::new();
@@ -144,7 +268,7 @@ pub(super) fn plan_units<'s>(
             continue;
         }
         let ids = live(&slot.span());
-        let (cuts, mut budget) = cut_seed(ctx, kind, ids)?;
+        let (cuts, mut budget) = cut_seed(ctx, kind, ids, columns)?;
         let (mut lo, mut hi) = (seed, seed + 1);
         if ctx.rewrite.absorbs() && cuts.is_empty() && budget.within() {
             // Decision 2: the merged range spans at most `MAX_WINDOW` ids,
@@ -204,8 +328,9 @@ fn cut_seed<'g>(
     ctx: &ShardWrite<'g>,
     kind: Kind,
     ids: &[i64],
+    columns: usize,
 ) -> Result<(Vec<i64>, DecodedBudget<'g>)> {
-    let mut budget = DecodedBudget::new(ctx.graph, ctx.ts, kind, ctx.target_bytes);
+    let mut budget = DecodedBudget::new(ctx.graph, ctx.ts, kind, ctx.target_bytes, columns);
     let cuts = budget.cut(ids)?;
     Ok((cuts, budget))
 }

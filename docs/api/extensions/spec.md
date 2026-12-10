@@ -181,7 +181,7 @@ package to version, no lockfile to pin, and nothing to publish.
 1. **Read the envelope.** One line on stdin, before anything else: a compact
    JSON object keyed by the manifest's flag names, each resolved to its
    declared default or to the value given on the command line. A declared
-   positional rides under its own name (`{"dir": "."}`). Nothing else
+   positional rides under the exact name the manifest declares (`{"DIR": "."}` for `"positional": {"name": "DIR"}`). Nothing else
    arrives — no argv, no `--database` value, no store path.
 2. **Speak JSON-RPC 2.0 over the same two pipes.** The child writes one
    request per line on stdout and reads the host's answers on stdin; ids
@@ -506,10 +506,11 @@ sanitization, so a package author can never forge a second line, ANSI, or
 control characters into the host's output.
 
 The uninstalled-name refusal is pinned byte-for-byte (ADR-0429 §7,
-LABS-552 §4) — discovery lists what is installed, it never fetches:
+ADR-0840) — discovery lists what is installed, it never fetches and
+never claims the channel carries the name:
 
 ```text
-Error: no installed action 'git-to-graph' — first-party extension available: relate extension install git-to-graph
+Error: no installed action 'git-to-graph' — 'relate extension list --available' lists the channel's packages; 'relate extension install git-to-graph' installs one
 Usage: relate run <name> [flags]
 Run 'relate run --help' for more information.
 ```
@@ -701,9 +702,12 @@ The verb opens no store, writes nothing and runs no tool: the handshake it
 answers publishes an empty, unlimited capacity, the session ends once the
 tool table is served, and the child's own walk never runs. Its two local
 reads — the package's provenance marker and the per-user trust store — are
-files, never a graph store, and nothing is fetched. So a check is safe
-against any store, needs no network, and proves the mount contract rather
-than the import. No `--database` is accepted — the directory is the whole
+files, never a graph store, and nothing is fetched. So a check cannot touch
+any store, needs no network, and proves the mount contract rather than the
+import. It is **not a sandbox**: stages `spawn` through `tools/list` start the
+package's own executable as a child process of the calling user, so a package
+runs its startup code (everything before it answers the handshake) during a
+check. Check only a package you would run. No `--database` is accepted — the directory is the whole
 invocation.
 
 Exit codes are the split of [Errors and exit codes](#errors-and-exit-codes): **2** for the package's

@@ -610,3 +610,298 @@ fn morsel_agg_mixed_node_and_node_prop_keys() {
     assert_eq!(res.rows[0][2], Value::Int(2));
     assert_eq!(res.rows[1][2], Value::Int(1));
 }
+
+#[test]
+fn rel8_1531_two_hop_fixed_endpoint_csr_intersect_pokec_q07_parity_and_self_loop() {
+    let b = Builder::new();
+    let u1 = b.prop_node("u1", &["User"], &[("ID", Value::Int(5867))]);
+    let u2 = b.prop_node("u2", &["User"], &[("ID", Value::Int(1891))]);
+    let mut mids = Vec::new();
+    for i in 0..40 {
+        let m = b.prop_node(&format!("m{i}"), &["User"], &[("ID", Value::Int(i))]);
+        mids.push(m);
+    }
+    // u1 knows 0..30; u2 knows 20..40 -> 10 common friends (20..30), plus parallel edge on m25.
+    for &m in &mids[0..30] {
+        b.rel(u1, m, "KNOWS", &[]);
+    }
+    for &m in &mids[20..40] {
+        b.rel(u2, m, "KNOWS", &[]);
+    }
+    b.rel(u2, mids[25], "KNOWS", &[]);
+    // Also attach noise edges from mids to other nodes to verify O(deg(u1)+deg(u2)) avoids expanding them.
+    for i in 0..30 {
+        b.rel(mids[i], mids[(i + 1) % 40], "KNOWS", &[]);
+    }
+    let g = b.done();
+    super::test_support::exec_autocommit(&g, "CREATE INDEX user_id FOR (u:User) ON (u.ID)")
+        .expect("index");
+
+    // Pokec q07: directed common friends count (with parallel edge multiplicity = 11)
+    let _ = super::morsel_two_hop_intersect::take_two_hop_intersect_engagements();
+    let q07 = "MATCH (:User {ID: 5867})-[:KNOWS]->(f:User)<-[:KNOWS]-(:User {ID: 1891}) \
+               RETURN count(f) AS common";
+    let q07_oracle = "MATCH (a:User {ID: 5867})-[:KNOWS]->(f:User)<-[:KNOWS]-(b:User {ID: 1891}) \
+                      WITH a, f, b RETURN count(f) AS common";
+    assert_eq!(exec_cypher(&g, q07).rows, exec_cypher(&g, q07_oracle).rows);
+    assert_eq!(exec_cypher(&g, q07).rows, vec![vec![Value::Int(11)]]);
+    assert!(
+        super::morsel_two_hop_intersect::take_two_hop_intersect_engagements() >= 1,
+        "Pokec q07 shape must engage bidirectional 2-hop CSR intersection"
+    );
+
+    // Same-endpoint (DifferentRelationships must exclude rid0 == rid1)
+    let q_same = "MATCH (:User {ID: 5867})-[:KNOWS]->(f:User)<-[:KNOWS]-(:User {ID: 5867}) \
+                  RETURN count(f) AS c";
+    let q_same_oracle =
+        "MATCH (a:User {ID: 5867})-[:KNOWS]->(f:User)<-[:KNOWS]-(b:User {ID: 5867}) \
+         WITH a, f, b RETURN count(f) AS c";
+    assert_eq!(
+        exec_cypher(&g, q_same).rows,
+        exec_cypher(&g, q_same_oracle).rows
+    );
+    assert_eq!(exec_cypher(&g, q_same).rows, vec![vec![Value::Int(0)]]);
+
+    // Undirected common neighbors with DISTINCT
+    let q_undir = "MATCH (:User {ID: 5867})-[:KNOWS]-(f:User)-[:KNOWS]-(:User {ID: 1891}) \
+                   RETURN count(DISTINCT f) AS mutual";
+    let q_undir_oracle =
+        "MATCH (a:User {ID: 5867})-[:KNOWS]-(f:User)-[:KNOWS]-(b:User {ID: 1891}) \
+         WITH a, f, b RETURN count(DISTINCT f) AS mutual";
+    assert_eq!(
+        exec_cypher(&g, q_undir).rows,
+        exec_cypher(&g, q_undir_oracle).rows
+    );
+
+    // Pokec q48: UNWIND pairs with row-dependent indexed endpoints {ID: pr[0]} / {ID: pr[1]}
+    let _ = super::morsel_two_hop_intersect::take_two_hop_intersect_engagements();
+    let q48 = "UNWIND [[5867, 1891], [5867, 5867]] AS pr \
+               MATCH (x:User {ID: pr[0]})-[:KNOWS]-(m:User)-[:KNOWS]-(y:User {ID: pr[1]}) \
+               RETURN pr[0] AS a, pr[1] AS b, count(DISTINCT m) AS mutual \
+               ORDER BY a, b";
+    let q48_oracle = "UNWIND [[5867, 1891], [5867, 5867]] AS pr \
+                      MATCH (x:User {ID: pr[0]})-[r0:KNOWS]-(m:User)-[r1:KNOWS]-(y:User {ID: pr[1]}) \
+                      RETURN pr[0] AS a, pr[1] AS b, count(DISTINCT m) AS mutual \
+                      ORDER BY a, b";
+    assert_eq!(exec_cypher(&g, q48).rows, exec_cypher(&g, q48_oracle).rows);
+    assert_eq!(
+        exec_cypher(&g, q48).rows,
+        vec![vec![Value::Int(5867), Value::Int(1891), Value::Int(10)]]
+    );
+    assert!(
+        super::morsel_two_hop_intersect::take_two_hop_intersect_engagements() >= 2,
+        "Pokec q48 shape must engage bidirectional 2-hop CSR intersection per UNWIND row"
+    );
+}
+
+#[test]
+fn morsel_agg_with_snw_q02_degree_fold_and_db_hits_o_of_v() {
+    let b = Builder::new();
+    let city = b.prop_node(
+        "c1",
+        &["City"],
+        &[
+            ("city", Value::String("Berlin".into())),
+            ("state", Value::String("BE".into())),
+            ("country", Value::String("DE".into())),
+        ],
+    );
+    let mut persons = Vec::new();
+    for i in 0..80 {
+        let p = b.prop_node(
+            &format!("p{i}"),
+            &["Person"],
+            &[("name", Value::String(format!("Person-{i}").into()))],
+        );
+        b.rel(p, city, "LIVES_IN", &[]);
+        persons.push(p);
+    }
+    // Dense FOLLOWS edges: person 42 gets 79 followers; others get <= 25.
+    for i in 0..80 {
+        if i != 42 {
+            b.rel(persons[i], persons[42], "FOLLOWS", &[]);
+        }
+        for step in 1..=20 {
+            let target = (i + step) % 80;
+            if target != 42 {
+                b.rel(persons[i], persons[target], "FOLLOWS", &[]);
+            }
+        }
+    }
+    let g = b.done();
+
+    let query = "MATCH (follower:Person)-[:FOLLOWS]->(person:Person) \
+                 WITH person, count(follower) AS followers \
+                 ORDER BY followers DESC LIMIT 1 \
+                 MATCH (person)-[:LIVES_IN]->(city:City) \
+                 RETURN person.name AS name, followers AS numFollowers, \
+                        city.city AS city, city.state AS state, city.country AS country";
+
+    let _ = take_path_fold_bindings();
+    let res = exec_cypher(&g, query);
+    assert!(
+        take_path_fold_bindings() > 0,
+        "SNW q02 WITH must route through MorselAgg"
+    );
+
+    let oracle_query = "MATCH (follower:Person)-[:FOLLOWS]->(person:Person) \
+                        WITH follower, person \
+                        WITH person, count(follower) AS followers \
+                        ORDER BY followers DESC LIMIT 1 \
+                        MATCH (person)-[:LIVES_IN]->(city:City) \
+                        RETURN person.name AS name, followers AS numFollowers, \
+                               city.city AS city, city.state AS state, city.country AS country";
+    let oracle = exec_cypher(&g, oracle_query);
+    assert_eq!(res.rows, oracle.rows);
+    assert_eq!(
+        res.rows,
+        vec![vec![
+            Value::String("Person-42".into()),
+            Value::Int(79),
+            Value::String("Berlin".into()),
+            Value::String("BE".into()),
+            Value::String("DE".into()),
+        ]]
+    );
+
+    // PROFILE DbHits for the folded 1-hop MATCH...WITH must be O(|V|) (~80),
+    // not O(|E|) (~1,679).
+    let records = super::test_support::profiled(&g, query);
+    let first_hits =
+        records[0].reads.hops + records[0].reads.neighbor_walks + records[0].reads.node_reads;
+    assert!(
+        first_hits < 500,
+        "expected O(|V|) degree-count db_hits (<500), got {first_hits}"
+    );
+}
+
+#[test]
+fn morsel_agg_with_order_skip_limit_where_and_subquery_scope() {
+    let b = Builder::new();
+    let p1 = b.prop_node("p1", &["Person"], &[("name", Value::String("A".into()))]);
+    let p2 = b.prop_node("p2", &["Person"], &[("name", Value::String("B".into()))]);
+    let p3 = b.prop_node("p3", &["Person"], &[("name", Value::String("C".into()))]);
+    let f1 = b.node("f1", &["Person"]);
+    let f2 = b.node("f2", &["Person"]);
+    let f3 = b.node("f3", &["Person"]);
+    // p1: 3, p2: 2, p3: 1
+    b.rel(f1, p1, "FOLLOWS", &[]);
+    b.rel(f2, p1, "FOLLOWS", &[]);
+    b.rel(f3, p1, "FOLLOWS", &[]);
+    b.rel(f1, p2, "FOLLOWS", &[]);
+    b.rel(f2, p2, "FOLLOWS", &[]);
+    b.rel(f1, p3, "FOLLOWS", &[]);
+    let g = b.done();
+
+    // 1. WITH ... ORDER BY ... SKIP ... LIMIT ... WHERE ...
+    // Cypher evaluates WHERE after SKIP/LIMIT!
+    let q_where = "MATCH (f:Person)-[:FOLLOWS]->(p:Person) \
+                   WITH p, count(f) AS c ORDER BY c DESC SKIP 1 LIMIT 2 WHERE c >= 2 \
+                   RETURN p.name AS name, c";
+    let q_where_oracle = "MATCH (f:Person)-[:FOLLOWS]->(p:Person) \
+                          WITH f, p \
+                          WITH p, count(f) AS c ORDER BY c DESC SKIP 1 LIMIT 2 WHERE c >= 2 \
+                          RETURN p.name AS name, c";
+    assert_eq!(
+        exec_cypher(&g, q_where).rows,
+        exec_cypher(&g, q_where_oracle).rows
+    );
+    assert_eq!(
+        exec_cypher(&g, q_where).rows,
+        vec![vec![Value::String("B".into()), Value::Int(2)]]
+    );
+
+    // 2. LIMIT 0 returns empty rows cleanly.
+    let q_lim0 = "MATCH (f:Person)-[:FOLLOWS]->(p:Person) \
+                  WITH p, count(f) AS c ORDER BY c DESC LIMIT 0 \
+                  RETURN p.name, c";
+    assert!(exec_cypher(&g, q_lim0).rows.is_empty());
+
+    // 3. Importing CALL subquery preserves outer scope bindings across folded WITH.
+    let q_call = "UNWIND [10, 20] AS tag \
+                  CALL { \
+                    WITH tag \
+                    MATCH (f:Person)-[:FOLLOWS]->(p:Person) \
+                    WITH p, count(f) AS c ORDER BY c DESC LIMIT 1 \
+                    RETURN p.name AS top, c \
+                  } \
+                  RETURN tag, top, c ORDER BY tag";
+    assert_eq!(
+        exec_cypher(&g, q_call).rows,
+        vec![
+            vec![Value::Int(10), Value::String("A".into()), Value::Int(3)],
+            vec![Value::Int(20), Value::String("A".into()), Value::Int(3)],
+        ]
+    );
+
+    // 4. Write-only tail after folded WITH must leave QueryResult empty (0 cols, 0 rows).
+    let write_res = super::test_support::exec_autocommit(
+        &g,
+        "MATCH (f:Person)-[:FOLLOWS]->(p:Person) \
+         WITH p, count(f) AS c ORDER BY c DESC LIMIT 1 \
+         CREATE (:Audit {cnt: c})",
+    )
+    .expect("write query succeeds");
+    assert!(write_res.columns.is_empty());
+    assert!(write_res.rows.is_empty());
+    assert_eq!(
+        exec_cypher(&g, "MATCH (a:Audit) RETURN a.cnt").rows,
+        vec![vec![Value::Int(3)]]
+    );
+}
+
+#[test]
+fn rel8_317_pokec_q38_q39_q14_constant_anchor_and_optional_antijoin_parity() {
+    let b = Builder::new();
+    let seed = b.prop_node("u0", &["User"], &[("ID", Value::Int(5867))]);
+    let mut friends = Vec::new();
+    let mut strangers = Vec::new();
+    for i in 1..=12 {
+        let f = b.prop_node(&format!("f{i}"), &["User"], &[("ID", Value::Int(i))]);
+        b.rel(seed, f, "KNOWS", &[]);
+        if i % 3 == 0 {
+            // Reciprocated friendship (q14)
+            b.rel(f, seed, "KNOWS", &[]);
+        }
+        friends.push(f);
+    }
+    for i in 100..120 {
+        let s = b.prop_node(&format!("s{i}"), &["User"], &[("ID", Value::Int(i))]);
+        strangers.push(s);
+    }
+    // Friends point to other friends (already known by seed) and strangers (not known by seed).
+    for (idx, &f) in friends.iter().enumerate() {
+        b.rel(f, friends[(idx + 1) % friends.len()], "KNOWS", &[]);
+        b.rel(f, strangers[idx % strangers.len()], "KNOWS", &[]);
+        b.rel(f, strangers[(idx + 3) % strangers.len()], "KNOWS", &[]);
+    }
+    let g = b.done();
+
+    // q38: constant-anchor NOT EXISTS inside 2-hop grouped MorselAgg
+    let q38 = "MATCH (u:User {ID: 5867})-[:KNOWS]->(f:User)-[:KNOWS]->(fof:User) \
+               WHERE fof <> u AND NOT EXISTS { (u)-[:KNOWS]->(fof) } \
+               RETURN fof.ID AS id, count(*) AS via ORDER BY via DESC, id LIMIT 10";
+    let q38_oracle = "MATCH (u:User {ID: 5867})-[:KNOWS]->(f:User)-[:KNOWS]->(fof:User) \
+                      WITH u, f, fof \
+                      WHERE fof <> u AND NOT EXISTS { (u)-[:KNOWS]->(fof) } \
+                      RETURN fof.ID AS id, count(*) AS via ORDER BY via DESC, id LIMIT 10";
+    assert_eq!(exec_cypher(&g, q38).rows, exec_cypher(&g, q38_oracle).rows);
+
+    // q39: OPTIONAL MATCH ... WITH fof, k WHERE k IS NULL fused into NOT (u)-[:KNOWS]->(fof)
+    let q39 = "MATCH (u:User {ID: 5867})-[:KNOWS]->(:User)-[:KNOWS]->(fof:User) \
+               WHERE fof <> u \
+               OPTIONAL MATCH (u)-[k:KNOWS]->(fof) \
+               WITH fof, k \
+               WHERE k IS NULL \
+               RETURN count(DISTINCT fof) AS strangers";
+    let q39_oracle = "MATCH (u:User {ID: 5867})-[:KNOWS]->(:User)-[:KNOWS]->(fof:User) \
+                      WHERE fof <> u AND NOT EXISTS { (u)-[:KNOWS]->(fof) } \
+                      RETURN count(DISTINCT fof) AS strangers";
+    assert_eq!(exec_cypher(&g, q39).rows, exec_cypher(&g, q39_oracle).rows);
+
+    // q14: constant-anchor pattern predicate (f)-[:KNOWS]->(u)
+    let q14 = "MATCH (u:User {ID: 5867})-[:KNOWS]->(f:User) \
+               WHERE (f)-[:KNOWS]->(u) \
+               RETURN count(f) AS reciprocated";
+    assert_eq!(exec_cypher(&g, q14).rows, vec![vec![Value::Int(4)]]);
+}

@@ -22,8 +22,15 @@ separate data copy; the files you already edit are the durable store.
 
 ## Opening a vault
 
-Point `--database` at a folder and opt in with `--snapshot-format
-markdown` — a plain folder of markdown never auto-detects as a store.
+For a **writable** open, point `--database` at a folder and opt in with
+`--snapshot-format markdown` — a plain folder of markdown never
+auto-detects for a writable open. For **read-only or ephemeral queries**
+(`relate --load <dir>` or `relate -d <dir> --read-only`), an
+unbootstrapped vault auto-detects from `.md` files or a committed
+ontology (`ontology.yaml`, `ontology.json`, or `relate.yaml`
+`markdown.ontology`) and loads directly into memory with zero disk
+mutations — no `.relate/` sidecar or lock files created
+([ADR-0807](../adr/0807-read-only-unbootstrapped-markdown-vault-load.md)).
 The folder can be:
 
 - **empty** — a new vault. Write with Cypher and the notes appear:
@@ -51,8 +58,8 @@ The folder can be:
 is `OpenOptions::snapshot_codec`. Once a vault has a
 `.relate/manifest.json`, it opens as a markdown store from then on
 without the flag. Without the opt-in, a first open of a folder that
-already holds notes refuses with `ambiguous legacy storage role …
-explicit offline migration required` — add the flag and open again.
+already holds notes refuses with `<path> holds files but is not a
+relate store; …` — add the flag and open again.
 
 ### Copying an existing store into a vault
 
@@ -173,6 +180,13 @@ re-renders the canonical form (`## notes` on its own line, the kept
 title heading as the first content line, the first section bare) — same
 values, normalized layout.
 
+An **empty** body property has no section to live in — a blank section
+re-parses as absent — so it is written to the frontmatter as
+`extra: ""`. To fill it in by hand, add the `## extra` section **and
+delete the `extra: ""` frontmatter key**: a key and a section for the
+same property collide, and the open refuses with an error naming the
+property and the key to remove (ADR-0460).
+
 The configuration is recorded in `.relate/manifest.json` at
 every checkpoint, so **you only pass the flag when changing it** — every
 later open (including plain Obsidian-side edits while closed) uses the
@@ -194,6 +208,33 @@ longer in the list become part of the first property's text.
   WAL), a vault digest guard fails closed rather than replaying over
   your edits. An engine-side journal recovers its own crashed
   checkpoints automatically.
+
+## Try it: the Odyssey example vault
+
+The repository ships a small vault to experiment on: 27 files of
+`Character`, `Creature`, `Event` and `Place` notes in
+[`relate/relate-storage/tests/fixtures/odyssey-vault/`](../../relate/relate-storage/tests/fixtures/odyssey-vault/README.md).
+Open it read-only, so nothing in the folder changes:
+
+```console
+$ relate -d relate/relate-storage/tests/fixtures/odyssey-vault --read-only \
+    "MATCH (a)-[r]->(b) RETURN labels(a)[0] AS from, type(r) AS rel, labels(b)[0] AS to, count(*) AS n ORDER BY n DESC LIMIT 3"
+```
+
+```text
++-------------+---------------+------------+---+
+| from        | rel           | to         | n |
++-------------+---------------+------------+---+
+| "Character" | "RULES"       | "Place"    | 4 |
+| "Character" | "ENCOUNTERED" | "Creature" | 4 |
+| "Character" | "RESIDES_IN"  | "Place"    | 3 |
++-------------+---------------+------------+---+
+```
+
+Copy the folder and open the copy writable with `--snapshot-format markdown`
+to see the sidecar, the views and the file edits a write produces. The
+[demo notebook](../../examples/python/obsidian_vault_demo.ipynb) runs the
+same vault from Python.
 
 ## Serving the vault to Neo4j tools
 
@@ -227,4 +268,18 @@ deleted — the store is bidirectional by design. That includes notes at
 the vault root, which load under `:Vault`: in a vault that is also a
 git repository, a `README.md` at the root is a `:Vault` node, and a
 label-less delete such as `MATCH (n) DETACH DELETE n` removes it. Keep
-repository files out of the vault root, or scope deletes by label.
+repository files out of the vault root, scope deletes by label, or
+declare them in the vault's `relate.yaml` so the walk never admits them
+([ADR-0804](../adr/0804-markdown-exclude-vault-walk.md)):
+
+```yaml
+version: 1
+markdown:
+  exclude:
+    - README.md
+    - PLAN.md
+```
+
+An excluded file is never loaded, so it is never a node and no delete
+can remove it; `SHOW SETTINGS` reports the resolved list as
+`relate.markdown.exclude`.

@@ -32,17 +32,22 @@ Console.WriteLine(answer.Scalar<long>()); // 42
   `Namespace` and `QueryType` describe the statement, not the session default.
 - Bind values as parameters. Embedded NUL is rejected in C-string inputs,
   including query text and parameter keys, but preserved in string values.
+  Lone UTF-16 surrogates are rejected everywhere with `ArgumentException`
+  naming the offending argument, instead of silently sent as U+FFFD; valid
+  surrogate pairs round-trip.
 - Async schedules synchronous native work. Cancellation stops queued calls,
   not a statement already executing. BCL temporals have 100 ns precision and
   years 1–9999; durations retain their original components.
-- Inspect `RelateException.Code`, `GqlStatus`, `Stage`, `IsRetryable` and
-  `Kind` (the machine binding kind, ADR-0745: `"StorageError"`,
+- Inspect `RelateException.Code`, `GqlStatus`, `Stage`, `IsRetryable`,
+  `Position` (an `ErrorPosition(Line, Column, Offset)` when the engine located
+  the error in the statement, ADR-0824; null otherwise) and `Kind` (the machine binding kind, ADR-0745: `"StorageError"`,
   `"SyntaxError"`, `"WriteConflict"` — branch on it; the message is the
   engine's own text for every engine error but the engine-internal
   variant, ADR-0745).
   Commit can fail and must be included in retry handling.
 - **Statement timeout (ADR-0692):** `connection.SetStatementTimeout(TimeSpan)` bounds each statement on the connection (`TimeSpan.Zero` clears; the default is none). A statement past it throws `RelateException` with code `…TransactionTimedOutClientConfiguration`; the connection stays usable.
 - **Classification without execution (ADR-0773):** `connection.Classify(cypher, parameters)` (and `ClassifyAsync`) plan the statement **as sent** and never execute it: the `QueryResult` carries `QueryType`, `PlanJson` and `Notifications`, no records. `Classify("PROFILE CREATE (n)")` answers `QueryType.Write` and creates nothing; a syntax error throws the same text `Query` reports (no `EXPLAIN` prefix).
+- **Bundle bytes (ADR-0835):** `RelateDatabase.OpenBytes(bytes)` opens a `.rl` bundle's exact bytes as a read-only view — no host file, no lock; writes and `Checkpoint` throw the read-only refusal; malformed bytes throw a storage-class `RelateException` (`Kind` `"StorageError"`), never an empty database. `CloneFromBytes(bytes, dest)` publishes the same bytes into a new writable store (`.rl`/`.cl` suffix = bundle, anything else a directory; an existing destination is refused; a refused source leaves no destination) — then `Open(dest)` opens it writable. `OpenBytes` takes a `ReadOnlySpan<byte>` or `byte[]`; the async twins take a `ReadOnlyMemory<byte>` or `byte[]`.
 
 ## Spec
 

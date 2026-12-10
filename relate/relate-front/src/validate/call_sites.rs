@@ -5,6 +5,7 @@
 //! validator and the local-procedure resolver alike.
 
 use relate_error::{EngineError, ErrorKind};
+use relate_model::HasSpan;
 use relate_parser::{Clause, Statement, YieldMode};
 
 use crate::ast::collect::union_chain;
@@ -138,20 +139,22 @@ pub(crate) fn validate_call_sites(clauses: &[Clause], site: CallSite) -> Result<
             return Err(EngineError::semantic(
                 ErrorKind::UnexpectedSyntax,
                 "InvalidArgumentPassingMode: a procedure call is missing parentheses".to_string(),
-            ));
+            )
+            .located(clause.span()));
         }
         if filtered && site.is_standalone() {
             return Err(EngineError::semantic(
                 ErrorKind::InvalidClauseComposition,
-                "InvalidClauseComposition: a standalone call cannot carry a WHERE clause"
-                    .to_string(),
-            ));
+                "a standalone call cannot carry a WHERE clause".to_string(),
+            )
+            .located(clause.span()));
         }
         if cp.yields.mode() == YieldMode::Star && !site.is_standalone() {
             return Err(EngineError::semantic(
                 ErrorKind::UnexpectedSyntax,
                 "YIELD * is not allowed in in-query CALL".to_string(),
-            ));
+            )
+            .located(clause.span()));
         }
     }
     if let Some(offending) = site.refused_concluding_call(clauses) {
@@ -161,7 +164,8 @@ pub(crate) fn validate_call_sites(clauses: &[Clause], site: CallSite) -> Result<
                 "incomplete query: a query cannot conclude with {} together with YIELD",
                 offending.keyword()
             ),
-        ));
+        )
+        .located(offending.span()));
     }
     Ok(())
 }
@@ -188,6 +192,17 @@ pub(crate) fn validate_statement_call_sites(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_call_with_where_renders_single_kind_prefix() {
+        let stmt = relate_parser::parse("CALL db.labels() YIELD label WHERE label = 'A'").unwrap();
+        let err = validate_call_sites(&stmt.clauses, CallSite::Standalone).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidClauseComposition);
+        assert_eq!(
+            err.to_string(),
+            "InvalidClauseComposition: a standalone call cannot carry a WHERE clause"
+        );
+    }
 
     #[test]
     fn the_concluding_call_rejection_names_the_clause() {

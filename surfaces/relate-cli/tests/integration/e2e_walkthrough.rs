@@ -48,7 +48,7 @@ use support::extensions::{
 use support::importers::{importer_bin, GIT_MANIFEST};
 // Only the `full`-bundle help-golden test lists the compiled codecs.
 #[cfg(feature = "full")]
-use support::compiled_codecs;
+use support::help_fixture_rows;
 use support::{query_count, run_cli, tempdir, CliRunOptions as Opts};
 
 /// The channel index fixture (the committed `extensions.json`) and a
@@ -126,16 +126,17 @@ fn the_labs_552_walkthrough_runs_on_a_fresh_install() {
     let extensions = extensions_dir(tmp.path());
 
     // Fresh install, nothing yet: the walkthrough's own name fails
-    // closed with the pinned discovery text (LABS-552 §4), byte for
-    // byte, naming the first-party install path.
+    // closed with the discovery error (ADR-0429 §7's shape, ADR-0840's
+    // wording), byte for byte, naming the two discovery verbs.
     let (status, stdout, stderr) = run_in_xdg(&["run", "git-to-graph"], &xdg);
     assert_eq!(status.code(), Some(2), "{stderr}");
     assert!(stdout.is_empty(), "stdout: {stdout}");
     assert_eq!(
         stderr,
         format!(
-            "Error: no installed action 'git-to-graph' — first-party extension available: \
-              relate extension install git-to-graph\n\
+            "Error: no installed action 'git-to-graph' — 'relate extension list --available' \
+              lists the channel's packages; 'relate extension install git-to-graph' installs \
+              one\n\
               {RUN_USAGE}\n{RUN_HINT}\n"
         )
     );
@@ -426,12 +427,40 @@ fn line_diff<'a>(old: &[&'a str], new: &[&'a str]) -> (Vec<&'a str>, Vec<&'a str
     (removed, added)
 }
 
-/// One help-delta fixture's rows: its non-empty, non-comment lines — the
-/// one fixture grammar, spelled once for both files the golden reads.
+/// A `#[feature NAME]` block's rows follow the build's feature, rows outside
+/// a block always stay, and the `{codecs}` placeholder splices the build's
+/// codec set.
 #[cfg(feature = "full")]
-fn fixture_rows(text: &str) -> impl Iterator<Item = &str> {
-    text.lines()
-        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+#[test]
+fn a_help_fixture_feature_block_follows_the_build_feature() {
+    let rows = help_fixture_rows(
+        "# comment\nbefore\n\n#[feature vortex-store]\n  gated {codecs}\n#[end]\nafter\n",
+    );
+    let mut want = vec!["before".to_owned()];
+    if cfg!(feature = "vortex-store") {
+        want.push(format!("  gated {}", support::compiled_codecs()));
+    }
+    want.push("after".to_owned());
+    assert_eq!(rows, want);
+}
+
+/// A near-miss directive (wrong case, indented, missing `]`, an unknown
+/// feature, an unterminated block) fails loudly instead of being read as a
+/// help row or a comment.
+#[cfg(feature = "full")]
+#[test]
+fn a_malformed_help_fixture_directive_fails_loudly() {
+    for text in [
+        "#[Feature vortex-store]\nrow\n#[end]\n",
+        "  #[feature vortex-store]\nrow\n#[end]\n",
+        "#[feature vortex-store\nrow\n#[end]\n",
+        "#[feature no-such-feature]\nrow\n#[end]\n",
+        "#[feature vortex-store]\nrow\n",
+        "row\n#[end]\n",
+    ] {
+        let outcome = std::panic::catch_unwind(|| help_fixture_rows(text));
+        assert!(outcome.is_err(), "must reject {text:?}");
+    }
 }
 
 /// LABS-552's `--help` acceptance as a golden comparison: the final
@@ -450,19 +479,12 @@ fn the_top_level_help_differs_from_pre_feature_main_by_exactly_the_feature_rows(
     let pre: Vec<&str> = PRE_FEATURE_HELP.lines().collect();
     let now: Vec<&str> = current.lines().collect();
     let (removed, added) = line_diff(&pre, &now);
-    let expected_removed: Vec<&str> = fixture_rows(include_str!(
+    let expected_removed = help_fixture_rows(include_str!(
         "../fixtures/walkthrough/expected-help-removed.txt"
-    ))
-    .collect();
-    // The gained snapshot-format row's codec set derives from the build
-    // (`compiled_codecs`, over `compiled()`'s pinned order) — the added
-    // fixture's `{codecs}` placeholder splices it in, so a codec change
-    // fails here without a golden re-capture.
-    let expected_added: Vec<String> = fixture_rows(include_str!(
+    ));
+    let expected_added = help_fixture_rows(include_str!(
         "../fixtures/walkthrough/expected-help-added.txt"
-    ))
-    .map(|line| line.replace("{codecs}", &compiled_codecs()))
-    .collect();
+    ));
     assert!(!expected_removed.is_empty() && !expected_added.is_empty());
     assert_eq!(
         removed, expected_removed,

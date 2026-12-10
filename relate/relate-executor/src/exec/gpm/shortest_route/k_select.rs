@@ -24,6 +24,7 @@ use crate::shortest::class_walk::ClassWalk;
 use super::super::selector::tie_break;
 use super::super::sink::MatchedSink;
 use super::guard::Keep;
+use super::ladder::LadderGate;
 use super::route::Route;
 
 /// Fixed bytes charged per retained candidate beyond its sequences.
@@ -42,17 +43,8 @@ pub(super) fn select_k(
     let mut walk = ClassWalk::new(&route.search, s, e);
     // Trails emitted (`Paths`) or non-empty classes completed (`Groups`).
     let mut taken = 0usize;
-    let mut endpoints_checked = false;
-    for length in route.shape.min..=max {
-        if route.halted() {
-            break;
-        }
-        if length > 0 && !endpoints_checked {
-            endpoints_checked = true;
-            if !route.qpp_endpoints_admitted(s, e)? {
-                break;
-            }
-        }
+    let mut gate = LadderGate::skipping_to_closed((s, e), route.shape.min, max);
+    while let Some(length) = gate.next(route)? {
         // Whether this class completed the selection: `k` trails (or
         // groups) taken. A halted sink ends the walk through the one
         // exit test below.

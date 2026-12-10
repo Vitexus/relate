@@ -56,7 +56,7 @@
 //! - The `KEY`/`UNIQUE` constraint entries — the decode-expanded
 //!   `key`/`unique` flags beside the document's explicit objects, one
 //!   uniform compilation — become constraint definitions over the
-//!   listed properties' resolved names, composite and sorted by name
+//!   listed properties' ids, composite and sorted by id
 //!   when the list has more than one entry, keeping the entry's `name`
 //!   (the library's generated name for a flag entry, the document's
 //!   own for an explicit one). `PROPERTY_TYPE` entries fail loudly: the
@@ -89,7 +89,7 @@
 //! skipped: element `aliases`, `description`, `reference`, a node's
 //! optional labels, a relationship's endpoint cardinalities, and the
 //! property-level `one_of`, `pattern`, `description`, `reference` and
-//! `aliases`. The rest — the property, constraint and index `name`s,
+//! `aliases`. The rest — the constraint and index `name`s,
 //! every extension payload, the document metadata — is neither compiled
 //! nor reported: the stored document is the sole source of truth, and
 //! no graph is derived from it (ADR-0229 §3).
@@ -114,6 +114,7 @@ mod relationships;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use ontology_graph_spec::model::GraphModel;
@@ -126,15 +127,256 @@ use crate::OntologyError;
 use element::{Element, ElementDecorations, ElementKind};
 use relationships::compile_relationship_types;
 
+/// One skipped property, as a property-level skip carries it: the
+/// property's **id** — the wire `property` cell, what joins the report
+/// back onto the document's ids, and since spec 2.0.0 removed the
+/// property display `name` member also the message's spelling
+/// (ADR-0826's report shape keeps its cells; the id/name split the
+/// old resolution fed them died with the member, ADR-0874 §2).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SkippedProperty {
+    /// The property's id in the element's map.
+    pub id: String,
+}
+
+impl SkippedProperty {
+    /// One skipped property from the document's entry: its id.
+    pub fn of(id: &str) -> Self {
+        Self { id: id.to_string() }
+    }
+}
+
+/// One skip report: a construct the conversion left out, answered as
+/// one entry of `db.ontology.apply`'s `skipped` column (ADR-0826). The
+/// report carries its source as typed data — the facet, private, with
+/// the property witness folded into the property-level variants so a
+/// propertyless property report is unrepresentable — and the answer's
+/// cells ([`Self::kind`], [`Self::message`], [`Self::property`])
+/// render from it.
+#[derive(Debug, Clone)]
+pub struct SkipReport {
+    /// The owning element's id — the document map key, or the
+    /// relationship type for a multi-pair type report.
+    pub element: String,
+    /// The skip's source, as typed data.
+    facet: SkipFacet,
+}
+
+/// The skip kind vocabulary (ADR-0826): the one closed classification,
+/// spelled exactly as the reference contract's four tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkipKind {
+    /// A property type the graph-type body cannot express
+    /// (`ANY`, `LIST<ANY>`, a dimensionless `VECTOR<…>`).
+    NotRepresentableType,
+    /// A descriptive member with no graph-type equivalent.
+    NoEquivalent,
+    /// An element whose content is all unrepresentable.
+    EmptyElement,
+    /// A relationship type declared across several distinct endpoint
+    /// pairs (ADR-0668).
+    AmbiguousRelationshipType,
+}
+
+impl SkipKind {
+    /// The token the apply row's `kind` cell answers.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRepresentableType => "NOT_REPRESENTABLE_TYPE",
+            Self::NoEquivalent => "NO_EQUIVALENT",
+            Self::EmptyElement => "EMPTY_ELEMENT",
+            Self::AmbiguousRelationshipType => "AMBIGUOUS_RELATIONSHIP_TYPE",
+        }
+    }
+}
+
+/// What was skipped, as typed data — the report's one source of truth;
+/// [`SkipReport::kind`], [`SkipReport::message`] and
+/// [`SkipReport::property`] render from it. Not part of the crate's
+/// public contract: the apply row's four wire cells are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SkipFacet {
+    /// A decoration on the element itself — `aliases`, `optional
+    /// labels`, `description` or `reference`.
+    Decoration { member: &'static str },
+    /// A decoration on one property — `pattern`, `one_of`,
+    /// `description`, `reference` or `alias` (singular, the
+    /// property-level spelling).
+    PropertyDecoration {
+        property: SkippedProperty,
+        member: &'static str,
+    },
+    /// A property type the body cannot express — `ANY`, `LIST<ANY>`,
+    /// a dimensionless `VECTOR<…>`: the words name the form.
+    Unrepresentable {
+        property: SkippedProperty,
+        what: Cow<'static, str>,
+    },
+    /// An element whose content is all unrepresentable.
+    EmptyElement,
+    /// A relationship type declared across several distinct endpoint
+    /// pairs (ADR-0668).
+    AmbiguousType,
+    /// One endpoint's cardinality — `count`/`min_count`/`max_count`.
+    Cardinality { end: &'static str },
+}
+
+impl SkipReport {
+    /// An element-level decoration report (see [`SkipFacet::Decoration`]).
+    pub fn decoration(element: &str, member: &'static str) -> Self {
+        Self {
+            element: element.to_string(),
+            facet: SkipFacet::Decoration { member },
+        }
+    }
+
+    /// A property-level decoration report (see
+    /// [`SkipFacet::PropertyDecoration`]).
+    pub fn property_decoration(element: &str, id: &str, member: &'static str) -> Self {
+        Self {
+            element: element.to_string(),
+            facet: SkipFacet::PropertyDecoration {
+                property: SkippedProperty::of(id),
+                member,
+            },
+        }
+    }
+
+    /// An unrepresentable property type (see
+    /// [`SkipFacet::Unrepresentable`]).
+    pub fn unrepresentable(element: &str, id: &str, what: Cow<'static, str>) -> Self {
+        Self {
+            element: element.to_string(),
+            facet: SkipFacet::Unrepresentable {
+                property: SkippedProperty::of(id),
+                what,
+            },
+        }
+    }
+
+    /// An element whose content is all unrepresentable (see
+    /// [`SkipFacet::EmptyElement`]): the element type is dropped.
+    pub fn empty_element(element: &str) -> Self {
+        Self {
+            element: element.to_string(),
+            facet: SkipFacet::EmptyElement,
+        }
+    }
+
+    /// A relationship type declared across several distinct endpoint
+    /// pairs (see [`SkipFacet::AmbiguousType`], ADR-0668): it defines
+    /// no graph type at all.
+    pub fn ambiguous_type(rel_type: &str) -> Self {
+        Self {
+            element: rel_type.to_string(),
+            facet: SkipFacet::AmbiguousType,
+        }
+    }
+
+    /// One endpoint's cardinality report (see [`SkipFacet::Cardinality`]).
+    pub fn cardinality(rel_id: &str, end: &'static str) -> Self {
+        Self {
+            element: rel_id.to_string(),
+            facet: SkipFacet::Cardinality { end },
+        }
+    }
+
+    /// The report's `property` cell — the skipped property's id, read
+    /// from the facet; `None` for the element-level facets, which
+    /// carry no witness by construction.
+    #[must_use]
+    pub fn property(&self) -> Option<&SkippedProperty> {
+        match &self.facet {
+            SkipFacet::PropertyDecoration { property, .. }
+            | SkipFacet::Unrepresentable { property, .. } => Some(property),
+            SkipFacet::Decoration { .. }
+            | SkipFacet::EmptyElement
+            | SkipFacet::AmbiguousType
+            | SkipFacet::Cardinality { .. } => None,
+        }
+    }
+
+    /// The report's `kind` cell — the closed vocabulary's token,
+    /// rendered from the facet.
+    #[must_use]
+    pub fn kind(&self) -> SkipKind {
+        match self.facet {
+            SkipFacet::Decoration { .. }
+            | SkipFacet::PropertyDecoration { .. }
+            | SkipFacet::Cardinality { .. } => SkipKind::NoEquivalent,
+            SkipFacet::Unrepresentable { .. } => SkipKind::NotRepresentableType,
+            SkipFacet::EmptyElement => SkipKind::EmptyElement,
+            SkipFacet::AmbiguousType => SkipKind::AmbiguousRelationshipType,
+        }
+    }
+
+    /// The report's `message` cell — the human-readable report, in the
+    /// reference contract's exact templates, rendered from the facet:
+    /// `"<what> on <where>"`, a property named by its id.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match &self.facet {
+            SkipFacet::Decoration { member } => format!("{member} on {}", self.element),
+            SkipFacet::PropertyDecoration { property, member } => {
+                format!("{member} on {}.{}", self.element, property.id)
+            }
+            SkipFacet::Unrepresentable { property, what } => {
+                format!(
+                    "{what} {}.{} (not representable)",
+                    self.element, property.id
+                )
+            }
+            SkipFacet::EmptyElement => {
+                format!("element type {} has no representable content", self.element)
+            }
+            SkipFacet::AmbiguousType => format!(
+                "relationship type {} is declared by multiple entries, none of which is applied",
+                self.element
+            ),
+            SkipFacet::Cardinality { end } => format!("cardinality on {}.{end}", self.element),
+        }
+    }
+}
+
+/// The answer's own ordering (ADR-0826): by message first — the
+/// reference's sort — with the full report as the deterministic
+/// tiebreak, so equal reports sort adjacent for the dedup. Equality is
+/// the ordering's: two reports answering identical cells compare
+/// equal, whatever their facet.
+impl Ord for SkipReport {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.message()
+            .cmp(&other.message())
+            .then_with(|| self.element.cmp(&other.element))
+            .then_with(|| self.property().cmp(&other.property()))
+            .then_with(|| self.kind().cmp(&other.kind()))
+    }
+}
+
+impl PartialOrd for SkipReport {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for SkipReport {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for SkipReport {}
+
 /// The conversion's result: the compiled CIP-176 body and the skip
-/// reports — the descriptive constructs the conversion left out, each
-/// as `"<what> on <where>"`, distinct and sorted.
+/// reports — the constructs the conversion left out, each one
+/// structured report, distinct and sorted by message (ADR-0826).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphTypeMapping {
     /// The compiled graph-type body, in the parser's canonical form.
     pub body: GraphTypeBody,
-    /// What the conversion skipped, distinct and sorted.
-    pub skipped: Vec<String>,
+    /// What the conversion skipped, distinct and sorted by message.
+    pub skipped: Vec<SkipReport>,
 }
 
 /// Compile a decoded ontology document into the CIP-176 graph-type
@@ -160,7 +402,7 @@ pub struct GraphTypeMapping {
 /// name that would be declared or asserted, two properties resolving to
 /// one name, or a non-positive vector dimension (ADR-0364 §5.4).
 pub fn to_graph_type_body(doc: &GraphModel) -> Result<GraphTypeMapping, OntologyError> {
-    let mut skipped: Vec<String> = Vec::new();
+    let mut skipped: Vec<SkipReport> = Vec::new();
     let mut constraints: Vec<GraphTypeConstraintSpec> = Vec::new();
     // Finalize edge specs after node compilation so endpoints naming a
     // dropped node (no representable content) emit plain label
@@ -177,7 +419,10 @@ pub fn to_graph_type_body(doc: &GraphModel) -> Result<GraphTypeMapping, Ontology
         .map(|edge| edge.into_spec(&declared_node_labels))
         .collect();
 
-    // The mapper's one reported shape: distinct, sorted.
+    // The mapper's one reported shape (ADR-0826): distinct, sorted by
+    // message — the reference's ordering — through the report's own
+    // `Ord` (message first, the full report as the tiebreak), so equal
+    // reports sort adjacent for the dedup.
     skipped.sort();
     skipped.dedup();
 
@@ -202,7 +447,7 @@ pub fn to_graph_type_body(doc: &GraphModel) -> Result<GraphTypeMapping, Ontology
 /// constraint definitions accumulate into `constraints`.
 fn compile_node_types(
     doc: &GraphModel,
-    skipped: &mut Vec<String>,
+    skipped: &mut Vec<SkipReport>,
     constraints: &mut Vec<GraphTypeConstraintSpec>,
 ) -> Result<Vec<GraphTypeNodeTypeSpec>, OntologyError> {
     let mut node_types = Vec::with_capacity(doc.nodes.len());
@@ -230,27 +475,21 @@ fn compile_node_types(
                 ),
             ));
         }
-        let element = Element {
-            key: key.as_str(),
-            kind: ElementKind::Node,
-            properties: &entry.properties,
-            constraints: &entry.constraints,
-        };
-        // The one element-compilation prelude: declarations, resolution
-        // tables and every element-level skip report (the optional
-        // labels included, ADR-0667).
-        let compiled = element.compile(ElementDecorations::of_node(entry), skipped)?;
-        // The compiled-or-dropped verdict as one value: the spec is
-        // built here when the entry has representable content, and the
-        // constraint target's `implies` is derived from it — never a
-        // bool beside its own negation. A dropped element's
-        // constraints stay as definitions on the label, aimed without
-        // implying a declared node type.
-        let spec = if compiled.declarations.is_empty() && entry.labels.implied.is_empty() {
-            skipped.push(format!("element type {} has no representable content", key));
-            None
+        let element = Element::of_node(key, entry);
+        // The one element-compilation prelude: declarations and every
+        // element-level skip report (the optional labels included,
+        // ADR-0667).
+        let declarations = element.compile(ElementDecorations::of_node(entry), skipped)?;
+        // The compiled-or-dropped verdict, consumed once: the spec is
+        // pushed here when the entry has representable content, and
+        // the constraint target's `implies` is derived from the same
+        // match — a dropped element's constraints stay as definitions
+        // on the label, aimed without implying a declared node type.
+        let target = if declarations.is_empty() && entry.labels.implied.is_empty() {
+            skipped.push(SkipReport::empty_element(key));
+            label_ref(label, false)
         } else {
-            Some(GraphTypeNodeTypeSpec {
+            node_types.push(GraphTypeNodeTypeSpec {
                 alias: None,
                 identifying_label: SmallName::from_name(label),
                 implied_labels: entry
@@ -259,14 +498,11 @@ fn compile_node_types(
                     .iter()
                     .map(|l| SmallName::from_name(l.as_str()))
                     .collect(),
-                properties: compiled.declarations,
-            })
+                properties: declarations,
+            });
+            label_ref(label, true)
         };
-        let target = label_ref(label, spec.is_some());
-        if let Some(spec) = spec {
-            node_types.push(spec);
-        }
-        constraints.extend(element.constraint_specs(&compiled.names, target)?);
+        constraints.extend(element.constraint_specs(target)?);
     }
     Ok(node_types)
 }

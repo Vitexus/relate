@@ -20,11 +20,12 @@ use super::ExecGraph;
 /// constant and in ADR-0395/ADR-0669/ADR-0670.
 pub use crate::memory::NESTED_EVAL_BUDGET;
 
-/// The per-top-level-statement nested-evaluation counter (ADR-0395): one
-/// shared cell per statement, owned by the execution view beside
+/// The nested-evaluation counter (ADR-0395): one shared cell per budget
+/// window — a top-level statement, or one `IN TRANSACTIONS` batch
+/// (ADR-0845) — owned by the execution view beside
 /// `cancel_ticks` — the one per-statement state container both the
-/// statement engine and the expression layer reach — so nesting never
-/// resets it: every nested entry ticks [`ExecGraph::nested_evals`], never
+/// statement engine and the expression layer reach — so no nested
+/// context resets it: every nested entry ticks [`ExecGraph::nested_evals`], never
 /// a context-local cell. A `Cell` suffices for the same reason the
 /// cancellation window's does: a statement's executor access is
 /// single-threaded.
@@ -53,16 +54,15 @@ impl NestedEvalCounter {
         }
     }
 
-    /// Zero the counter: the per-statement reset a reused view runs at
-    /// statement entry (freshly constructed views start at zero
-    /// already).
-    pub(crate) fn reset(&self) {
-        self.passes.set(0);
+    /// Restart the counter at `floor` passes: zero at statement entry
+    /// (freshly constructed views start there already), or the enclosing
+    /// count a batch window opens on (ADR-0845).
+    pub(crate) fn restart_at(&self, floor: u64) {
+        self.passes.set(floor);
     }
 
-    /// The passes counted so far — the test-side read of the budget's
-    /// counter, for asserting the counting rule's exact tick counts.
-    #[cfg(test)]
+    /// The passes counted so far — a batch window's floor, and the
+    /// test-side read for asserting the counting rule's tick counts.
     pub(crate) fn count(&self) -> u64 {
         self.passes.get()
     }
@@ -305,6 +305,15 @@ impl<'a> ExecGraph<'a> {
         self.charge_expression(crate::workspace::value_buffer_bytes(len))
     }
 
+    /// Charge one `Vec<Value>` allocated with exactly `len` slots and
+    /// never grown ([`crate::workspace::exact_value_buffer_bytes`]): the
+    /// twin of [`Self::charge_value_buffer`] for `Vec::with_capacity(len)`
+    /// callers, so the charge equals the allocation.
+    #[inline]
+    pub(crate) fn charge_exact_value_buffer(&self, len: usize) -> Result<()> {
+        self.charge_expression(crate::workspace::exact_value_buffer_bytes(len))
+    }
+
     /// Start a retaining container of `slots` value slots: charge the slot
     /// buffer (derived once) and hold its running retained total.
     pub(crate) fn retain_slots(&self, slots: usize) -> Result<RetainedTotal> {
@@ -461,6 +470,29 @@ impl RetainedTotal {
         self.add_bytes(
             graph,
             crate::workspace::buffer_bytes(seats.count, seats.stride),
+        )
+    }
+
+    /// Retained footprint of one `SinkStorage::SingleNode` group landing:
+    /// an `IdMap<NodeId, Vec<_>>` entry plus one `node_order: Vec<NodeId>`
+    /// slot, the group's inline seats buffer, and any boxed distinct-set
+    /// allocations created alongside those seats.
+    pub(crate) fn add_single_node_landing(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        seats: SeatShape,
+        extra_seat_bytes: u64,
+    ) -> Result<()> {
+        /// Hashbrown control/load-factor slack per `IdMap` entry.
+        const ID_MAP_SLOT_OVERHEAD: usize = 8;
+        let entry_bytes = (std::mem::size_of::<relate_core::NodeId>() * 2
+            + std::mem::size_of::<Vec<u8>>()
+            + ID_MAP_SLOT_OVERHEAD) as u64;
+        self.add_bytes(
+            graph,
+            entry_bytes
+                + crate::workspace::buffer_bytes(seats.count, seats.stride)
+                + extra_seat_bytes,
         )
     }
 

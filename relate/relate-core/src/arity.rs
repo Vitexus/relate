@@ -75,9 +75,26 @@ const KEYS_INSUFFICIENT_PARAMETERS: &str = "Insufficient parameters for function
 /// 2026.10.2: `keys(1, 2)` is `Too many parameters for function 'keys'`).
 const KEYS_TOO_MANY_PARAMETERS: &str = "Too many parameters for function 'keys'";
 
-/// The one spelling of `vector()`'s three-argument arity requirement, shared
-/// by the front-end check and the executor's implementation.
-pub(crate) const VECTOR_REQUIRES_THREE_ARGUMENTS: &str = "vector() requires three arguments";
+/// The reference's direction-split sentences for the `string.*` library
+/// functions, each naming the canonical spelling however the user spelled
+/// the call (`string.indexOf` / `string.join` / `string.regexReplace`).
+const STRING_INDEXOF_INSUFFICIENT_PARAMETERS: &str =
+    "Insufficient parameters for function 'string.indexOf'";
+const STRING_INDEXOF_TOO_MANY_PARAMETERS: &str =
+    "Too many parameters for function 'string.indexOf'";
+const STRING_JOIN_INSUFFICIENT_PARAMETERS: &str =
+    "Insufficient parameters for function 'string.join'";
+const STRING_JOIN_TOO_MANY_PARAMETERS: &str = "Too many parameters for function 'string.join'";
+const STRING_REGEXREPLACE_INSUFFICIENT_PARAMETERS: &str =
+    "Insufficient parameters for function 'string.regexReplace'";
+const STRING_REGEXREPLACE_TOO_MANY_PARAMETERS: &str =
+    "Too many parameters for function 'string.regexReplace'";
+
+/// The one spelling of `vector()`'s two-or-three-argument arity
+/// requirement, shared by the front-end check and the executor's
+/// implementation (ADR-0822 §1: the coordinate kind is optional).
+pub(crate) const VECTOR_REQUIRES_TWO_OR_THREE_ARGUMENTS: &str =
+    "vector() requires two or three arguments";
 
 /// One builtin's compile-phase arity contract: the accepted argument-count
 /// range together with the authored rejection *detail* (bare, without the
@@ -197,22 +214,62 @@ pub const FORMAT_ARITY: ArityContract =
 pub const KEYS_ARITY: ArityContract =
     ArityContract::exact_directed(1, KEYS_INSUFFICIENT_PARAMETERS, KEYS_TOO_MANY_PARAMETERS);
 
-/// `vector()`'s three-argument contract.
-pub const VECTOR_ARITY: ArityContract = ArityContract::exact(3, VECTOR_REQUIRES_THREE_ARGUMENTS);
+/// `string.indexOf()`'s two-argument contract, with the reference's
+/// direction-split sentences.
+pub const STRING_INDEXOF_ARITY: ArityContract = ArityContract::exact_directed(
+    2,
+    STRING_INDEXOF_INSUFFICIENT_PARAMETERS,
+    STRING_INDEXOF_TOO_MANY_PARAMETERS,
+);
+
+/// `string.join()`'s two-argument contract, with the reference's
+/// direction-split sentences.
+pub const STRING_JOIN_ARITY: ArityContract = ArityContract::exact_directed(
+    2,
+    STRING_JOIN_INSUFFICIENT_PARAMETERS,
+    STRING_JOIN_TOO_MANY_PARAMETERS,
+);
+
+/// `string.regexReplace()`'s three-argument contract, with the reference's
+/// direction-split sentences.
+pub const STRING_REGEXREPLACE_ARITY: ArityContract = ArityContract::exact_directed(
+    3,
+    STRING_REGEXREPLACE_INSUFFICIENT_PARAMETERS,
+    STRING_REGEXREPLACE_TOO_MANY_PARAMETERS,
+);
+
+/// `vector()`'s two-or-three-argument contract: the coordinate kind is
+/// optional (ADR-0822 §1).
+pub const VECTOR_ARITY: ArityContract =
+    ArityContract::range(2, 3, VECTOR_REQUIRES_TWO_OR_THREE_ARGUMENTS);
+
+/// The cross-layer builtin arity table, matched ASCII case-insensitively
+/// without allocating.
+const BUILTIN_ARITIES: &[(&str, ArityContract)] = &[
+    ("char_length", CHAR_LENGTH_ARITY),
+    ("character_length", CHAR_LENGTH_ARITY),
+    ("nullif", NULLIF_ARITY),
+    ("format", FORMAT_ARITY),
+    ("keys", KEYS_ARITY),
+    ("size", SIZE_ARITY),
+    ("string.indexof", STRING_INDEXOF_ARITY),
+    ("string.join", STRING_JOIN_ARITY),
+    ("string.regexreplace", STRING_REGEXREPLACE_ARITY),
+    ("tail", TAIL_ARITY),
+    ("vector", VECTOR_ARITY),
+];
 
 /// The arity contract shared across the front-end check, the planner's rule
-/// table and the executor's dispatch, by lowercased builtin name. `None` for
-/// a name with no cross-layer contract (its arity, if any, is owned by one
+/// table and the executor's dispatch, matched ASCII case-insensitively. `None`
+/// for a name with no cross-layer contract (its arity, if any, is owned by one
 /// layer alone).
 pub fn builtin_arity(name: &str) -> Option<ArityContract> {
-    Some(match name {
-        "char_length" | "character_length" => CHAR_LENGTH_ARITY,
-        "nullif" => NULLIF_ARITY,
-        "format" => FORMAT_ARITY,
-        "keys" => KEYS_ARITY,
-        "size" => SIZE_ARITY,
-        "tail" => TAIL_ARITY,
-        "vector" => VECTOR_ARITY,
-        _ => return None,
-    })
+    BUILTIN_ARITIES
+        .iter()
+        .find(|(builtin, _)| name.eq_ignore_ascii_case(builtin))
+        .map(|(_, contract)| *contract)
 }
+
+#[cfg(test)]
+#[path = "arity_tests.rs"]
+mod tests;

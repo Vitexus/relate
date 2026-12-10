@@ -33,9 +33,14 @@ use crate::catalog_meta::{DeprecatedBy, ProcArgMeta};
 /// `args`/`returns`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RowProducer {
+    ApocAlgoDijkstra,
     TxGetMetaData,
+    /// A void signature's producer: runs per bound row for its effect.
+    TxSetMetaData,
     DbmsComponents,
     DbPing,
+    DbCheckpoint,
+    DbAwaitIndex,
     DbLabels,
     DbRelationshipTypes,
     DbPropertyKeys,
@@ -50,6 +55,7 @@ pub(crate) enum RowProducer {
     SchemaNodeTypeProperties,
     SchemaRelTypeProperties,
     SchemaVisualization,
+    ApocMetaSchema,
 }
 
 /// Static signature and catalog metadata of a built-in procedure.
@@ -87,12 +93,21 @@ pub struct ProcSignature {
     /// row-declaring signature answers through exactly one of the three —
     /// a producer arm here, a diverted call path, or the front-end
     /// rewrite that lowers it away before the executor ever sees it.
+    /// A void signature carries a producer only for the call's own contract
+    /// errors (`db.awaitIndex` refuses an unknown index name); its rows are
+    /// empty by construction.
     pub(crate) rows: Option<RowProducer>,
     /// True when a `CALL` mutates the graph or catalog (ADR-0116 §4) — the
     /// write classification `relate`'s namespace rules read, so there is
     /// one table (`mode` does not encode this: DBMS-mode entries such as
     /// `dbms.components` and `tx.setMetaData` are not graph/catalog writes).
     pub writes: bool,
+    /// True when a `CALL` writes the store's files without touching the
+    /// graph or catalog (`db.checkpoint`, ADR-0839). Kept apart from
+    /// [`Self::writes`] so the statement's graph-effect fact (the zero-effect
+    /// note, ADR-0402) never counts it: the call reads as a write to the
+    /// query type and the READ access mode, and as no graph write attempt.
+    pub writes_files: bool,
     /// True when the procedure's commit is a store-level commit of its own
     /// (ADR-0120 §3) — the `db.ontology.set` / `db.ontology.drop` store ops,
     /// which push a store-level redo and require the implicit-only /
@@ -120,6 +135,7 @@ impl ProcSignature {
             executable: true,
             listed: true,
             writes: false,
+            writes_files: false,
             store_level: false,
             rows: None,
         }
@@ -182,6 +198,12 @@ impl ProcSignature {
     /// A `CALL` mutates the graph or catalog (ADR-0116 §4).
     pub(crate) const fn writes(mut self) -> Self {
         self.writes = true;
+        self
+    }
+
+    /// A `CALL` writes the store's files, not the graph (ADR-0839).
+    pub(crate) const fn writes_files(mut self) -> Self {
+        self.writes_files = true;
         self
     }
 
@@ -363,6 +385,12 @@ pub fn is_ontology_write_procedure(name: &str) -> bool {
         .is_some_and(|signature| signature.writes && signature.name.starts_with("db.ontology."))
 }
 
+/// The one name of the checkpoint procedure (ADR-0557). The executor only
+/// answers its rows; the checkpoint itself is the facade's store-level act
+/// (`relate::Database::checkpoint`), run before the statement executes, so
+/// the facade's gate and dispatch and this registry row key on one name.
+pub const CHECKPOINT_PROCEDURE: &str = "db.checkpoint";
+
 /// Whether `name` names a store-level ontology op (`db.ontology.set` /
 /// `db.ontology.drop`, ADR-0120 §3) as opposed to the in-overlay `apply`
 /// write or the `get` read. Derived from the one table the way
@@ -373,17 +401,20 @@ pub fn is_ontology_store_op(name: &str) -> bool {
 }
 
 /// Whether `CALL name` **could** write — the namespace gate's question: a
-/// store-registered procedure or a built-in flagged `writes` in the
+/// store-registered procedure or a built-in flagged `writes` or
+/// `writes_files` (the store's files, `db.checkpoint`, ADR-0839) in the
 /// canonical signature registry (ADR-0116 §4). The gate must never admit a
 /// callable to a read view, so registration alone counts.
 ///
 /// Its consumer is the facade's namespace write gate (`relate::gate`,
 /// which injects this as the `is_write_procedure` closure the planner's
 /// `is_write` and `plan` take — the planner cannot depend on this registry).
-/// The ADR-0402 effect asks the narrower question, `call_writes_store`.
+/// The ADR-0402 effect asks the narrower question, `call_writes_store`,
+/// which counts `writes` only: a files write is no graph write attempt.
 pub fn call_is_write(graph: &crate::graph::Graph, name: &str) -> bool {
     graph.has_procedure(name)
-        || builtin_procedure_signature(name).is_some_and(|signature| signature.writes)
+        || builtin_procedure_signature(name)
+            .is_some_and(|signature| signature.writes || signature.writes_files)
 }
 
 /// Whether `CALL name` writes the store — the ADR-0402 effect question. Only
@@ -645,7 +676,7 @@ mod tests {
                 ("ontology", "STRING"),
                 ("constraintsCreated", "INTEGER"),
                 ("constraintsDropped", "INTEGER"),
-                ("skipped", "LIST<STRING>"),
+                ("skipped", "LIST<MAP<STRING, ANY>>"),
             ]
         );
     }
@@ -653,9 +684,8 @@ mod tests {
     #[test]
     fn writes_flag_marks_exactly_the_graph_or_catalog_mutating_builtins() {
         // ADR-0116 §4: this set is the single source of truth for the
-        // write-procedure classification the `system_ontologies` read-only
-        // check reads — a name added to or dropped from the table must flip
-        // here, not in a second list.
+        // write-procedure classification — a name added to or dropped from
+        // the table must flip here, not in a second list.
         let writes: Vec<&str> = BUILTIN_PROCEDURE_SIGNATURES
             .iter()
             .filter(|s| s.writes)

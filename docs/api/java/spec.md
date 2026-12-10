@@ -12,7 +12,7 @@ try (Database db = Database.open(":memory:");        // AutoCloseable
     result.columns();      // List<String>
     result.rows();         // List<List<Object>> — typed values (see below)
     result.getQueryType(); // QueryType: READ | WRITE | READ_WRITE | SCHEMA
-    result.getNamespace(); // Namespace: NEO4J | SYSTEM | SYSTEM_ONTOLOGIES
+    result.getNamespace(); // Namespace: NEO4J | SYSTEM
     result.getBookmark();  // "relate:<n>" after an auto-commit write, else null
     result.getNotifications(); // List<Notification>, [] on a plain run
 } // close() is real: a file store reopens in the same JVM afterwards
@@ -20,7 +20,10 @@ try (Database db = Database.open(":memory:");        // AutoCloseable
 
 `Database.openReadOnly(uri)` loads once and refuses writes and checkpoints
 (ADR-0136) — a missing store is an error. `Database.open(uri)` stays
-writable and creates a missing store at open.
+writable and creates a missing store at open. A `.rl` bundle's bytes open
+or clone with no host file at all — `Database.openBytes(byte[])` /
+`Database.cloneFromBytes(byte[], String)` (ADR-0835), see
+[Bundle bytes](#bundle-bytes-adr-0835).
 
 `begin()` / `commit()` / `rollback()` are an explicit transaction (ADR-0028).
 `commit()` returns the transaction's bookmark (`"relate:<n>"`, or `null`
@@ -39,6 +42,52 @@ are no-ops) and nulls it, so a use after close fails loudly with
 freed handle. Without `close()` a file store cannot be reopened in the
 same JVM; with it, the store reopens and reads the committed data
 (`examples/Transaction.java`, `examples/Parameters.java`).
+
+## Bundle bytes (ADR-0835)
+
+`Database.openBytes(byte[] bundle)` opens the store a `.rl` bundle's
+bytes carry as a read-only view — no host file, no lock, no filesystem
+touch on the source side: a downloaded artifact, an attachment, an
+in-process buffer. The snapshot loads, any in-bundle WAL past the
+checkpoint replays, and the buffer is released once the load completes.
+Reads succeed; writes and checkpoints fail with the engine's read-only
+refusal (kind `WriteOnReadOnlyAccessDatabase`) exactly like `openReadOnly` — the bytes open is read-only by
+construction, and a writable store from the same bytes comes only from
+the clone.
+
+```java
+byte[] bytes = ...;                            // a .rl bundle's contents
+try (Database db = Database.openBytes(bytes);  // read-only view
+     Database.Connection conn = db.connect()) {
+    conn.query("MATCH (n) RETURN count(n) AS n");   // reads succeed
+    conn.query("CREATE (n)");                       // throws: read-only
+}
+```
+
+`Database.cloneFromBytes(byte[] bundle, String dest)` publishes the same
+bytes into a new writable store at `dest`: the suffix picks the format
+(`.rl` / legacy `.cl` bundle, anything else a Native directory), `dest`
+must not already exist — an existing destination is refused, not
+adopted — and a failure after `dest` is created removes it. The source
+bytes validate before the destination is created: a refused source never
+leaves a destination behind. The clone is a writable store; open it with
+`Database.open(dest)`.
+
+```java
+Database.cloneFromBytes(bytes, "./copy.rl");   // a new writable store
+try (Database db = Database.open("./copy.rl")) { ... }
+```
+
+A `null` or empty bundle is the empty buffer — the engine refuses it as
+a store; a `null` `dest` is a refused call. Both refusals, and the
+malformed-source refusal (bytes that are not a bundle), throw
+`RelateException` with the engine's classification — never an empty
+database. The Java array always satisfies the ABI's trusted-length
+contract: the buffer is the array and the length is its `length`.
+
+`Database.openBytes(byte[])` → `relate_database_open_bytes`;
+`Database.cloneFromBytes(byte[], String)` → `relate_database_clone_from_bytes`.
+See [`examples/BundleBytes.java`](examples/BundleBytes.java).
 
 ## Typed values (ADR-0502 §1)
 
@@ -90,14 +139,30 @@ Bindable Java types: `null`, `Boolean`, `Byte`/`Short`/`Integer`/`Long`
 (all bind as INTEGER), `Float`/`Double`, `String` (UTF-8, interior
 `\u0000` survives), `java.time.LocalDate`, `LocalTime`, `OffsetTime`,
 `LocalDateTime`, `OffsetDateTime`, `ZonedDateTime` (keeps its zone id —
-an IANA region or a `UTC`/`GMT`-prefixed zone; a `ZoneOffset`-zoned one
+a tz-database region (`Europe/Berlin`, or a single-word name such as `Japan`) or a `UTC`/`GMT`-prefixed zone; a `ZoneOffset`-zoned one
 crosses as the offset form), `DurationValue` and
 `java.time.Duration` (zero months/days), `Point`, `VectorValue`, `List`
 (appends in order) and `Map` (named entries, nested to any depth). A Java
 type outside the set throws `IllegalArgumentException` naming the type —
 never a silent coercion. A putter refusal (an out-of-range component, an
 unknown zone, a coordinate the dtype cannot hold) crosses the ABI's error
-channel as a typed `RelateException` with stage `internal`. See
+channel as a typed `RelateException` with stage `internal`. A `String`
+containing a lone surrogate — a lone low or high half, or a reversed
+pair — throws `IllegalArgumentException` (cause
+`CharacterCodingException`) before anything crosses, whether it is a
+parameter value, a list element, a parameter name, a nested map key, or
+the query text itself; the strict UTF-8 encoding refuses what the
+platform's replacement encoder would silently rewrite to `?`. The same
+refusal guards every other String a caller types in — the store uri,
+the clone destination, the namespace name — and JNA's marshaling
+charset is pinned to UTF-8 at load, so a string that passes crosses
+losslessly. An interior `\u0000` in any of those NUL-terminated
+strings (everything except parameter *values*, which keep binding
+interior NULs whole through the byte-array putter) refuses the same
+way: the ABI would read only the bytes before it. A null in any
+caller-typed crossing — parameter name, query text, store uri,
+namespace name — refuses the same way, client-side; a null clone
+destination keeps the engine's own documented refusal. See
 `examples/Parameters.java`.
 
 ## Errors (ADR-0502 §2)
@@ -114,7 +179,10 @@ the client never sniffs message text:
 | `RelateException` (base) | a code outside the Neo4j classifications, or a client-side failure (native loading, a malformed ABI payload) — `getCode()` is then null |
 
 All four carry `getCode()`, `getGqlStatus()`, `getStage()`,
-`isRetryable()` and `getKind()`. `getKind()` is the machine-readable
+`isRetryable()`, `getPosition()` (a `RelateException.Position(line,
+column, offset)` record for an error the engine located in the statement,
+ADR-0824: 1-based line and character column, byte offset; `null` otherwise)
+and `getKind()`. `getKind()` is the machine-readable
 binding kind (ADR-0745) — `"StorageError"`, `"SyntaxError"`,
 `"WriteConflict"` — the failure class to branch on without parsing the
 message; `getMessage()` is the engine's own text for every engine error but
@@ -388,10 +456,10 @@ native result is alive (`relate_result_query_type` /
   creates nothing. Any other value from the ABI is a contract violation: a
   `RelateException` reading `ABI contract violated: query type ...`.
 - `Result.getNamespace()` — the statement's *resolved* namespace: exactly
-  `"neo4j"`, `"system"` or `"system_ontologies"`. This is the `USE` target
+  `"neo4j"` or `"system"`. This is the `USE` target
   when the statement carries a `USE` clause, otherwise the session
-  namespace; it never reflects a session-namespace change by itself. A value
-  outside the three is a `RelateException` reading
+  namespace; it never reflects a session-namespace change by itself. An
+  unrecognized value is a `RelateException` reading
   `ABI contract violated: namespace ...`.
 
 Both refusals echo the offending value sanitized: control and other
@@ -424,16 +492,18 @@ See `examples/Classify.java`.
 
 `Result.getPlan()` returns the statement's `relate.plan/v1` document as
 typed values — the top-level `ai.relatedb` classes `PlanDocument`
-(`schema`, `profiled`, `statement`, `root`),
+(`schema`, `profiled`, `statement`, `statementPeakWorkingSetBytes` — `Long`,
+`null` when zero or `EXPLAIN`, ADR-0871 — `root`),
 `PlanNode` (`operator`, `details`, `identifiers`, `estimatedRows`, `actual`,
 `children`, `warnings` — the operator's remedy-bearing notifications,
-ADR-0363, joined by operator id), `PlanActual` (the PROFILE metrics) and
+ADR-0363, joined by operator id), `PlanActual` (the PROFILE metrics; `rows` is a `Long`, `null` when the engine did not count the operator's rows, ADR-0866) and
 `PlanStart` — or `null` on a plain run. Read from
 `relate_result_plan_json` while the result is alive. The plan family
 is a public-field struct the lenient plan mapper binds (unknown keys
 tolerated, LABS-836); `PlanActual` models every key of the wire `actual` object:
 `rows`, `timeMs`, `totalTimeMs`, `dbHits`, `seekMs`, `walkMs`, `loops`
-(`Long`, null at the root), `memoryBytes`, `expressionBuiltBytes`, `hops`,
+(`Long`, null at the root), `memoryBytes`, `expressionBuiltBytes`,
+`peakWorkingSetBytes` (`Long`, null when zero, ADR-0871), `hops`,
 `neighborWalks`, `nodeReads`, `batched`, `zoneSkips`, `frontier`
 (`PlanFrontier`: `edgeVisits`, `levels`, `endpoints`, `cells`, `memoHits`,
 `memoMisses`, `representativeProofs`, `searchProven`, `searchDisproven`,
@@ -443,7 +513,9 @@ tolerated, LABS-836); `PlanActual` models every key of the wire `actual` object:
 `memoryBytes` — `disabledCount`, and `kinds`, a `List<String>` on the root
 only; null when no memo was probed on the operator), `vectorScan`
 (nullable `PlanVectorScan`, ADR-0424: `valueScan`, `companion` — the vector
-scans by the path that served each; the packed matrix was deleted, ADR-0786),
+scans by the path that served each; the companion's ids are approximate and
+its scores exact, recall set by the expansion factor, ADR-0801; the packed
+matrix was deleted, ADR-0786),
 `expandInto` (nullable
 `PlanExpandInto`: `probes`, `reversed`), `hashJoin` (nullable
 `PlanHashJoin`: `buildRows`, `probeRows`, `semiMaskRejected`; each null when
@@ -493,12 +565,9 @@ See `examples/ResultMetadata.java`.
 
 ## Namespaces (ADR-0117)
 
-Every store has three fixed namespaces: `neo4j`, `system` and
-`system_ontologies` (ADR-0116). The namespace is the session default for
-statements that carry no `USE` clause. `system_ontologies` is visible only
-under `RELATE_PREVIEW=ontology` (ADR-0593): without the opt-in
-`connect`/`setNamespace` with it fail with the same `Graph not found`
-rejection as an unknown name, and `SHOW DATABASES` lists the two CE rows.
+Every store has two fixed namespaces: `neo4j` and `system` (ADR-0116,
+ADR-0830). The namespace is the session default for statements that carry
+no `USE` clause.
 
 ```java
 Connection conn = db.connect("system"); // connect() == connect("neo4j")
