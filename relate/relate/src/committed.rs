@@ -26,7 +26,8 @@
 //! the swap from [`installed_document`], beside the committed-source
 //! flag [`crate::ontology::set_committed_source`]. ADR-0719's re-cut is decided once, before either half, by
 //! [`resolve`]: the mapping facts always apply, the document only while
-//! the `ontology` feature is enabled for the open. A fresh open runs facts on the
+//! `ontology` or `ontology-tools` is enabled for the open (`None` when neither
+//! is on). A fresh open runs facts on the
 //! store's own graph, then installs the state; a follow reload runs
 //! facts on the **replacement** graph *before* the swap, so a
 //! failing application refuses the reload with the old graph still
@@ -34,19 +35,21 @@
 
 use relate_executor::Graph;
 
-use crate::{Error, Result, Shared};
+use crate::{Error, Result};
 
 /// A store's committed schema with ADR-0719's re-cut of ADR-0649
 /// decision 5 already decided: the mapping facts — how the vault
 /// loads — unconditionally, the document only when the open's resolved
-/// preview set enables `ontology`. Built by [`resolve`], the one place
+/// preview set enables `ontology` or `ontology-tools` (`None` when neither is
+/// on). Built by [`resolve`], the one place
 /// the split is decided; the WAL segment magic, the open tail and the
 /// follow reload all read the decided value.
 pub(crate) struct ResolvedCommitted {
     pub(crate) graph_type: relate_engine_api::graph_type::GraphTypeSpec,
     pub(crate) indexes: Vec<relate_storage::CommittedIndex>,
-    /// The document state this open installs — `None` while the
-    /// `ontology` feature is off, whatever the file holds.
+    /// The document state this open installs — `None` while neither the
+    /// `ontology` nor the `ontology-tools` feature is on, whatever the file
+    /// holds.
     pub(crate) document: Option<String>,
 }
 
@@ -61,12 +64,11 @@ pub(crate) fn resolve(
         graph_type,
         indexes,
     } = committed;
+    let load_document = preview.loads_ontology_document();
     ResolvedCommitted {
         graph_type,
         indexes,
-        document: preview
-            .enabled(relate_core::PreviewFeature::Ontology)
-            .then_some(document),
+        document: load_document.then_some(document),
     }
 }
 
@@ -94,21 +96,33 @@ pub(crate) fn installed_document(
     }
 }
 
-/// Apply a store's committed schema at the open tail — after the
-/// schema mirror verification, after the WAL replay, before the first
-/// connection. Idempotent by construction: every open re-applies the
-/// file's facts, which override same-named catalog state the way any
-/// later commit would, so a machine whose sidecar predates a file
-/// edit converges without a checkpoint and a converged machine is a
-/// no-op.
+/// The store-schema install both loads run against a freshly loaded
+/// graph — the open's tail and the follow reload's replacement graph —
+/// in the one order: the committed schema's facts (ADR-0649), then a
+/// folder store's implicit key constraints (ADR-0406 §2, ADR-0877), then
+/// the folder load check over the keys the load returned (ADR-0837), so a
+/// file value the graph type refuses fails the load naming its codec key.
 ///
-/// The document half is not installed here: the open already installed
-/// [`installed_document`] with the WAL's segment magic. This marks the
-/// committed source present.
-pub(crate) fn apply(shared: &Shared, committed: &ResolvedCommitted) -> Result<()> {
-    committed.apply_facts(&shared.graph)?;
-    crate::ontology::set_committed_source(shared, true);
-    Ok(())
+/// Idempotent by construction: every load re-applies the file's facts,
+/// which override same-named catalog state the way any later commit
+/// would, so a machine whose sidecar predates a file edit converges
+/// without a checkpoint and a converged machine is a no-op. Pure over
+/// `graph` and `store`: no `Shared` slot is touched, so the follow reload
+/// can run it against the replacement graph before the swap. The document
+/// half is not installed here — [`installed_document`] decides it, and
+/// the committed-source flag ([`crate::ontology::set_committed_source`])
+/// follows the caller's install.
+pub(crate) fn apply_store_schema(
+    graph: &Graph,
+    store: &relate_storage::StoreTarget,
+    committed: Option<&ResolvedCommitted>,
+    folder_keys: Option<&relate_storage::FolderKeys>,
+) -> Result<()> {
+    if let Some(committed) = committed {
+        committed.apply_facts(graph)?;
+    }
+    apply_implicit_keys(graph, store)?;
+    crate::check_loaded_folder(folder_keys, graph)
 }
 
 /// The graph-facts half: the redo group a DDL commit would record —
@@ -153,22 +167,20 @@ pub(crate) fn apply_facts(
     apply_open_tail_ops(graph, ops)
 }
 
-/// Install the implicit key constraints of a markdown store (ADR-0406
-/// §2) against `graph`: one uniqueness constraint per label the sidecar
-/// records a learned key for, so the write-time check (ADR-0765) refuses
-/// a duplicate key before it commits. Applied like the committed schema
-/// — through the redo path at the open tail, nothing appended to the WAL
-/// — and idempotent: a label the catalog already constrains on its key
-/// adds nothing. A store of any other codec, and a vault with no sidecar
-/// yet, install nothing.
+/// Install the implicit key constraints of a folder store (ADR-0406 §2,
+/// ADR-0877) against `graph`: one uniqueness constraint per label its
+/// codec's recorded state names a key for (the markdown codec's learned
+/// keys), so the write-time check (ADR-0765) refuses a duplicate key
+/// before it commits. Applied like the committed schema — through the
+/// redo path at the open tail, nothing appended to the WAL — and
+/// idempotent: a label the catalog already constrains on its key adds
+/// nothing. A store of any other codec, and a folder store with no
+/// sidecar yet, install nothing.
 pub(crate) fn apply_implicit_keys(
     graph: &Graph,
     store: &relate_storage::StoreTarget,
 ) -> Result<()> {
-    if store.snapshot_codec() != relate_storage::SnapshotCodecKind::Markdown {
-        return Ok(());
-    }
-    let keys = relate_storage::recorded_label_keys(store)?;
+    let keys = relate_storage::recorded_implicit_keys(store)?;
     let ops = relate_executor::implicit_key_constraint_ops(
         &graph.named_constraints(),
         &graph.named_indexes(),

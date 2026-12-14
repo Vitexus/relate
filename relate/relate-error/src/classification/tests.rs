@@ -28,6 +28,13 @@ fn internal_error_info_is_error_infos_internal_row() {
 fn every_engine_variant_carries_its_adr_0307_code_and_stage() {
     let rows: Vec<(Error, &str, ErrorStage)> = vec![
         (Error::syntax("parse error"), SYNTAX_ERROR_CODE, Compile),
+        // A safe-mode refusal is a `Semantic` payload that keeps the compile
+        // stage: raised before the statement plans.
+        (
+            Error::semantic("SafeModeViolation: shape"),
+            SEMANTIC_ERROR_CODE,
+            Compile,
+        ),
         (
             Error::procedure_not_found("dbms.noSuchProc"),
             PROCEDURE_NOT_FOUND_CODE,
@@ -84,7 +91,7 @@ fn every_engine_variant_carries_its_adr_0307_code_and_stage() {
             Runtime,
         ),
         (
-            Error::uniqueness_violation("p_id"),
+            Error::uniqueness_violation("p_id", "P", ["id"]),
             CONSTRAINT_VALIDATION_FAILED_CODE,
             Runtime,
         ),
@@ -159,7 +166,7 @@ fn only_the_transient_classes_are_retryable() {
         Error::database_not_found("x"),
         Error::ty("x"),
         Error::arithmetic(ArithmeticFailure::RoundingNecessary),
-        Error::uniqueness_violation("u"),
+        Error::uniqueness_violation("u", "U", ["k"]),
         Error::cancelled(),
         Error::capacity(7, 5, 1),
         // The non-retryable cap is a client memory refusal: retrying
@@ -238,7 +245,10 @@ fn gql_status_is_the_code_the_surfaces_emit_today() {
             Error::arithmetic(ArithmeticFailure::RoundingNecessary),
             GQLSTATUS_GENERAL,
         ),
-        (Error::uniqueness_violation("u"), GQLSTATUS_GENERAL),
+        (
+            Error::uniqueness_violation("u", "U", ["k"]),
+            GQLSTATUS_GENERAL,
+        ),
         (Error::cancelled(), GQLSTATUS_GENERAL),
         (Error::conflict(), GQLSTATUS_GENERAL),
         (Error::capacity(7, 5, 1), GQLSTATUS_GENERAL),

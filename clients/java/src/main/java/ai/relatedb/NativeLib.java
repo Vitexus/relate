@@ -26,6 +26,8 @@ import com.sun.jna.ptr.PointerByReference;
  * a missing walker symbol.
  */
 final class NativeLib {
+    /** {@code RELATE_ACCESS_READ} of the C ABI's {@code relate_access_mode} (ADR-0887). */
+    static final int ACCESS_READ = 1;
 
     /** The ABI major version this client speaks (ADR-0502 §8). */
     private static final int ABI_VERSION = 2;
@@ -56,6 +58,11 @@ final class NativeLib {
         int relate_connect_namespace(Pointer db, String name, PointerByReference out, PointerByReference errorJson);
         int relate_conn_set_namespace(Pointer conn, String name, PointerByReference errorJson);
         int relate_conn_set_statement_timeout(Pointer conn, long timeoutMs, PointerByReference errorJson);
+        int relate_conn_set_access_mode(Pointer conn, int mode, PointerByReference errorJson);
+        int relate_conn_access_mode(Pointer conn);
+        int relate_conn_cancel_handle(Pointer conn, PointerByReference out, PointerByReference errorJson);
+        void relate_cancel_handle_cancel(Pointer handle);
+        void relate_cancel_handle_free(Pointer handle);
         int relate_disconnect(Pointer conn);
         int relate_query_params(Pointer conn, String cypher, Pointer params,
                 PointerByReference out, PointerByReference errorJson);

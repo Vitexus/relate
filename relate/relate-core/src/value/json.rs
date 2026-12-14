@@ -155,7 +155,7 @@ impl Value {
                     .get("v")
                     .and_then(|x| x.as_object())
                     .ok_or_else(|| malformed("\"point\" with an object \"v\""))?;
-                Value::Point(PointValue {
+                Value::point(PointValue {
                     srid: p
                         .get("srid")
                         .and_then(|x| x.as_i64())
@@ -191,7 +191,7 @@ impl Value {
                 // The stored-value decode entry: replays what a write seam
                 // accepted, never re-applies the Cypher literal's
                 // acceptance gate (a stored prefixed zone id reads back).
-                Value::Temporal(crate::temporal::parse_stored_iso(kind, s)?)
+                Value::temporal(crate::temporal::parse_stored_iso(kind, s)?)
             }
         })
     }
@@ -295,9 +295,9 @@ impl Value {
                 // plain map are explicit in one place.
                 match o.get("_type").and_then(|t| t.as_str()) {
                     Some("node") => {
-                        return Value::Node(Arc::new(Node {
-                            id: o.get("id").and_then(|x| x.as_i64()).unwrap_or(0),
-                            labels: Arc::new(
+                        return Value::Node(Arc::new(Node::new(
+                            o.get("id").and_then(|x| x.as_i64()).unwrap_or(0),
+                            Arc::new(
                                 o.get("labels")
                                     .and_then(|x| x.as_array())
                                     .map(|a| {
@@ -307,17 +307,17 @@ impl Value {
                                     })
                                     .unwrap_or_default(),
                             ),
-                            properties: match o.get("properties") {
+                            match o.get("properties") {
                                 Some(p) => match Value::from_json_plain(p) {
                                     Value::Map(m) => PropertyMap::share(Arc::unwrap_or_clone(m)),
                                     _ => PropertyMap::share(PropertyMap::new()),
                                 },
                                 None => PropertyMap::share(PropertyMap::new()),
                             },
-                        }));
+                        )));
                     }
                     Some("point") => {
-                        return Value::Point(PointValue {
+                        return Value::point(PointValue {
                             srid: o
                                 .get("srid")
                                 .and_then(|x| x.as_i64())

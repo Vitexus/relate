@@ -241,8 +241,8 @@ pub(crate) fn candidate_properties(
         graph,
         kind,
         id,
-        |node| node.properties,
-        |rel| rel.properties,
+        |node| node.into_properties(),
+        |rel| rel.into_properties(),
     )
 }
 
@@ -332,7 +332,7 @@ pub(crate) fn index_population(
                     return None;
                 }
                 let rel = expect_enumerated_candidate(graph.rel(id), id);
-                Some((id, Arc::clone(&rel.properties)))
+                Some((id, Arc::clone(rel.properties_arc())))
             })
             .collect()
     } else {
@@ -340,7 +340,7 @@ pub(crate) fn index_population(
             .into_iter()
             .map(|id| {
                 let node = expect_enumerated_candidate(graph.node(id), id);
-                (id, Arc::clone(&node.properties))
+                (id, Arc::clone(node.properties_arc()))
             })
             .collect()
     }
@@ -525,6 +525,23 @@ pub(crate) fn node_ok(
     row: &Row,
     params: &BTreeMap<String, Value>,
 ) -> Result<bool> {
+    if !node_labels_ok(graph, id, np, row, params)? {
+        return Ok(false);
+    }
+    let want = pattern_match_props(graph, row, np.properties.as_ref(), &np.prop_keys, params)?;
+    Ok(node_props_ok(graph, id, np, row, &want))
+}
+
+/// Label and visibility half of [`node_ok`], shared with callers that
+/// pre-evaluate scope-invariant `np.properties` once per clause rather than
+/// once per candidate.
+pub(crate) fn node_labels_ok(
+    graph: &ExecGraph<'_>,
+    id: NodeId,
+    np: &NodePattern,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+) -> Result<bool> {
     // The tombstone-vs-store fork, decided once per candidate (F-1-8):
     // every read below — label, label list, bare visibility, property —
     // goes through the view's own construction and reads, never four
@@ -541,15 +558,10 @@ pub(crate) fn node_ok(
         // (the same predicate the kernel gates read): an expression the
         // retained list cannot serve by name keeps the evaluation arm
         // below, never a vacuous by-name match.
-        Some(_) if np.labels_serve_by_name() => {
-            if !np
-                .labels
-                .iter()
-                .all(|(want, token)| view.has_label(graph, id, want, *token))
-            {
-                return Ok(false);
-            }
-        }
+        Some(_) if np.labels_serve_by_name() => Ok(np
+            .labels
+            .iter()
+            .all(|(want, token)| view.has_label(graph, id, want, *token))),
         // Genuinely dynamic label expressions need the labels as
         // strings; `node_labels` returning None is this path's
         // visibility read (invisible nodes have no labels).
@@ -557,19 +569,26 @@ pub(crate) fn node_ok(
             let Some(labels) = view.labels(graph, id) else {
                 return Ok(false);
             };
-            if !label_expr_matches(graph, row, params, expr, &labels, false)? {
-                return Ok(false);
-            }
+            label_expr_matches(graph, row, params, expr, &labels, false)
         }
         // No label expression at all: bare visibility.
-        None => {
-            if !view.visible(graph, id) {
-                return Ok(false);
-            }
-        }
+        None => Ok(view.visible(graph, id)),
     }
-    let want = pattern_match_props(graph, row, np.properties.as_ref(), &np.prop_keys, params)?;
-    Ok(props_all_match(&want, |key| view.prop(graph, id, key)))
+}
+
+/// Property-map half of [`node_ok`] against pre-evaluated wanted entries.
+pub(crate) fn node_props_ok(
+    graph: &ExecGraph<'_>,
+    id: NodeId,
+    np: &NodePattern,
+    row: &Row,
+    want: &[(NamedToken, Value)],
+) -> bool {
+    if want.is_empty() {
+        return true;
+    }
+    let view = ReadView::of(graph, np, row, id);
+    props_all_match(want, |key| view.prop(graph, id, key))
 }
 
 /// The part of [`node_ok`] that is decidable before a stop's own bindings
@@ -633,7 +652,7 @@ impl<'a> ReadView<'a> {
     /// check exactly like an absent label.
     fn has_label(&self, graph: &ExecGraph<'_>, id: NodeId, want: &SmallName, token: Token) -> bool {
         match self {
-            Self::Tombstone(node) => node.labels.iter().any(|have| want == have.as_str()),
+            Self::Tombstone(node) => node.labels().iter().any(|have| want == have.as_str()),
             // Plan-resolved ids skip the lookup; an unresolved plan keeps the
             // string check. A name the store had not interned at planning
             // fails without a store read unless a write overlay may carry
@@ -654,7 +673,7 @@ impl<'a> ReadView<'a> {
     /// node) the caller reads as "matches nothing".
     fn labels(&self, graph: &ExecGraph<'_>, id: NodeId) -> Option<Vec<String>> {
         match self {
-            Self::Tombstone(node) => Some((*node.labels).clone()),
+            Self::Tombstone(node) => Some(node.labels().to_vec()),
             Self::Store => graph.node_labels(id),
         }
     }
@@ -672,7 +691,7 @@ impl<'a> ReadView<'a> {
     /// plan-resolved read.
     fn prop(&self, graph: &ExecGraph<'_>, id: NodeId, key: &NamedToken) -> Option<Value> {
         match self {
-            Self::Tombstone(node) => key.0.with_str(|text| node.properties.get(text).cloned()),
+            Self::Tombstone(node) => key.0.with_str(|text| node.properties().get(text).cloned()),
             Self::Store => graph.node_prop_resolved(id, key),
         }
     }

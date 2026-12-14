@@ -296,6 +296,7 @@ const LOCATED: &[(&str, usize, usize, usize)] = &[
     (r#"RETURN any(x IN 1 WHERE x)"#, 1, 17, 16),
     (r#"RETURN left('a', 'b')"#, 1, 18, 17),
     (r#"RETURN nodes(1)"#, 1, 14, 13),
+    (r#"RETURN nonexistentFn(1)"#, 1, 8, 7),
     (r#"RETURN reduce(a = 0, x IN ['a'] | x + 1)"#, 1, 37, 36),
     (r#"RETURN reduce(a = 0, x IN [1,2] | a + 'x')"#, 1, 37, 36),
     (r#"RETURN replace('a', 'b', 'c', -1)"#, 1, 31, 30),
@@ -362,6 +363,11 @@ const DEVIATIONS: &[(&str, Position, Position)] = &[
         (1, 16, 15),
         (1, 15, 14),
     ),
+    (
+        r#"CREATE (n) CALL { CREATE (m) } IN TRANSACTIONS"#,
+        (1, 1, 0),
+        (1, 12, 11),
+    ),
 ];
 
 /// `(statement, why)`.
@@ -380,10 +386,6 @@ const UNLOCATED: &[(&str, &str)] = &[
     ),
     (
         r#"CREATE DATABASE foo"#,
-        r#"the reference prints no position"#,
-    ),
-    (
-        r#"CREATE FULLTEXT INDEX FOR (n:L) ON EACH [n.p, n.p]"#,
         r#"the reference prints no position"#,
     ),
     (
@@ -425,12 +427,6 @@ const UNLOCATED: &[(&str, &str)] = &[
 const GAPS: &[(&str, usize, usize, usize)] = &[
     (r#"CALL db.labels() YIELD foo"#, 1, 24, 23),
     (r#"CALL { MATCH (n) } RETURN 1"#, 1, 8, 7),
-    (
-        r#"CREATE (n) CALL { CREATE (m) } IN TRANSACTIONS"#,
-        1,
-        12,
-        11,
-    ),
     (r#"CREATE (n) WITH n"#, 1, 12, 11),
     (
         r#"MATCH (a) RETURN shortestPath((a)-[:R*]->(b))"#,
@@ -470,7 +466,6 @@ const GAPS: &[(&str, usize, usize, usize)] = &[
     (r#"RETURN [x IN 1 | x]"#, 1, 14, 13),
     (r#"RETURN date('x', 1, 2)"#, 1, 8, 7),
     (r#"RETURN length()"#, 1, 8, 7),
-    (r#"RETURN nonexistentFn(1)"#, 1, 8, 7),
     (r#"RETURN {a: 1}['a'][1]"#, 1, 14, 13),
     (r#"SHOW FUNCTIONS YIELD name MATCH (n)"#, 1, 27, 26),
     (r#"WITH {a: 1} AS m RETURN m.a AND true"#, 1, 26, 25),
@@ -515,5 +510,52 @@ fn gaps_stay_unlocated_until_they_are_closed() {
             "{statement} is now located: move it to LOCATED with the reference's \
              ({line}, {column}, {offset})"
         );
+    }
+}
+
+/// Parse errors are located like any other (ADR-0800, ADR-0824): the token the
+/// parser stopped at, or, at end of input, the point just past the last token.
+/// These are Relate's own positions, not reference-checked.
+///
+/// `(statement, line, column, offset)`.
+const PARSE_ERRORS: &[(&str, usize, usize, usize)] = &[
+    // a token no rule accepts, mid-input
+    ("MATCH (n RETURN n", 1, 10, 9),
+    ("RETRN 1", 1, 1, 0),
+    // the same on a later line of a multi-line statement
+    ("MATCH (n)\nRETURN n,\n  RETRN 2", 3, 9, 28),
+    // a rule the parser raises itself is located at the parser's cursor when
+    // it raises it (here the `]` after the duplicate), not at the offending
+    // item; the reference prints no position for this one
+    (
+        "CREATE FULLTEXT INDEX FOR (n:L) ON EACH [n.p, n.p]",
+        1,
+        51,
+        50,
+    ),
+    // end of input: just past the last token, never "line 0"
+    ("MATCH (n) RETURN", 1, 17, 16),
+    ("RETURN 1,\n  2 +", 2, 6, 15),
+    ("MATCH (n)\nRETURN n ORDER BY", 2, 18, 27),
+];
+
+#[test]
+fn parse_errors_carry_the_position_of_the_offending_token() {
+    for &(statement, line, column, offset) in PARSE_ERRORS {
+        assert_eq!(
+            position(statement),
+            Some((line, column, offset)),
+            "{statement:?}"
+        );
+    }
+}
+
+#[test]
+fn an_end_of_input_parse_error_never_prints_a_line_zero_position() {
+    for &(statement, ..) in PARSE_ERRORS {
+        let mut conn = connection();
+        let text = conn.query(statement).unwrap_err().to_string();
+        assert!(!text.contains("line 0"), "{statement:?}: {text}");
+        assert!(!text.contains(" at line "), "{statement:?}: {text}");
     }
 }

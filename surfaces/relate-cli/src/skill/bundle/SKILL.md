@@ -1,6 +1,6 @@
 ---
 name: relate
-description: Relate is an embedded openCypher graph database with a single-binary CLI. Use this skill when the user wants to run Cypher queries, manage a local graph database, or embed it from Python; its focused references cover vector search, geospatial, operations, and agent safety. Also use it whenever a relate command fails, errors confusingly, or behaves differently from its help or this skill, so the friction can be reported through relate agent-feedback.
+description: Use relate, the embedded Cypher graph database (relatedb.ai), through its single-binary CLI. Use this skill when the user wants to run Cypher queries, manage a local graph database, or embed it from Python; its focused references cover vector search, geospatial, operations, and agent safety. Also use it whenever a relate command fails, errors confusingly, or behaves differently from its help or this skill, so the friction can be reported through relate agent-feedback.
 version: {{VERSION}}
 ---
 
@@ -34,7 +34,7 @@ it:
 |------|------|
 | Vector search: indexes, `SEARCH`, similarity functions | [vector](references/vector.md) |
 | Geospatial: points, distance, bounding boxes, point indexes | [spatial](references/spatial.md) |
-| Operations: storage forms, concurrency, ontology + schema discovery, import | [operations](references/operations.md) |
+| Operations: storage forms, concurrency, ontology + MCP tools (preview), schema discovery, import | [operations](references/operations.md) |
 | Safe operation: read-only use, limits, backups, destructive queries | [agent-safety](references/agent-safety.md) |
 | Pull from Neo4j / Aura into a local database | [pull](references/pull.md) |
 | Bulk-load CSV / Parquet files (local or http) into a new database | [import](references/import.md) |
@@ -213,6 +213,8 @@ Schema:
 CREATE INDEX idx FOR (n:Person) ON (n.name);
 CREATE VECTOR INDEX vidx FOR (n:Doc) ON (n.embedding) WITH [n.topic];
 CREATE FULLTEXT INDEX ft FOR (n:Doc) ON EACH [n.title, n.body];
+CREATE FULLTEXT INDEX ft_en FOR (n:Doc) ON EACH [n.title, n.body]
+  OPTIONS {indexConfig: {`fulltext.analyzer`: 'english'}};  -- stems; default does not
 CREATE CONSTRAINT c FOR (p:Person) REQUIRE p.id IS UNIQUE;
 SHOW INDEXES; SHOW CONSTRAINTS; SHOW FUNCTIONS;
 CALL db.schema.nodeTypeProperties(); CALL db.schema.relTypeProperties();
@@ -220,6 +222,15 @@ CALL db.schema.visualization();
 CALL db.ontology.get();             -- needs RELATE_PREVIEW=ontology
 DROP INDEX idx;
 ```
+
+Full-text: the default analyzer does no stemming (`deploy` misses `Deploying`);
+set `fulltext.analyzer` (e.g. `english`) in `OPTIONS {indexConfig: {...}}` —
+`CALL db.index.fulltext.listAvailableAnalyzers()` lists the names and `SHOW
+INDEXES` shows the one in use. Query strings: bare terms are OR, `"a b"` is a
+phrase, `a AND b` / `NOT a` (uppercase), `field:term`, `term*`, `term~`,
+`term^B`; the Lucene `+`/`-` modifiers and grouping parentheses are refused
+with a syntax error (escape or quote them). Full grammar:
+`docs/reference/cypher-syntax.md`. There is no snippet/highlight output yet.
 
 Extensions beyond openCypher: label expressions (`n:A|B&!C`), quantified
 path patterns and selectors (`SHORTEST 1`, `ANY`, `TRAIL`), `SEARCH`
@@ -249,6 +260,10 @@ except Exception:
     db.rollback()
 db.close()
 ```
+
+Untrusted stored queries (ADR-0887): `db.execute(q, params, read_only=True)` refuses a write for one statement, `db.begin(read_only=True)` for a transaction; a refused write raises `OperationalError` (`AccessMode`) and writes nothing. Pair with `db.statement_timeout`.
+
+Stop a running statement from another thread with `db.cancel()` (ADR-0906): it raises `OperationalError` (`query cancelled`) in the running thread; between statements it does nothing, so repeat until the statement returns.
 
 Parameters (ADR-0219): `uuid.UUID` crosses as its canonical string;
 `bytes`/`bytearray` as a list of byte values 0–255; tuples as lists; dicts
@@ -298,11 +313,23 @@ docs/api/python/spec.md#visualization-relateviz-optional).
 4. Load the ontology before generating Cypher from a natural-language
    request — `CALL db.ontology.get()` returns the stored ontology document
    as YAML (labels, relationship types, property names with types); `null`
-   means none is set. It requires `RELATE_PREVIEW=ontology`; without it
-   the call fails with `preview feature 'ontology' is not enabled`. Steer
-   labels, relationship types, and property names from the document. If it
-   returns `null`, errors, or you cannot set the opt-in, fall back to schema
-   discovery — `SHOW INDEXES`, `SHOW CONSTRAINTS`,
+   means none is set. Over MCP, call `get_ontology` and prefer any exposed
+   ontology tools (`--tools list`, or `search_tools` + `run_read_tool` /
+   `run_write_tool` under `--tools search`; see
+   [operations](references/operations.md)). **Preview caveat:** `db.ontology.*`
+   and MCP `get_ontology` require the `ontology` preview opt-in
+   (`--preview ontology`, `RELATE_PREVIEW=ontology`, or `preview: [ontology]`
+   in `relate.yaml`); MCP ontology tool exposure (`--tools list|search`) gates
+   behind the separate `ontology-tools` preview opt-in
+   (`--preview ontology-tools`, `RELATE_PREVIEW=ontology-tools`, or
+   `preview: [ontology-tools]` in `relate.yaml`) so tool exposure remains
+   opt-in independently. Without `ontology`, `db.ontology.*` fails with
+   `preview feature 'ontology' is not enabled` and MCP hides `get_ontology`;
+   without `ontology-tools`, MCP hides ontology catalog and discovery tools
+   and explicit `--tools list|search` fails closed at startup. Steer labels, relationship
+   types, and property names from the document; if it returns `null`, errors,
+   or you cannot set the opt-in, fall back to schema discovery —
+   `SHOW INDEXES`, `SHOW CONSTRAINTS`,
    `CALL db.schema.nodeTypeProperties()`, `MATCH (n) UNWIND labels(n) AS l
    RETURN DISTINCT l` (see [operations](references/operations.md)).
 5. Use `$parameters` for all values, never string-interpolated literals.

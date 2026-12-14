@@ -538,3 +538,215 @@ fn a_duplicate_label_key_is_refused_at_write_time() {
     }
     assert!(vault.join("Person").join("Cy.md").exists());
 }
+
+/// A key value that sanitizes to its filename survives the whole
+/// round-trip as written (REL8-3416): the sanitizer's output is the
+/// filename's spelling, never the property's, so a title carrying `:` —
+/// a character filename sanitization replaces — reads back with its
+/// colon and is never rewritten to the sanitized stem. The first
+/// checkpoint may normalize the file's key order; the second, with no
+/// writes between, rewrites nothing (ADR-0406 §6's zero-writes for
+/// unchanged nodes).
+#[test]
+fn a_key_value_that_needs_sanitization_round_trips_as_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let file = vault.join("Movie/Zenon_ Girl of the 21st Century.md");
+    relate_test_support::write_file(
+        &file,
+        "---\ntype: Movie\ntitle: \"Zenon: Girl of the 21st Century\"\n\
+         m.url: https://www.imdb.com/title/tt0150048/\n---\n"
+            .as_bytes(),
+    );
+    let uri = relate_test_support::uri(&vault);
+
+    {
+        let db = Database::open_with(uri, opts(SnapshotCodecKind::Markdown)).unwrap();
+        let mut conn = db.connect().unwrap();
+        // The read keeps the colon: the value as written, never the
+        // sanitized filename stem it mirrors.
+        assert_eq!(
+            row(&mut conn, "MATCH (m:Movie) RETURN m.title AS title"),
+            vec![string("Zenon: Girl of the 21st Century")]
+        );
+        // A non-key property keeps its colons beside it.
+        assert_eq!(
+            row(&mut conn, "MATCH (m:Movie) RETURN m[\"m.url\"] AS url"),
+            vec![string("https://www.imdb.com/title/tt0150048/")]
+        );
+        // An unrelated write checkpoints the vault.
+        conn.query("CREATE (p:Person {name: 'Trigger'})").unwrap();
+        db.checkpoint().unwrap();
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            after.contains("Zenon: Girl of the 21st Century"),
+            "the title survives the checkpoint as written: {after}"
+        );
+        assert!(
+            !after.contains("Zenon_ Girl of the 21st Century"),
+            "the sanitized stem never replaces the value: {after}"
+        );
+        // Zero-writes for unchanged nodes: with no further writes, the
+        // next checkpoint does not touch the file.
+        let before = std::fs::read(&file).unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "an unchanged node's file is not rewritten"
+        );
+    }
+
+    // Reopen: the value still reads as written, through the sanitized
+    // filename it mirrors.
+    let db = Database::open_with(uri, opts(SnapshotCodecKind::Markdown)).unwrap();
+    let mut conn = db.connect().unwrap();
+    assert_eq!(
+        row(&mut conn, "MATCH (m:Movie) RETURN m.title AS title"),
+        vec![string("Zenon: Girl of the 21st Century")]
+    );
+}
+
+/// ADR-0852: the learned key is a node key — a node created without it,
+/// or one whose key is cleared, is refused at write time, so the final
+/// checkpoint never meets a file-less node and later writes still reach
+/// the vault.
+#[test]
+fn a_node_without_its_label_key_is_refused_at_write_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let uri = relate_test_support::uri(&vault);
+
+    {
+        let db = Database::open_with(uri, opts(SnapshotCodecKind::Markdown)).unwrap();
+        let mut conn = db.connect().unwrap();
+        conn.query("CREATE (:Person {name: 'Ann'})").unwrap();
+    }
+    {
+        let db = Database::open_with(uri, opts(SnapshotCodecKind::Markdown)).unwrap();
+        let mut conn = db.connect().unwrap();
+        for refused in [
+            "CREATE (:Person {body: 'no name'})",
+            "MATCH (p:Person {name: 'Ann'}) SET p.name = null",
+            "MATCH (p:Person {name: 'Ann'}) REMOVE p.name",
+        ] {
+            let err = conn.query(refused).unwrap_err();
+            assert!(
+                err.to_string().contains("ConstraintValidationFailed"),
+                "{refused}: {err}"
+            );
+        }
+        conn.query("CREATE (:Person {name: 'Cy'})").unwrap();
+        assert_eq!(
+            row(&mut conn, "MATCH (p:Person) RETURN count(p) AS n"),
+            vec![Value::Int(2)]
+        );
+    }
+    assert!(vault.join("Person").join("Cy.md").exists());
+}
+
+#[test]
+fn inferred_title_key_enforces_on_first_open_and_keeps_filenames_stable() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    relate_test_support::write_file(
+        &vault.join("Book/Dune.md"),
+        b"---\ntype: Book\ntitle: Dune\nauthor: Frank Herbert\n---\n\nsand\n",
+    );
+    relate_test_support::write_file(
+        &vault.join("Book/Foundation.md"),
+        b"---\ntype: Book\ntitle: Foundation\nauthor: Isaac Asimov\n---\n\npsychohistory\n",
+    );
+    let uri = relate_test_support::uri(&vault);
+
+    {
+        let db = Database::open_with(uri, opts(SnapshotCodecKind::Markdown)).unwrap();
+        let mut conn = db.connect().unwrap();
+        assert_eq!(
+            row(
+                &mut conn,
+                "SHOW CONSTRAINTS YIELD name, type WHERE name = 'markdown_key_Book_title' RETURN name, type"
+            ),
+            vec![string("markdown_key_Book_title"), string("NODE_KEY")]
+        );
+        for refused in [
+            "CREATE (:Book {body: 'no title'})",
+            "CREATE (:Book {author: 'William Gibson'})",
+            "CREATE (:Book {title: 'Dune', body: 'duplicate'})",
+        ] {
+            let err = conn.query(refused).unwrap_err();
+            assert!(
+                err.to_string().contains("ConstraintValidationFailed"),
+                "{refused}: {err}"
+            );
+        }
+        conn.query("CREATE (:Book {title: 'Neuromancer', author: 'William Gibson', body: 'sky'})")
+            .unwrap();
+        db.checkpoint().unwrap();
+    }
+
+    assert!(vault.join("Book/Dune.md").exists());
+    assert!(vault.join("Book/Foundation.md").exists());
+    assert!(vault.join("Book/Neuromancer.md").exists());
+    assert!(!vault.join("Book/sand.md").exists());
+    assert!(!vault.join("Book/Frank Herbert.md").exists());
+
+    let db = Database::open_with(uri, opts(SnapshotCodecKind::Markdown)).unwrap();
+    let mut conn = db.connect().unwrap();
+    let titles: Vec<Value> = conn
+        .query("MATCH (b:Book) RETURN b.title ORDER BY b.title")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|mut r| r.remove(0))
+        .collect();
+    assert_eq!(
+        titles,
+        vec![string("Dune"), string("Foundation"), string("Neuromancer")]
+    );
+}
+
+#[test]
+fn inferred_stem_property_and_unique_checkpoint_inference_preserve_filenames() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    relate_test_support::write_file(
+        &vault.join("Book/Dune.md"),
+        b"---\ntype: Book\nslug: Dune\nauthor: Frank Herbert\n---\n\nsand\n",
+    );
+    relate_test_support::write_file(
+        &vault.join("Book/Foundation.md"),
+        b"---\ntype: Book\nslug: Foundation\nauthor: Isaac Asimov\n---\n\npsychohistory\n",
+    );
+    let uri = relate_test_support::uri(&vault);
+
+    {
+        let db = Database::open_with(uri, opts(SnapshotCodecKind::Markdown)).unwrap();
+        let mut conn = db.connect().unwrap();
+        conn.query("MATCH (b:Book {slug: 'Dune'}) SET b.year = 1965")
+            .unwrap();
+        conn.query(
+            "CREATE (:Item {category: 'scifi', slug: 'dune'}), \
+             (:Item {category: 'scifi', slug: 'foundation'})",
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+    }
+
+    assert!(vault.join("Book/Dune.md").exists());
+    assert!(vault.join("Book/Foundation.md").exists());
+    assert!(!vault.join("Book/Frank Herbert.md").exists());
+    assert!(vault.join("Item/dune.md").exists());
+    assert!(vault.join("Item/foundation.md").exists());
+
+    let db = Database::open_with(uri, opts(SnapshotCodecKind::Markdown)).unwrap();
+    let mut conn = db.connect().unwrap();
+    assert_eq!(
+        row(&mut conn, "MATCH (b:Book {slug: 'Dune'}) RETURN b.year"),
+        vec![Value::Int(1965)]
+    );
+    assert_eq!(
+        row(&mut conn, "MATCH (i:Item) RETURN count(i)"),
+        vec![Value::Int(2)]
+    );
+}

@@ -40,6 +40,7 @@ mod agg;
 mod bare_node_parts;
 mod binding;
 mod clause_kind;
+mod comma_chain_merge;
 mod const_with;
 mod expr_check;
 mod expr_text;
@@ -49,7 +50,9 @@ mod literal;
 mod names;
 mod namespaces;
 mod optional_anti_join;
+mod optional_degree_count;
 mod order;
+mod passthrough_with;
 mod path_length;
 mod pattern;
 mod plan;
@@ -75,7 +78,10 @@ pub use crate::expr_text::expr_text;
 /// on every cache hit (ADR-0651), so a value-dependent statement falls
 /// to an uncached compile that re-derives the class under those
 /// parameters.
-pub use crate::hit_veto::plan_has_bound_value_dependent_site;
+pub use crate::hit_veto::{
+    plan_has_bound_value_dependent_site, plan_has_bound_value_dependent_site_with_sites,
+    HitVetoSites,
+};
 pub use crate::inline::{hit_is_inline_safe, plan_is_bounded_work, plan_references_auto_parameter};
 pub use crate::names::{
     branch_arm_declared_columns, call_subquery_export_columns, clause_declared_names,
@@ -90,21 +96,22 @@ pub use crate::order::{
     apply_degree, apply_hop_bound, apply_path_degree, best_seek, can_reverse_path,
     can_reverse_varlen_leg, collect_fused_wcoj_run, detect_junction_split, endpoint_estimate,
     evaluate_cross_clause_cost, hop_extension, junction_legs_have_cross_inline_refs,
-    plan_value_buckets, plan_wcoj, plan_wcoj_fused, reverse_path, reverse_varlen_leg,
-    seed_on_rel_start, seed_rows, split_junction_legs, walk_cost, where_conjuncts_of, Basis, Bound,
-    CrossClauseCost, CrossClauseSearchEnd, Estimate, FusedWcojRun, Hop, HopExtension,
-    JunctionSplitPoint, MatchStrategy, SeekPick, SelectivityBucket, WcojBackEdge, WcojEdgeRef,
-    WcojPlan, WcojVertexPlan, HASH_JOIN_MIN_SIDE_ROWS,
+    patterns_have_cross_inline_refs, plan_value_buckets, plan_wcoj, plan_wcoj_fused, reverse_path,
+    reverse_varlen_leg, seed_on_rel_start, seed_rows, split_junction_legs, walk_cost,
+    where_conjuncts_of, Basis, Bound, CachedWcojPlan, CrossClauseCost, CrossClauseSearchEnd,
+    Estimate, FusedWcojRun, Hop, HopExtension, JunctionSplitPoint, MatchStrategy, SeekPick,
+    SelectivityBucket, WcojBackEdge, WcojEdgeRef, WcojPlan, WcojVertexPlan,
+    HASH_JOIN_MIN_SIDE_ROWS,
 };
 /// ADR-0493's range-seek crossover policy — `pub` for the executor
 /// funnel, the policy's second consumer (the ladder is the first).
 pub use crate::order::{crossover_scan_rows, plain_limit_declines_mixed_union, range_seek_gated};
 pub use crate::plan::{
     plan, plan_any_clause, plan_contains_dynamic_operands, plan_contains_in_transactions,
-    plan_is_create_only, plan_missing_parameters, plan_output_names, plan_output_names_expect,
-    plan_parameter_names, plan_with_stats, plan_with_tokens, query_any_clause, try_walk_plan_exprs,
-    walk_plan, walk_plan_clauses, walk_plan_parts, walk_query_parts, LogicalPlan, MatchStrategyMap,
-    PlanPart,
+    plan_is_create_only, plan_missing_parameters, plan_missing_parameters_where, plan_output_names,
+    plan_output_names_expect, plan_parameter_names, plan_with_stats, plan_with_tokens,
+    query_any_clause, try_walk_plan_exprs, walk_plan, walk_plan_clauses, walk_plan_parts,
+    walk_query_parts, LogicalPlan, MatchStrategyMap, PlanPart, WcojPlanMap,
 };
 pub use crate::query_type::{query_type, QueryType};
 pub use crate::stats::{

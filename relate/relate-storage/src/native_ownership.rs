@@ -3,8 +3,8 @@
 //! probes, the writer lease, and the no-replace rename. The shared
 //! knowledge (the shape verdict and its classification, both refusal
 //! families, the probe/rename error vocabulary) and the
-//! caller-supplied-VFS adapter live in `codec::markdown::adoption`, the
-//! sidecar family's one home for them.
+//! caller-supplied-VFS adapter live in `codec::sidecar::adoption`, the
+//! folder sidecar's one home for them.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,16 +14,18 @@ mod identity;
 mod marker_adoption;
 mod reset;
 
-use crate::codec::markdown::EngineEntry;
+use crate::codec::sidecar::EngineEntry;
 use crate::vfs::native::{native_entry_kind, NativeEntryKind};
 use crate::vfs::{NativeLease, NativeVfs};
 use identity::{
     accept_readonly_marker, check_locked_role, direct_wal, is_same_dir, markdown_root_shape,
-    preflight_manual_wal, preflight_role, resolve_identity_path, root_holds_no_store_data,
-    scan_nested_databases, write_locked_role, write_shared_lease_role, DirectoryRole, NestedScanOp,
-    RoleCheck, RootShape, WalExemption,
+    preflight_manual_wal, preflight_role, resolve_identity_path, scan_nested_databases,
+    write_locked_role, write_shared_lease_role, DirectoryRole, NestedScanOp, RoleCheck, RootShape,
+    WalExemption,
 };
-pub(crate) use identity::{reject_nested, reject_reset_alias, verify_reset_identity};
+pub(crate) use identity::{
+    reject_nested, reject_reset_alias, root_holds_no_store_data, verify_reset_identity,
+};
 pub use identity::{LEGACY_ROOT_ROLE, LEGACY_WAL_ROLE, ROOT_ROLE, WAL_ROLE};
 pub(crate) use marker_adoption::{adopt_legacy_markers, refuse_unadopted_legacy_markers};
 use relate_core::file_identity;
@@ -130,13 +132,13 @@ pub(crate) fn adopt_legacy_layout(root: &Path) -> Result<()> {
 /// content); a legacy `.cypherlite/` without the manifest (a classic
 /// store's schema mirror alone) is inert, and the open proceeds. The
 /// engine directory's names and every verdict, refusal, and error the
-/// two adoptions share belong to the sidecar family's homes
-/// (`codec::markdown::layout` for the vocabulary,
-/// `codec::markdown::adoption` for the classification); what stays
+/// two adoptions share belong to the folder sidecar's homes
+/// (`codec::sidecar::layout` for the vocabulary,
+/// `codec::sidecar::adoption` for the classification); what stays
 /// here is the native substrate — the host probes, the writer lease,
 /// and the no-replace rename.
 pub(crate) fn refuse_unadopted_legacy(root: &Path) -> Result<()> {
-    use crate::codec::markdown::{
+    use crate::codec::sidecar::{
         engine_dir_probe_error, legacy_sidecar_error, probe_manifest_at, LegacySidecarRepair,
         ManifestProbe, SidecarSpelling, LEGACY_ENGINE_DIR,
     };
@@ -151,16 +153,16 @@ pub(crate) fn refuse_unadopted_legacy(root: &Path) -> Result<()> {
 
 /// One engine-directory entry's shape at a host path — the native
 /// adoption's one probe, returning the shared
-/// [`crate::codec::markdown::EngineEntry`] verdict (the adoption
+/// [`crate::codec::sidecar::EngineEntry`] verdict (the adoption
 /// module holds the classification's one home): a benign absence is
 /// `Absent`, every other error is an error through
-/// [`crate::codec::markdown::engine_dir_probe_error`] (never folded
+/// [`crate::codec::sidecar::engine_dir_probe_error`] (never folded
 /// into absence), and a present entry is a directory or something else
 /// (a file, an alias).
 fn engine_entry(root: &Path, name: &str) -> Result<EngineEntry> {
     match fs::symlink_metadata(root.join(name)) {
         Err(err) if crate::codec::benign_absence(&err) => Ok(EngineEntry::Absent),
-        Err(err) => Err(crate::codec::markdown::engine_dir_probe_error(name, &err)),
+        Err(err) => Err(crate::codec::sidecar::engine_dir_probe_error(name, &err)),
         Ok(meta) => Ok(match native_entry_kind(&meta) {
             NativeEntryKind::Dir => EngineEntry::Dir,
             _ => EngineEntry::Other,
@@ -227,7 +229,7 @@ fn adopt_rename(from: &Path, to: &Path) -> std::io::Result<()> {
 /// rename of `<root>/{LEGACY_ENGINE_DIR}` to `<root>/{ENGINE_DIR}` —
 /// one rename of the whole tree, no dual-read path — through the one
 /// shape verdict and the one refusals the caller-supplied-VFS adoption
-/// shares (`codec::markdown::adoption`). A store carrying both
+/// shares (`codec::sidecar::adoption`). A store carrying both
 /// directories refuses closed with the hand repair; a store carrying
 /// neither is fresh and untouched. Sequenced by
 /// [`adopt_legacy_layout`], the one entry owning the order: this runs
@@ -237,9 +239,8 @@ fn adopt_rename(from: &Path, to: &Path) -> std::io::Result<()> {
 // shortcut: the rename is not parent-dir-fsynced — a crash inside the
 // window leaves the legacy name, and the next writable open re-adopts.
 pub(crate) fn adopt_legacy_engine_dir(root: &Path) -> Result<()> {
-    use crate::codec::markdown::{
-        adoption_refusal, adoption_rename_error, AdoptionVerdict, ENGINE_DIR, LEGACY_ENGINE_DIR,
-    };
+    use crate::codec::sidecar::{adoption_refusal, adoption_rename_error, AdoptionVerdict};
+    use crate::codec::sidecar::{ENGINE_DIR, LEGACY_ENGINE_DIR};
     // Hold the root's exclusive writer lease across the classification
     // as well as the rename: a live writable opener of the same store
     // never has its engine directory moved underneath it, a concurrent
@@ -282,8 +283,23 @@ pub(crate) fn adopt_legacy_engine_dir(root: &Path) -> Result<()> {
     }
 }
 
-pub(crate) fn lease(root: &Path, wal: &Path) -> Result<(PathBuf, PathBuf, Arc<NativeLease>)> {
-    lease_with(root, wal, || {})
+/// The writable adopt-or-create lease (ADR-0136): adopts an existing
+/// store or creates a missing one.
+pub(crate) fn lease_adopting(
+    root: &Path,
+    wal: &Path,
+) -> Result<(PathBuf, PathBuf, Arc<NativeLease>)> {
+    lease_with(root, wal, || {}, LeaseAdmit::AdoptOrCreate)
+}
+
+/// The writable existing-only lease (ADR-0890): never creates — a
+/// missing or empty root is the typed store-not-found refusal, and the
+/// root marker opens without a create.
+pub(crate) fn lease_existing(
+    root: &Path,
+    wal: &Path,
+) -> Result<(PathBuf, PathBuf, Arc<NativeLease>)> {
+    lease_with(root, wal, || {}, LeaseAdmit::ExistingOnly)
 }
 
 /// [`lease`] whose root directory must be created by this call (ADR-0161).
@@ -292,15 +308,15 @@ pub(crate) fn lease(root: &Path, wal: &Path) -> Result<(PathBuf, PathBuf, Arc<Na
 /// (or raced-in, or symlinked) entry fails with a destination-already-exists
 /// storage error instead of being adopted, so a publish destination is never
 /// someone else's directory. The WAL beneath a freshly created root is
-/// necessarily new as well. Ordinary opens keep using [`lease`], which
-/// adopts an existing store.
+/// necessarily new as well. Ordinary opens keep using [`lease_adopting`],
+/// which adopts an existing store or creates a missing one.
 pub(crate) fn lease_creating(
     root: &Path,
     wal: &Path,
 ) -> Result<(PathBuf, PathBuf, Arc<NativeLease>)> {
     reject_nested(root)?;
     NativeVfs::create_private_dir_exclusive(root)?;
-    lease_with(root, wal, || {})
+    lease_with(root, wal, || {}, LeaseAdmit::AdoptOrCreate)
 }
 
 pub(crate) fn adopt_default_wal(root: &Path) -> Result<()> {
@@ -402,15 +418,40 @@ fn inspect_wal_trees(wal: &Path, root: &Path) -> Result<()> {
     )
 }
 
+/// How the lease admits its root (ADR-0890): the adopt-or-create open
+/// (the default of every existing entry point) or the never-create
+/// existing-only open, whose missing/empty root and missing marker are
+/// the typed store-not-found refusal. The two public lease twins
+/// ([`lease_adopting`], [`lease_existing`]) each name their constant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaseAdmit {
+    AdoptOrCreate,
+    ExistingOnly,
+}
+
 // The callback exercises a raced-in WAL between the last inspection and
 // the exclusive final-component directory creation in tests.
 fn lease_with(
     root: &Path,
     wal: &Path,
     before_wal_create: impl FnOnce(),
+    admit: LeaseAdmit,
 ) -> Result<(PathBuf, PathBuf, Arc<NativeLease>)> {
     let preflighted = preflight_open_roles(root, wal)?;
-    let (root, root_lock) = NativeVfs::lock_directory_shared(root, LOCK_MARKER)?;
+    let (root, root_lock) = match admit {
+        LeaseAdmit::AdoptOrCreate => NativeVfs::lock_directory_shared(root, LOCK_MARKER)?,
+        // The `MustExist` gate, inside the lease's own admission and
+        // before any create call: a root that is missing or holds no
+        // store data yet is the typed store-not-found refusal, never an
+        // adopted empty store (ADR-0890 decision 4) — then the existing
+        // marker opens without a create.
+        LeaseAdmit::ExistingOnly => {
+            if preflighted.root_was_empty {
+                return Err(crate::store_not_found(root));
+            }
+            NativeVfs::lock_directory_existing(root, LOCK_MARKER)?
+        }
+    };
     let mut held = LeaseBuild::from_root(root_lock);
     reject_nested(&root)?;
     NativeVfs::check_identity(held.root_file(), &root.join(LOCK_MARKER))?;
@@ -576,11 +617,12 @@ impl Drop for LeaseBuild {
 /// directory, or an incomplete-reset sentinel). Checked by lstat so a
 /// symlinked marker still counts as present.
 pub(crate) fn has_bootstrap_markers(root: &Path) -> Result<bool> {
-    use crate::codec::markdown::{ENGINE_DIR, LEGACY_ENGINE_DIR};
+    use crate::codec::sidecar::SidecarSpelling;
     for name in MarkerFamily::ALL
         .into_iter()
         .flat_map(MarkerFamily::spellings)
-        .chain([ENGINE_DIR, LEGACY_ENGINE_DIR, RESET_INCOMPLETE])
+        .chain(SidecarSpelling::ALL.map(SidecarSpelling::engine_dir))
+        .chain([RESET_INCOMPLETE])
     {
         if identity::lstat_exists(&root.join(name))? {
             return Ok(true);

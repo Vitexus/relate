@@ -128,8 +128,20 @@ mod tabular_tests;
 mod tabular_namespace_tests;
 
 #[cfg(test)]
+#[path = "tests/tabular_access_mode.rs"]
+mod tabular_access_mode_tests;
+
+#[cfg(test)]
+#[path = "tests/tabular_create_mode.rs"]
+mod tabular_create_mode_tests;
+
+#[cfg(test)]
 #[path = "tests/tabular_timeout.rs"]
 mod tabular_timeout_tests;
+
+#[cfg(test)]
+#[path = "tests/tabular_cancel.rs"]
+mod tabular_cancel_tests;
 
 #[cfg(test)]
 #[path = "tests/tabular_result_metadata.rs"]

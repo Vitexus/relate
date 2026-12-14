@@ -66,6 +66,21 @@ with that command; no grant gets the `relate feedback enable` pointer, never
 a draft it cannot send). `relate agent-context` carries the same synopsis in its `Feedback:`
 block, and agent-mode `relate --help` ends with one pointer line.
 
+## Opt in your own agents (REL8-1734)
+
+A person who wants their agents to report friction pastes this into the
+project's `AGENTS.md` or `CLAUDE.md`. It is opt-in: the snippet only
+instructs; the send still needs the person's grant and per-draft approval.
+
+```markdown
+When a `relate` command fails, errors confusingly, or behaves differently
+from its `--help` or the relate skill: draft one sentence each for
+`--expected` and `--observed` (no secrets, hosts, paths, Cypher, or pasted
+output), show me the draft, and send it with `relate agent-feedback` only
+after I approve. If it answers `not_enabled`, tell me I can run
+`relate feedback enable` — never work around it.
+```
+
 ## Gotchas
 
 - **Ask before every send.** The recorded grant is consent for the channel,
@@ -99,10 +114,12 @@ block, and agent-mode `relate --help` ends with one pointer line.
 - **Fused plan children** — in the `{"plan": …}` machine modes a seek-started
   `MATCH` nests display-only children marked by `FusedInto` (ADR-0622);
   skip them when counting executed operators. They carry no `Rows`/`TimeNs`/`DbHits`.
-- **Batched body children** — a `CALL { … } IN TRANSACTIONS` nests its body's
-  operators marked by `BodyOf` (REL8-2047); they run inside the operator's
-  batch, so skip them too when counting executed operators, and they carry no
-  metric block either.
+- **Body children** — a `CALL { … }` (batched or plain) nests its body's
+  operators, and a `WHEN … THEN … ELSE` `Conditional` nests one subtree per
+  branch, all marked by `BodyOf` (ADR-0681, ADR-0901); they run inside the
+  parent operator, so skip them when counting executed operators, and they carry
+  no metric block either. A plan-based read-only gate walks them to see a write
+  inside a branch or a `CALL` body.
 - **Memo counters** — a `PROFILE` table gains a `Memo` column (`hits/probes`,
   `*` when a memo gave up) only when the statement used an expression memo; the
   machine modes carry `MemoProbes`/`MemoHits`/`MemoInserts`/`MemoRefused`/

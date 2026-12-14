@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 use relate_executor::{
     analyze_bulk_write, BulkCursor, BulkTargets, BulkWrite, ExecGraph, QueryResult as ExecResult,
-    RedoOp, StatementEffect,
+    StatementEffect,
 };
-use relate_planner::LogicalPlan;
 use web_time::Instant;
 
-use super::{acquire_guarded_pin, run_on_scratch, try_wal_commit, with_pinned_graph};
+use super::{run_on_scratch, try_wal_commit, AdmittedRedo, CommitTicket};
 use crate::commit_timing::{elapsed_nanos, CommitTiming};
+use crate::plan_coherence::{AdmittedPlan, Coherent};
 use crate::{CancelToken, Error, Result, Shared, Value};
 
 /// A decided batched bulk write (ADR-0209): the plan's bulk shape plus the
@@ -27,33 +27,39 @@ pub(super) struct BulkBatchPlan {
 }
 
 impl BulkBatchPlan {
-    /// Decide whether `logical` runs batched: eligible bulk shape, a
+    /// Decide whether `admitted.logical` runs batched: eligible bulk shape, a
     /// collectable target id space, and enough work to clear the
-    /// threshold. `Ok(None)` declines to batch (the caller runs the
-    /// single-commit path).
-    pub(super) fn prepare(shared: &Arc<Shared>, logical: &LogicalPlan) -> Result<Option<Self>> {
-        let Some(bulk) = analyze_bulk_write(logical) else {
-            return Ok(None);
+    /// threshold. `Ok(Coherent::Ready(None))` declines to batch (the caller
+    /// runs the single-commit path).
+    pub(super) fn prepare(
+        shared: &Arc<Shared>,
+        admitted: &AdmittedPlan,
+    ) -> Result<Coherent<Option<Self>>> {
+        let Some(bulk) = analyze_bulk_write(&admitted.logical) else {
+            return Ok(Coherent::Ready(None));
         };
-        // Cheap gate first: an O(1) label-index estimate that can only
-        // overestimate. Without it every small bulk-shaped write pays an
-        // O(n) target collection before the threshold check — that is the
-        // loadtest-visible regression path.
-        let estimate = with_pinned_graph(shared, |graph, _| Ok(bulk.estimate_upper_bound(graph)))?;
-        if estimate.is_some_and(|ub| ub < shared.resolved.bulk_batch_threshold) {
-            return Ok(None);
+        let Coherent::Ready(crate::shared::Pinned {
+            guard: _read,
+            target,
+            pin,
+        }) = shared.acquire_coherent_pin(admitted, |s| &s.graph)?
+        else {
+            return Ok(Coherent::StalePlan);
+        };
+        if bulk
+            .estimate_upper_bound(target)
+            .is_some_and(|ub| ub < shared.resolved.bulk_batch_threshold)
+        {
+            return Ok(Coherent::Ready(None));
         }
-        // Phase 1: snapshot the matched entity id space under one pin.
-        let targets = with_pinned_graph(shared, |graph, snapshot_ts| {
-            bulk.collect_targets(graph, snapshot_ts)
-        })?;
-        let Some(targets) = targets else {
-            return Ok(None);
+        let Some(targets) = bulk.collect_targets(target, pin.ts())? else {
+            return Ok(Coherent::Ready(None));
         };
+        drop(pin);
         if targets.total_work() < shared.resolved.bulk_batch_threshold {
-            return Ok(None);
+            return Ok(Coherent::Ready(None));
         }
-        Ok(Some(Self { bulk, targets }))
+        Ok(Coherent::Ready(Some(Self { bulk, targets })))
     }
 
     /// Run the decided plan in bounded batches — each batch a fresh
@@ -89,9 +95,16 @@ impl BulkBatchPlan {
             if cancel.is_cancelled() {
                 return Err(Error::cancelled());
             }
+            // ADR-0837 §1: each batch is its own commit — it enters the
+            // commit gate before its pin and holds it through its append.
+            let ticket = shared.commit_gate.enter(cancel)?;
             let txn_id = shared.next_txn_id.fetch_add(1, Ordering::SeqCst);
-            let (snapshot_ts, (done, execute_ns), ops, workspace) =
-                run_on_pinned_scratch(shared, cancel, ontology_document.as_deref(), |view| {
+            let (snapshot_ts, (done, execute_ns), redo, workspace) = run_on_pinned_scratch(
+                shared,
+                cancel,
+                ontology_document.as_deref(),
+                &ticket,
+                |view| {
                     // Constraint validation is per-commit, which batching
                     // cannot honor: a constraint created after phase 1 fails
                     // the statement (earlier batches stay committed — the
@@ -113,13 +126,14 @@ impl BulkBatchPlan {
                     let execute_ns = elapsed_nanos(t_exec);
                     stats.merge(&view.stats());
                     Ok((done, execute_ns))
-                })?;
-            if !ops.is_empty() {
+                },
+            )?;
+            if !redo.is_empty() {
                 sequence = Some(try_wal_commit(
                     shared,
                     snapshot_ts,
                     txn_id,
-                    ops,
+                    redo,
                     CommitTiming::new(unattributed_parse_ns.take().unwrap_or(0), execute_ns),
                     None,
                 )?);
@@ -153,15 +167,23 @@ impl BulkBatchPlan {
 /// acquire the guard and pin, build a fresh `WriteScratch`, and run `f`
 /// on its write view. Returns the scratch's final snapshot timestamp
 /// (identical to the pin's for non-rebasing callers), `f`'s output, the
-/// scratch's redo, and its workspace reservation.
-fn run_on_pinned_scratch<T>(
+/// scratch's redo admitted through `ticket`, and its workspace reservation.
+fn run_on_pinned_scratch<'t, T>(
     shared: &Arc<Shared>,
     cancel: &CancelToken,
     ontology_document: Option<&str>,
+    ticket: &'t CommitTicket,
     f: impl FnOnce(&ExecGraph<'_>) -> Result<T>,
-) -> Result<(u64, T, Vec<RedoOp>, relate_core::tokens::WorkspaceCharge)> {
-    let (_read, pin) = acquire_guarded_pin(shared)?;
-    let out = run_on_scratch(shared, pin.ts(), cancel, ontology_document, f)?;
+) -> Result<(
+    u64,
+    T,
+    AdmittedRedo<'t>,
+    relate_core::tokens::WorkspaceCharge,
+)> {
+    let crate::shared::Pinned {
+        guard: _read, pin, ..
+    } = shared.acquire_guarded_pin(|s| &s.graph)?;
+    let out = run_on_scratch(shared, &pin, cancel, ontology_document, ticket, f)?;
     drop(pin);
     Ok(out)
 }

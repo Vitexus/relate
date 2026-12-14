@@ -116,7 +116,17 @@ public class Database implements AutoCloseable {
         PointerByReference err = new PointerByReference();
         NativeLib.check(NativeLib.connectNamespace(handle, namespace, out, err),
                 "relate_connect_namespace", err);
-        return new Connection(out.getValue());
+        Pointer connection = out.getValue();
+        PointerByReference cancel = new PointerByReference();
+        PointerByReference cancelErr = new PointerByReference();
+        try {
+            NativeLib.check(NativeLib.lib().relate_conn_cancel_handle(connection, cancel, cancelErr),
+                    "relate_conn_cancel_handle", cancelErr);
+        } catch (RuntimeException e) {
+            NativeLib.lib().relate_disconnect(connection);
+            throw e;
+        }
+        return new Connection(connection, cancel.getValue());
     }
 
     /** Fold the WAL into a checkpoint (refused on a read-only database). */
@@ -151,15 +161,46 @@ public class Database implements AutoCloseable {
 
     /**
      * One session on the database. A connection serves one thread at a
-     * time (the ABI's contract); every method is synchronized to keep
-     * that true. Because every failure travels with its call (ADR-0502
+     * time (the ABI's contract); every method but {@link #cancel} is
+     * synchronized on the connection to keep that true, and {@link #cancel}
+     * alone takes the separate {@code cancelLock}, which guards only the
+     * cancel handle, so it can run while a statement holds the monitor.
+     * Because every failure travels with its call (ADR-0502
      * §2), a query on any executor thread reports its own error.
      */
     public static class Connection implements AutoCloseable {
         private Pointer handle;
+        /**
+         * The C cancel handle (ADR-0906), under its own lock: every other
+         * method here is synchronized and a statement holds the monitor for
+         * its whole run, so {@link #cancel} must not use it.
+         */
+        private final Object cancelLock = new Object();
+        private Pointer cancelHandle;
 
-        Connection(Pointer handle) {
+        Connection(Pointer handle, Pointer cancelHandle) {
             this.handle = handle;
+            this.cancelHandle = cancelHandle;
+        }
+
+        /**
+         * End the statement running on this connection from another thread
+         * (ADR-0906): the running {@link #query} throws a
+         * {@link RelateException} whose message is {@code query cancelled}
+         * (never a timeout), and the connection stays usable. Safe to call
+         * from any thread; it never waits for the statement and never takes
+         * the connection's monitor. With no statement running it does
+         * nothing — a cancel is neither queued nor sticky, so a late one
+         * never aborts the next statement — and after {@link #close} it does
+         * nothing. A cancelled statement fails like a timed-out one: inside
+         * an explicit transaction it fails the transaction ({@link #rollback}).
+         */
+        public void cancel() {
+            synchronized (cancelLock) {
+                if (cancelHandle != null) {
+                    NativeLib.lib().relate_cancel_handle_cancel(cancelHandle);
+                }
+            }
         }
 
         /** Run a statement with no parameters (auto-commit outside an explicit transaction). */
@@ -269,6 +310,85 @@ public class Database implements AutoCloseable {
                     "relate_conn_set_statement_timeout", err);
         }
 
+        /**
+         * Run {@code body} with this connection armed read-only (ADR-0887) and
+         * restore the mode the connection had afterwards, whatever the
+         * outcome. Inside the body the engine's plan gate refuses every
+         * statement that would change the graph or the catalog at admission:
+         * {@link #query} throws a {@link RelateException} whose code is
+         * {@code Neo.ClientError.Statement.AccessMode} (GQLSTATUS 42N02),
+         * nothing is written and the connection stays usable. Reads, SHOW and
+         * EXPLAIN of a read run.
+         *
+         * <p>The scope covers a transaction when {@link #begin} and
+         * {@link #commit} (or {@link #rollback}) are both inside the body.
+         * Arming only narrows: a connection that is already read stays read,
+         * the mode restored is exactly the one read on entry, and a read-only
+         * open keeps its own refusal whatever the mode. A failure to restore
+         * the mode never replaces the body's own exception (it is attached as
+         * suppressed); it is thrown only when the body succeeded. The mode is
+         * connection-wide: overlapping scopes keep it armed until the last one
+         * ends, so every statement on the connection is read-only while any
+         * scope is open.
+         */
+        public <T> T readOnly(java.util.function.Supplier<T> body) {
+            enterReadOnly();
+            T result;
+            try {
+                result = body.get();
+            } catch (Throwable thrown) {
+                // Restoring must not mask the body's own failure.
+                try {
+                    exitReadOnly();
+                } catch (RuntimeException restoreFailure) {
+                    thrown.addSuppressed(restoreFailure);
+                }
+                throw thrown;
+            }
+            exitReadOnly();
+            return result;
+        }
+
+        // The mode is connection-wide, so overlapping scopes (nested, or on
+        // threads sharing the connection) share one arm: the first scope in
+        // arms read and remembers the mode it found, the last scope out
+        // restores it, and a scope that ends while another runs never lifts
+        // the other's refusal.
+        private int readScopeDepth;
+        private int readScopePrevious;
+
+        private synchronized void enterReadOnly() {
+            if (readScopeDepth == 0) {
+                int previous = accessMode();
+                setAccessMode(NativeLib.ACCESS_READ);
+                readScopePrevious = previous;
+            }
+            readScopeDepth++;
+        }
+
+        private synchronized void exitReadOnly() {
+            readScopeDepth--;
+            if (readScopeDepth == 0) {
+                setAccessMode(readScopePrevious);
+            }
+        }
+
+        private synchronized int accessMode() {
+            ensureOpen();
+            int mode = NativeLib.lib().relate_conn_access_mode(handle);
+            if (mode < 0) {
+                throw new IllegalStateException("connection is unusable (access mode unavailable)");
+            }
+            return mode;
+        }
+
+        private synchronized void setAccessMode(int mode) {
+            ensureOpen();
+            PointerByReference err = new PointerByReference();
+            NativeLib.check(NativeLib.lib().relate_conn_set_access_mode(handle, mode, err),
+                    "relate_conn_set_access_mode", err);
+        }
+
         /** Open an explicit transaction (statements run inside it until commit/rollback). */
         public synchronized void begin() {
             ensureOpen();
@@ -319,6 +439,10 @@ public class Database implements AutoCloseable {
                 return;
             }
             handle = null;
+            synchronized (cancelLock) {
+                NativeLib.lib().relate_cancel_handle_free(cancelHandle);
+                cancelHandle = null;
+            }
             NativeLib.lib().relate_disconnect(open);
         }
 

@@ -16,6 +16,18 @@ struct ServeSurface {
     rows: &'static str,
 }
 
+/// The `--snapshot-format` row's codec-extension lines (ADR-0834), present
+/// exactly when the build resolves codec formats — the query page's
+/// `SNAPSHOT_FORMAT_LINES` precedent.
+#[cfg(feature = "extensions")]
+const SERVE_CODEC_LINES: &str = ".
+                       F may also be an installed codec extension's
+                       format: the folder's files serve as a live store;
+                       a folder store serves with its recorded codec
+                       without F";
+#[cfg(not(feature = "extensions"))]
+const SERVE_CODEC_LINES: &str = "";
+
 #[cfg(feature = "http")]
 const HTTP: ServeSurface = ServeSurface {
     usage: " [--http PORT] [--origin ORIGIN]",
@@ -45,14 +57,21 @@ const HTTP: ServeSurface = ServeSurface {
 
 #[cfg(feature = "mcp")]
 const MCP: ServeSurface = ServeSurface {
-    usage: " [--mcp PORT|stdio]",
-    flags: &["--mcp"],
+    usage: " [--mcp PORT|stdio] [--tools off|list|search]",
+    flags: &["--mcp", "--tools"],
     rows: "  --mcp PORT|stdio
                    MCP server: PORT serves the streamable HTTP transport
                    on --host:PORT; the `stdio` keyword serves the stdio
                    transport in the foreground (newline-delimited JSON-RPC
                    on stdin/stdout, for MCP hosts) until the host closes
-                   stdin — no auth challenge",
+                   stdin — no auth challenge
+  --tools off|list|search
+                   How Ontology Graph Spec 2.0.0 tools are exposed on MCP
+                   (requires the `ontology-tools` preview opt-in for list/search):
+                   `off` hides ontology tools; `list` (default when the
+                   `ontology-tools` preview is on) projects every catalog tool
+                   into tools/list; `search` exposes progressive discovery via
+                   search_tools, run_read_tool, and run_write_tool. Needs --mcp",
 };
 
 /// The one statement of why a Bolt deployment sets `--bolt-identity`: the
@@ -348,8 +367,9 @@ fn common_segments() -> Vec<CommonSegment> {
                        Snapshot format for the served store ({f}).
                        Default: RELATE_SNAPSHOT_FORMAT (a codec name), else
                        the build default — the same grammar as the query
-                       session's flag",
-            f = crate::flags::codec_names("|"),
+                       session's flag{codecs}",
+            f = crate::snapshot_codecs::codec_names("|"),
+            codecs = SERVE_CODEC_LINES,
         ),
     });
     segments.push(CommonSegment {

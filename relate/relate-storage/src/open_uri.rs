@@ -57,7 +57,8 @@ pub(crate) fn bundle_store_target(
     config: Option<crate::CodecOpenConfig>,
 ) -> Result<StoreTarget> {
     let mut target = on_vfs(vfs, SnapshotCodecKind::created(requested));
-    target.codec = codec::resolve_codec(&target, requested)?;
+    let codec = codec::resolve_codec(&target, requested)?;
+    target.settle_codec(codec);
     install_config(target, config)
 }
 
@@ -77,16 +78,23 @@ pub(crate) fn open_bundle_uri(
     // The bundle arm's own precondition, beside its every other rule: a
     // bundle open never carries a caller-supplied WAL directory.
     reject_bundle_wal_dir(wal_dir)?;
-    // The `.rl` sidecar import (ADR-0719 decision 8) is the writable
-    // adopt-or-create open's alone: a read-only open leaves the sidecar
-    // for the next writable one, and a create-exclusive open is a
-    // publish whose own carry decides the destination's file. The
-    // sidecar validates BEFORE the open, so a refused one leaves no
-    // bundle the open would otherwise have created.
-    let (bundle, sidecar) = match mode {
+    // The `.rl` sidecar import (ADR-0719 decision 8) belongs to the
+    // writable adopting passes — the adopt-or-create open and ADR-0890's
+    // existing-only open — which the mode predicate owns. Read once,
+    // here, before every open: the sidecar validates BEFORE the open, so
+    // a refused one leaves no bundle the open would otherwise have
+    // created. A read-only open leaves the sidecar for the next writable
+    // one, and a create-exclusive open is a publish whose own carry
+    // decides the destination's file.
+    let sidecar = if mode.adopts_existing() {
+        crate::store_config::BundleSidecar::read(path)?
+    } else {
+        None
+    };
+    let bundle = match mode {
         OpenMode::CreateExclusive => {
             ensure_bundle_pre_lease(requested, config.as_ref())?;
-            (BundleVfs::open_create_exclusive(path)?, None)
+            BundleVfs::open_create_exclusive(path)?
         }
         // The same emptiness fact `open_or_create` initializes on: a
         // missing or zero-length host file is a create.
@@ -94,10 +102,15 @@ pub(crate) fn open_bundle_uri(
             if BundleVfs::open_would_initialize(path)? {
                 ensure_bundle_pre_lease(requested, config.as_ref())?;
             }
-            let sidecar = crate::store_config::BundleSidecar::read(path)?;
-            (BundleVfs::open_or_create(path)?, sidecar)
+            BundleVfs::open_or_create(path)?
         }
-        OpenMode::ReadOnly => (BundleVfs::open_read_only(path)?, None),
+        OpenMode::ReadOnly => BundleVfs::open_read_only(path)?,
+        // A writable open of a store that must be there (ADR-0890):
+        // never initializes — a missing or zero-length host file fails
+        // inside `open_existing` (store-not-found / the load's own
+        // invalid-store-file refusal), so the pre-create gate above has
+        // no create to gate.
+        OpenMode::OpenExisting => BundleVfs::open_existing(path)?,
     };
     let target = bundle_store_target(Arc::new(bundle), requested, config)?;
     // Last, under the bundle's exclusive lock, before the load reads the
@@ -135,9 +148,9 @@ pub(crate) fn open_bundle_bytes_vfs(
 /// under the lease pointing at it.
 #[cfg(not(target_arch = "wasm32"))]
 fn rebase_legacy_wal_dir(root: &Path, wal_dir: PathBuf) -> PathBuf {
-    let legacy = root.join(codec::markdown::LEGACY_ENGINE_DIR);
+    let legacy = root.join(codec::sidecar::LEGACY_ENGINE_DIR);
     match wal_dir.strip_prefix(&legacy) {
-        Ok(under) => root.join(codec::markdown::ENGINE_DIR).join(under),
+        Ok(under) => root.join(codec::sidecar::ENGINE_DIR).join(under),
         Err(_) => wal_dir,
     }
 }
@@ -167,11 +180,13 @@ fn try_open_unbootstrapped_readonly_markdown(
     }
     let dir = crate::native_ownership::resolve_readonly_root(path)?;
     let vfs: Arc<dyn Vfs> = Arc::new(NativeVfs::new(dir.clone()));
-    if evidence_required && !codec::markdown::has_unbootstrapped_vault_evidence(&*vfs)? {
+    let mut target =
+        crate::on_vfs_with_empty_memory_wal(vfs, Some(dir), SnapshotCodecKind::Markdown)?;
+    if evidence_required && !codec::folder::has_unbootstrapped_evidence(&target)? {
         return Ok(None);
     }
-    let mut target = codec::markdown::unbootstrapped_readonly_target(dir, vfs)?;
-    target.codec = codec::resolve_codec(&target, Some(SnapshotCodecKind::Markdown))?;
+    let codec = codec::resolve_codec(&target, Some(SnapshotCodecKind::Markdown))?;
+    target.settle_codec(codec);
     Ok(Some(target))
 }
 
@@ -229,7 +244,7 @@ pub(crate) fn open_native_uri(
     // so it hands the codec-config gate that proof directly.
     // `resolve_codec` after the lease stays authoritative for every
     // other conflict shape.
-    let hint = codec::markdown::prepare_lease(path, requested)?;
+    let hint = codec::sidecar::prepare_lease(path, requested)?;
     // The codec-specific open-time configuration installs — or is
     // refused — before the lease below materializes a WAL directory and
     // its role marker, so a refused open on a fresh path leaves nothing
@@ -241,7 +256,7 @@ pub(crate) fn open_native_uri(
     // pass adopts the root's legacy layout, markers first then the
     // engine directory (the one sequenced entry), and the lease below
     // locks the adopted layout.
-    if mode == OpenMode::OpenOrCreate {
+    if mode.adopts_existing() {
         crate::native_ownership::adopt_legacy_layout(path)?;
     }
     // Computed after the adoption, so a caller-supplied WAL path under
@@ -259,19 +274,21 @@ pub(crate) fn open_native_uri(
         // classic codecs' shared `wal/`.
         None => path.join(hint.unwrap_or(SnapshotCodecKind::Json).wal_dir()),
     };
-    // ADR-0738, per mode, after the WAL path is resolved (the
+    // ADR-0738's post-WAL phase, after the WAL path is resolved (the
     // engine-directory rename above may have just moved the tree the
-    // WAL markers live in): each mode's post-WAL phase — the writable
-    // leg adopts the WAL directory's markers (a cheap no-op re-probe
-    // when the WAL is the root the root leg already adopted), the
-    // read-only leg never adopts and refuses closed naming the one
-    // writable open that adopts it, the create-exclusive leg keeps its
-    // populated-directory refusal — then the lease.
+    // WAL markers live in). The writable adopting passes share the
+    // WAL-marker adoption — a cheap no-op re-probe when the WAL is the
+    // root the root leg already adopted — which the mode predicate owns,
+    // hoisted above the per-mode lease dispatch so "which modes adopt"
+    // is stated once. The read-only leg never adopts and refuses closed
+    // naming the one writable open that adopts it; the create-exclusive
+    // leg keeps its populated-directory refusal.
+    if mode.adopts_existing() {
+        crate::native_ownership::adopt_legacy_markers(&wal_path)?;
+    }
     let (dir, wal, lease) = match mode {
-        OpenMode::OpenOrCreate => {
-            crate::native_ownership::adopt_legacy_markers(&wal_path)?;
-            crate::native_ownership::lease(path, &wal_path)?
-        }
+        OpenMode::OpenOrCreate => crate::native_ownership::lease_adopting(path, &wal_path)?,
+        OpenMode::OpenExisting => crate::native_ownership::lease_existing(path, &wal_path)?,
         OpenMode::ReadOnly => {
             crate::native_ownership::refuse_unadopted_legacy_markers(path, &wal_path)?;
             crate::native_ownership::lease_readonly(path, &wal_path)?
@@ -282,15 +299,17 @@ pub(crate) fn open_native_uri(
     // The default root/wal can be an alias. Never resolve that alias again
     // after leasing its canonical target, including on WAL open and rotation.
     let wal_vfs: Arc<dyn Vfs> = Arc::new(NativeVfs::with_lease(wal.clone(), lease));
-    let mut target = StoreTarget {
-        vfs,
-        wal_vfs,
-        wal_prefix: String::new(),
-        native_root: Some(dir),
-        wal_native: Some(wal),
-        codec: SnapshotCodecKind::Parquet,
-        codec_config: None,
-    };
-    target.codec = codec::resolve_codec(&target, requested)?;
+    let mut target = crate::assemble_target(
+        crate::StoreBacking {
+            vfs,
+            wal_vfs,
+            wal_prefix: String::new(),
+            native_root: Some(dir),
+            wal_native: Some(wal),
+        },
+        SnapshotCodecKind::created(requested),
+    );
+    let codec = codec::resolve_codec(&target, requested)?;
+    target.settle_codec(codec);
     install_config(target, config)
 }

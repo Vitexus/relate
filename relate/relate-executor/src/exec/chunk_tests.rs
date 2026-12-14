@@ -34,21 +34,21 @@ fn rows_from(names: &[&str], cells: &[Vec<Value>]) -> Vec<Row> {
 }
 
 fn node(id: i64) -> Node {
-    Node {
+    Node::new(
         id,
-        labels: Arc::new(vec!["L".to_string()]),
-        properties: Arc::new(PropertyMap::new()),
-    }
+        Arc::new(vec!["L".to_string()]),
+        Arc::new(PropertyMap::new()),
+    )
 }
 
 fn rel(id: i64, start: i64, end: i64) -> Relationship {
-    Relationship {
+    Relationship::new(
         id,
         start,
         end,
-        rel_type: "R".to_string(),
-        properties: Arc::new(PropertyMap::new()),
-    }
+        "R".to_string(),
+        Arc::new(PropertyMap::new()),
+    )
 }
 
 #[test]
@@ -197,15 +197,15 @@ fn every_structural_variant_round_trips_through_the_fallback() {
             nodes: vec![node(7)],
             rels: vec![],
         })),
-        Value::Temporal(Temporal::Date(
+        Value::temporal(Temporal::Date(
             NaiveDate::from_ymd_opt(2026, 11, 1).expect("2026-11-01 is a valid date"),
         )),
-        Value::Temporal(Temporal::Duration {
+        Value::temporal(Temporal::Duration {
             months: 1,
             days: 2,
             nanos: 3,
         }),
-        Value::Point(PointValue::cartesian_2d(1.5, -2.5)),
+        Value::point(PointValue::cartesian_2d(1.5, -2.5)),
         Value::Uuid(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef),
         Value::vector(VectorCoordKind::Float64, VectorCoords::from_f64(vec![0.5])),
         Value::Bytes(Arc::from(vec![1u8, 2, 3])),
@@ -394,15 +394,17 @@ fn node_strategy() -> BoxedStrategy<Node> {
         "[A-L]{0,2}",
         vec(("[a-z]{1,3}", scalar()), 0..3),
     )
-        .prop_map(|(id, label, props)| Node {
-            id,
-            labels: Arc::new(vec![label]),
-            properties: Arc::new(
-                props
-                    .into_iter()
-                    .collect::<BTreeMap<String, Value>>()
-                    .into(),
-            ),
+        .prop_map(|(id, label, props)| {
+            Node::new(
+                id,
+                Arc::new(vec![label]),
+                Arc::new(
+                    props
+                        .into_iter()
+                        .collect::<BTreeMap<String, Value>>()
+                        .into(),
+                ),
+            )
         })
         .boxed()
 }
@@ -415,17 +417,19 @@ fn rel_strategy() -> BoxedStrategy<Relationship> {
         "[A-Z]{1,3}",
         vec(("[a-z]{1,3}", scalar()), 0..3),
     )
-        .prop_map(|(id, start, end, rel_type, props)| Relationship {
-            id,
-            start,
-            end,
-            rel_type,
-            properties: Arc::new(
-                props
-                    .into_iter()
-                    .collect::<BTreeMap<String, Value>>()
-                    .into(),
-            ),
+        .prop_map(|(id, start, end, rel_type, props)| {
+            Relationship::new(
+                id,
+                start,
+                end,
+                rel_type,
+                Arc::new(
+                    props
+                        .into_iter()
+                        .collect::<BTreeMap<String, Value>>()
+                        .into(),
+                ),
+            )
         })
         .boxed()
 }
@@ -443,17 +447,17 @@ fn value() -> BoxedStrategy<Value> {
         1 => (vec(node_strategy(), 0..3), vec(rel_strategy(), 0..2))
             .prop_map(|(nodes, rels)| Value::Path(Arc::new(Path { nodes, rels }))),
         1 => (1970i32..=2100, 1u32..=12, 1u32..=28).prop_map(|(year, month, day)| {
-            Value::Temporal(Temporal::Date(
+            Value::temporal(Temporal::Date(
                 NaiveDate::from_ymd_opt(year, month, day)
                     .expect("day 1-28 of any month is a valid date"),
             ))
         }),
         1 => (any::<i64>(), any::<i64>(), any::<i128>()).prop_map(|(months, days, nanos)| {
-            Value::Temporal(Temporal::Duration { months, days, nanos })
+            Value::temporal(Temporal::Duration { months, days, nanos })
         }),
         1 => (any::<f64>(), any::<f64>())
             .prop_filter("finite", |&(x, y)| x.is_finite() && y.is_finite())
-            .prop_map(|(x, y)| Value::Point(PointValue::cartesian_2d(x, y))),
+            .prop_map(|(x, y)| Value::point(PointValue::cartesian_2d(x, y))),
         1 => any::<u128>().prop_map(Value::Uuid),
         1 => (
             prop_oneof![Just(VectorCoordKind::Int64), Just(VectorCoordKind::Float64)],

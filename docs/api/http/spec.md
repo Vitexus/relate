@@ -734,7 +734,7 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   names and details every plan surface renders. A POINT-indexed
   `point.distance`/`point.withinBBox` window is a `NodeIndexSeekByRange` too,
   its `Details` reading `POINT INDEX <var>:<Label>(<prop>) WHERE <predicate>`
-  (ADR-0838).
+  (ADR-0838). A `STARTS WITH` on a range- or TEXT-indexed property narrates `NodeIndexSeekByRange` too (details `RANGE INDEX` or `TEXT INDEX <var>:<Label>(<prop>) WHERE <predicate>`; a TEXT-only pair serves the prefix from its trigrams); a `CONTAINS` or `ENDS WITH` on a TEXT-indexed property narrates `NodeIndexContainsScan` or `NodeIndexEndsWithScan` (details `TEXT INDEX <var>:<Label>(<prop>) WHERE <predicate>`), each with the index's candidate count as the estimate and the scan's strategy and batch facts kept (ADR-0902).
   A seek-started `MATCH` with at least one relationship also nests display-only
   children — the seek step and one `Expand` per hop: a fused virtual child (ADR-0622) is an ordinary child node whose `arguments` carry `FusedInto` (the parent operator's `Id`; the key's presence is what marks the node fused) and, only on the seek step of a PROFILE tree, the pair `SeekTimeNs` + `NodeReads`. It never carries `Rows`/`TimeNs`/`DbHits`/`MemoryBytes`/`ExpressionBuiltBytes`: those stay the parent clause's totals. A hop `Expand` child carries no metrics (no per-hop counter exists).
   `arguments` carries the engine's own args map as-is — the richer internal
@@ -755,20 +755,28 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   store's `RELATE_PATTERN_ENGINE` mode; and on a PROFILE tree the served
   clause's `KernelRung` — `chain` with `KernelHops`, `hub-star`,
   `frontier-nfa`, `shortest-route`, or `walker`), the ADR-0424 vector-scan entries on an
-  operator that ran a vector similarity scan (`VectorScanValue` and
-  `VectorScanCompanion` together: the scans the exact `Value` sweep and the
-  binary companion each served — the companion's ids are approximate and its
+  operator that ran a vector similarity scan (`VectorScanValue`,
+  `VectorScanCompanion` and `VectorScanFilterFirst` together: the scans the
+  exact `Value` sweep and the binary companion each served, and the sweeps
+  the filter-first pre-filter engaged, ADR-0894 — the companion's ids are approximate and its
   scores exact, recall set by the expansion factor, ADR-0801; the packed
-  matrix was deleted, ADR-0786), and on the root the
+  matrix was deleted, ADR-0786), the ADR-0897 entries (`FulltextScanPostingsRead`,
+  `FulltextScanDocsScored`, `FulltextScanCorpusWarm` and
+  `FulltextScanCorpusBuilt` together on an operator that ran a fulltext scan;
+  on a `COMBINE` operator `CombineFusedEntries`, `CombineFusedBytes` and a
+  `CombineSources` list of per-source maps — `Source`, `Kind`, `Index`,
+  `Candidates` and the `VectorScan*` or `FulltextScan*` keys of the source's
+  kind), and on the root the
   Neo4j-facing args (`version`, `planner*`, `runtime*`, `Memory`,
   `GlobalMemory`, `string-representation`). The metric fields above are
   projected from the same values, so both carry the metric (Neo4j's own
   response does exactly this). Each node also carries `identifiers` (list
   of strings, possibly empty), `children` (a list of child nodes; a
   childless node carries the empty list, matching Neo4j 5.26's own
-  response), and `warnings` (the warning maps — `{"name": …}` plus the
+  response), and `warnings` (the warning maps — `{"name": …, "severity": …}` plus the
   `index` payload when the warning has one — on warned nodes, absent
-  otherwise). The node is read from the engine's
+  otherwise; `severity` is the matching notification's severity,
+  ADR-0916). The node is read from the engine's
   own wire form (`PlanNode::to_value`) through the canonical typed accessor
   (`wire::plan_node_wire`) and encoded through the same `v2_value_json`
   the row values use; the root's Neo4j-facing args (ADR-0357) come from

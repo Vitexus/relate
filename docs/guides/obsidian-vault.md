@@ -28,7 +28,7 @@ auto-detects for a writable open. For **read-only or ephemeral queries**
 (`relate --load <dir>` or `relate -d <dir> --read-only`), an
 unbootstrapped vault auto-detects from `.md` files or a committed
 ontology (`ontology.yaml`, `ontology.json`, or `relate.yaml`
-`markdown.ontology`) and loads directly into memory with zero disk
+`folder.ontology` or `markdown.ontology`) and loads directly into memory with zero disk
 mutations — no `.relate/` sidecar or lock files created
 ([ADR-0807](../adr/0807-read-only-unbootstrapped-markdown-vault-load.md)).
 The folder can be:
@@ -113,7 +113,9 @@ Nothing is required of you. The engine scans the vault once and
 - a **key property per label** — the note's filename. If the
   frontmatter has a `name`, `title`, or another property that matches
   the filenames 1:1, that property becomes the declared key; otherwise
-  the filename itself is the key.
+  the filename itself is the key. A property configured as a body
+  section is never the key — prose is not identity
+  ([ADR-0875](../adr/0875-markdown-vault-inference-and-label-guards.md)).
 - a **relationship-type vocabulary** from the wikilink keys it finds.
 - the inferred schema is recorded as a *generated graph type* in the
   sidecar, and is descriptive: your future edits are never refused for
@@ -124,6 +126,16 @@ Nothing is required of you. The engine scans the vault once and
 - Every node needs its label's key to be present and unique. If you
   create a node without it, Cypher refuses the write with a clear
   error — the vault's filenames must stay collision-free.
+- Every node needs a label — its file lives in the label's folder. A
+  `CREATE` that would commit a node with no labels (a bare `CREATE
+  (n)`, or a bare variable in a `CREATE` pattern) is refused at commit
+  with a clear error, and so is removing a node's last label
+  ([ADR-0875](../adr/0875-markdown-vault-inference-and-label-guards.md)).
+- A key value has to fit a filename and folder path: a stem too long
+  for the filesystem's 255-byte name cap (leaving room for `.md` and
+  atomic staging) or a path past the 512-byte folder path budget is
+  refused naming the node and the property, never written as a broken
+  file.
 - Notes at the vault root (no folder) load under the reserved
   `:Vault` label.
 - `index.md` and `log.md` are regenerated views (a directory listing
@@ -270,11 +282,12 @@ git repository, a `README.md` at the root is a `:Vault` node, and a
 label-less delete such as `MATCH (n) DETACH DELETE n` removes it. Keep
 repository files out of the vault root, scope deletes by label, or
 declare them in the vault's `relate.yaml` so the walk never admits them
-([ADR-0804](../adr/0804-markdown-exclude-vault-walk.md)):
+([ADR-0804](../adr/0804-markdown-exclude-vault-walk.md); `markdown.exclude`
+is the same list's older spelling):
 
 ```yaml
 version: 1
-markdown:
+folder:
   exclude:
     - README.md
     - PLAN.md
@@ -282,4 +295,4 @@ markdown:
 
 An excluded file is never loaded, so it is never a node and no delete
 can remove it; `SHOW SETTINGS` reports the resolved list as
-`relate.markdown.exclude`.
+`relate.folder.exclude`.

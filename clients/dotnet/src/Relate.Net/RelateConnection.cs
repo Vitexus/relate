@@ -15,15 +15,17 @@ namespace Relate.Net;
 public sealed class RelateConnection : IDisposable, IAsyncDisposable
 {
     private readonly ConnectionHandle _handle;
+    private readonly CancelHandle _cancel;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private string _namespace;
     private volatile RelateTransaction? _transaction;
     private volatile bool _disposed;
 
-    internal RelateConnection(RelateDatabase database, ConnectionHandle handle, string @namespace)
+    internal RelateConnection(RelateDatabase database, ConnectionHandle handle, CancelHandle cancel, string @namespace)
     {
         Database = database;
         _handle = handle;
+        _cancel = cancel;
         _namespace = @namespace;
     }
 
@@ -58,8 +60,9 @@ public sealed class RelateConnection : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// Runs a Cypher statement on a thread-pool thread. Cancellation is honoured until the statement
-    /// starts; a running statement completes.
+    /// Runs a Cypher statement on a thread-pool thread. A cancelled token prevents a queued call and
+    /// ends a running statement (ADR-0906): the call throws <see cref="OperationCanceledException"/>
+    /// carrying the engine's cancellation <see cref="RelateException"/>.
     /// </summary>
     /// <inheritdoc cref="Query" />
     public Task<QueryResult> QueryAsync(string cypher, object? parameters = null, CancellationToken cancellationToken = default)
@@ -93,8 +96,10 @@ public sealed class RelateConnection : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// Classifies a Cypher statement on a thread-pool thread. Cancellation is honoured until the
-    /// call starts; a running classification completes.
+    /// Classifies a Cypher statement on a thread-pool thread. A cancelled token prevents a queued call
+    /// and ends a running classification (ADR-0906): the call throws
+    /// <see cref="OperationCanceledException"/> carrying the engine's cancellation
+    /// <see cref="RelateException"/>.
     /// </summary>
     /// <inheritdoc cref="Classify" />
     public Task<QueryResult> ClassifyAsync(string cypher, object? parameters = null, CancellationToken cancellationToken = default)
@@ -139,6 +144,121 @@ public sealed class RelateConnection : IDisposable, IAsyncDisposable
         });
     }
 
+    /// <summary>
+    /// Ends the statement running on this connection from another thread (ADR-0906). The running
+    /// call throws <see cref="RelateException"/> with code
+    /// <c>Neo.ClientError.Transaction.TransactionTimedOut</c> and message <c>query cancelled</c>
+    /// (never a timeout); the connection stays usable. It never waits for the statement and never
+    /// takes the connection's call gate. With no statement running it does nothing — a cancel is
+    /// neither queued nor sticky, so a late cancel cannot abort the next statement — and after
+    /// disposal it does nothing. A cancelled statement fails like a timed-out one: inside an explicit
+    /// transaction it fails the transaction. A <see cref="CancellationToken"/> passed to
+    /// <c>QueryAsync</c> (or <c>ClassifyAsync</c>) cancels its statement the same way and surfaces as an
+    /// <see cref="OperationCanceledException"/>.
+    /// </summary>
+    public void Cancel() => _cancel.Cancel();
+
+    /// <summary>
+    /// Runs <paramref name="body"/> with this connection armed read-only (ADR-0887) and then restores
+    /// the mode the connection had, whatever the outcome. Inside the body the engine's plan gate
+    /// refuses every statement that would change the graph or the catalog at admission: the call
+    /// throws a <see cref="RelateException"/> whose <see cref="RelateException.Code"/> is
+    /// <c>Neo.ClientError.Statement.AccessMode</c> (GQLSTATUS 42N02), nothing is written and the
+    /// connection stays usable. Reads, <c>SHOW</c> and <c>EXPLAIN</c> of a read run.
+    /// <para>
+    /// The scope covers a transaction when <see cref="BeginTransaction"/> and its commit or rollback
+    /// are both inside the body. Arming only narrows: a connection that is already read stays read,
+    /// the mode restored is exactly the one read on entry, and a read-only open keeps its own refusal
+    /// whatever the mode. A failure to restore never replaces the body's own exception; it is thrown only when the body succeeded.
+    /// Overlapping scopes keep the mode armed until the last one ends, so every statement on the connection is
+    /// read-only while any scope is open. The raw access-mode setter is never exposed.
+    /// </para>
+    /// </summary>
+    public T ReadOnly<T>(Func<T> body)
+    {
+        ArgumentNullException.ThrowIfNull(body);
+        EnterReadOnly();
+        T result;
+        try
+        {
+            result = body();
+        }
+        catch
+        {
+            // Restoring must not mask the body's own failure.
+            try
+            {
+                ExitReadOnly();
+            }
+            catch (Exception)
+            {
+                // The body's exception wins.
+            }
+            throw;
+        }
+        ExitReadOnly();
+        return result;
+    }
+
+    /// <summary>The <see cref="ReadOnly{T}(Func{T})"/> scope for a body with no result.</summary>
+    public void ReadOnly(Action body)
+    {
+        ArgumentNullException.ThrowIfNull(body);
+        ReadOnly(() =>
+        {
+            body();
+            return true;
+        });
+    }
+
+    /// <summary><c>RELATE_ACCESS_READ</c> of the C ABI's <c>relate_access_mode</c> (ADR-0887).</summary>
+    private const int AccessRead = 1;
+
+    // The mode is connection-wide, so overlapping scopes (nested, or on threads sharing the
+    // connection) share one arm: the first scope in arms read and remembers the mode it found, the
+    // last scope out restores it, and a scope that ends while another runs never lifts the other's
+    // refusal.
+    private readonly object _scopeLock = new();
+    private int _scopeDepth;
+    private int _scopePrevious;
+
+    private void EnterReadOnly()
+    {
+        lock (_scopeLock)
+        {
+            if (_scopeDepth == 0)
+            {
+                var previous = ReadAccessMode();
+                SetAccessMode(AccessRead);
+                _scopePrevious = previous;
+            }
+            _scopeDepth++;
+        }
+    }
+
+    private void ExitReadOnly()
+    {
+        lock (_scopeLock)
+        {
+            _scopeDepth--;
+            if (_scopeDepth == 0) SetAccessMode(_scopePrevious);
+        }
+    }
+
+    private int ReadAccessMode() => Exclusive(() =>
+    {
+        var mode = relate_conn_access_mode(_handle);
+        return mode >= 0
+            ? mode
+            : throw new InvalidOperationException("The connection is unusable (access mode unavailable).");
+    });
+
+    private unsafe void SetAccessMode(int mode) => Exclusive(() =>
+    {
+        nint err = 0;
+        Native.Check(relate_conn_set_access_mode(_handle, mode, &err), err, "set access mode");
+    });
+
     /// <summary>The session namespace in its stored form (lowercase); the one normalization home.</summary>
     internal static string NormalizeNamespace(string @namespace) => @namespace.ToLowerInvariant();
 
@@ -171,6 +291,7 @@ public sealed class RelateConnection : IDisposable, IAsyncDisposable
 
             _disposed = true;
             _transaction = null;
+            _cancel.Dispose();
             _handle.Dispose();
         }
         finally
@@ -292,7 +413,7 @@ public sealed class RelateConnection : IDisposable, IAsyncDisposable
         Native.ValidateCString(cypher, nameof(cypher));
         ObjectDisposedException.ThrowIf(_disposed, this);
         using var builder = await Task.Run(() => ParameterWriter.Build(parameters), cancellationToken).ConfigureAwait(false);
-        return await ExclusiveAsync(() => StatementCore(kind, cypher, builder, transaction), cancellationToken).ConfigureAwait(false);
+        return await ExclusiveAsync(() => StatementCore(kind, cypher, builder, transaction, cancellationToken), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The ABI's two statement entry points share their exact signature; this enum
@@ -305,16 +426,30 @@ public sealed class RelateConnection : IDisposable, IAsyncDisposable
     /// check / result read has one home, parameterized over the entry <paramref name="kind"/>
     /// (whose label it derives, so the pairing is stated once).
     /// </summary>
-    private unsafe QueryResult StatementCore(StatementKind kind, string cypher, ParametersHandle builder, RelateTransaction? transaction)
+    private unsafe QueryResult StatementCore(StatementKind kind, string cypher, ParametersHandle builder, RelateTransaction? transaction, CancellationToken cancellationToken = default)
     {
         EnsureCurrent(transaction);
         nint err = 0;
         nint result = 0;
-        RelateStatus status = kind == StatementKind.Query
-            ? relate_query_params(_handle, cypher, builder, out result, &err)
-            : relate_classify_params(_handle, cypher, builder, out result, &err);
-        Native.Check(status, err, Label(kind));
-        return ResultReader.Read(result, Label(kind));
+        RelateStatus status;
+        // The watcher lives exactly as long as the native call, with the gate held (ADR-0906): a
+        // cancelled token ends this statement and no other.
+        using (new CancelWatcher(_cancel, cancellationToken))
+        {
+            status = kind == StatementKind.Query
+                ? relate_query_params(_handle, cypher, builder, out result, &err)
+                : relate_classify_params(_handle, cypher, builder, out result, &err);
+        }
+
+        try
+        {
+            Native.Check(status, err, Label(kind));
+            return ResultReader.Read(result, Label(kind));
+        }
+        catch (RelateException failure) when (cancellationToken.IsCancellationRequested && failure.Code == CancelHandle.CancelledCode)
+        {
+            throw new OperationCanceledException(failure.Message, failure, cancellationToken);
+        }
     }
 
     private static string Label(StatementKind kind) => kind == StatementKind.Query ? "query" : "classify";

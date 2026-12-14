@@ -59,36 +59,11 @@ pub struct AuthoredSpelling {
 }
 
 /// The extracted literals' authored spellings, one per literal, in
-/// creation order — the pairs the naming path substitutes with,
-/// [`Normalized::values`] zipped with [`Normalized::spellings`], carried
-/// beside the values on every cache channel that already carries them.
-/// The placeholder's authored text is data, never re-derived by a parse
-/// at result time.
+/// creation order — the pairs the naming path substitutes with, produced by
+/// [`crate::Normalized::into_parts`] and carried beside the values on every
+/// cache channel that already carries them. The placeholder's authored text
+/// is data, never re-derived by a parse at result time.
 pub type AuthoredSpellings = Vec<AuthoredSpelling>;
-
-/// Zip a normalization's [`AuthoredSpellings`] — the one construction,
-/// from the two parallel vectors the normalizer produced (generic over
-/// the value type: the normalizer's own `NormalizedValue`, the engine's
-/// `Value`, whatever channel carries the pairs).
-pub fn authored_spellings<V>(values: &[(String, V)], spellings: &[String]) -> AuthoredSpellings {
-    // The two parallel vectors are the normalizer's own output shape
-    // (one Pass walk pushes both sides together); this is the one
-    // boundary where they meet, and a length disagreement is a normalizer
-    // bug, stated as the invariant rather than a silent truncation.
-    assert_eq!(
-        values.len(),
-        spellings.len(),
-        "the normalizer pushes one spelling per value"
-    );
-    values
-        .iter()
-        .zip(spellings)
-        .map(|((name, _), spelling)| AuthoredSpelling {
-            placeholder: name.clone(),
-            authored: spelling.clone(),
-        })
-        .collect()
-}
 
 /// Replace every auto-parameter placeholder in `text` with its authored
 /// spelling (ADR-0718) — the one substitution, in the crate that owns the
@@ -118,10 +93,15 @@ pub fn authored_spellings<V>(values: &[(String, V)], spellings: &[String]) -> Au
 /// answers `1  +  2`); a template hit's plan was compiled from the
 /// FIRST statement's rewritten text, so the name inherits that
 /// statement's spacing — the one recorded divergence.
-pub fn substitute_auto_parameters(text: &str, spellings: &[AuthoredSpelling]) -> String {
+pub fn substitute_auto_parameters<'a, I>(text: &str, spellings: I) -> String
+where
+    I: IntoIterator<Item = &'a AuthoredSpelling>,
+    I::IntoIter: Clone,
+{
+    let spellings = spellings.into_iter();
     // The fast path: nothing carried, nothing to substitute (the common
     // statement — no literals extracted, no placeholders in any column).
-    if spellings.is_empty() {
+    if spellings.clone().next().is_none() {
         return text.to_string();
     }
     // Byte-wise accumulation over valid UTF-8 copied in order and valid
@@ -161,7 +141,10 @@ pub fn substitute_auto_parameters(text: &str, spellings: &[AuthoredSpelling]) ->
                     // try to read one whole name and match it exactly.
                     match read_auto_parameter_name(&bytes[index + 1..]) {
                         Some(ParsedName { name, .. }) => {
-                            match spellings.iter().find(|carried| carried.placeholder == name) {
+                            match spellings
+                                .clone()
+                                .find(|carried| carried.placeholder == name)
+                            {
                                 Some(carried) => {
                                     out.extend_from_slice(carried.authored.as_bytes());
                                 }

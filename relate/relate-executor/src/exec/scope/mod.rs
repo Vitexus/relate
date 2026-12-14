@@ -18,10 +18,9 @@ mod names;
 mod row;
 
 pub(crate) use names::{
-    fill_columns, for_each_pattern_bound_name, has_star_item, is_star_item,
-    projection_collides_with_internal_names, projection_names, projection_repeats_output_name,
-    projects_name, result_column, return_columns, scope_names_before_call, star_scope_names_seeded,
-    terminal_return_items,
+    fill_columns, for_each_pattern_bound_name, has_duplicate_names, has_star_item, is_star_item,
+    projection_collides_with_internal_names, projection_names, projects_name, result_column,
+    return_columns, scope_names_before_call, star_scope_names_seeded, terminal_return_items,
 };
 pub(crate) use row::{
     carry_scope_bindings, nested_seed_row, refresh_rows, star_distinct_columns, star_keeps_binding,
@@ -44,12 +43,29 @@ use row::carry_into_row;
 /// All fields are private: every read rides an accessor and every
 /// mutation a scope-owned operation, so the subset invariant and the
 /// precedence rules are enforced here, never restated at a call site.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct ExecScope {
     bindings: Arc<Row>,
     value_names: Arc<HashSet<String>>,
     star_excluded: Arc<HashSet<String>>,
     seed_columns: Vec<String>,
+}
+
+impl Default for ExecScope {
+    /// The empty scope, built from one shared set of empty carriers: a
+    /// nested body's stage entry starts from this on every pass, and the
+    /// derived `Default` allocated three `Arc`s (and freed them again) each
+    /// time. The clone is three reference-count bumps; the first mutation
+    /// copies on write.
+    fn default() -> Self {
+        static EMPTY: std::sync::LazyLock<ExecScope> = std::sync::LazyLock::new(|| ExecScope {
+            bindings: Arc::new(Row::new()),
+            value_names: Arc::new(HashSet::new()),
+            star_excluded: Arc::new(HashSet::new()),
+            seed_columns: Vec::new(),
+        });
+        EMPTY.clone()
+    }
 }
 
 // The borrowed view ([`Scope`]) lives in [`super::scope_view`]; re-exported

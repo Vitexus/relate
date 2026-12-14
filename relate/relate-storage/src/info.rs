@@ -139,7 +139,7 @@ pub fn store_info_uri(uri: &str) -> Result<StoreInfo> {
 fn native_info(path: &Path) -> Result<StoreInfo> {
     let meta = std::fs::metadata(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            Error::storage(format!("database not found: {}", path.display()))
+            crate::missing_database(path)
         } else {
             Error::from(e)
         }
@@ -212,9 +212,10 @@ fn read_snapshot(target: &StoreTarget) -> Result<StoreSnapshot> {
     // manifest into the envelope shape. The cold projection reads the
     // legacy spelling too: a cold read never adopts, and an un-adopted
     // store still deserves its envelope.
-    if let Some(manifest) = codec::markdown::read_manifest_cold(target)? {
+    if let Some(sidecar) = codec::sidecar::read_manifest_cold(target)? {
+        let manifest = sidecar.manifest;
         return Ok(StoreSnapshot::Envelope {
-            codec: SnapshotCodecKind::Markdown,
+            codec: manifest.codec.kind(),
             checkpoint_lsn: manifest.checkpoint_lsn,
             commit_ts: manifest.commit_ts,
         });

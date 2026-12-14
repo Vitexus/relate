@@ -6,7 +6,6 @@
 
 use std::collections::BTreeMap;
 
-use indexmap::map::Entry;
 use indexmap::IndexMap;
 
 use relate_core::tokens::WorkspaceCharge;
@@ -29,11 +28,11 @@ use super::degree_count::{AggGroupMode, DegreeAggTarget, MorselAggDegreePlan};
 use super::kernels::matcher::{self, Chain};
 use super::match_folds::FoldCtx;
 use super::morsel_agg_single_node::{
-    boxed_distinct_seat_bytes, finish_single_node, land_single_node,
+    boxed_distinct_seat_bytes, finish_single_node, land_general, land_single_node,
 };
 use super::morsel_agg_types::{
     classify_agg, classify_key, finish_accum_row, push_finished_group_rows, AggAccum, AggSpec,
-    KeySpec,
+    KeySpec, SingleScalarIndex,
 };
 use super::morsel_pipeline::MorselChunk;
 use super::morsel_pipeline_sink::MorselSink;
@@ -51,6 +50,7 @@ pub(super) enum SinkStorage {
     },
     General {
         groups: IndexMap<Vec<GroupKey>, (Vec<Value>, Vec<AggAccum>)>,
+        scalar_idx: Option<SingleScalarIndex>,
     },
 }
 
@@ -208,8 +208,11 @@ impl<'a> AggregateSink<'a> {
                 node_order: Vec::new(),
             }
         } else {
+            let scalar_idx = matches!(key_specs.as_slice(), [KeySpec::NodeProp(_, _)])
+                .then(SingleScalarIndex::default);
             SinkStorage::General {
                 groups: IndexMap::new(),
+                scalar_idx,
             }
         };
 
@@ -389,12 +392,13 @@ impl<'a> AggregateSink<'a> {
                 &mut self.group_retained,
                 chunk.nodes[*slot][r],
             )?,
-            SinkStorage::General { groups } => land_general(
+            SinkStorage::General { groups, scalar_idx } => land_general(
                 self.graph,
                 &self.key_specs,
                 &self.agg_specs,
                 &self.scratch_keys,
                 groups,
+                scalar_idx.as_mut(),
                 &mut self.group_retained,
                 chunk,
                 r,
@@ -468,50 +472,6 @@ impl DegreeAggTarget for AggregateSink<'_> {
     fn record_chunk_count(&mut self, chunk: &MorselChunk, r: usize, count: u64) -> Result<()> {
         AggregateSink::record_chunk_count(self, chunk, r, count)
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn land_general<'g>(
-    graph: &ExecGraph<'_>,
-    key_specs: &[KeySpec],
-    agg_specs: &[AggSpec],
-    scratch_keys: &[Vec<Option<Value>>],
-    groups: &'g mut IndexMap<Vec<GroupKey>, (Vec<Value>, Vec<AggAccum>)>,
-    retained: &mut RetainedTotal,
-    chunk: &MorselChunk,
-    r: usize,
-) -> Result<&'g mut [AggAccum]> {
-    let mut vals = Vec::with_capacity(key_specs.len());
-    for (k_idx, key) in key_specs.iter().enumerate() {
-        let val = match key {
-            KeySpec::Node(slot) => bind_node_stub(graph, chunk.nodes[*slot][r]),
-            KeySpec::Rel(slot) => bind_rel_stub(graph, chunk.rels[*slot][r]),
-            KeySpec::NodeProp(_, _) => scratch_keys[k_idx][r].clone().unwrap_or(Value::Null),
-        };
-        vals.push(val);
-    }
-    let group_keys: Vec<GroupKey> = vals.iter().map(GroupKey::new).collect();
-    if !groups.contains_key(&group_keys) {
-        retained.add_group_landing(
-            graph,
-            groups.len(),
-            &group_keys,
-            vals.len(),
-            SeatShape::of::<AggAccum>(agg_specs.len()),
-        )?;
-        let extra = boxed_distinct_seat_bytes(agg_specs);
-        if extra > 0 {
-            retained.add_bytes(graph, extra)?;
-        }
-    }
-    let entry = match groups.entry(group_keys) {
-        Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => {
-            let fresh = agg_specs.iter().map(AggAccum::new).collect();
-            entry.insert((vals, fresh))
-        }
-    };
-    Ok(entry.1.as_mut_slice())
 }
 
 struct FeedCtx<'a> {
@@ -628,12 +588,13 @@ impl MorselSink for AggregateSink<'_> {
                     &mut self.group_retained,
                     chunk.nodes[*slot][r],
                 )?,
-                SinkStorage::General { groups } => land_general(
+                SinkStorage::General { groups, scalar_idx } => land_general(
                     self.graph,
                     &self.key_specs,
                     &self.agg_specs,
                     &self.scratch_keys,
                     groups,
+                    scalar_idx.as_mut(),
                     &mut self.group_retained,
                     chunk,
                     r,
@@ -749,7 +710,7 @@ pub(super) fn finish_aggregate_sink(
             )?;
             rows
         }
-        SinkStorage::General { groups } => {
+        SinkStorage::General { groups, .. } => {
             let mut rows = Vec::new();
             push_finished_group_rows(output.items, ranks, groups.into_values(), &mut rows)?;
             rows
@@ -786,12 +747,40 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
         return Ok(None);
     }
 
-    if patterns.iter().any(|p| {
+    // Unroll fixed-length quantified (`[:T*k]` / `->{k}` / `(()-[:T]->()){k}`)
+    // before varlen/GPM diversion; leave `DISTINCT` aggregates over quantified
+    // hops to `FrontierNfa` (O(V+E) BFS over `(node, state)` cells).
+    let single_pattern = match patterns {
+        [p] => {
+            let has_distinct = output
+                .items
+                .iter()
+                .any(|i| matches!(i.expr, relate_ir::Expr::Function { distinct: true, .. }));
+            let quantified = p
+                .elements
+                .iter()
+                .any(|e| matches!(e, relate_ir::PatternElement::Quantified(_)));
+            if quantified && (has_distinct || super::kernels::kernels_stood_down(graph.base())) {
+                None
+            } else {
+                matcher::chain_spelling(patterns).first().cloned()
+            }
+        }
+        [_, _] => super::kernels::matcher::merge_two_one_hop_patterns(patterns),
+        _ => None,
+    };
+
+    let has_unexpanded_varlen = |p: &PathPattern| {
         p.rels.iter().any(|r| r.var_length)
             || p.elements
                 .iter()
                 .any(|e| matches!(e, relate_ir::PatternElement::Quantified(_)))
-    }) {
+    };
+    let still_varlen = match &single_pattern {
+        Some(p) => has_unexpanded_varlen(p),
+        None => patterns.iter().any(has_unexpanded_varlen),
+    };
+    if still_varlen {
         if let Some(folded) = super::gpm::try_fold_gpm_parallel_count(
             graph,
             rows,
@@ -822,23 +811,11 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
         );
     }
 
-    let (hop_count, is_comma) = match patterns.len() {
-        1 => (patterns[0].rels.len(), false),
-        2 => (2, true),
-        _ => return Ok(None),
-    };
-
-    let single_pattern: Option<PathPattern> = match patterns.len() {
-        1 => {
-            let unrolled = matcher::chain_spelling(patterns);
-            unrolled.first().cloned()
-        }
-        2 => super::kernels::matcher::merge_two_one_hop_patterns(patterns),
-        _ => None,
-    };
     let Some(path) = single_pattern else {
         return Ok(None);
     };
+    let is_comma = patterns.len() == 2;
+    let hop_count = path.rels.len();
 
     let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
     if hop_count == 0 {
@@ -887,31 +864,21 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
         return Ok(None);
     }
 
-    // Ungrouped `k >= 3` pure-count chains — and standalone ungrouped 2-hop
-    // pure-count chains eligible for `HeadHopDegreePlan` — belong to
-    // `morsel_pipeline_count`, which layers `chain_dp` + `BothEndDegreePlan` +
-    // `HeadHopDegreePlan` (including 2-hop tail-to-head flip) + `TerminalHopCount`.
+    // Standalone single-pattern ungrouped `k >= 2` pure-count chains belong to
+    // `morsel_pipeline_count`, which layers `TwoHopDegreePlan` + `chain_dp` +
+    // `BothEndDegreePlan` + `HeadHopDegreePlan` (including 2-hop tail-to-head
+    // flip) + `TerminalHopCount` + parallel morsel count. Comma-spelled chains
+    // (`is_comma`) stay here because `CountEntry` only opens single patterns.
     let exec_ctx = ExecCtx::new(graph, params).with_value_scope(ctx.value_scope);
-    if !super::kernels::kernels_stood_down(graph.base())
+    if !is_comma
+        && !super::kernels::kernels_stood_down(graph.base())
         && key_specs.is_empty()
         && agg_specs.len() == 1
         && agg_specs[0].is_pure_count()
+        && (hop_count > 2
+            || (hop_count == 2 && rows.len() == 1 && rows[0].is_empty() && !output.has_order()))
     {
-        let defer_to_count_fold = if hop_count > 2 {
-            true
-        } else if hop_count == 2 && rows.len() == 1 && rows[0].is_empty() && !output.has_order() {
-            let compiled_slice = std::slice::from_ref(&path);
-            let residual = super::pushdown::Residual {
-                conjuncts: &conjuncts,
-                scope: &super::pushdown::match_scope(graph, &rows[0], compiled_slice),
-            };
-            super::morsel_pipeline_count::two_hop_head_degree_eligible(exec_ctx, &chain, &residual)?
-        } else {
-            false
-        };
-        if defer_to_count_fold {
-            return Ok(None);
-        }
+        return Ok(None);
     }
 
     let nslots = chain.hops.len() + 1;

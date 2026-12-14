@@ -55,24 +55,47 @@ the planner's guess, not a measurement.
 
 A `plan` tree for a seek-started `MATCH` nests display-only fused children
 (ADR-0622): ordinary `children` entries, never executed operators, with no
-rows/time/memory of their own (the parent's totals stand). A batched
-`CALL { … } IN TRANSACTIONS` nests its body's operators the same way
-(REL8-2047), marked by `body_of`: they run inside the operator's batch, so
-they are not executed operators either and carry no metrics of their own.
+rows/time/memory of their own (the parent's totals stand). A
+`CALL { … }` (batched or plain) nests its body's operators the same way, and a
+`WHEN … THEN … ELSE` conditional nests one subtree per branch (ADR-0681,
+ADR-0901), marked by `body_of`: they run inside the parent operator, so they are
+not executed operators either and carry no metrics of their own.
 
 A PROFILE operator's `actual` carries a `memo` dict — `probes`, `hits`,
 `inserts`, `refused`, `bytes`, `disabled_count` (and `kinds` on the root) —
 only when an expression memo was probed on it (ADR-0654); `bytes` is the
 memo tables' allocation, never part of `memory_bytes`. A vector `SEARCH`'s
-scan operator carries `vector_scan` — `{value_scan, companion}` — saying
-which path served it (`value_scan: 1` means the companion declined to the
-exact sweep; `companion: 1` is the binary companion, ADR-0424);
+scan operator carries `vector_scan` — `{value_scan, companion, filter_first}` —
+saying which path served it (`value_scan: 1` means the companion declined to the
+exact sweep; `companion: 1` is the binary companion, ADR-0424) and, beside the
+sweep, whether the filter-first pre-filter engaged (`filter_first: 1`, ADR-0894; the exact sweep's arm or the companion's survivor-mask arm, ADR-0893;
+EXPLAIN marks an eligible filtered search `filter-first: eligible`);
+`fulltext_scan` — `{postings_read, docs_scored, corpus_warm, corpus_built}` — is
+the fulltext twin (ADR-0897). A `COMBINE` operator also carries `combine` —
+`{fused_entries, fused_bytes, sources}`, one `{source, kind, index, candidates}`
+entry per source (`source` is the dot-joined 0-based path, `"1.0"` inside a
+nested `COMBINE`) plus that source's own `vector_scan` or `fulltext_scan`, so
+two vector sources are told apart by the path that served each; EXPLAIN marks a
+filter-first-eligible vector source `(filter-first: eligible)` inside the
+`COMBINE (…)` details.
 `expand_into` and `hash_join` appear the same way, only when that operator ran.
 
 ## Gotchas
 
+- **A folder store that names its codec opens with no codec argument** —
+  `relate.yaml` `folder.codec: lines` (or `{name, version, sha256}`):
+  importing `relate` registers the installed `kind: codec` extensions
+  (`relate extension install`) as the codec provider. An uninstalled codec
+  raises `folder codec 'F' is not available`; a package outside the pin
+  (version, or executable SHA-256) raises `… does not match the store's
+  pin`. The store never supplies a codec; only installed packages run.
 - **PROFILE `actual["rows"]` can be `None`:** the engine did not count the operator's rows (a fold with no tally, ADR-0866).
 
+- **One transaction per connection** — once a transaction is open (`begin()`, or the first statement with `autocommit = False`) every statement on the connection runs inside it, and a second `begin()` raises `OperationalError`. A failed statement fails the
+  transaction (every later statement and commit is refused with
+  `transaction failed; rollback required` until rollback). Concurrent work, or
+  a read that must not join the transaction, goes on another connection on the same database (one per thread): it reads only
+  committed data and runs its own transactions.
 - **Errors carry the engine's classification** — every `relate.Error`
   (and the native `RelateNativeError`) has `neo4j_code`, `gql_status`,
   `stage` (`compile`/`runtime`/`internal`) and `retryable`, from the
@@ -99,10 +122,23 @@ exact sweep; `companion: 1` is the binary companion, ADR-0424);
   `.end_node`.
 - **Thread-affine connections** (`threadsafety` 1) — use a connection only
   on the thread that opened it; others get `ProgrammingError`.
+- **asyncio** — no async API: not `asyncio.to_thread` (any worker per call).
+  Open, query and close through one `ThreadPoolExecutor(max_workers=1)` with
+  `loop.run_in_executor`; the query call releases the GIL. See
+  `docs/api/python/examples/asyncio_host.py`.
+- **Read-only means a frozen snapshot** — the handle does not see later commits from a writer, and this client has no live (follow) mode (only the Rust engine and the CLI have). Reopen for a fresh view, or query `relate serve --read-only=live`, which tails the writer's WAL.
 - **One writer process per database**; `read_only=True` opens are
   unlimited beside a writer for a **directory** store only — a `.rl`
   bundle admits one process at a time, so a reader beside a live writer
-  fails `storage locked: <path>`. `:memory:` vanishes on close.
+  fails `OperationalError` (`storage locked: <path>`). `:memory:` vanishes on close.
+- **Create mode (ADR-0890)** — `relate.connect(path, create="must_exist")`
+  never creates (a missing store raises `OperationalError`, `kind
+  "StoreNotFound"` — never an empty store minted by the read; a
+  zero-length `.rl` file raises the invalid-store-file refusal), and
+  `create="must_not_exist"` creates only (`kind "StoreAlreadyExists"`
+  when the store is there; of concurrent first opens exactly one wins).
+  Default `"if_missing"` keeps the adopt-or-create behavior; an unknown
+  value is a `ProgrammingError`.
 - **Experimental Vortex store (ADR-0703)** — set
   `os.environ["RELATE_PREVIEW"] = "vortex-store"` before the **first**
   open: the variable is process-global, so every `relate.connect` /
@@ -122,6 +158,8 @@ exact sweep; `companion: 1` is the binary companion, ADR-0424);
 Full contract: `docs/api/python/spec.md` (parameters, returned values,
 error classification, bookmarks, threading).
 - **Statement timeout (ADR-0692):** `conn.statement_timeout = seconds` bounds each statement on the connection (`None`/`0` clears; the default is none). A statement past it raises `OperationalError` (`query timed out after …`); the connection stays usable.
+- **Cancel (ADR-0906):** `conn.cancel()` ends the running statement and is the one connection method callable from another thread. The statement raises `OperationalError` (`query cancelled`); the connection stays usable. A cancel between statements does nothing, so repeat it until the statement returns; a no-op after `close()`.
+- **Read-only statements and transactions (ADR-0887):** `conn.execute(q, params, read_only=True)` refuses a write for that statement; `conn.begin(read_only=True)` does so for a transaction until `commit()`/`rollback()`. A refused write raises `OperationalError` (`kind == "AccessMode"`, 42N02) at admission and writes nothing; it narrows only and never lifts a `read_only=True` handle. Pair with `statement_timeout` to run untrusted stored queries.
 - **Classification without execution (ADR-0773):** `conn.classify(statement, parameters)` returns a `ResultSummary` (query_type, plan, notifications; no rows) for the statement planned **as sent** and never executed — `classify("PROFILE CREATE (n)")` answers `"w"` and creates nothing; a syntax error raises the same text `execute` reports (no `EXPLAIN` prefix). Never opens a transaction. Native twin: `relate.Database.classify(query, params)`.
 - **Memory charge (ADR-0042):** `conn.memory_usage()` returns `relate.MemoryUsage(used, limit)` — the logical graph+index bytes the `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` cap is enforced on (a vector is `16 + 2|4|8·dim`), not RSS; `limit` is `None` when unlimited.
 - **Safety limits (env, read at `connect()`):** there are no kwargs; set `RELATE_EXPRESSION_MEMORY_LIMIT` (default 256 MiB; `none`/`0` = no cap) or `RELATE_MAX_TRAVERSAL_DEPTH` (default 500, 1–10000) in `os.environ` **before** `relate.connect(...)`. Refusals say `--expression-memory-limit` / `--max-traversal-depth` (the CLI spelling) and raise `DataError` / `ProgrammingError`; the 1 000 000-pass nested-evaluation budget raises `OperationalError` and has no setting. An unbounded `*` is exempt from the traversal cap; only an explicit bound above it is refused.

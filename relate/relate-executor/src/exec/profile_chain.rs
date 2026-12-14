@@ -87,6 +87,11 @@ pub(crate) fn clause_record(
         expand_into: own.expand_into,
         hash_join: own.hash_join,
         vector_scan: own.vector_scan,
+        fulltext_scan: own.fulltext_scan,
+        // ADR-0897 §9: the COMBINE facts are arm-local; the arm's own
+        // tick stamps them after this constructor (the `intx` precedent),
+        // so this projection stays a pure function of its arguments.
+        combine: crate::metrics::CombineProfile::default(),
     }
 }
 
@@ -230,5 +235,17 @@ impl RowFold for CountingFold<'_> {
 
     fn order_saturated(&self) -> bool {
         self.inner.order_saturated()
+    }
+
+    fn page_full(&self) -> bool {
+        self.inner.page_full()
+    }
+
+    fn dense_skip_budget(&self) -> usize {
+        self.inner.dense_skip_budget()
+    }
+
+    fn claim_dense_skip(&self, available: usize) -> usize {
+        self.inner.claim_dense_skip(available)
     }
 }

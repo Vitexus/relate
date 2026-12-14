@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use relate_catalog::{Catalog, ConstraintDef, IndexDef};
 use relate_core::{Namespace, Node, NodeId, RelId, Relationship, Result, Value};
@@ -19,6 +19,9 @@ use count_state::{CountDelta, CountStats};
 // The count-only reader's probe shape (LABS-370 round 3, F-1-5): re-exported
 // for the recognizer in `exec` — the window itself lives on `Graph`.
 pub(crate) use count_state::{CountProbe, LabelSetCount};
+// The GRAPH COUNTS payload's per-kind entry shape, from the snapshot
+// sibling that owns the whole payload family.
+pub(crate) use count_snapshot::TokenCounts;
 pub(crate) use homogeneity::{EndpointLabelFilter, HomogeneityProof};
 
 /// A live entity addressed by kind: an id alone does not say whether it names
@@ -38,8 +41,10 @@ pub(crate) use access::{NodeScanRange, DEFAULT_SCAN_CHUNK};
 mod accounting;
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) mod build_counter;
+mod label_set;
 #[cfg(test)]
 pub(crate) use build_counter::BuildCounter;
+pub(crate) use label_set::LabelIdRange;
 mod engine_api;
 
 mod adj_guards;
@@ -59,6 +64,7 @@ mod chain;
 mod conflict;
 pub(crate) mod constraint_keys;
 mod contains_memo;
+mod count_snapshot;
 mod count_state;
 mod declared;
 mod degree_stats;
@@ -124,8 +130,9 @@ mod vector_dirty;
 use contains_memo::ContainsMemo;
 #[cfg(test)]
 pub(crate) use contains_memo::CONTAINS_SAMPLE_BOUND;
+pub use declared::StringIndex;
 pub(crate) use declared::{
-    spatial_holds, trigram_count, Extremum, OrderedPostedWalk, SpatialSeek, WalkStep,
+    spatial_holds, trigram_count, Extremum, OrderedPostedWalk, SpatialSeek, StringSeek, WalkStep,
 };
 use declared::{GramIndex, PointIndex, RangeIndex};
 use fulltext_corpus_cache::FulltextWriteScope;
@@ -143,8 +150,8 @@ pub use query_stats::QueryStats;
 #[doc(hidden)]
 pub use index::take_index_rebuilds;
 // The vector companion's served-search count (ADR-0424), read by the facade's
-// differential test.
-#[cfg(feature = "test-hooks")]
+// differential test and the executor's own serve-path unit tests.
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub use vector_companion::take_vector_companion_serves;
 // The graph-level fulltext corpus cache's build and serve counts (ADR-0781).
@@ -425,6 +432,8 @@ pub struct Graph {
     interner: Interner,
     catalog: Mutex<Catalog>,
     pub(crate) theater: Mutex<TheaterData>,
+    /// Cached committed `SchemaSnapshot` for read admission (`schema_api.rs`).
+    schema_cache: schema_api::SchemaSnapshotCache,
     /// Exact old definitions whose enforcement was absent from a legacy image/WAL.
     legacy_unenforced: Mutex<HashMap<String, ConstraintDef>>,
     stats: Mutex<QueryStats>,
@@ -488,6 +497,7 @@ impl Default for Graph {
             interner,
             catalog: Mutex::new(Catalog::default()),
             theater: Mutex::new(TheaterData::default()),
+            schema_cache: schema_api::SchemaSnapshotCache::default(),
             indexes,
             contains_memo: Mutex::new(ContainsMemo::default()),
             legacy_unenforced: Mutex::new(HashMap::new()),
@@ -894,6 +904,10 @@ impl Graph {
         self.nodes
             .get(&id)
             .is_some_and(|vers| visible_version(&vers, ts).is_some())
+    }
+
+    pub(crate) fn invalidate_schema_snapshot(&self) {
+        self.schema_cache.invalidate();
     }
 }
 

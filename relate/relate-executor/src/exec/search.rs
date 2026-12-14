@@ -173,15 +173,23 @@ fn search_spec_candidates(
     spec: &SearchSpec,
     window: SearchWindow,
     growth: Growth,
+    binding_var: &SmallName,
 ) -> Result<Option<SpecCandidates>> {
     match spec {
-        SearchSpec::Index(index) => {
-            search_index_candidates(env, input, index, window, growth.extra_candidates())
-        }
+        SearchSpec::Index(index) => search_index_candidates(
+            env,
+            input,
+            index,
+            window,
+            growth.extra_candidates(),
+            binding_var,
+        ),
         // A combined specification's fused list is a fixed window: its
         // sources' LIMITs are fusion inputs that fix each source's ranks,
         // and its fused results never widen — no growth reaches it.
-        SearchSpec::Combine(combine) => combine_candidates(env, input, combine, window),
+        SearchSpec::Combine(combine) => {
+            combine_candidates(env, input, combine, window, binding_var)
+        }
     }
 }
 
@@ -265,6 +273,7 @@ fn search_index_candidates(
     index: &SearchIndexSpec,
     window: SearchWindow,
     extra_candidates: usize,
+    binding_var: &SmallName,
 ) -> Result<Option<SpecCandidates>> {
     let ExecCtx { graph, params, .. } = env.ctx;
     // The fetch depth spans the source's own SKIP and LIMIT plus the
@@ -290,8 +299,10 @@ fn search_index_candidates(
             // The scan orchestration (index resolution, per-row filter
             // preparation, the similarity scan, survivor materialization)
             // lives in `exec/vector.rs` — the fulltext arm's twin; this
-            // arm states only the growth-loop depth it asks for.
-            vector::index_candidates(env.ctx, index, input, &query, fetch_depth)?
+            // arm states only the growth-loop depth it asks for. The
+            // binding variable rides along for the filter-first pre-filter's
+            // synthesized conjuncts.
+            vector::index_candidates(env.ctx, index, binding_var, input, &query, fetch_depth)?
         }
         SearchKind::Fulltext => {
             // CIP-225: the fulltext query is a STRING (the per-index
@@ -379,7 +390,7 @@ fn path_pattern_binding_kind(patterns: &[PathPattern], name: &str) -> Option<Ent
 /// its operand shape, index lookup, configured dimensionality, and metric
 /// domain are validated once before the driving-row loop. An empty upstream
 /// input (e.g. `WITH 1 AS x WHERE false`), a `LIMIT 0` window, or a pre-bound
-/// `null` row therefore raises the same `VectorIndexDimensionalityMismatch`
+/// `null` row therefore raises the same dimension-mismatch
 /// (and operand/metric/index) rejection as a non-empty input, while
 /// row-dependent or row-unstable `FOR` expressions (`eval_row_invariant`
 /// returning `Ok(None)`) and `null` query vectors (`vector_operand` returning

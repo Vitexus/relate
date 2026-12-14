@@ -8,12 +8,14 @@ mod adjacency;
 mod adjacency_model_proptest;
 mod chain;
 mod correctness;
+mod count_snapshot;
 mod degree_stats;
 mod index_lookup;
 mod label_set_counts;
 mod pattern_stats;
 mod point;
 mod poisoned;
+mod prop_capacity;
 mod prop_store;
 mod property_counts;
 mod range;
@@ -430,7 +432,7 @@ fn redo_preflight_catalog_duplicates_and_bad_options_are_atomic() {
         assert_eq!(g.commit_ts(), 1);
         assert_eq!((g.next_node_id(), g.next_rel_id()), (1, 0));
         assert_eq!(g.all_node_ids(), vec![0]);
-        assert_eq!(g.node(0).unwrap().properties["p"], Value::Int(7));
+        assert_eq!(g.node(0).unwrap().properties()["p"], Value::Int(7));
         assert!(g.named_indexes().is_empty());
         assert!(g.named_constraints().is_empty());
         assert!(g.theater.lock().unwrap().index_details.is_empty());
@@ -711,7 +713,7 @@ fn node_labels_at_matches_node_at_labels() {
     let ts = g.commit_ts();
 
     let mut a_labels = g.node_labels_at(a, ts).unwrap();
-    let mut expected = (*g.node_at(a, ts).unwrap().labels).clone();
+    let mut expected = g.node_at(a, ts).unwrap().labels().to_vec();
     a_labels.sort();
     expected.sort();
     assert_eq!(a_labels, expected);
@@ -1026,7 +1028,7 @@ fn catalog_index_detail_builds_and_drop_discards() {
                 ("n".into(), Value::Int(4)),
                 (
                     "loc".into(),
-                    Value::Point(relate_core::PointValue {
+                    Value::point(relate_core::PointValue {
                         srid: 7203,
                         x: 1.0,
                         y: 1.0,
@@ -1130,13 +1132,13 @@ fn catalog_index_detail_builds_and_drop_discards() {
             &["Place".into()],
             "loc",
             &SpatialSeek::BBox {
-                lo: Value::Point(relate_core::PointValue {
+                lo: Value::point(relate_core::PointValue {
                     srid: 7203,
                     x: 0.0,
                     y: 0.0,
                     z: None,
                 }),
-                hi: Value::Point(relate_core::PointValue {
+                hi: Value::point(relate_core::PointValue {
                     srid: 7203,
                     x: 2.0,
                     y: 2.0,
@@ -1311,11 +1313,11 @@ fn gc_drops_superseded_version_after_pin_releases() {
 
     g.gc_versions();
     assert_eq!(
-        g.node_at(id, pin.ts()).unwrap().properties["n"],
+        g.node_at(id, pin.ts()).unwrap().properties()["n"],
         Value::Int(1)
     );
     assert_eq!(
-        g.node_at(id, g.commit_ts()).unwrap().properties["n"],
+        g.node_at(id, g.commit_ts()).unwrap().properties()["n"],
         Value::Int(2)
     );
     drop(pin);
@@ -1364,7 +1366,7 @@ fn concurrent_pins_survive_gc() {
             let pin = g.pin_now().unwrap();
             barrier.wait();
             assert_eq!(
-                g.node_at(id, pin.ts()).unwrap().properties["n"],
+                g.node_at(id, pin.ts()).unwrap().properties()["n"],
                 Value::Int(1)
             );
             barrier.wait();
@@ -1377,7 +1379,7 @@ fn concurrent_pins_survive_gc() {
     commit_via_replay(&g);
     g.gc_versions();
     assert_eq!(
-        g.node_at(id, held.ts()).unwrap().properties["n"],
+        g.node_at(id, held.ts()).unwrap().properties()["n"],
         Value::Int(1)
     );
     barrier.wait();
@@ -1387,7 +1389,7 @@ fn concurrent_pins_survive_gc() {
     }
     g.gc_versions();
     assert_eq!(
-        g.node_at(id, g.commit_ts()).unwrap().properties["n"],
+        g.node_at(id, g.commit_ts()).unwrap().properties()["n"],
         Value::Int(2)
     );
     assert!(g.node_at(id, 1).is_none());
@@ -1426,20 +1428,23 @@ fn compact_transfer_payload_roundtrips() {
     let rid = g.create_rel(a, b, "TRANSFER".into(), p).unwrap();
     g.commit_write();
     let r = g.rel(rid).unwrap();
-    assert_eq!(r.rel_type, "TRANSFER");
-    assert_eq!(r.properties.get("id"), Some(&Value::String("tx-1".into())));
-    assert_eq!(r.properties.get("amount"), Some(&Value::Float(12.5)));
-    assert_eq!(r.properties.get("ts"), Some(&Value::Int(7)));
+    assert_eq!(r.rel_type(), "TRANSFER");
+    assert_eq!(
+        r.properties().get("id"),
+        Some(&Value::String("tx-1".into()))
+    );
+    assert_eq!(r.properties().get("amount"), Some(&Value::Float(12.5)));
+    assert_eq!(r.properties().get("ts"), Some(&Value::Int(7)));
 
     g.begin_write().unwrap();
     g.set_property_rel(rid, "note", Value::String("held".into()));
     g.commit_write();
     let r = g.rel(rid).unwrap();
     assert_eq!(
-        r.properties.get("note"),
+        r.properties().get("note"),
         Some(&Value::String("held".into()))
     );
-    assert_eq!(r.properties.get("amount"), Some(&Value::Float(12.5)));
+    assert_eq!(r.properties().get("amount"), Some(&Value::Float(12.5)));
 }
 
 #[test]
@@ -1451,7 +1456,7 @@ fn stub_has_no_props_prop_lookup_does() {
     let id = g.create_node(vec!["P".into()], p).unwrap();
     g.commit_write();
     let stub = g.node_stub_at(id, g.commit_ts()).unwrap();
-    assert!(stub.properties.is_empty());
+    assert!(stub.properties().is_empty());
     assert_eq!(
         g.node_prop_at(id, g.commit_ts(), "name"),
         Some(Value::String("Ada".into()))
@@ -1471,7 +1476,10 @@ fn label_stub_cache_is_charged_once() {
     let charged = g.used_bytes();
     assert!(charged > before, "before={before} charged={charged}");
     let second = g.node_stub_at(id, g.commit_ts()).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&first.labels, &second.labels));
+    assert!(std::sync::Arc::ptr_eq(
+        first.labels_arc(),
+        second.labels_arc()
+    ));
     assert_eq!(g.used_bytes(), charged);
     assert_eq!(g.used_bytes(), g.accounted_bytes());
 }

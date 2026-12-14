@@ -12,14 +12,186 @@ use relate_ir::{BinaryOp, Expr};
 use relate_names::SmallName;
 
 use crate::eval::{eval_bound, named_call, orient};
-use crate::graph::{RangeSeek, SpatialSeek};
+use crate::graph::{NodeScanRange, RangeSeek, SpatialSeek, StringSeek};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
-#[derive(Clone)]
-pub(crate) enum StringSeek {
-    Contains(String),
-    Prefix(String),
+/// Inclusive `[min, max]` integer id bounds extracted from `id(var)`
+/// inequalities (`>`, `>=`, `<`, `<=`, and mirrored `$a < id(var)` forms), or
+/// [`IdBounds::Empty`] when no integer id can satisfy the conjuncts.
+/// Shared by node id-range seeks (`CandidateStream::IdRange`), ordered node
+/// id walks, and relationship id-ordered scans (REL8-3014).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdBounds {
+    Empty,
+    Bounded { min: Option<i64>, max: Option<i64> },
+}
+
+impl Default for IdBounds {
+    fn default() -> Self {
+        Self::Bounded {
+            min: None,
+            max: None,
+        }
+    }
+}
+
+impl IdBounds {
+    /// Whether no integer id can satisfy the bounds.
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    /// Inclusive `(min, max)` bounds, or `None` when [`Self::Empty`].
+    #[inline]
+    pub(crate) fn bounds_pair(self) -> Option<(Option<i64>, Option<i64>)> {
+        match self {
+            Self::Empty => None,
+            Self::Bounded { min, max } => Some((min, max)),
+        }
+    }
+
+    /// Whether `id` lies within the bounds.
+    #[inline]
+    pub(crate) fn contains(self, id: i64) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Bounded { min, max } => {
+                min.is_none_or(|lo| id >= lo) && max.is_none_or(|hi| id <= hi)
+            }
+        }
+    }
+
+    /// Project these bounds onto a dense `IdVec` of length `span`.
+    pub(crate) fn to_scan_range(self, span: usize) -> NodeScanRange {
+        let Self::Bounded { min, max } = self else {
+            return NodeScanRange {
+                start: 0,
+                end: 0,
+                include_overflow: false,
+            };
+        };
+        let start = min
+            .map_or(0, |lo| usize::try_from(lo.max(0)).unwrap_or(span))
+            .min(span);
+        let end = max.map_or(span, |hi| {
+            if hi < 0 {
+                0
+            } else {
+                usize::try_from(hi).map_or(span, |h| h.saturating_add(1).min(span))
+            }
+        });
+        let include_overflow = max.is_none_or(|hi| i64::try_from(span).is_ok_and(|s| hi >= s));
+        NodeScanRange {
+            start: start.min(end),
+            end,
+            include_overflow,
+        }
+    }
+
+    fn tighten_min(&mut self, lo: i64) {
+        if let Self::Bounded { min, max } = self {
+            let next = min.map_or(lo, |cur| cur.max(lo));
+            if max.is_some_and(|hi| next > hi) {
+                *self = Self::Empty;
+            } else {
+                *min = Some(next);
+            }
+        }
+    }
+
+    fn tighten_max(&mut self, hi: i64) {
+        if let Self::Bounded { min, max } = self {
+            let next = max.map_or(hi, |cur| cur.min(hi));
+            if min.is_some_and(|lo| lo > next) {
+                *self = Self::Empty;
+            } else {
+                *max = Some(next);
+            }
+        }
+    }
+
+    fn set_empty(&mut self) {
+        *self = Self::Empty;
+    }
+}
+
+/// Extract tight integer [`IdBounds`] on `id(var)` from `conjuncts` and an
+/// optional inline `WHERE` expression, handling both `id(var) <op> expr` and
+/// mirrored `expr <op> id(var)`. Returns `None` when no `id(var)` inequality
+/// applies.
+pub(crate) fn extract_id_bounds(
+    var: &SmallName,
+    conjuncts: &[Expr],
+    inline_where: Option<&Expr>,
+    graph: &ExecGraph<'_>,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+) -> Option<IdBounds> {
+    let mut all: Vec<&Expr> = conjuncts.iter().collect();
+    if let Some(w) = inline_where {
+        crate::exec::pushdown::and_conjuncts(w, &mut all);
+    }
+    let mut bounds = IdBounds::default();
+    let mut any = false;
+    for expr in all {
+        let Expr::Binary { op, left, right } = expr else {
+            continue;
+        };
+        let Some((norm_op, bound_expr)) = orient_id_cmp(var, *op, left, right) else {
+            continue;
+        };
+        let Some(val) = eval_bound(bound_expr, graph, row, params) else {
+            continue;
+        };
+        match val {
+            Value::Null => {
+                bounds.set_empty();
+                any = true;
+            }
+            Value::Int(k) => {
+                any = true;
+                match norm_op {
+                    BinaryOp::Gt => match k.checked_add(1) {
+                        Some(lo) => bounds.tighten_min(lo),
+                        None => bounds.set_empty(),
+                    },
+                    BinaryOp::Gte => bounds.tighten_min(k),
+                    BinaryOp::Lt => match k.checked_sub(1) {
+                        Some(hi) => bounds.tighten_max(hi),
+                        None => bounds.set_empty(),
+                    },
+                    BinaryOp::Lte => bounds.tighten_max(k),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    any.then_some(bounds)
+}
+
+fn orient_id_cmp<'a>(
+    var: &SmallName,
+    op: BinaryOp,
+    left: &'a Expr,
+    right: &'a Expr,
+) -> Option<(BinaryOp, &'a Expr)> {
+    let flipped = match op {
+        BinaryOp::Lt => BinaryOp::Gt,
+        BinaryOp::Lte => BinaryOp::Gte,
+        BinaryOp::Gt => BinaryOp::Lt,
+        BinaryOp::Gte => BinaryOp::Lte,
+        _ => return None,
+    };
+    if crate::exec::expr_safety::id_call_variable(left) == Some(var) {
+        Some((op, right))
+    } else if crate::exec::expr_safety::id_call_variable(right) == Some(var) {
+        Some((flipped, left))
+    } else {
+        None
+    }
 }
 
 /// One index-answerable predicate a conjunct places on the node being
@@ -31,7 +203,8 @@ pub(crate) enum Seek {
     /// answer directly from storage or the list, so this needs no index
     /// and no static label conjunction.
     Ids(Vec<NodeId>),
-    /// `CONTAINS` / `ENDS WITH` (TEXT index) and `STARTS WITH` (RANGE index).
+    /// `CONTAINS` / `ENDS WITH` (TEXT index) and `STARTS WITH` (RANGE index,
+    /// else the TEXT index's trigrams).
     Text(String, StringSeek),
     /// `=`, `IN`, and comparisons (RANGE index).
     Range(String, RangeSeek),
@@ -124,10 +297,16 @@ impl Seek {
                 .copied()
                 .filter(|&id| graph.node_exists(id))
                 .collect(),
-            Seek::Text(key, StringSeek::Contains(n)) => {
+            Seek::Text(key, StringSeek::Contains(n) | StringSeek::EndsWith(n)) => {
                 graph.lookup_string_contains(labels, key, n)?
             }
-            Seek::Text(key, StringSeek::Prefix(n)) => graph.lookup_string_prefix(labels, key, n)?,
+            // A prefix reads the RANGE index's ordered postings; a pair with
+            // only a TEXT index serves it from the trigram intersection (a
+            // superset of the prefix matches the residual narrows, the way
+            // ENDS WITH is served) — no structure of its own to build.
+            Seek::Text(key, StringSeek::Prefix(n)) => graph
+                .lookup_string_prefix(labels, key, n)
+                .or_else(|| graph.lookup_string_contains(labels, key, n))?,
             Seek::Range(key, seek) => match (seek, cap) {
                 (RangeSeek::Equals(values), Some(cap)) => {
                     graph.lookup_point_upto(labels, key, values, cap)?
@@ -348,7 +527,8 @@ fn string_seek_expr(
     // Classify once, binding the constructor before any paid work: the
     // `_` arm is the decline gate for every other op.
     let variant: fn(String) -> StringSeek = match op {
-        BinaryOp::Contains | BinaryOp::EndsWith => StringSeek::Contains,
+        BinaryOp::Contains => StringSeek::Contains,
+        BinaryOp::EndsWith => StringSeek::EndsWith,
         BinaryOp::StartsWith => StringSeek::Prefix,
         _ => return None,
     };

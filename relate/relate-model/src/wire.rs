@@ -375,6 +375,16 @@ pub fn row_to_wire_json(columns: &[String], row: &IndexMap<String, CypherValue>)
     Value::Object(obj)
 }
 
+/// Write-only rule slice projection: statements with no result columns report
+/// zero wire rows even when the engine emits driving rows.
+pub fn reported_rows<'a, T>(columns: &[String], rows: &'a [T]) -> &'a [T] {
+    if columns.is_empty() {
+        &[]
+    } else {
+        rows
+    }
+}
+
 /// Build the canonical wire `rows` array for a query result.
 ///
 /// This is the single, shared assembly point for the row container so the
@@ -391,13 +401,16 @@ pub fn row_to_wire_json(columns: &[String], row: &IndexMap<String, CypherValue>)
 /// makes that drift structurally impossible (pinned by
 /// [`golden::envelope_write_only`]).
 pub fn rows_for_result(columns: &[String], rows: &[IndexMap<String, CypherValue>]) -> Vec<Value> {
-    if columns.is_empty() {
-        Vec::new()
-    } else {
-        rows.iter()
-            .map(|row| row_to_wire_json(columns, row))
-            .collect()
-    }
+    reported_rows(columns, rows)
+        .iter()
+        .map(|row| row_to_wire_json(columns, row))
+        .collect()
+}
+
+/// The number of wire rows a statement reports, sharing [`reported_rows`] with
+/// [`rows_for_result`].
+pub fn reported_row_count<T>(columns: &[String], rows: &[T]) -> usize {
+    reported_rows(columns, rows).len()
 }
 
 /// The 11 canonical mutation counters, read as `u64`.
@@ -631,8 +644,10 @@ pub enum ColumnTypeKind {
 }
 
 impl ColumnTypeKind {
-    /// The canonical ADR-0224 type-name spelling of this kind.
-    pub fn name(self) -> &'static str {
+    /// The canonical ADR-0224 type-name spelling of this kind — `const` so
+    /// relate-core's kind-level wire constants derive from this one table
+    /// instead of re-spelling the names.
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Any => "ANY",
             Self::String => "STRING",
@@ -754,17 +769,25 @@ mod plan_fused;
 #[path = "plan_memo.rs"]
 mod plan_memo;
 
+// The COMBINE clause's PROFILE wire shapes and decoder (ADR-0897 §9).
+#[path = "plan_combine.rs"]
+mod plan_combine;
+
 // The plan wire form's key vocabulary, its own module beside the types and
 // decoder it names (`plan_keys.rs`); `wire::plan_keys` stays the one public
 // path.
 #[path = "plan_keys.rs"]
 pub mod plan_keys;
 
+pub use plan_combine::{
+    CombineSourceKind, PlanCombineSourceScan, PlanCombineSourceWire, PlanCombineWire,
+};
 pub use plan_fused::{FusedChildWire, PlanFusedMetricsWire};
 pub use plan_memo::{MemoKindWire, MemoKindsWire, PlanMemoWire};
 pub use plan_metrics_wire::{
-    EstimateProvenance, KernelRungWire, PlanExpandIntoWire, PlanHashJoinWire, PlanInTxWire,
-    PlanMetricsWire, PlanPhasesWire, PlanProfiledFacts, PlanReadsWire, PlanVectorScanWire,
+    EstimateProvenance, KernelRungWire, PlanExpandIntoWire, PlanFulltextScanWire, PlanHashJoinWire,
+    PlanInTxWire, PlanMetricsWire, PlanPhasesWire, PlanProfiledFacts, PlanReadsWire,
+    PlanVectorScanWire,
 };
 pub use plan_wire::{
     metric_i64, metric_u64, plan_node_wire, plan_subtree_totals, profiled_facts, time_ns_ms,
@@ -814,6 +837,6 @@ pub use notification_wire::{
 mod envelope;
 
 pub use envelope::{
-    error_envelope, rendered_row_bytes, response_envelope, row_cap_wire_json, RowCapBy,
-    TimingStampMs, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, ROW_CAP_KEY,
+    error_envelope, rendered_row_bytes, response_envelope, ResponseEnvelope, RowCapBy,
+    RowCapRecord, TimingStampMs, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, ROW_CAP_KEY,
 };

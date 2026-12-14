@@ -105,8 +105,8 @@ pub use parse::{
 };
 pub use truncate::{truncate, truncate_now};
 pub use zone::{
-    canonical_stored_zone, canonical_zone_id, zone_offset_at, zone_offset_at_utc, zone_region,
-    ZoneError, MAX_OFFSET_SECONDS,
+    canonical_stored_zone, canonical_zone_id, zone_offset_and_id_at, zone_offset_and_id_utc,
+    zone_offset_at, zone_offset_at_utc, zone_region, ZoneError, MAX_OFFSET_SECONDS,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,11 +256,14 @@ impl TemporalKind {
     }
 
     /// The kind's `valueType()` UPPER wire name — the spelling
-    /// `typename.rs::value_type_name`'s temporal arm renders and the one
-    /// the signature registry's temporal-returning rows declare, so the
-    /// wire vocabulary lives on the kind like the other two spellings.
+    /// `typename.rs::value_type_name`'s temporal arm renders, the one
+    /// the signature registry's temporal-returning rows declare, and the
+    /// one `StaticArgKind::wire_name`'s temporal arm reads, so the wire
+    /// vocabulary lives on the kind like the other two spellings.
     /// In-crate readers only, like [`Self::name`]; the cross-crate
-    /// reader is the inverse, [`Self::from_wire_name`].
+    /// reader is the inverse, [`Self::from_wire_name`], and the
+    /// kind-level wire rendering crosses as
+    /// [`StaticArgKind::wire_name`](crate::StaticArgKind::wire_name).
     pub(crate) fn wire_name(self) -> &'static str {
         self.spellings().2
     }
@@ -324,6 +327,13 @@ impl Temporal {
             Temporal::LocalTime(_) => TemporalKind::LocalTime,
             Temporal::Duration { .. } => TemporalKind::Duration,
         }
+    }
+
+    /// Whether this value is a duration — the one guard the
+    /// arithmetic and aggregate arms match on, derived from the
+    /// canonical variant grouping ([`Temporal::kind`]).
+    pub fn is_duration(&self) -> bool {
+        self.kind() == TemporalKind::Duration
     }
 }
 

@@ -8,7 +8,7 @@ fn spatial_and_vector_properties() -> BTreeMap<String, Value> {
     BTreeMap::from([
         (
             "point".into(),
-            Value::Point(PointValue {
+            Value::point(PointValue {
                 srid: 4326,
                 x: 1.5,
                 y: -2.25,
@@ -36,27 +36,27 @@ pub(super) fn graph_with(
 ) -> Graph {
     let graph = Graph::default();
     graph
-        .load_checkpoint_node(Node {
-            id: 1,
-            labels: Arc::new(vec!["N".into()]),
-            properties: relate_core::PropertyMap::share(node1),
-        })
+        .load_checkpoint_node(Node::new(
+            1,
+            Arc::new(vec!["N".into()]),
+            relate_core::PropertyMap::share(node1),
+        ))
         .unwrap();
     graph
-        .load_checkpoint_node(Node {
-            id: 2,
-            labels: Arc::new(vec!["N".into()]),
-            properties: relate_core::PropertyMap::share(node2),
-        })
+        .load_checkpoint_node(Node::new(
+            2,
+            Arc::new(vec!["N".into()]),
+            relate_core::PropertyMap::share(node2),
+        ))
         .unwrap();
     graph
-        .load_checkpoint_rel(Relationship {
-            id: 3,
-            start: 1,
-            end: 2,
-            rel_type: "R".into(),
-            properties: relate_core::PropertyMap::share(rel),
-        })
+        .load_checkpoint_rel(Relationship::new(
+            3,
+            1,
+            2,
+            "R".into(),
+            relate_core::PropertyMap::share(rel),
+        ))
         .unwrap();
     graph.set_commit_ts(1);
     graph
@@ -81,7 +81,7 @@ pub(super) fn graph_with_typed_and_user_maps() -> Graph {
                 ("nested".into(), Value::List(vec![point_like_map].into())),
                 (
                     "duration".into(),
-                    Value::Temporal(Temporal::Duration {
+                    Value::temporal(Temporal::Duration {
                         months: 2,
                         days: 3,
                         nanos: 4_000_000_005,
@@ -93,7 +93,7 @@ pub(super) fn graph_with_typed_and_user_maps() -> Graph {
 }
 
 fn temporal(kind: &str, value: &str) -> Value {
-    Value::Temporal(parse_iso(kind, value).unwrap())
+    Value::temporal(parse_iso(kind, value).unwrap())
 }
 
 pub(super) fn graph_with_lossless_temporals() -> Graph {
@@ -112,7 +112,7 @@ pub(super) fn graph_with_lossless_temporals() -> Graph {
             ),
             (
                 "duration".into(),
-                Value::Temporal(Temporal::Duration {
+                Value::temporal(Temporal::Duration {
                     months: 2,
                     days: -3,
                     nanos: -4_000_000_005,
@@ -120,7 +120,7 @@ pub(super) fn graph_with_lossless_temporals() -> Graph {
             ),
             (
                 "duration_high".into(),
-                Value::Temporal(Temporal::Duration {
+                Value::temporal(Temporal::Duration {
                     months: 0,
                     days: 0,
                     nanos: i64::MAX as i128 * 1_000_000_000 + 42,
@@ -128,7 +128,7 @@ pub(super) fn graph_with_lossless_temporals() -> Graph {
             ),
             (
                 "duration_low".into(),
-                Value::Temporal(Temporal::Duration {
+                Value::temporal(Temporal::Duration {
                     months: 0,
                     days: 0,
                     nanos: i64::MIN as i128 * 1_000_000_000 - 42,
@@ -160,32 +160,32 @@ pub(super) fn graph_with_invalid_temporal(value: Value, relationship: bool, nest
         BTreeMap::from([("bad".into(), value)])
     };
     graph
-        .load_checkpoint_node(Node {
-            id: 1,
-            labels: Arc::new(vec![]),
-            properties: relate_core::PropertyMap::share(if relationship {
+        .load_checkpoint_node(Node::new(
+            1,
+            Arc::new(vec![]),
+            relate_core::PropertyMap::share(if relationship {
                 BTreeMap::new()
             } else {
                 properties.clone()
             }),
-        })
+        ))
         .unwrap();
     graph
-        .load_checkpoint_node(Node {
-            id: 2,
-            labels: Arc::new(vec![]),
-            properties: relate_core::PropertyMap::share(BTreeMap::new()),
-        })
+        .load_checkpoint_node(Node::new(
+            2,
+            Arc::new(vec![]),
+            relate_core::PropertyMap::share(BTreeMap::new()),
+        ))
         .unwrap();
     if relationship {
         graph
-            .load_checkpoint_rel(Relationship {
-                id: 3,
-                start: 1,
-                end: 2,
-                rel_type: "R".into(),
-                properties: relate_core::PropertyMap::share(properties),
-            })
+            .load_checkpoint_rel(Relationship::new(
+                3,
+                1,
+                2,
+                "R".into(),
+                relate_core::PropertyMap::share(properties),
+            ))
             .unwrap();
     }
     graph.set_commit_ts(1);

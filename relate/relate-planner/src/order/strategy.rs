@@ -214,18 +214,25 @@ fn per_row_expand_cost(
     apply_hop_bound(1, start_node, rel, seed_is_start, stats).max(1)
 }
 
-/// Populate the per-`(part_idx, clause_idx)` `MatchStrategy` map for one
-/// stage's parts — [`crate::plan::MatchStrategyMap`], the table's one
-/// type spelling, on the producing side too.
+/// Populate the per-`(part_idx, clause_idx)` `MatchStrategy` and cached
+/// `WcojPlan` maps for one stage's parts — [`crate::plan::MatchStrategyMap`]
+/// and [`crate::plan::WcojPlanMap`].
 pub(crate) fn plan_match_strategies(
     parts: &[crate::plan::PlanPart],
     stats: &dyn PatternStats,
-) -> crate::plan::MatchStrategyMap {
+) -> (crate::plan::MatchStrategyMap, crate::plan::WcojPlanMap) {
     let mut strategies = crate::plan::MatchStrategyMap::new();
+    let mut wcoj_plans = crate::plan::WcojPlanMap::new();
     for (part_idx, part) in parts.iter().enumerate() {
-        plan_part_strategies(part_idx, &part.clauses, stats, &mut strategies);
+        let _ = plan_part_strategies_with_bounds(
+            part_idx,
+            &part.clauses,
+            stats,
+            &mut strategies,
+            Some(&mut wcoj_plans),
+        );
     }
-    strategies
+    (strategies, wcoj_plans)
 }
 
 struct ClauseScope<'a> {
@@ -312,16 +319,43 @@ fn advance_clause_state(
     advance_var_labels(var_labels, clause, bound);
 }
 
-fn plan_part_strategies(
+/// Per-clause planned strategy and pre-clause bound variable set, kept
+/// index-aligned in one record.
+pub(crate) struct ClausePlan {
+    pub(crate) strategy: Option<MatchStrategy>,
+    pub(crate) bound: HashSet<String>,
+}
+
+/// Compute the per-clause [`ClausePlan`] (strategy + pre-clause bound set) for
+/// every clause in a single part's clause slice.
+pub(crate) fn plan_clause_strategies(
+    clauses: &[Clause],
+    stats: &dyn PatternStats,
+) -> Vec<ClausePlan> {
+    let mut map = crate::plan::MatchStrategyMap::new();
+    let bounds = plan_part_strategies_with_bounds(0, clauses, stats, &mut map, None);
+    bounds
+        .into_iter()
+        .enumerate()
+        .map(|(idx, bound)| ClausePlan {
+            strategy: map.get(&(0, idx)).copied(),
+            bound,
+        })
+        .collect()
+}
+
+fn plan_part_strategies_with_bounds(
     part_idx: usize,
     clauses: &[Clause],
     stats: &dyn PatternStats,
     out: &mut crate::plan::MatchStrategyMap,
-) {
+    mut wcoj_out: Option<&mut crate::plan::WcojPlanMap>,
+) -> Vec<HashSet<String>> {
     let mut scope: Vec<String> = Vec::new();
     let mut bound: HashSet<String> = HashSet::new();
     let mut var_labels: HashMap<SmallName, Vec<NamedToken>> = HashMap::new();
     let mut est_rows: Option<u128> = Some(1);
+    let mut bounds_out: Vec<HashSet<String>> = Vec::with_capacity(clauses.len());
 
     let mut clause_idx = 0usize;
     while clause_idx < clauses.len() {
@@ -334,10 +368,19 @@ fn plan_part_strategies(
                 ..
             }
         ) {
-            if let Some((run, _plan)) =
-                collect_fused_wcoj_run(&clauses[clause_idx..], &bound, stats)
+            if let Some((run, plan)) = collect_fused_wcoj_run(&clauses[clause_idx..], &bound, stats)
             {
                 out.insert((part_idx, clause_idx), MatchStrategy::WcojIntersect);
+                if let Some(wcoj_map) = wcoj_out.as_deref_mut() {
+                    wcoj_map.insert(
+                        (part_idx, clause_idx),
+                        super::wcoj::CachedWcojPlan {
+                            clause_count: run.clause_count,
+                            plan,
+                        },
+                    );
+                }
+                bounds_out.push(bound.clone());
                 advance_clause_state(
                     &mut scope,
                     &mut bound,
@@ -349,6 +392,7 @@ fn plan_part_strategies(
                 for offset in 1..run.clause_count {
                     let idx = clause_idx + offset;
                     let trailing = &clauses[idx];
+                    bounds_out.push(bound.clone());
                     if let Clause::Match {
                         optional,
                         match_mode,
@@ -388,6 +432,7 @@ fn plan_part_strategies(
             }
         }
 
+        bounds_out.push(bound.clone());
         if let Clause::Match {
             optional,
             match_mode,
@@ -423,6 +468,7 @@ fn plan_part_strategies(
         );
         clause_idx += 1;
     }
+    bounds_out
 }
 
 fn select_match_strategy(
@@ -625,6 +671,10 @@ fn two_pattern_hash_join_pays(
         .filter_map(|r| r.variable.as_ref())
         .collect();
     if a_rels.intersection(&b_rels).next().is_some() {
+        return false;
+    }
+    let bound_view = |name: &str| bound.contains(name);
+    if super::patterns_have_cross_inline_refs(&patterns[0], &patterns[1], &bound_view) {
         return false;
     }
     shared_nodes.sort();

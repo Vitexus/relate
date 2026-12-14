@@ -14,9 +14,9 @@
 //! external spec — the `ontology` row gates the `db.ontology.*`
 //! procedure family and the `dbms.listCapabilities` row
 //! `ontology.supported_version`. (b) ADR-0497: a
-//! *name admission* gate — a function name an approved CIP adds that no
-//! reference release ships, or one the corpus records as unreachable
-//! (`coll-zip`, `coll-has`). A name
+//! *name admission* gate — a function name an approved proposal adds that
+//! no reference release ships. The class holds no row while every approved
+//! name has shipped (the function-name table is empty). A name
 //! gate hides a name; it never widens grammar, and its disabled form is the
 //! registry's ordinary unknown-function rejection rather than the authored
 //! error below: a name that must not exist cannot be named in an error
@@ -97,7 +97,6 @@ closed_vocabulary!(
         LocalCallables,
         Float16,
         PathConstruction,
-        Chronological,
         GqlValue,
         SimplePathMode,
     ]
@@ -200,12 +199,25 @@ macro_rules! row_closed_text {
     };
 }
 
+/// The one ontology-document-loading projection, expanded from a registry
+/// row's optional `loads_ontology_document` marker (ADR-0719, ADR-0912):
+/// absent, enabling the feature does not install a store's committed ontology
+/// document; present, it does.
+macro_rules! row_loads_ontology_document {
+    () => {
+        false
+    };
+    (true) => {
+        true
+    };
+}
+
 /// The one registry: each preview feature's variant, doc comment,
-/// kebab-case `RELATE_PREVIEW` name, gate sites, and optional hidden
-/// state are declared from this single list, so a variant cannot exist
-/// without its name and vice versa — a forgotten row is a compile
-/// error, not a runtime `expect`. Every other spelling of a feature
-/// name derives from the enum's own accessors.
+/// kebab-case `RELATE_PREVIEW` name, gate sites, optional hidden state, and
+/// optional `loads_ontology_document(true)` marker are declared from this
+/// single list, so a variant cannot exist without its name and vice versa — a
+/// forgotten row is a compile error, not a runtime `expect`. Every other
+/// spelling of a feature name derives from the enum's own accessors.
 macro_rules! preview_feature_registry {
     ($(
         (
@@ -213,7 +225,8 @@ macro_rules! preview_feature_registry {
             $doc:literal,
             $name:literal,
             [$($site:expr),* $(,)?]
-            $(, hidden($hidden_text:literal))? $(,)?
+            $(, hidden($hidden_text:literal))?
+            $(, loads_ontology_document($loads_doc:tt))? $(,)?
         )
     ),* $(,)?) => {
         /// A gated preview Cypher feature. The table order is the
@@ -303,6 +316,16 @@ macro_rules! preview_feature_registry {
                     $(PreviewFeature::$variant => row_closed_text!($(hidden($hidden_text))?),)*
                 }
             }
+
+            /// Whether enabling this feature installs a store's committed
+            /// ontology document at open / follow-reload (ADR-0719, ADR-0912).
+            /// Derived from the row's `loads_ontology_document` marker in
+            /// `preview_feature_registry!`.
+            pub const fn loads_ontology_document(self) -> bool {
+                match self {
+                    $(PreviewFeature::$variant => row_loads_ontology_document!($($loads_doc)?),)*
+                }
+            }
         }
     };
 }
@@ -387,7 +410,8 @@ preview_feature_registry! {
          off like every other surface of the feature). Row and gates are removed once \
          the spec and the proposal are final.",
         "ontology",
-        [GateSite::ProcedureDispatch, GateSite::CapabilityListing]
+        [GateSite::ProcedureDispatch, GateSite::CapabilityListing],
+        loads_ontology_document(true)
     ),
     (
         ObfuscatedLiterals,
@@ -434,37 +458,6 @@ preview_feature_registry! {
         "float16-coordinate-types",
         [GateSite::AstDetector(DetectorKind::Float16)],
         hidden("the FLOAT16/BFLOAT16 vector coordinate types are not supported"),
-    ),
-    (
-        ChronologicalComparisons,
-        "Cypher 25's four chronological comparison operators \
-         (`a IS [NOT] BEFORE | AFTER | SAME INSTANT | SAME REPRESENTATION b`), mirroring \
-         Neo4j's own toggle. Detected on the parsed AST.",
-        "chronological-comparisons",
-        [GateSite::AstDetector(DetectorKind::Chronological)]
-    ),
-    (
-        CollectionZip,
-        "The `coll.zip` collection function, admitted at name admission \
-         (ADR-0497): callable and `SHOW FUNCTIONS`-listed only while this \
-         feature is enabled. A name gate hides a name, never a syntax — \
-         while disabled the name answers as the registry's ordinary \
-         unknown-function rejection, never the authored opt-in error, \
-         which would advertise a name the catalogue must not list.",
-        "coll-zip",
-        [GateSite::NameAdmission]
-    ),
-    (
-        CollectionHas,
-        "The `coll.hasAnyOf`/`coll.hasAllOf`/\
-         `coll.hasNoneOf` collection functions, admitted at name admission \
-         (ADR-0497). Hidden (ADR-0756): the scope name resolves through no \
-         preview source, so the names are never callable or listed — their \
-         disabled form is the ordinary unknown-function rejection, which \
-         advertises nothing.",
-        "coll-has",
-        [GateSite::NameAdmission],
-        hidden("the `coll.hasAnyOf`/`coll.hasAllOf`/`coll.hasNoneOf` functions are not available"),
     ),
     (
         CypherAnnotations,
@@ -537,6 +530,26 @@ preview_feature_registry! {
         "simple-path-mode",
         [GateSite::AstDetector(DetectorKind::SimplePathMode)]
     ),
+    (
+        PhysicalPlan,
+        "The opt-in cached physical execution plan (ADR-0914) in \
+         PlanCache/relate-executor. The gate is checked at cache compile/re-plan \
+         and execution time, not at parse or dispatch; while disabled the existing \
+         LogicalPlan interpreter runs unchanged, so there is no authored disabled-error.",
+        "physical-plan",
+        [GateSite::GatedElsewhere]
+    ),
+    (
+        OntologyTools,
+        "Ontology Graph Spec 2.0.0 tool exposure (ADR-0912): MCP `--tools \
+         list|search` catalog and progressive-discovery meta-tools (and future \
+         Cypher `db.ontology.tools()`). Separate from `ontology` so MCP tool \
+         exposure remains opt-in after `ontology` graduates; gated at the MCP \
+         surface (`relate-mcp`).",
+        "ontology-tools",
+        [GateSite::GatedElsewhere],
+        loads_ontology_document(true)
+    ),
 }
 
 /// The registered feature names, comma-separated, for the fail-closed
@@ -570,6 +583,14 @@ impl PreviewFeatures {
     /// No preview features: every gate fails closed.
     pub fn none() -> Self {
         Self(0)
+    }
+
+    /// Whether any enabled feature requires installing a store's committed
+    /// ontology document at open / follow-reload (ADR-0719, ADR-0912).
+    pub fn loads_ontology_document(self) -> bool {
+        PREVIEW_FEATURES
+            .iter()
+            .any(|&feature| self.enabled(feature) && feature.loads_ontology_document())
     }
 
     /// Parse one opt-in value — the single grammar every preview
@@ -673,6 +694,15 @@ pub const PREVIEW_ENV_VAR: &str = "RELATE_PREVIEW";
 /// name, here beside the variable's so every layer that names a carrier
 /// (the storage reader, the `SHOW SETTINGS` provenance) reads one fact.
 pub const STORE_CONFIG_FILE: &str = "relate.yaml";
+
+/// The committed ontology file's YAML spelling at a directory store's
+/// root (ADR-0649) — beside the store config, the other store-owned file
+/// every layer that names one reads.
+pub const ONTOLOGY_YAML_FILE: &str = "ontology.yaml";
+
+/// The committed ontology file's JSON spelling at a directory store's
+/// root (ADR-0649).
+pub const ONTOLOGY_JSON_FILE: &str = "ontology.json";
 
 /// One of the preview opt-in's three additive carriers (ADR-0719
 /// decision 3) — the typed vocabulary of [`PreviewSources`]. It carries

@@ -23,6 +23,11 @@ pub(in crate::graph) struct RecheckSpec<'a> {
     pub(in crate::graph) cap: Option<usize>,
 }
 
+/// Resolved interned pattern half of an equality re-check: interned label ids
+/// and property key-value pairs (`(kid, value)`). `None` when any sought label
+/// or property key is absent from the interner (fail-closed).
+type ResolvedRecheck<'a> = (Vec<u32>, Vec<(u32, &'a Value)>);
+
 /// One equality re-check walk over an id stream: the hits and the
 /// examined count, carrying the shared per-candidate body (count the
 /// read, re-verify the snapshot with the canonical node predicate,
@@ -33,6 +38,7 @@ pub(in crate::graph) struct RecheckSpec<'a> {
 pub(in crate::graph) struct RecheckWalk<'a, 'g> {
     graph: &'g Graph,
     spec: &'a RecheckSpec<'a>,
+    resolved: Option<ResolvedRecheck<'a>>,
     matched: Vec<NodeId>,
     examined: u64,
 }
@@ -41,10 +47,9 @@ impl RecheckWalk<'_, '_> {
     /// One examined candidate — the shared body; `Break` at the cap.
     pub(in crate::graph) fn visit(&mut self, id: NodeId) -> ControlFlow<()> {
         self.examined += 1;
-        let hit = self
-            .graph
-            .node_at(id, self.spec.ts)
-            .is_some_and(|n| Graph::node_matches(&n, self.spec.labels, self.spec.props));
+        let hit = self.resolved.as_ref().is_some_and(|(lids, kvs)| {
+            self.graph.raw_node_matches_kvs(id, lids, kvs, self.spec.ts)
+        });
         if hit {
             self.matched.push(id);
         }
@@ -113,6 +118,52 @@ impl Graph {
         ts: u64,
     ) -> Option<Vec<NodeId>> {
         self.lookup_nodes_upto_at(labels, props, ts, None)
+    }
+
+    /// Single-property index lookup at `ts`, ascending and deduplicated: fast
+    /// path for a 1-label 1-property point seek that avoids `BTreeMap`,
+    /// `HashSet`, and `String` allocations when a declared range index covers
+    /// the pair.
+    pub(crate) fn lookup_single_prop_at(
+        &self,
+        label: &str,
+        key: &str,
+        value: &Value,
+        ts: u64,
+    ) -> Vec<NodeId> {
+        if value.is_null() || matches!(value, Value::Float(f) if f.is_nan()) {
+            return Vec::new();
+        }
+
+        let (Some(lid), Some(kid)) = (self.interner.get_id(label), self.interner.get_id(key))
+        else {
+            return Vec::new();
+        };
+
+        if !crate::group_key::identity_narrower_than_eq(value)
+            && GroupKey::for_property_index(value).is_some()
+            && self.indexes.range_pairs.contains_key(&(lid, kid))
+        {
+            if let Some(ids) = self.range_equality_ids(lid, kid, value) {
+                crate::ctx::count_node_reads(ids.len() as u64);
+                let mut out: Vec<NodeId> = ids
+                    .into_iter()
+                    .filter(|&id| self.raw_node_matches_kvs(id, &[lid], &[(kid, value)], ts))
+                    .collect();
+                if out.len() > 1 {
+                    out.sort_unstable();
+                    out.dedup();
+                }
+                return out;
+            }
+        }
+
+        self.lookup_nodes_at(
+            &[label.to_string()],
+            &BTreeMap::from([(key.to_string(), value.clone())]),
+            ts,
+        )
+        .unwrap_or_default()
     }
 
     /// [`Graph::lookup_nodes_at`] for a caller that only needs to know
@@ -253,7 +304,7 @@ impl Graph {
             let ids = self
                 .interner
                 .get_id(label)
-                .and_then(|lid| self.indexes.label_index.get(&lid).map(|r| r.clone()))
+                .and_then(|lid| self.indexes.label_index.get(&lid).map(|r| r.to_hash_set()))
                 .unwrap_or_default();
             intersect_acc(&mut acc, ids);
         }
@@ -424,7 +475,7 @@ impl Graph {
     /// of `labels`. The overlay's scratch merge asks it too, so one
     /// containment rule serves the committed and the scratch side.
     pub(crate) fn node_carries_labels(n: &Node, labels: &[String]) -> bool {
-        labels.iter().all(|l| n.labels.iter().any(|x| x == l))
+        labels.iter().all(|l| n.labels().iter().any(|x| x == l))
     }
 
     /// The canonical node-predicate for a label/property seek: every
@@ -443,9 +494,11 @@ impl Graph {
         // Property comparison is Cypher equality (`1 = 1.0`), matching the
         // normalized index key that produced the candidate.
         Self::node_carries_labels(n, labels)
-            && props
-                .iter()
-                .all(|(k, v)| n.properties.get(k).is_some_and(|have| have.eq_non_null(v)))
+            && props.iter().all(|(k, v)| {
+                n.properties()
+                    .get(k)
+                    .is_some_and(|have| have.eq_non_null(v))
+            })
     }
 
     /// Begin one equality re-check walk over `spec` — the shared
@@ -457,9 +510,17 @@ impl Graph {
         &self,
         spec: &'a RecheckSpec<'a>,
     ) -> RecheckWalk<'a, '_> {
+        let lids = self.intern_labels(spec.labels);
+        let kvs: Option<Vec<(u32, &'a Value)>> = spec
+            .props
+            .iter()
+            .map(|(k, v)| self.interner.get_id(k).map(|kid| (kid, v)))
+            .collect();
+        let resolved = lids.zip(kvs);
         RecheckWalk {
             graph: self,
             spec,
+            resolved,
             matched: Vec::new(),
             examined: 0,
         }
@@ -472,10 +533,27 @@ impl Graph {
     /// fail-closed rule: no node carries it, so the whole label
     /// conjunction matches nothing) or `labels` is empty — the answer
     /// both shapes give then.
-    pub(in crate::graph) fn smallest_interned_bucket(&self, labels: &[String]) -> Option<u32> {
-        self.intern_labels(labels)?
-            .into_iter()
+    fn smallest_bucket_from_lids(&self, lids: impl IntoIterator<Item = u32>) -> Option<u32> {
+        lids.into_iter()
             .min_by_key(|lid| self.label_count_by_id(*lid))
+    }
+
+    pub(crate) fn smallest_interned_bucket(&self, labels: &[String]) -> Option<u32> {
+        self.smallest_bucket_from_lids(self.intern_labels(labels)?)
+    }
+
+    /// Fail-closed smallest interned bucket over a `NodePattern`'s `(SmallName,
+    /// _)` label list: `None` if `labels` is empty or any label is not
+    /// interned.
+    pub(crate) fn smallest_interned_pattern_bucket<T>(
+        &self,
+        labels: &[(relate_names::SmallName, T)],
+    ) -> Option<u32> {
+        let lids: Option<Vec<u32>> = labels
+            .iter()
+            .map(|(label, _)| label.with_str(|s| self.interner.get_id(s)))
+            .collect();
+        self.smallest_bucket_from_lids(lids?)
     }
 
     /// Every pattern label's interned id, fail-closed: `None` when any
@@ -485,6 +563,29 @@ impl Graph {
     /// and `finish_ids`' re-check all read.
     pub(in crate::graph) fn intern_labels(&self, labels: &[String]) -> Option<Vec<u32>> {
         labels.iter().map(|l| self.interner.get_id(l)).collect()
+    }
+
+    /// Raw-version per-candidate re-check against multiple properties: true when
+    /// `id` has a visible version at `ts` carrying every label in `lids` and every
+    /// property in `kvs` passing `have.eq_non_null(v)`.
+    pub(in crate::graph) fn raw_node_matches_kvs(
+        &self,
+        id: NodeId,
+        lids: &[u32],
+        kvs: &[(u32, &Value)],
+        ts: u64,
+    ) -> bool {
+        self.nodes.get(&id).is_some_and(|vers| {
+            visible_version(&vers, ts).is_some_and(|ver| {
+                ver.live.has_labels(lids)
+                    && kvs.iter().all(|(kid, v)| {
+                        ver.live
+                            .props
+                            .get(*kid)
+                            .is_some_and(|have| have.eq_non_null(v))
+                    })
+            })
+        })
     }
 
     /// Raw-version per-candidate re-check shared by [`Self::finish_ids`] and
@@ -604,5 +705,155 @@ impl Graph {
         ts: u64,
     ) -> Option<Vec<NodeId>> {
         self.lookup_text_prefix(labels, key, prefix, ts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relate_core::Value;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn recheck_walk_matches_node_matches_identically() {
+        let g = Graph::default();
+        g.begin_write().unwrap();
+        // Matching node
+        let n_match = g
+            .create_node(
+                vec!["A".into(), "B".into()],
+                BTreeMap::from([
+                    ("num".into(), Value::Int(1)),
+                    ("name".into(), Value::String("alice".into())),
+                    ("extra".into(), Value::Int(99)),
+                ]),
+            )
+            .unwrap();
+        // Matching node with float 1.0 (numeric equivalence: 1 == 1.0)
+        let n_float = g
+            .create_node(
+                vec!["A".into(), "B".into()],
+                BTreeMap::from([
+                    ("num".into(), Value::Float(1.0)),
+                    ("name".into(), Value::String("alice".into())),
+                ]),
+            )
+            .unwrap();
+        // Missing label ("B")
+        let n_miss_label = g
+            .create_node(
+                vec!["A".into()],
+                BTreeMap::from([
+                    ("num".into(), Value::Int(1)),
+                    ("name".into(), Value::String("alice".into())),
+                ]),
+            )
+            .unwrap();
+        // Missing property ("name")
+        let n_miss_prop = g
+            .create_node(
+                vec!["A".into(), "B".into()],
+                BTreeMap::from([("num".into(), Value::Int(1))]),
+            )
+            .unwrap();
+        // Non-matching property value
+        let n_wrong_val = g
+            .create_node(
+                vec!["A".into(), "B".into()],
+                BTreeMap::from([
+                    ("num".into(), Value::Int(2)),
+                    ("name".into(), Value::String("alice".into())),
+                ]),
+            )
+            .unwrap();
+        // Deleted node
+        let n_deleted = g
+            .create_node(
+                vec!["A".into(), "B".into()],
+                BTreeMap::from([
+                    ("num".into(), Value::Int(1)),
+                    ("name".into(), Value::String("alice".into())),
+                ]),
+            )
+            .unwrap();
+        g.commit_write();
+
+        g.begin_write().unwrap();
+        g.delete_node(n_deleted, true).unwrap();
+        g.commit_write();
+
+        let ts = g.commit_ts();
+        let all_candidates = vec![
+            n_match,
+            n_float,
+            n_miss_label,
+            n_miss_prop,
+            n_wrong_val,
+            n_deleted,
+        ];
+
+        let test_cases: Vec<(Vec<String>, BTreeMap<String, Value>)> = vec![
+            (
+                vec!["A".into(), "B".into()],
+                BTreeMap::from([
+                    ("num".into(), Value::Int(1)),
+                    ("name".into(), Value::String("alice".into())),
+                ]),
+            ),
+            // Pattern has label never interned in graph
+            (
+                vec!["UnknownLabel".into()],
+                BTreeMap::from([("num".into(), Value::Int(1))]),
+            ),
+            // Pattern has property key never interned in graph
+            (
+                vec!["A".into()],
+                BTreeMap::from([("unknown_key".into(), Value::Int(1))]),
+            ),
+            // Empty labels and empty properties (matches all live nodes)
+            (vec![], BTreeMap::new()),
+            // Only labels
+            (vec!["A".into()], BTreeMap::new()),
+            // Only properties
+            (
+                vec![],
+                BTreeMap::from([("name".into(), Value::String("alice".into()))]),
+            ),
+            // Property with Null sought (should match nothing since null is never eq_non_null)
+            (
+                vec!["A".into()],
+                BTreeMap::from([("num".into(), Value::Null)]),
+            ),
+        ];
+
+        for (labels, props) in test_cases {
+            let spec = RecheckSpec {
+                labels: &labels,
+                props: &props,
+                ts,
+                cap: None,
+            };
+            let mut walk = g.recheck_walk(&spec);
+            for &id in &all_candidates {
+                let _ = walk.visit(id);
+            }
+            let walk_hits = walk.finish();
+
+            let mut eager_hits = Vec::new();
+            for &id in &all_candidates {
+                if let Some(n) = g.node_at(id, ts) {
+                    if Graph::node_matches(&n, &labels, &props) {
+                        eager_hits.push(id);
+                    }
+                }
+            }
+            eager_hits.sort_unstable();
+
+            assert_eq!(
+                walk_hits, eager_hits,
+                "mismatch for labels={:?}, props={:?}",
+                labels, props
+            );
+        }
     }
 }

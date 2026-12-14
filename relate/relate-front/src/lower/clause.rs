@@ -33,21 +33,26 @@ pub(super) fn lower_clause(c: &cl::Clause) -> Result<mdb::Clause> {
         }
         cl::Clause::Create(cr) => mdb::Clause::Create {
             patterns: lower_paths(&cr.pattern)?,
+            span: cr.span,
         },
         cl::Clause::Merge(mg) => mdb::Clause::Merge {
             pattern: lower_path(&mg.pattern)?,
             on_create: lower_set_items(&mg.on_create)?,
             on_match: lower_set_items(&mg.on_match)?,
+            span: mg.span,
         },
         cl::Clause::Delete(d) => mdb::Clause::Delete {
             detach: d.detach,
             expressions: map_exprs(&d.expressions)?,
+            span: d.span,
         },
         cl::Clause::Set(s) => mdb::Clause::Set {
             items: lower_set_items(&s.items)?,
+            span: s.span,
         },
         cl::Clause::Remove(r) => mdb::Clause::Remove {
             items: lower_remove_items(&r.items)?,
+            span: r.span,
         },
         cl::Clause::Return(r) => mdb::Clause::Return {
             distinct: r.distinct,
@@ -88,6 +93,7 @@ pub(super) fn lower_clause(c: &cl::Clause) -> Result<mdb::Clause> {
             yield_items: lower_yield_items(p),
             optional: p.optional,
             where_clause: p.where_expr.as_ref().map(lower_expr).transpose()?,
+            span: p.span,
         },
         // Schema DDL and the catalog/SHOW family lower as one unit in
         // `lower_schema_ddl`: the `CREATE/DROP INDEX` shapes the IR models
@@ -145,6 +151,7 @@ pub(super) fn lower_clause(c: &cl::Clause) -> Result<mdb::Clause> {
             variable: f.variable.clone(),
             list: lower_expr(&f.list_expr)?,
             clauses: lower_clauses(&f.clauses)?,
+            span: f.span,
         },
         cl::Clause::Conditional(c) => mdb::Clause::Conditional {
             branches: c
@@ -236,7 +243,8 @@ pub(super) fn schema_name(n: &cl::SchemaName) -> Result<String> {
 }
 
 /// The lowering of a `CALL` subquery's origin (parser → IR), one variant
-/// to one variant.
+/// to one variant. The parameter-import contract lowers its types through
+/// the one [`lower_type_expr`] every type expression lowers through.
 fn lower_call_origin(origin: &cl::CallOrigin) -> mdb::CallOrigin {
     match origin {
         cl::CallOrigin::Written => mdb::CallOrigin::Written,
@@ -247,6 +255,16 @@ fn lower_call_origin(origin: &cl::CallOrigin) -> mdb::CallOrigin {
                 cl::ProcedureOutput::Void => mdb::ProcedureOutput::Void,
                 cl::ProcedureOutput::Yields => mdb::ProcedureOutput::Yields,
             },
+        },
+        cl::CallOrigin::LocalCallableImport { imports } => mdb::CallOrigin::LocalCallableImport {
+            imports: imports
+                .iter()
+                .map(|import| mdb::ScopeImport {
+                    name: import.name.clone(),
+                    param: import.param.clone(),
+                    type_expr: lower_type_expr(&import.type_expr),
+                })
+                .collect(),
         },
     }
 }

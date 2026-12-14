@@ -123,9 +123,10 @@ pub(crate) use binds::{
     memoized_path_rung, node_bind_name, SeatPrefixes,
 };
 pub(crate) use candidates::{
-    admitted, id_fn_conversion, leaf_seek, node_candidate_stream, node_candidates,
-    node_candidates_capped, node_candidates_for_want, point_candidates_capped, Admitted,
-    CandidateStream, Capped, IdConversion, Seek, ServedIds,
+    admitted, extract_id_bounds, id_fn_conversion, leaf_seek, node_candidate_stream,
+    node_candidate_stream_streaming, node_candidates, node_candidates_capped,
+    node_candidates_for_want, point_candidates_capped, Admitted, CandidateStream, Capped, IdBounds,
+    IdConversion, Seek, ServedIds,
 };
 pub(crate) use ladder::{LadderArm, Selection, WalkLadder};
 pub(crate) use probe::resolved_endpoints_exist;
@@ -135,6 +136,38 @@ pub(crate) use probe::resolved_endpoints_exist;
 /// (exec/expand, eval_walk/pattern, eval_walk/shortest) — a cap change
 /// must not desynchronize them.
 pub(crate) const DEFAULT_MAX_HOPS: u32 = 32;
+
+/// Maximum edge visits allowed per pattern walk (frontier BFS and DFS trail
+/// walkers `gpm::WalkMachine` / `pattern_walk::walk_var_length`) before
+/// refusing with `ErrorKind::WalkBudgetExceeded`.
+pub(crate) const WALK_BUDGET: u64 = 10_000_000;
+
+/// Per-walk edge-visit counter enforcing [`WALK_BUDGET`] across DFS trail
+/// walkers (`gpm::WalkMachine` and `pattern_walk::walk_var_length`).
+#[derive(Default)]
+pub(crate) struct TrailWalkBudget {
+    visits: u64,
+}
+
+impl TrailWalkBudget {
+    /// Reset the counter at the start of a new start-state walk.
+    pub(crate) fn reset(&mut self) {
+        self.visits = 0;
+    }
+
+    /// Charge one candidate edge visit and refuse with `WalkBudgetExceeded`
+    /// once the walk crosses [`WALK_BUDGET`].
+    pub(crate) fn charge(&mut self) -> relate_core::Result<()> {
+        self.visits += 1;
+        if self.visits > WALK_BUDGET {
+            return Err(relate_core::Error::execution(format!(
+                "WalkBudgetExceeded: trail walk exceeds {WALK_BUDGET} edge visits per run; \
+                 bound the hop window or use RETURN DISTINCT for pair-bounded reachability."
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// What a pattern variable is bound to in a row: the one canonical
 /// vocabulary of the four states every binding-aware site distinguishes —

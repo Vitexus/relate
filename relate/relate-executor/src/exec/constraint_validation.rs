@@ -6,6 +6,12 @@
 //! probe reads one equality bucket per touched tuple — committed postings
 //! plus the scratch's twin (ADR-0185 for relationships) — and both loops
 //! sample the statement's cancellation token per entity (ADR-0111).
+//!
+//! The same per-constraint scan answers the second entry-point family —
+//! the whole-graph derived-constraint scan a graph type's constraints
+//! run (`db.ontology.apply`'s validate-first check, ADR-0226 §3, and a
+//! loaded store's typed violation, ADR-0837) — which lives in
+//! [`derived`].
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -19,6 +25,11 @@ use relate_model::{ConstraintType, EnforcedLabelSite, EntityKind};
 use super::redo_slice::ValidationSlice;
 use crate::group_key::GroupKey;
 use crate::overlay::{tuples_equal, ExecGraph, UniqueKey, ValidatedCatalog};
+
+mod derived;
+
+pub(crate) use derived::validate_derived_constraints;
+pub use derived::{graph_type_violation, GraphTypeViolation};
 
 thread_local! {
     /// Entities constraint validation inspected (ADR-0172 Tests): each
@@ -117,13 +128,13 @@ fn validate_slice(graph: &ExecGraph<'_>, slice: &ValidationSlice) -> Result<()> 
         // live reports `50N11` here and the violation's own code for a write.
         let created_here = slice.recheck.contains(&def.name);
         if drifted.contains(&def.name) || rechecks(slice, &check) {
-            check.recheck(graph).map_err(|error| {
-                if created_here {
-                    constraint_creation_failure(&error)
+            if let Some((_, failure)) = check.first_failure(graph)? {
+                return Err(if created_here {
+                    failure.creation_failure()
                 } else {
-                    error
-                }
-            })?;
+                    failure.into_error()
+                });
+            }
         } else if defers_to_commit(check.kind) && graph.defers_existence() {
             // ADR-0797: an explicit transaction checks property existence
             // at its commit. The statement boundary still reads the slice;
@@ -204,28 +215,6 @@ pub fn validate_deferred_existence(graph: &ExecGraph<'_>) -> Result<()> {
     Ok(())
 }
 
-/// ADR-0226 §3 — `db.ontology.apply`'s validate-first scan: check the
-/// calling transaction's captured `neo4j` snapshot (the overlay view, so
-/// the transaction's own writes count too) against every constraint the
-/// resulting graph type derives, BEFORE any catalog redo is written. The
-/// first violation — constraints in derivation order, entities in
-/// ascending id order — fails the statement with a data-violation error
-/// naming the constraint and the offending element's element id. On
-/// success the caller runs the ordinary `ALTER CURRENT GRAPH TYPE SET`
-/// catalog sync unchanged.
-pub(crate) fn validate_derived_constraints(
-    graph: &ExecGraph<'_>,
-    derived: &[crate::graph_type::DerivedConstraint],
-) -> Result<()> {
-    for derived_constraint in derived {
-        let crate::graph_type::DerivedConstraint { constraint, entity } = derived_constraint;
-        let def = ConstraintDef::from_model(constraint, *entity);
-        let check = ConstraintCheck::new(&def)?;
-        check.recheck_naming_elements(graph)?;
-    }
-    Ok(())
-}
-
 /// What one constraint checks, decided once from its entity kind and its
 /// kind's enforced-label site. The enforced label E is absent when the
 /// constraint has no derived enforced label (legacy-unenforced definitions).
@@ -295,6 +284,14 @@ impl Endpoint {
         }
     }
 
+    /// How the error text names this end.
+    fn noun(self) -> &'static str {
+        match self {
+            Endpoint::Start => "start",
+            Endpoint::End => "end",
+        }
+    }
+
     /// This end's node of a relationship's `(start, end)`.
     fn pick(self, (start, end): (NodeId, NodeId)) -> NodeId {
         match self {
@@ -304,11 +301,144 @@ impl Endpoint {
     }
 }
 
+/// One broken constraint rule, typed: the per-entity rule
+/// constructors (`requires_error`, `property_type_error`,
+/// `node_label_error`, `endpoint_label_error`) and the uniqueness
+/// conflict — the whole vocabulary a constraint scan reports, so the
+/// bare detail a wrapping condition names is total. The scan's control
+/// errors (cancellation, the workspace charge) never take this shape:
+/// they return through `Err`, keeping their own class and retryability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RuleFailure {
+    /// A rule raised in the semantic class, with its message.
+    Semantic(String),
+    /// A rule raised in the execution class, with its message.
+    Execution(String),
+    /// A uniqueness conflict of the named constraint, with the label and
+    /// property keys its message names (ADR-0913).
+    Unique {
+        name: String,
+        label: String,
+        properties: Vec<String>,
+    },
+}
+
+impl RuleFailure {
+    /// A uniqueness conflict of `def`.
+    fn unique(def: &ConstraintDef) -> Self {
+        RuleFailure::Unique {
+            name: def.name.clone(),
+            label: def.label.clone(),
+            properties: def.properties.clone(),
+        }
+    }
+
+    /// The failure as the statement raises it.
+    fn into_error(self) -> Error {
+        match self {
+            RuleFailure::Semantic(message) => Error::semantic(message),
+            RuleFailure::Execution(message) => Error::execution(message),
+            RuleFailure::Unique {
+                name,
+                label,
+                properties,
+            } => Error::uniqueness_violation(name, label, properties),
+        }
+    }
+
+    /// The bare detail — the text without the enclosing error's class
+    /// prefix — so a wrapping condition can name it once.
+    fn detail(&self) -> String {
+        match self {
+            RuleFailure::Semantic(message) | RuleFailure::Execution(message) => message.clone(),
+            RuleFailure::Unique {
+                name,
+                label,
+                properties,
+            } => relate_core::uniqueness_violation_detail(name, label, properties),
+        }
+    }
+
+    /// A constraint created (or re-derived) by this statement failed its
+    /// data check: the documented GQLSTATUS is the creation failure
+    /// (`50N11`), which outranks the rule failure's own class, so it
+    /// travels typed.
+    fn creation_failure(&self) -> Error {
+        Error::constraint_creation_failed(self.detail())
+    }
+
+    /// The rule failure a raised error is, if it is one — the inverse of
+    /// [`Self::into_error`], for the tests' full-scan oracle, which
+    /// compares raised errors by their bare detail.
+    #[cfg(test)]
+    fn of(error: &Error) -> Option<Self> {
+        match error {
+            Error::Semantic(message) => Some(RuleFailure::Semantic(message.clone())),
+            Error::Execution(message) => Some(RuleFailure::Execution(message.clone())),
+            Error::UniquenessViolation {
+                name,
+                label,
+                properties,
+            } => Some(RuleFailure::Unique {
+                name: name.clone(),
+                label: label.clone(),
+                properties: properties.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// A property type constraint violation, typed: which entity failed (kind
+/// and id), under which constrained label or relationship type, on which
+/// property, and the required and actual types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PropertyTypeViolation {
+    constraint: String,
+    entity: EntityKind,
+    id: i64,
+    /// The constrained label (node) or relationship type.
+    label: String,
+    property: String,
+    /// The constraint's declared type, in its canonical rendering.
+    required: String,
+    /// The offending value's type, as `valueType()` renders it.
+    actual: String,
+}
+
+impl PropertyTypeViolation {
+    /// The one message both the full scan and the incremental validator
+    /// raise (ADR-0172 §6), shaped like Neo4j's — ``Node(1) with label
+    /// `Sensor` required the property `embedding` to be of type …, but was
+    /// of type …`` — with the constraint name appended, where Relate names
+    /// every constraint violation by it.
+    fn message(&self) -> String {
+        let Self {
+            constraint,
+            entity,
+            id,
+            label,
+            property,
+            required,
+            actual,
+        } = self;
+        let (noun, site) = match entity {
+            EntityKind::Node => ("Node", "label"),
+            EntityKind::Relationship => ("Relationship", "type"),
+        };
+        format!(
+            "ConstraintValidationFailed: {noun}({id}) with {site} `{label}` required the \
+             property `{property}` to be of type `{required}`, but was of type `{actual}` \
+             (constraint `{constraint}`)"
+        )
+    }
+}
+
 /// One entity's per-entity outcome under one constraint.
 enum Visit {
     /// Not live, or not of the constraint's label/type.
     Skip,
-    Fail(Error),
+    Fail(RuleFailure),
     /// Passed; the constrained values, a missing property read as `Null`.
     Pass(Vec<Value>),
 }
@@ -326,10 +456,10 @@ enum Rank {
 /// The lowest `(position, rank)` failure of one constraint (ADR-0172 §6):
 /// the failure the full scan would raise first.
 #[derive(Default)]
-struct FirstFailure(Option<(i64, Rank, Error)>);
+struct FirstFailure(Option<(i64, Rank, RuleFailure)>);
 
 impl FirstFailure {
-    fn offer(&mut self, position: i64, rank: Rank, error: Error) {
+    fn offer(&mut self, position: i64, rank: Rank, error: RuleFailure) {
         if self
             .0
             .as_ref()
@@ -346,7 +476,8 @@ impl FirstFailure {
     }
 
     fn into_result(self) -> Result<()> {
-        self.0.map_or(Ok(()), |(_, _, error)| Err(error))
+        self.0
+            .map_or(Ok(()), |(_, _, failure)| Err(failure.into_error()))
     }
 }
 
@@ -373,7 +504,10 @@ impl<'c> ConstraintCheck<'c> {
         let property_type = def
             .property_type
             .as_deref()
-            .map(|ty| parse_constraint_type(ty).ok_or_else(|| property_type_error(&def.name)))
+            .map(|ty| {
+                parse_constraint_type(ty)
+                    .ok_or_else(|| unparseable_property_type_error(&def.name).into_error())
+            })
             .transpose()?;
         Ok(Self {
             def,
@@ -412,11 +546,7 @@ impl<'c> ConstraintCheck<'c> {
                 break;
             }
             if let Some(position) = conflict_position(id, partner) {
-                first.offer(
-                    position,
-                    Rank::Conflict,
-                    Error::uniqueness_violation(&self.def.name),
-                );
+                first.offer(position, Rank::Conflict, RuleFailure::unique(self.def));
             }
         }
         first.into_result()
@@ -442,6 +572,15 @@ impl<'c> ConstraintCheck<'c> {
     /// lost a label. The label/type filter happens in [`Self::visit`].
     fn revalidated_ids(&self, graph: &ExecGraph<'_>, slice: &ValidationSlice) -> Vec<i64> {
         match &self.target {
+            // Only a composite constraint skips a node whose edit names none
+            // of its keys; a single-key constraint still reports a
+            // pre-existing violation to any write touching the node (ADR-0172).
+            Target::Node { .. } if self.def.properties.len() > 1 => slice
+                .nodes
+                .iter()
+                .copied()
+                .filter(|&id| slice.node_needs_constraint_check(id, &self.def.properties))
+                .collect(),
             Target::Node { .. } => slice.nodes.iter().copied().collect(),
             Target::Rel { endpoint } => {
                 let mut ids = slice.rels.clone();
@@ -478,7 +617,11 @@ impl<'c> ConstraintCheck<'c> {
                 return Visit::Fail(node_label_error(&self.def.label, enforced));
             }
         }
-        self.check_values(self.values_or_null(|key| graph.node_prop(id, key)))
+        self.check_values(
+            EntityKind::Node,
+            id,
+            self.values_or_null(|key| graph.node_prop(id, key)),
+        )
     }
 
     fn visit_rel(
@@ -495,12 +638,41 @@ impl<'c> ConstraintCheck<'c> {
         }
         note_inspect();
         if let Some((end, enforced)) = endpoint {
-            let node = graph.rel_ends(id).map(|ends| end.pick(ends));
-            if node.and_then(|node| graph.node_has_label(node, enforced)) == Some(false) {
-                return Visit::Fail(endpoint_label_error(enforced));
+            if let Some(failure) = self.endpoint_violation(graph, id, *end, enforced) {
+                return Visit::Fail(failure);
             }
         }
-        self.check_values(self.values_or_null(|key| graph.rel_prop(id, key)))
+        self.check_values(
+            EntityKind::Relationship,
+            id,
+            self.values_or_null(|key| graph.rel_prop(id, key)),
+        )
+    }
+
+    /// The endpoint-label failure of relationship `id`, when its `end` node
+    /// is readable and lacks `enforced`; an unresolved endpoint raises none.
+    fn endpoint_violation(
+        &self,
+        graph: &ExecGraph<'_>,
+        id: RelId,
+        end: Endpoint,
+        enforced: &str,
+    ) -> Option<RuleFailure> {
+        let node = end.pick(graph.rel_ends(id)?);
+        if graph.node_has_label(node, enforced) != Some(false) {
+            return None;
+        }
+        // `Some(false)` above means the node is readable, so its labels are.
+        let found = graph
+            .node_labels(node)
+            .expect("a node whose label test answered has labels");
+        Some(endpoint_label_error(
+            &self.def.label,
+            end,
+            enforced,
+            id,
+            &found,
+        ))
     }
 
     /// The constrained values read through `prop`, a missing one as `Null`.
@@ -514,16 +686,16 @@ impl<'c> ConstraintCheck<'c> {
 
     /// The required check, then the property-type check (on the first
     /// constrained property), in the full scan's order.
-    fn check_values(&self, values: Vec<Value>) -> Visit {
+    fn check_values(&self, entity: EntityKind, id: i64, values: Vec<Value>) -> Visit {
         if self.kind.enforces_property_presence() && values.iter().any(Value::is_null) {
             return Visit::Fail(requires_error(&self.def.name));
         }
         if let Some(ty) = &self.property_type {
-            if values
+            if let Some(value) = values
                 .first()
-                .is_some_and(|value| !crate::eval::value_matches_type(value, ty))
+                .filter(|value| !crate::eval::value_matches_type(value, ty))
             {
-                return Visit::Fail(property_type_error(&self.def.name));
+                return Visit::Fail(property_type_error(self.def, entity, id, value));
             }
         }
         Visit::Pass(values)
@@ -545,18 +717,26 @@ impl<'c> ConstraintCheck<'c> {
         graph: &'s ExecGraph<'_>,
         tuples: &'s [(i64, Vec<Value>)],
     ) -> impl Iterator<Item = Result<(i64, Option<i64>)>> + 's {
-        tuples
-            .iter()
-            .map(|(x, values)| self.smallest_partner(graph, *x, values).map(|p| (*x, p)))
+        tuples.iter().map(|(x, values)| {
+            self.smallest_partner(graph, tuples, *x, values)
+                .map(|p| (*x, p))
+        })
     }
 
     /// The smallest live entity other than `x` of the constraint's label or
     /// type whose constrained tuple equals `values` (ADR-0172 §3,
     /// ADR-0185): the overlay's one uniqueness probe (ADR-0765), each
     /// candidate counted and verified here.
+    ///
+    /// `tuples` is the slice's own collected tuples, ascending by id: a
+    /// candidate among them is verified against its collected tuple rather
+    /// than by re-reading its properties — the same verdict, since it was
+    /// read at this boundary — so a composite whose probe bucket is mostly
+    /// the slice itself costs one comparison per candidate.
     fn smallest_partner(
         &self,
         graph: &ExecGraph<'_>,
+        tuples: &[(i64, Vec<Value>)],
         x: i64,
         values: &[Value],
     ) -> Result<Option<i64>> {
@@ -565,7 +745,11 @@ impl<'c> ConstraintCheck<'c> {
         for y in graph.unique_candidates(key, x, values) {
             graph.cancel_tick()?;
             note_inspect();
-            if graph.holds_unique_tuple(key, y, values) {
+            let holds = match tuples.binary_search_by_key(&y, |(id, _)| *id) {
+                Ok(at) => tuples_equal(values, &tuples[at].1),
+                Err(_) => graph.holds_unique_tuple(key, y, values),
+            };
+            if holds {
                 smallest = Some(smallest.map_or(y, |s| s.min(y)));
             }
         }
@@ -576,14 +760,10 @@ impl<'c> ConstraintCheck<'c> {
     /// ascending id order, first failure wins (ADR-0172 §5). Uniqueness
     /// buckets tuples by key; a tuple conflicts only with an earlier tuple
     /// of its own bucket that is `eq_non_null` on every component.
-    /// `report` maps a rule failure at element `id` to the returned
-    /// error — the one difference between the plain recheck and the
-    /// apply scan.
-    fn recheck_scan(
-        &self,
-        graph: &ExecGraph<'_>,
-        report: impl Fn(&ExecGraph<'_>, i64, Error) -> Error,
-    ) -> Result<()> {
+    /// Answers the first rule failure with the element it failed at;
+    /// the scan's control errors (cancellation, the workspace charge)
+    /// return through `Err`.
+    fn first_failure(&self, graph: &ExecGraph<'_>) -> Result<Option<(i64, RuleFailure)>> {
         let ids = match self.target {
             Target::Node { .. } => graph.live_node_ids_with_label(&self.def.label),
             Target::Rel { .. } => graph.live_rel_ids_of_type(&self.def.label),
@@ -601,7 +781,7 @@ impl<'c> ConstraintCheck<'c> {
             graph.cancel_tick()?;
             let values = match self.visit(graph, id) {
                 Visit::Skip => continue,
-                Visit::Fail(error) => return Err(report(graph, id, error)),
+                Visit::Fail(error) => return Ok(Some((id, error))),
                 Visit::Pass(values) => values,
             };
             if !self.unique_tuple(&values) {
@@ -616,83 +796,19 @@ impl<'c> ConstraintCheck<'c> {
             // never `eq_non_null`) can join it, so this is no label scan.
             let bucket = buckets.entry(key).or_default();
             if bucket.iter().any(|earlier| tuples_equal(earlier, &values)) {
-                return Err(report(
-                    graph,
-                    id,
-                    Error::uniqueness_violation(&self.def.name),
-                ));
+                return Ok(Some((id, RuleFailure::unique(self.def))));
             }
             bucket.push(values);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The plain full re-validation: rule failures returned as raised.
     fn recheck(&self, graph: &ExecGraph<'_>) -> Result<()> {
-        self.recheck_scan(graph, |_, _, error| error)
-    }
-
-    /// The apply scan's full re-validation (ADR-0226 §3): the same scan
-    /// [`Self::recheck`] runs, but every failure names the constraint AND
-    /// the offending element's element id, as the ADR pins for
-    /// `db.ontology.apply`'s data-violation error.
-    fn recheck_naming_elements(&self, graph: &ExecGraph<'_>) -> Result<()> {
-        self.recheck_scan(graph, |graph, id, error| {
-            // The report seam sees rule failures only — the scan's control
-            // errors return through `?`, never through it — so the detail is
-            // always present and `apply_violation` takes it as a value.
-            let detail =
-                rule_failure_detail(&error).expect("the report seam reports rule failures only");
-            self.apply_violation(graph, id, &detail)
-        })
-    }
-
-    /// ADR-0226 §3's data-violation error: names the constraint and the
-    /// offending element's element id, and carries the underlying rule
-    /// failure's message.
-    fn apply_violation(&self, graph: &ExecGraph<'_>, id: i64, detail: &str) -> Error {
-        let namespace = graph.namespace();
-        let element_id = match self.target {
-            Target::Node { .. } => relate_core::node_element_id(id, namespace),
-            Target::Rel { .. } => relate_core::rel_element_id(id, namespace),
+        match self.first_failure(graph)? {
+            Some((_, failure)) => Err(failure.into_error()),
+            None => Ok(()),
         }
-        .unwrap_or_else(|| id.to_string());
-        Error::semantic(format!(
-            "ConstraintValidationFailed: `{}` violated by element `{element_id}`: {detail}",
-            self.def.name
-        ))
-    }
-}
-
-/// The bare detail of a rule failure — the text without the enclosing
-/// error's class prefix — so a wrapping condition can name it once. The
-/// vocabulary is the scan's own: `recheck_scan` reports the four rule
-/// constructors (`requires_error`, `property_type_error`,
-/// `node_label_error`, `endpoint_label_error`) and the uniqueness variant,
-/// and nothing else.
-///
-/// `None` for any other class, because the same scan also raises the
-/// cancellation and resource errors — through `?` from `cancel_tick`, never
-/// through the report seam — and renaming one of those would turn a
-/// cancelled or retryable recheck into a non-retryable schema failure. A
-/// class not named here passes through with its own class and message.
-fn rule_failure_detail(cause: &Error) -> Option<String> {
-    match cause {
-        Error::UniquenessViolation { name } => Some(relate_core::uniqueness_violation_detail(name)),
-        Error::Semantic(message) | Error::Execution(message) => Some(message.clone()),
-        _ => None,
-    }
-}
-
-/// A constraint created (or re-derived) by this statement failed its data
-/// check: the documented GQLSTATUS is the creation failure (`50N11`), which
-/// outranks the wrapped rule failure's own class, so it travels typed. An
-/// error that is not a rule failure is returned unchanged — the scan's
-/// cancellation and resource classes keep their own class and retryability.
-fn constraint_creation_failure(cause: &Error) -> Error {
-    match rule_failure_detail(cause) {
-        Some(detail) => Error::constraint_creation_failed(detail),
-        None => cause.clone(),
     }
 }
 
@@ -703,15 +819,19 @@ fn constraint_creation_failure(cause: &Error) -> Error {
 /// string heuristics. An unparseable string yields `None`; callers fail
 /// closed.
 fn parse_constraint_type(ty: &str) -> Option<TypeExpr> {
-    // A CIP-262 graph-type-derived property-type string carries its
-    // `DEFAULT ON COMMIT <value>` suffix after the type; the check
-    // validates the type prefix and ignores the suffix (the default is
-    // applied before this check ever runs).
-    let ty = ty
-        .split_once(crate::graph_type::DEFAULT_ON_COMMIT_SEPARATOR)
-        .map_or(ty, |(ty, _)| ty);
-    relate_parser::type_normalize::parse_canon_type_str(ty.trim())
+    relate_parser::type_normalize::parse_canon_type_str(constraint_type_text(ty))
         .map(|ty| relate_front::lower_type_expr(&ty))
+}
+
+/// The type part of a stored property-type string. A graph-type-derived
+/// string carries its `DEFAULT ON COMMIT <value>` suffix after the type; the
+/// check validates the type prefix and ignores the suffix (the default is
+/// applied before this check ever runs), and so does the message that names
+/// the required type.
+fn constraint_type_text(ty: &str) -> &str {
+    ty.split_once(crate::graph_type::DEFAULT_ON_COMMIT_SEPARATOR)
+        .map_or(ty, |(ty, _)| ty)
+        .trim()
 }
 
 /// The property-index keys of a constrained tuple; `None` when a value
@@ -733,27 +853,89 @@ fn conflict_position(x: i64, smallest_partner: Option<i64>) -> Option<i64> {
 // sites: the violated constraint's name travels as data, never as text to
 // parse back — consumers match the variant, never the rendered message.
 
-fn requires_error(name: &str) -> Error {
-    Error::semantic(format!(
+fn requires_error(name: &str) -> RuleFailure {
+    RuleFailure::Semantic(format!(
         "ConstraintValidationFailed: `{name}` requires properties"
     ))
 }
 
-fn property_type_error(name: &str) -> Error {
-    Error::semantic(format!(
+/// `def`'s property type rejecting `value` on entity `id`. `def` always
+/// carries the type here: the check only runs when the stored type parsed.
+fn property_type_error(
+    def: &ConstraintDef,
+    entity: EntityKind,
+    id: i64,
+    value: &Value,
+) -> RuleFailure {
+    RuleFailure::Semantic(
+        PropertyTypeViolation {
+            constraint: def.name.clone(),
+            entity,
+            id,
+            label: def.label.clone(),
+            property: def
+                .properties
+                .first()
+                .expect("a property type constraint names a property")
+                .clone(),
+            required: constraint_type_text(
+                def.property_type
+                    .as_deref()
+                    .expect("a property type failure has a declared type"),
+            )
+            .to_string(),
+            actual: relate_core::property_value_type_name(value),
+        }
+        .message(),
+    )
+}
+
+/// A stored property-type rendering that no longer parses: the constraint
+/// cannot be checked, so validation fails closed.
+fn unparseable_property_type_error(name: &str) -> RuleFailure {
+    RuleFailure::Semantic(format!(
         "ConstraintValidationFailed: `{name}` property type"
     ))
 }
 
-fn node_label_error(label: &str, enforced: &str) -> Error {
-    Error::execution(format!(
+fn node_label_error(label: &str, enforced: &str) -> RuleFailure {
+    RuleFailure::Execution(format!(
         "ConstraintValidationFailed: node with label {label} must also have label {enforced}"
     ))
 }
 
-fn endpoint_label_error(enforced: &str) -> Error {
-    Error::execution(format!(
-        "ConstraintValidationFailed: endpoint label presence verification failed: expected {enforced}"
+/// The endpoint-label failure's message: the relationship type, which end
+/// lacks the enforced label, the relationship's id and the labels the
+/// endpoint node does carry — enough to find the offending edge. The one
+/// spelling both the validator and its full-scan oracle raise.
+fn endpoint_label_message(
+    rel_type: &str,
+    end: Endpoint,
+    enforced: &str,
+    rel_id: RelId,
+    found: &[String],
+) -> String {
+    let found = if found.is_empty() {
+        "no labels".to_string()
+    } else {
+        format!("labels {}", found.join(", "))
+    };
+    format!(
+        "ConstraintValidationFailed: endpoint label presence verification failed: expected {enforced} \
+         on the {} node of relationship type {rel_type} (relationship id {rel_id}; the node has {found})",
+        end.noun()
+    )
+}
+
+fn endpoint_label_error(
+    rel_type: &str,
+    end: Endpoint,
+    enforced: &str,
+    rel_id: RelId,
+    found: &[String],
+) -> RuleFailure {
+    RuleFailure::Execution(endpoint_label_message(
+        rel_type, end, enforced, rel_id, found,
     ))
 }
 

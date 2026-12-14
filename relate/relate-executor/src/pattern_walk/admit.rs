@@ -120,6 +120,19 @@ pub(crate) fn pattern_match_props(
     prop_keys: &[NamedToken],
     params: &BTreeMap<String, Value>,
 ) -> Result<Vec<(NamedToken, Value)>> {
+    if let Some(Expr::Map(entries)) = properties {
+        let mut out: Vec<(NamedToken, Value)> = Vec::with_capacity(entries.len());
+        for (k, expr) in entries {
+            let v = crate::props::prepare_property_value(eval(graph, row, expr, params)?)?;
+            let key = pattern_prop_key(prop_keys, k);
+            if let Some(existing) = out.iter_mut().find(|(ek, _)| ek.0 == key.0) {
+                existing.1 = v;
+            } else {
+                out.push((key, v));
+            }
+        }
+        return Ok(out);
+    }
     let want = pattern_props(graph, row, properties, PatternMapRole::Match, params)?;
     Ok(want
         .into_iter()
@@ -295,14 +308,7 @@ pub(crate) fn rel_edge_ok(
             let Some(rel) = graph.rel_stub(rid) else {
                 return Ok(false);
             };
-            if !label_expr_matches(
-                graph,
-                row,
-                params,
-                type_expr,
-                std::slice::from_ref(&rel.rel_type),
-                true,
-            )? {
+            if !label_expr_matches(graph, row, params, type_expr, &[rel.rel_type()], true)? {
                 return Ok(false);
             }
         }
@@ -586,6 +592,7 @@ pub(crate) fn walk_var_length(
         neighbors: first_neighbors,
         cursor: 0,
     }];
+    let mut budget = super::TrailWalkBudget::default();
 
     while let Some(frame) = stack.last_mut() {
         if frame.cursor >= frame.neighbors.len() {
@@ -599,6 +606,7 @@ pub(crate) fn walk_var_length(
         frame.cursor += 1;
         let cur = frame.current;
 
+        budget.charge()?;
         graph.cancel_tick()?;
         let Some(next) = admit(&row, &used, &trail, cur, rid)? else {
             continue;

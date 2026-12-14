@@ -7,31 +7,31 @@ use std::sync::Arc;
 fn direct_restore_rejects_sentinel_before_mutating() {
     let graph = Graph::default();
     assert!(matches!(
-        graph.load_checkpoint_node(Node {
-            id: i64::MAX,
-            labels: Arc::new(vec![]),
-            properties: relate_core::PropertyMap::share(BTreeMap::new())
-        }),
+        graph.load_checkpoint_node(Node::new(
+            i64::MAX,
+            Arc::new(vec![]),
+            relate_core::PropertyMap::share(BTreeMap::new())
+        )),
         Err(relate_core::Error::Storage(_))
     ));
     assert!(matches!(
-        graph.load_checkpoint_rel(Relationship {
-            id: i64::MAX,
-            start: 0,
-            end: 0,
-            rel_type: "R".into(),
-            properties: relate_core::PropertyMap::share(BTreeMap::new())
-        }),
+        graph.load_checkpoint_rel(Relationship::new(
+            i64::MAX,
+            0,
+            0,
+            "R".into(),
+            relate_core::PropertyMap::share(BTreeMap::new())
+        )),
         Err(relate_core::Error::Storage(_))
     ));
     assert!(matches!(
-        graph.load_checkpoint_rel(Relationship {
-            id: 0,
-            start: i64::MAX,
-            end: 0,
-            rel_type: "R".into(),
-            properties: relate_core::PropertyMap::share(BTreeMap::new())
-        }),
+        graph.load_checkpoint_rel(Relationship::new(
+            0,
+            i64::MAX,
+            0,
+            "R".into(),
+            relate_core::PropertyMap::share(BTreeMap::new())
+        )),
         Err(relate_core::Error::Storage(_))
     ));
     assert_eq!(graph.next_node_id(), 0);
@@ -48,10 +48,7 @@ fn restored_graph(rels: RelId) -> Graph {
         g.load_checkpoint_node(restored_node(id, "N", "n")).unwrap();
     }
     for id in 0..rels {
-        let rel = Relationship {
-            id,
-            ..restored_rel(0, 1, "T", id)
-        };
+        let rel = with_id(restored_rel(0, 1, "T", id), id);
         g.load_checkpoint_rel(rel).unwrap();
     }
     g.set_commit_ts(1);
@@ -99,27 +96,36 @@ fn a_restore_builds_the_durable_folded_shape() {
 }
 
 fn restored_node(id: NodeId, label: &str, name: &str) -> Node {
-    Node {
+    Node::new(
         id,
-        labels: Arc::new(vec![label.into()]),
-        properties: relate_core::PropertyMap::share(BTreeMap::from([(
+        Arc::new(vec![label.into()]),
+        relate_core::PropertyMap::share(BTreeMap::from([(
             "name".to_string(),
             Value::String(name.into()),
         )])),
-    }
+    )
+}
+
+/// The same relationship with a different id, for fixtures that vary only
+/// the row's id over a shared base shape.
+fn with_id(rel: Relationship, id: RelId) -> Relationship {
+    Relationship::new(
+        id,
+        rel.start,
+        rel.end,
+        rel.rel_type().to_string(),
+        rel.into_properties(),
+    )
 }
 
 fn restored_rel(start: NodeId, end: NodeId, rel_type: &str, ts: i64) -> Relationship {
-    Relationship {
-        id: 0,
+    Relationship::new(
+        0,
         start,
         end,
-        rel_type: rel_type.into(),
-        properties: relate_core::PropertyMap::share(BTreeMap::from([(
-            "ts".to_string(),
-            Value::Int(ts),
-        )])),
-    }
+        rel_type.into(),
+        relate_core::PropertyMap::share(BTreeMap::from([("ts".to_string(), Value::Int(ts))])),
+    )
 }
 
 /// A multi-element slice install equals the one-element slice install of
@@ -135,25 +141,13 @@ fn multi_element_slice_install_equals_one_element_slice_install() {
     ];
     let rel_parts: Vec<Vec<Relationship>> = vec![
         (0..3)
-            .map(|id| Relationship {
-                id,
-                ..restored_rel(id, (id + 1) % 3, "T", id)
-            })
+            .map(|id| with_id(restored_rel(id, (id + 1) % 3, "T", id), id))
             .collect(),
         vec![
-            Relationship {
-                id: 3,
-                ..restored_rel(0, 3, "U", 3)
-            },
-            Relationship {
-                id: 4,
-                ..restored_rel(3, 4, "T", 4)
-            },
+            with_id(restored_rel(0, 3, "U", 3), 3),
+            with_id(restored_rel(3, 4, "T", 4), 4),
         ],
-        vec![Relationship {
-            id: 5,
-            ..restored_rel(4, 5, "U", 5)
-        }],
+        vec![with_id(restored_rel(4, 5, "U", 5), 5)],
     ];
 
     let bulk = Graph::default();
@@ -210,10 +204,10 @@ fn restoring_a_node_twice_keeps_one_version_of_the_later_row() {
     g.rebuild_indexes();
     assert_eq!(g.nodes.get(&3).unwrap().len(), 1);
     let node = g.node(3).unwrap();
-    assert_eq!(node.labels.as_slice(), ["New".to_string()].as_slice());
+    assert_eq!(node.labels(), ["New".to_string()].as_slice());
     assert_eq!(
-        node.properties,
-        restored_node(3, "New", "second").properties
+        node.properties(),
+        restored_node(3, "New", "second").properties()
     );
     let no_props = BTreeMap::new();
     assert_eq!(g.lookup_nodes(&["Old".into()], &no_props), Some(vec![]));
@@ -246,8 +240,8 @@ fn restoring_a_rel_twice_keeps_one_version_and_one_hop_per_endpoint() {
     g.finish_restore();
     assert_eq!(g.rels.get(&0).unwrap().len(), 1);
     let rel = g.rel(0).unwrap();
-    assert_eq!((rel.start, rel.end, rel.rel_type.as_str()), (2, 3, "S"));
-    assert_eq!(rel.properties, restored_rel(2, 3, "S", 3).properties);
+    assert_eq!((rel.start, rel.end, rel.rel_type()), (2, 3, "S"));
+    assert_eq!(rel.properties(), restored_rel(2, 3, "S", 3).properties());
     assert!(g.degree_out(0).is_empty());
     assert!(g.degree_in(1).is_empty());
     assert_eq!(g.degree_out(2), [0]);
@@ -273,11 +267,8 @@ fn restored_adjacency_follows_id_order_not_load_order() {
         g.load_checkpoint_node(restored_node(id, "N", "n")).unwrap();
     }
     for (id, rel_type, ts) in [(3, "B", 9), (1, "A", 5), (2, "B", 1), (0, "A", 7)] {
-        g.load_checkpoint_rel(Relationship {
-            id,
-            ..restored_rel(0, 1, rel_type, ts)
-        })
-        .unwrap();
+        g.load_checkpoint_rel(with_id(restored_rel(0, 1, rel_type, ts), id))
+            .unwrap();
     }
     g.set_commit_ts(1);
     g.finish_restore();
@@ -309,7 +300,7 @@ fn restore_during_an_open_write_is_a_storage_error() {
     assert!(g.rels.is_empty() && !g.nodes.contains_key(&7));
     assert_eq!(g.nodes.get(&written).unwrap().len(), 1);
     assert_eq!(
-        g.node(written).unwrap().labels.as_slice(),
+        g.node(written).unwrap().labels(),
         ["W".to_string()].as_slice()
     );
     g.commit_write();
@@ -334,7 +325,7 @@ fn restore_over_a_committed_single_version_write_is_refused() {
     ));
     assert_eq!(g.nodes.get(&written).unwrap().len(), 1);
     assert_eq!(
-        g.node(written).unwrap().labels.as_slice(),
+        g.node(written).unwrap().labels(),
         ["W".to_string()].as_slice()
     );
 }
@@ -357,8 +348,8 @@ fn restore_over_a_committed_write_is_a_storage_error() {
     ));
     assert_eq!(g.nodes.get(&0).unwrap().len(), 2);
     assert_eq!(
-        g.node(0).unwrap().properties,
-        restored_node(0, "N", "second").properties
+        g.node(0).unwrap().properties(),
+        restored_node(0, "N", "second").properties()
     );
 }
 
@@ -693,4 +684,83 @@ fn install_graph_type_refuses_an_empty_or_unparseable_spec() {
     ));
     assert_eq!(graph.graph_type_spec().unwrap(), None);
     assert!(graph.named_constraints().is_empty());
+}
+
+/// The physical census reads real capacity: a restored node holds exactly
+/// its properties, a live-created one the reserved ladder, and the node
+/// record account reads that same capacity (ADR-0908).
+#[cfg(feature = "research")]
+#[test]
+fn restored_node_prop_vectors_are_exact_fit_in_the_physical_census() {
+    use crate::test_support::{ladder_probe_props as props, LADDER_PROBE_COUNTS as COUNTS};
+    let restored = Graph::default();
+    let live = Graph::default();
+    let rows = COUNTS
+        .iter()
+        .enumerate()
+        .map(|(id, &n)| {
+            Node::new(
+                id as NodeId,
+                Arc::new(vec!["N".into()]),
+                relate_core::PropertyMap::share(props(n)),
+            )
+        })
+        .collect::<Vec<_>>();
+    restored.load_checkpoint_nodes(&rows).unwrap();
+    live.begin_write().unwrap();
+    for &n in &COUNTS {
+        live.create_node(vec!["N".into()], props(n)).unwrap();
+    }
+    live.commit_write();
+
+    let slot = (4 + std::mem::size_of::<Value>()) as u64;
+    let exact: u64 = COUNTS.iter().map(|&n| n as u64 * slot).sum();
+    let reserved: u64 = COUNTS
+        .iter()
+        .map(|&n| crate::memory::reserved_len(n) as u64 * slot)
+        .sum();
+    let (r, l) = (restored.heap_census(), live.heap_census());
+    assert_eq!(r.node_prop_heap_bytes, exact);
+    assert_eq!(l.node_prop_heap_bytes, reserved);
+    assert!(reserved > exact, "the COUNTS include non-powers of two");
+    assert_eq!(
+        l.node_prop_heap_bytes - r.node_prop_heap_bytes,
+        COUNTS
+            .iter()
+            .map(|&n| (crate::memory::reserved_len(n) - n) as u64 * slot)
+            .sum::<u64>()
+    );
+    // The account follows the same capacity (ADR-0908): the restored
+    // records are charged what they hold, and the census record sum moves
+    // with the property-vector reading by the one slack.
+    let slack = l.node_prop_heap_bytes - r.node_prop_heap_bytes;
+    assert_eq!(l.node_record_bytes - r.node_record_bytes, slack);
+    assert_eq!(r.node_props, l.node_props);
+}
+
+/// A first write to a restored exact-fit node keeps every property.
+#[test]
+fn writing_a_restored_exact_fit_node_keeps_its_properties() {
+    let g = Graph::default();
+    let props = (0..9)
+        .map(|i| (format!("k{i}"), Value::Int(i)))
+        .collect::<BTreeMap<_, _>>();
+    g.load_checkpoint_node(Node::new(
+        0,
+        Arc::new(vec!["N".into()]),
+        relate_core::PropertyMap::share(props.clone()),
+    ))
+    .unwrap();
+    g.set_commit_ts(1);
+    g.finish_restore();
+    g.begin_write().unwrap();
+    g.set_property_node(0, "extra", Value::Int(99));
+    g.commit_write();
+    let mut want = props;
+    want.insert("extra".into(), Value::Int(99));
+    let got = g.node(0).unwrap();
+    assert_eq!(got.properties().iter().count(), want.len());
+    for (k, v) in &want {
+        assert_eq!(got.properties().get(k), Some(v));
+    }
 }

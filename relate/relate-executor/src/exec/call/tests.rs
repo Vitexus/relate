@@ -14,11 +14,12 @@ use crate::{ExecGraph, Graph};
 fn transaction_error_message_keeps_the_pinned_uniqueness_wrapper() {
     // ADR-0172 pins the REPORT STATUS text byte-identical: the typed-detail
     // hand-over must not intercept the uniqueness violation's wrapper.
-    let error = Error::uniqueness_violation("p_id");
+    let error = Error::uniqueness_violation("p_id", "P", ["id"]);
     assert_eq!(
         super::transaction_error_message(&error),
         "A value already exists and violates a uniqueness constraint: \
-         semantic error: ConstraintValidationFailed: `p_id` uniqueness"
+         semantic error: ConstraintValidationFailed: `p_id` uniqueness \
+         (label `P`, properties `id`)"
     );
     // The other typed detail variants hand over the legacy bare inner text.
     let error = Error::type_error("schema name must be STRING");
@@ -46,6 +47,7 @@ mod shared_subquery {
 
     use super::super::shared::{import_invariant_body, shared_execution_plan};
     use super::*;
+    use crate::exec::call::SubquerySpec;
 
     fn call_body(cypher: &str) -> (Query, relate_ir::CallScope) {
         let query = relate_front::parse_and_lower(cypher).unwrap();
@@ -67,7 +69,13 @@ mod shared_subquery {
             ("i".to_string(), Value::Int(1)),
             ("p".to_string(), Value::Int(1)),
         ]);
-        let plan = shared_execution_plan(&graph, &body, &scope, &first)
+        let spec = SubquerySpec {
+            query: &body,
+            optional: false,
+            scope: &scope,
+            typed_imports: &[],
+        };
+        let plan = shared_execution_plan(&graph, &spec, &first)
             .expect("the fixture's imports are all in the outer row");
         let Some(plan) = plan else {
             panic!("fixture must admit the fast path: {cypher}");
@@ -629,7 +637,7 @@ fn call_export_and_concluding_columns_derive_pre_call_scope() {
         panic!("expected CallSubquery clause");
     };
     assert_eq!(
-        super::call_export_columns(&graph, query, scope, Some(&outer)).unwrap(),
+        super::call_export_columns(&graph, query, scope, &outer).unwrap(),
         vec!["m".to_string()]
     );
 

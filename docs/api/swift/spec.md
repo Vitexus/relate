@@ -60,7 +60,9 @@ public final class Connection {                  // NOT Sendable
     public func query(_ cypher: String, _ parameters: [String: CypherValue] = [:]) throws(RelateError) -> QueryResult
     public func classify(_ cypher: String, _ parameters: [String: CypherValue] = [:]) throws(RelateError) -> QueryResult  // ADR-0773: plans as sent, never executes; queryType/plan/notifications, no rows
     public func setNamespace(_ namespace: DatabaseNamespace) throws(RelateError)  // only between transactions
+    public let canceller: ConnectionCanceller                                   // ADR-0906; the Sendable handle another thread cancels with
     public func setStatementTimeout(_ timeout: Duration?) throws(RelateError)  // ADR-0692; nil clears; a statement past it throws .engine with TransactionTimedOutClientConfiguration
+    public func withReadOnly<T>(_ body: () throws(RelateError) -> T) throws(RelateError) -> T  // ADR-0887; read-only scope, restores the previous mode; a write throws .engine with Statement.AccessMode (42N02)
     @available(*, deprecated) public func setNamespace(_ name: String) throws(RelateError)  // by name; use the typed form
     public func begin() throws(RelateError)
     @discardableResult public func commit() throws(RelateError) -> String?  // the transaction's bookmark; nil when it committed nothing
@@ -154,6 +156,8 @@ extension RelateError {
     public var isRetryable: Bool                 // engineError?.retryable ?? false
 }
 ```
+
+A read-only `Database` (`init(readOnlyPath:)`, `readOnly: true`) is a frozen snapshot: it loads once and does not see commits a writer makes afterwards, and this client has no live (follow) mode — only the Rust engine and the CLI do. A long-lived reader reopens for a fresh view, or queries a `relate serve --read-only=live` process, which tails the writer's WAL.
 
 ### Names
 
@@ -818,6 +822,13 @@ handle and open a new one.
   ABI's "do not share a connection across threads" rule. Use
   `Database.read` / `Database.write`, which manage their own connections, or
   own each `Connection` in one actor and open more for concurrent work.
+- A `Connection` holds one transaction. A second `begin()` throws `already in a
+  transaction`, and while one is open every statement on that connection runs
+  inside it: there is no autocommit beside it. A failed statement fails the
+  transaction: every later statement and `commit()` throws `transaction
+  failed; rollback required` until `rollback()`. A read that must not join the
+  transaction runs on another connection (a second `db.connect()`, or
+  `Database.read`), which sees only committed data.
 - Calls on a `Connection` are synchronous and block while the engine runs.
   Call them from a background actor, not the `MainActor`. `Database.read`
   and `Database.write` are `async` and safe to await from the `MainActor`.

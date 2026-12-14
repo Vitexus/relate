@@ -274,7 +274,7 @@ fn profile_returns_data_plus_statistics() {
     assert!(scan.details.contains("(n:Person)"), "{tree:?}");
     // The per-operator metrics: rows produced and elapsed time, > 0 for
     // an operator that did work.
-    let metrics = scan.metrics.expect("the scan operator's metrics");
+    let metrics = scan.metrics.clone().expect("the scan operator's metrics");
     assert_eq!(
         metrics.rows,
         Some(2),
@@ -295,7 +295,7 @@ fn profile_write_executes_and_reports_mutations() {
     // A bare `CREATE` with no RETURN: the plan's own shape — the Create
     // operator is the root (the projection is synthetic).
     assert_eq!(tree.operator, "Create");
-    let metrics = tree.metrics.expect("the Create operator's metrics");
+    let metrics = tree.metrics.clone().expect("the Create operator's metrics");
     assert!(metrics.time_ns > 0, "{metrics:?}");
     assert_eq!(result.stats.nodes_created, 1);
 }
@@ -311,7 +311,10 @@ fn profile_read_reports_no_mutations() {
     assert_eq!(result.rows[0][0], Value::Int(1));
     assert_eq!(result.header.columns, ["n"]);
     let tree = plan(&result);
-    let metrics = tree.metrics.expect("the projection operator's metrics");
+    let metrics = tree
+        .metrics
+        .clone()
+        .expect("the projection operator's metrics");
     assert_eq!(metrics.rows, Some(1));
     assert_eq!(result.stats.nodes_created, 0);
 }
@@ -331,11 +334,14 @@ fn profile_conditional_reports_the_memory_of_its_output_rows() {
         .unwrap();
     assert_eq!(result.rows.len(), 2, "the WHEN projects both driving rows");
     let conditional = find_node(plan(&result), "Conditional").expect("the WHEN operator");
-    let metrics = conditional.metrics.expect("the WHEN operator's metrics");
+    let metrics = conditional
+        .metrics
+        .clone()
+        .expect("the WHEN operator's metrics");
     assert_eq!(metrics.rows, Some(2));
     assert!(
-        metrics.memory_bytes >= 2 * value.len() as u64,
-        "the tick reads the clause's output rows, not nulled slots: {metrics:?}"
+        metrics.memory_bytes >= value.len() as u64,
+        "the tick reads the clause's live streamed output row, not nulled slots: {metrics:?}"
     );
 }
 
@@ -809,5 +815,51 @@ fn profile_result_echo_strips_the_profile_keyword() {
     assert!(
         echo.contains("MATCH"),
         "the statement text survives: {echo}"
+    );
+}
+
+/// ADR-0883: a streaming read-only conditional records its emitted rows in
+/// `PROFILE` and stops pulling from the upstream `UNWIND` once a downstream
+/// `LIMIT` is satisfied.
+#[test]
+fn profile_streaming_conditional_reports_emitted_rows_and_stops_early_under_limit() {
+    let mut conn = connection();
+    let full = conn
+        .query(
+            "PROFILE UNWIND range(1, 200) AS i \
+             RETURN i \
+             NEXT \
+             WHEN i % 2 = 0 THEN RETURN i AS x \
+             ELSE RETURN -i AS x \
+             NEXT \
+             RETURN count(*) AS c",
+        )
+        .unwrap();
+    let full_tree = plan(&full);
+    let cond = find_node(full_tree, "Conditional")
+        .unwrap_or_else(|| panic!("expected Conditional operator in {full_tree:?}"));
+    assert_eq!(cond.metrics.as_ref().and_then(|m| m.rows), Some(200));
+
+    let limited = conn
+        .query(
+            "PROFILE UNWIND range(1, 10000) AS i \
+             RETURN i \
+             NEXT \
+             WHEN i % 2 = 0 THEN RETURN i AS x \
+             NEXT \
+             RETURN x LIMIT 5",
+        )
+        .unwrap();
+    let limited_tree = plan(&limited);
+    let unwind = find_node(limited_tree, "Unwind")
+        .unwrap_or_else(|| panic!("expected Unwind operator in {limited_tree:?}"));
+    let unwind_rows = unwind
+        .metrics
+        .as_ref()
+        .and_then(|m| m.rows)
+        .unwrap_or(u64::MAX);
+    assert!(
+        unwind_rows <= 2048,
+        "early LIMIT must stop upstream Unwind within bounded batches (<= 2048 of 10000), saw {unwind_rows}; tree: {limited_tree:#?}"
     );
 }

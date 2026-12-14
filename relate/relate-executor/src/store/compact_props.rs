@@ -11,10 +11,37 @@ use relate_core::{Error, PropertyMap, Result, Value};
 use super::{Interner, NameCache};
 use crate::props::is_stored_property;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct CompactProps {
     keys: Vec<u32>,
     vals: Vec<Value>,
+}
+
+/// Copy one vector at its policy capacity (ADR-0908): an exactly sized
+/// source (capacity == length, the restore shape) stays exact; any other
+/// source is refitted to the reserved ladder, the capacity the byte account
+/// prices. A derived `Vec` clone would allocate capacity == length for
+/// both, drifting a grown record off the ladder on copy-on-write.
+fn clone_at_policy<T: Clone>(src: &Vec<T>) -> Vec<T> {
+    let mut out = Vec::with_capacity(src.len());
+    out.extend_from_slice(src);
+    if src.capacity() != src.len() {
+        crate::memory::fit_reserved(&mut out);
+    }
+    out
+}
+
+impl Clone for CompactProps {
+    /// The clone preserves capacity == policy (ADR-0908): the version chain
+    /// clones the live record on copy-on-write, and an overwrite of an
+    /// existing key never refits, so the source's capacity is the record's
+    /// state: exact stays exact, everything else lands on the ladder.
+    fn clone(&self) -> Self {
+        Self {
+            keys: clone_at_policy(&self.keys),
+            vals: clone_at_policy(&self.vals),
+        }
+    }
 }
 
 impl CompactProps {
@@ -40,8 +67,32 @@ impl CompactProps {
         )
     }
 
-    /// The one fill both spellings feed: interned key ids beside their
-    /// stored values (see [`is_stored_property`]), fitted.
+    /// [`Self::from_map_ref`] sized to the stored count exactly — the
+    /// checkpoint node restore's shape. A restore knows each node's final
+    /// property count, so the reserved ladder's slack (up to the next power
+    /// of two) is dead capacity until a later write: both vectors are
+    /// allocated once at the counted size, with no ladder transient. The
+    /// first `set` or `remove` re-fits to the ladder ([`Self::fit`]), so
+    /// live growth keeps its policy. Scope is node property vectors: the
+    /// relationship restore keeps [`Self::from_map_ref`]. The byte account
+    /// charges what the record holds ([`Self::heap_bytes`], ADR-0908).
+    pub(crate) fn from_map_ref_exact(
+        interner: &Interner,
+        names: &mut NameCache,
+        map: &PropertyMap,
+    ) -> Self {
+        let stored = map.iter().filter(|(_, v)| is_stored_property(v)).count();
+        let mut keys = Vec::with_capacity(stored);
+        let mut vals = Vec::with_capacity(stored);
+        for (key, value) in map.iter().filter(|(_, v)| is_stored_property(v)) {
+            keys.push(names.id(interner, key));
+            vals.push(value.clone());
+        }
+        Self { keys, vals }
+    }
+
+    /// The one fill the ladder-sized spellings feed: interned key ids beside
+    /// their stored values (see [`is_stored_property`]), fitted.
     fn from_entries(entries: impl Iterator<Item = (u32, Value)>) -> Self {
         let (keys, vals) = entries
             .filter(|(_, value)| is_stored_property(value))
@@ -49,6 +100,17 @@ impl CompactProps {
         let mut props = Self { keys, vals };
         props.fit();
         props
+    }
+
+    /// Heap of the two vectors, from their real capacities (ADR-0908): the
+    /// one figure the node account, the census and the live-size oracle
+    /// read. A grown record sits on the reserved ladder, so it equals the
+    /// reserved-length model; an exactly restored record is smaller.
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        use crate::memory::vec_heap_exact;
+        use std::mem::size_of;
+        vec_heap_exact(self.keys.capacity(), size_of::<u32>() as u64)
+            + vec_heap_exact(self.vals.capacity(), size_of::<Value>() as u64)
     }
 
     pub(crate) fn to_map(&self, interner: &Interner) -> BTreeMap<String, Value> {
@@ -173,5 +235,167 @@ impl serde::Serialize for BorrowedProps<'_> {
             map.serialize_entry(self.interner.get(key).as_ref(), value)?;
         }
         map.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{reserved_len, vec_heap_exact};
+
+    use crate::test_support::{ladder_probe_props, LADDER_PROBE_COUNTS as COUNTS};
+
+    fn row(n: usize) -> std::sync::Arc<PropertyMap> {
+        PropertyMap::share(ladder_probe_props(n))
+    }
+
+    fn restored(interner: &Interner, n: usize) -> CompactProps {
+        CompactProps::from_map_ref_exact(interner, &mut NameCache::default(), &row(n))
+    }
+
+    fn assert_ladder(p: &CompactProps) {
+        assert_eq!(p.key_capacity(), reserved_len(p.len()));
+        assert_eq!(p.val_capacity(), reserved_len(p.len()));
+    }
+
+    #[test]
+    fn a_restored_vector_is_sized_to_its_count_and_heap_bytes_reads_capacity() {
+        let interner = Interner::default();
+        for n in COUNTS {
+            let p = restored(&interner, n);
+            assert_eq!((p.len(), p.key_capacity(), p.val_capacity()), (n, n, n));
+            assert_eq!(
+                p.heap_bytes(),
+                vec_heap_exact(n, 4) + vec_heap_exact(n, std::mem::size_of::<Value>() as u64),
+                "n = {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clone_of_a_grown_record_stays_on_the_ladder_and_matches_the_account() {
+        let interner = Interner::default();
+        for n in COUNTS {
+            let p = CompactProps::from_map_ref(&interner, &mut NameCache::default(), &row(n));
+            let c = p.clone();
+            assert_eq!(c, p);
+            assert_ladder(&c);
+            assert_eq!(c.heap_bytes(), p.heap_bytes(), "n = {n}");
+            assert_eq!(c.heap_bytes(), crate::memory::prop_vec_heap(n), "n = {n}");
+        }
+    }
+
+    #[test]
+    fn a_clone_of_an_exactly_restored_record_stays_exact() {
+        let interner = Interner::default();
+        for n in COUNTS {
+            let p = restored(&interner, n);
+            let c = p.clone();
+            assert_eq!(c, p);
+            assert_eq!((c.key_capacity(), c.val_capacity()), (n, n), "n = {n}");
+            assert_eq!(c.heap_bytes(), p.heap_bytes(), "n = {n}");
+        }
+    }
+
+    #[test]
+    fn a_clone_after_overwriting_an_existing_key_keeps_the_policy_capacity() {
+        let interner = Interner::default();
+        for n in COUNTS.into_iter().filter(|n| *n > 0) {
+            let mut p = CompactProps::from_map_ref(&interner, &mut NameCache::default(), &row(n));
+            let key = p
+                .iter()
+                .next()
+                .map(|(k, _)| k)
+                .expect("a row-built record holds at least one property");
+            p.set(key, Value::Int(-7));
+            let c = p.clone();
+            assert_eq!(c.get(key), Some(&Value::Int(-7)));
+            assert_ladder(&c);
+            assert_eq!(c.heap_bytes(), crate::memory::prop_vec_heap(n), "n = {n}");
+            // Cloning twice (a version chain of copies) does not drift.
+            assert_eq!(
+                c.clone().heap_bytes(),
+                crate::memory::prop_vec_heap(n),
+                "n = {n}"
+            );
+
+            let mut r = restored(&interner, n);
+            r.set(key, Value::Int(-7));
+            let rc = r.clone();
+            assert_eq!((rc.key_capacity(), rc.val_capacity()), (n, n), "n = {n}");
+        }
+    }
+
+    #[test]
+    fn a_clone_that_grows_lands_on_the_ladder() {
+        let interner = Interner::default();
+        let mut c = restored(&interner, 9).clone();
+        c.set(interner.intern("extra"), Value::Int(1));
+        assert_ladder(&c);
+    }
+
+    #[test]
+    fn the_reserved_spelling_keeps_the_ladder() {
+        let interner = Interner::default();
+        for n in COUNTS {
+            let p = CompactProps::from_map_ref(&interner, &mut NameCache::default(), &row(n));
+            assert_ladder(&p);
+        }
+    }
+
+    #[test]
+    fn the_first_add_to_a_restored_node_lands_on_the_ladder_and_keeps_everything() {
+        let interner = Interner::default();
+        for n in COUNTS {
+            let mut p = restored(&interner, n);
+            let before = p.to_map(&interner);
+            p.set(interner.intern("extra"), Value::Int(-1));
+            assert_eq!(p.len(), n + 1);
+            assert_ladder(&p);
+            let mut want = before;
+            want.insert("extra".into(), Value::Int(-1));
+            assert_eq!(p.to_map(&interner), want, "n = {n}");
+        }
+    }
+
+    #[test]
+    fn a_run_of_adds_on_a_restored_node_follows_the_ladder_not_one_realloc_each() {
+        let interner = Interner::default();
+        let start = 9;
+        let adds = 200;
+        let mut p = restored(&interner, start);
+        let mut capacity_changes = 0;
+        let mut last = p.val_capacity();
+        for i in 0..adds {
+            p.set(interner.intern(&format!("add{i}")), Value::Int(i));
+            if p.val_capacity() != last {
+                capacity_changes += 1;
+                last = p.val_capacity();
+            }
+            assert_ladder(&p);
+        }
+        // The exact start rung (9) moves to 16 on the first add, then one
+        // change per power of two up to the final length.
+        let rungs = (start + 1..=start + adds as usize)
+            .map(reserved_len)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        assert_eq!(capacity_changes, rungs);
+        assert!(capacity_changes < adds as usize / 10);
+        assert_eq!(p.len(), start + adds as usize);
+    }
+
+    #[test]
+    fn a_live_written_vector_stays_on_the_ladder_through_sets_and_removes() {
+        let interner = Interner::default();
+        let mut p = CompactProps::default();
+        for i in 0..40u32 {
+            p.set(interner.intern(&format!("k{i}")), Value::Int(i as i64));
+            assert_ladder(&p);
+        }
+        for i in (0..40u32).step_by(3) {
+            p.remove(interner.intern(&format!("k{i}")));
+            assert_ladder(&p);
+        }
     }
 }

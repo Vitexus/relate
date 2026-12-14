@@ -3306,6 +3306,7 @@ version = "1.6.1"
 dependencies = [
  "crc32fast",
  "indexmap",
+ "libc",
  "mimalloc",
  "relate-catalog",
  "relate-core",
@@ -3412,6 +3413,7 @@ dependencies = [
  "relate-auth",
  "relate-bolt",
  "relate-catalog",
+ "relate-codec-host",
  "relate-core",
  "relate-eggs",
  "relate-engine-api",
@@ -3440,6 +3442,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "relate-codec-fixture"
+version = "1.6.1"
+dependencies = [
+ "indexmap",
+ "relate-codec-markdown",
+ "relate-model",
+ "relate-wire",
+ "serde_json",
+]
+
+[[package]]
+name = "relate-codec-host"
+version = "1.6.1"
+dependencies = [
+ "libc",
+ "relate",
+ "relate-formatter",
+ "relate-wire",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+]
+
+[[package]]
 name = "relate-codec-lab"
 version = "1.6.1"
 dependencies = [
@@ -3450,6 +3477,28 @@ dependencies = [
  "relate-storage",
  "relate-test-support",
  "tempfile",
+]
+
+[[package]]
+name = "relate-codec-markdown"
+version = "1.6.1"
+dependencies = [
+ "ontology-graph-spec",
+ "relate-core",
+ "relate-markdown",
+ "relate-model",
+ "serde",
+ "serde_json",
+ "web-time",
+]
+
+[[package]]
+name = "relate-codec-yaml"
+version = "1.6.1"
+dependencies = [
+ "relate-markdown",
+ "relate-model",
+ "saphyr-parser",
 ]
 
 [[package]]
@@ -3526,6 +3575,7 @@ name = "relate-error"
 version = "1.6.1"
 dependencies = [
  "relate-core",
+ "relate-model",
  "relate-parser",
 ]
 
@@ -3585,6 +3635,7 @@ version = "1.6.1"
 dependencies = [
  "chrono",
  "relate",
+ "relate-codec-host",
  "relate-core",
  "relate-model",
  "relate-test-support",
@@ -3743,6 +3794,7 @@ name = "relate-markdown"
 version = "1.6.1"
 dependencies = [
  "relate-core",
+ "relate-model",
  "saphyr-parser",
  "serde_json",
  "unicode-normalization",
@@ -3754,6 +3806,7 @@ version = "1.6.1"
 dependencies = [
  "relate",
  "relate-auth",
+ "relate-core",
  "relate-http",
  "relate-model",
  "relate-serve",
@@ -3771,6 +3824,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "indexmap",
+ "semver",
  "serde",
  "serde_json",
 ]
@@ -3789,6 +3843,7 @@ dependencies = [
  "indexmap",
  "ontology-graph-spec",
  "relate-core",
+ "relate-model",
  "relate-names",
  "relate-parser",
  "saphyr",
@@ -3831,8 +3886,10 @@ dependencies = [
  "pyo3",
  "relate",
  "relate-arrow",
+ "relate-codec-host",
  "relate-core",
  "relate-model",
+ "relate-storage",
  "serde_json",
  "tempfile",
 ]
@@ -3859,6 +3916,7 @@ dependencies = [
 name = "relate-serve"
 version = "1.6.1"
 dependencies = [
+ "libc",
  "relate-test-support",
  "signal-hook 0.4.6",
 ]
@@ -3887,6 +3945,7 @@ dependencies = [
  "proptest",
  "proptest-state-machine",
  "relate-catalog",
+ "relate-codec-markdown",
  "relate-core",
  "relate-engine-api",
  "relate-executor",
@@ -3901,6 +3960,21 @@ dependencies = [
  "tempfile",
  "vortex",
  "web-time",
+]
+
+[[package]]
+name = "relate-storage-codec-structured"
+version = "1.6.1"
+dependencies = [
+ "chrono",
+ "indexmap",
+ "ontology-graph-spec",
+ "relate-codec-yaml",
+ "relate-core",
+ "relate-model",
+ "relate-wire",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3953,6 +4027,7 @@ dependencies = [
 name = "relate-wire"
 version = "1.6.1"
 dependencies = [
+ "relate-model",
  "serde",
  "serde_json",
 ]

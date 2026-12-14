@@ -41,35 +41,35 @@ fn to_display_string_matches_neo4j_2026_09() {
         // A point renders the CRS name and float coordinates (the harness's
         // `toString(point())` and `'hi' + point(...)` pins).
         (
-            Value::Point(PointValue::cartesian_2d(1.0, 2.5)),
+            Value::point(PointValue::cartesian_2d(1.0, 2.5)),
             "point({x: 1.0, y: 2.5, crs: 'cartesian'})",
         ),
         (
-            Value::Point(PointValue::cartesian_3d(0.0, 4.0, 1.5)),
+            Value::point(PointValue::cartesian_3d(0.0, 4.0, 1.5)),
             "point({x: 0.0, y: 4.0, z: 1.5, crs: 'cartesian-3d'})",
         ),
         (
-            Value::Point(PointValue::wgs84_2d(-73.9857, 40.7484)),
+            Value::point(PointValue::wgs84_2d(-73.9857, 40.7484)),
             "point({x: -73.9857, y: 40.7484, crs: 'wgs-84'})",
         ),
         (Value::Null, "null"),
         (Value::Bool(true), "true"),
         (
-            Value::from_node(Node {
-                id: 1,
-                labels: Arc::new(vec!["X".into()]),
-                properties: crate::PropertyMap::share(BTreeMap::new()),
-            }),
+            Value::from_node(Node::new(
+                1,
+                Arc::new(vec!["X".into()]),
+                crate::PropertyMap::share(BTreeMap::new()),
+            )),
             "(:X)",
         ),
         (
-            Value::from_relationship(Relationship {
-                id: 1,
-                start: 1,
-                end: 2,
-                rel_type: "REL".into(),
-                properties: crate::PropertyMap::share(BTreeMap::new()),
-            }),
+            Value::from_relationship(Relationship::new(
+                1,
+                1,
+                2,
+                "REL".into(),
+                crate::PropertyMap::share(BTreeMap::new()),
+            )),
             "[:REL]",
         ),
         // A vector renders as its value constructor: the coordinate type is
@@ -196,11 +196,11 @@ fn float_literal_policy_is_shared_by_scalars_and_vector_coordinates() {
 #[test]
 fn to_display_string_quotes_special_names_and_sorts_labels() {
     let node = |labels: &[&str]| {
-        Value::from_node(Node {
-            id: 1,
-            labels: Arc::new(labels.iter().map(|l| (*l).to_string()).collect()),
-            properties: crate::PropertyMap::share(BTreeMap::new()),
-        })
+        Value::from_node(Node::new(
+            1,
+            Arc::new(labels.iter().map(|l| (*l).to_string()).collect()),
+            crate::PropertyMap::share(BTreeMap::new()),
+        ))
     };
     // A node created as (:B:A:`special label`) renders sorted, with only the
     // name that needs escaping quoted.
@@ -209,13 +209,13 @@ fn to_display_string_quotes_special_names_and_sorts_labels() {
         "(:A:B:`special label`)"
     );
     assert_eq!(node(&["X"]).to_display_string(), "(:X)");
-    let rel = Value::from_relationship(Relationship {
-        id: 2,
-        start: 1,
-        end: 3,
-        rel_type: "REL TYPE".into(),
-        properties: crate::PropertyMap::share(BTreeMap::new()),
-    });
+    let rel = Value::from_relationship(Relationship::new(
+        2,
+        1,
+        3,
+        "REL TYPE".into(),
+        crate::PropertyMap::share(BTreeMap::new()),
+    ));
     assert_eq!(rel.to_display_string(), "[:`REL TYPE`]");
     // A map prints sorted, and only the keys outside the plain identifier
     // shape are backticked.
@@ -242,20 +242,24 @@ fn to_display_string_quotes_special_names_and_sorts_labels() {
 // `(:A)-[:FIRST]->(:B)<-[:SECOND]-(:C)`.
 #[test]
 fn to_display_string_of_a_path_is_the_bare_traversal_chain() {
-    let node = |id, label: &str| Node {
-        id,
-        labels: Arc::new(vec![label.into()]),
-        properties: crate::PropertyMap::share(BTreeMap::from([(
-            "name".into(),
-            Value::String(label.to_ascii_lowercase().into()),
-        )])),
+    let node = |id, label: &str| {
+        Node::new(
+            id,
+            Arc::new(vec![label.into()]),
+            crate::PropertyMap::share(BTreeMap::from([(
+                "name".into(),
+                Value::String(label.to_ascii_lowercase().into()),
+            )])),
+        )
     };
-    let rel = |id, start, end, ty: &str| Relationship {
-        id,
-        start,
-        end,
-        rel_type: ty.into(),
-        properties: crate::PropertyMap::share(BTreeMap::from([("w".into(), Value::Int(1))])),
+    let rel = |id, start, end, ty: &str| {
+        Relationship::new(
+            id,
+            start,
+            end,
+            ty.into(),
+            crate::PropertyMap::share(BTreeMap::from([("w".into(), Value::Int(1))])),
+        )
     };
     // The second relationship is traversed backwards.
     let path = Value::from_path(Path {
@@ -395,21 +399,18 @@ fn logical_bytes_string_header() {
 }
 
 fn logical_bytes_cases() -> Vec<(Value, u64)> {
-    let node = Node {
-        id: 1,
-        labels: Arc::new(vec!["L".into()]),
-        properties: crate::PropertyMap::share(BTreeMap::from([(
-            "name".into(),
-            Value::String("x".into()),
-        )])),
-    };
-    let rel = Relationship {
-        id: 2,
-        start: 1,
-        end: 1,
-        rel_type: "R".into(),
-        properties: crate::PropertyMap::share(BTreeMap::from([("w".into(), Value::Float(0.5))])),
-    };
+    let node = Node::new(
+        1,
+        Arc::new(vec!["L".into()]),
+        crate::PropertyMap::share(BTreeMap::from([("name".into(), Value::String("x".into()))])),
+    );
+    let rel = Relationship::new(
+        2,
+        1,
+        1,
+        "R".into(),
+        crate::PropertyMap::share(BTreeMap::from([("w".into(), Value::Float(0.5))])),
+    );
     vec![
         (Value::Null, 1),
         (Value::Bool(true), 1),
@@ -472,6 +473,17 @@ fn logical_bytes_cases() -> Vec<(Value, u64)> {
 fn logical_bytes_formula_is_pinned_per_variant() {
     for (value, expected) in logical_bytes_cases() {
         assert_eq!(value.logical_bytes(), expected, "{value:?}");
+    }
+}
+
+#[test]
+fn an_entity_counts_what_its_value_counts() {
+    for (value, expected) in logical_bytes_cases() {
+        match &value {
+            Value::Node(node) => assert_eq!(node.logical_bytes(), expected),
+            Value::Relationship(rel) => assert_eq!(rel.logical_bytes(), expected),
+            _ => {}
+        }
     }
 }
 
@@ -574,16 +586,16 @@ fn order_by_temporal_kind_ranks() {
     let date = NaiveDate::from_ymd_opt(2023, 5, 24).unwrap();
     let time = NaiveTime::from_hms_opt(2, 2, 2).unwrap();
     let ordered = [
-        Value::Temporal(Temporal::DateTime {
+        Value::temporal(Temporal::DateTime {
             utc: NaiveDateTime::new(date, time),
             offset: 0,
             zone: None,
         }),
-        Value::Temporal(Temporal::LocalDateTime(NaiveDateTime::new(date, time))),
-        Value::Temporal(Temporal::Date(date)),
-        Value::Temporal(Temporal::Time { time, offset: 0 }),
-        Value::Temporal(Temporal::LocalTime(time)),
-        Value::Temporal(Temporal::Duration {
+        Value::temporal(Temporal::LocalDateTime(NaiveDateTime::new(date, time))),
+        Value::temporal(Temporal::Date(date)),
+        Value::temporal(Temporal::Time { time, offset: 0 }),
+        Value::temporal(Temporal::LocalTime(time)),
+        Value::temporal(Temporal::Duration {
             months: 0,
             days: 0,
             nanos: 3 * 3_600 * 1_000_000_000,
@@ -600,7 +612,7 @@ fn order_by_temporal_kind_ranks() {
         assert_eq!(pair[1].order_by_cmp(&pair[0]), Ordering::Greater);
     }
     // The whole block still sits between POINT and STRING.
-    let point = Value::Point(PointValue::cartesian_2d(0.5, 0.5));
+    let point = Value::point(PointValue::cartesian_2d(0.5, 0.5));
     assert_eq!(point.order_by_cmp(&ordered[0]), Ordering::Less);
     assert_eq!(
         ordered[ordered.len() - 1].order_by_cmp(&Value::String("a".into())),
@@ -784,4 +796,15 @@ fn an_empty_path_renders_the_empty_chain() {
         rels: vec![],
     });
     assert_eq!(empty.to_display_string(), "");
+}
+
+/// ADR-0904: `Temporal` and `Point` are boxed so `Value` is 32 bytes —
+/// `Vector`'s 32-byte payload is the pinning variant. Every property
+/// slot, row slot and relationship payload pays this size; the
+/// memory-calibration tests (`relate::tests::processing_limits`,
+/// `memory`) charge it, so a change here is a change there and fails
+/// loudly instead.
+#[test]
+fn the_enum_stays_at_the_vector_variant_footprint() {
+    assert_eq!(std::mem::size_of::<Value>(), 32);
 }

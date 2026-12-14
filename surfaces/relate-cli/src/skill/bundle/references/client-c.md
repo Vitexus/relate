@@ -54,6 +54,13 @@ explicit transaction — `"relate:<n>"`, the engine's commit sequence.
 
 ## Gotchas
 
+- **A folder store that names its codec opens with no codec argument** —
+  the first path open registers the installed `kind: codec` extensions
+  as the process's codec provider, so a store whose `relate.yaml` declares
+  `folder.codec` (or whose sidecar records a codec) resolves it. An
+  uninstalled codec (`folder codec 'F' is not available`) or one outside
+  the store's pin (`… does not match the store's pin`) fails the open with
+  `kind` `"StorageError"`.
 - **A failing statement still returns `RELATE_OK`** — the failure rides
   the result (`relate_result_is_error` / `relate_result_error_json`).
   Always test `is_error` before reading cells; checking only the status
@@ -93,6 +100,11 @@ explicit transaction — `"relate:<n>"`, the engine's commit sequence.
   `RELATE_ERROR`, out-params untouched) — never undefined behaviour,
   never poisoning. A params-putter refusal likewise leaves the builder
   usable.
+- **One transaction per connection** — `relate_conn_begin` on a connection that has one is `already in a transaction`, and plain `relate_query_params` calls on it run inside it (no autocommit beside it). A failed statement fails the
+  transaction (every later statement and commit is refused with
+  `transaction failed; rollback required` until rollback). Concurrent work, or
+  a read that must not join the transaction, goes on another `relate_connection` from the same `relate_database`: it reads only
+  committed data and runs its own transactions.
 - **One connection, one thread at a time** — a `relate_database` may be
   shared across threads; a `relate_connection` (and a params builder)
   must not. A caught panic poisons the handle: close it and open a new one.
@@ -106,5 +118,9 @@ explicit transaction — `"relate:<n>"`, the engine's commit sequence.
 Full contract: `docs/api/c/spec.md` (symbol table, ownership, walker, params
 builder, bookmarks, threading, panic safety).
 - **Classification without execution (ADR-0773):** `relate_classify_params(conn, cypher, params, &r, &err)` plans the statement **as sent** — params bound like `relate_query_params`, nothing executed, a caller-typed `PROFILE` included — and answers the EXPLAIN run's result shape: `relate_result_query_type` / `_plan_json` / `_notifications` populated, no columns or rows. A syntax error rides the result echoing the caller's own statement (caret at the caller's column), byte-identical to the plain run's report. Same error channels as `relate_query_params`.
+- **Cancel handle (ADR-0906):** `relate_conn_cancel_handle(conn, &h, &err)` once, outside any statement; `relate_cancel_handle_cancel(h)` from another thread ends the running statement (an *error result*, message `query cancelled`), takes no connection lock, and does nothing between statements or after `relate_disconnect`. Free with `relate_cancel_handle_free` (NULL is a no-op; never twice).
 - **Statement timeout (ADR-0692):** `relate_conn_set_statement_timeout(conn, ms, &err)` bounds each statement on that connection (`0` clears; the embedded default is none). A statement past it is an *error result* (`relate_result_is_error`, code `…TransactionTimedOutClientConfiguration`), not a failed call; the connection stays usable.
+- **Read-only means a frozen snapshot** — the handle does not see later commits from a writer, and this client has no live (follow) mode (only the Rust engine and the CLI have). Reopen for a fresh view, or query `relate serve --read-only=live`, which tails the writer's WAL.
+- **Access mode (ADR-0887):** `relate_conn_set_access_mode(conn, RELATE_ACCESS_READ, &err)` makes the connection refuse every writing statement at admission (an *error result*, code `Neo.ClientError.Statement.AccessMode`, `42N02`); `RELATE_ACCESS_WRITE` restores. Sticky: read the mode with `relate_conn_access_mode(conn)` first and restore it. Does not lift a read-only open (`42N18`). Untrusted-query recipe: read mode + statement timeout + a row bound you apply.
 - **Bundle bytes open and clone (ADR-0835):** `relate_database_open_bytes(ptr, len, &db, &err)` opens the store a `.rl` bundle's bytes carry as a read-only view — no host file, no lock, no filesystem touch; a write is a statement failure on the result and `relate_checkpoint` a status failure, both the engine's read-only refusal (`gql_status` `42N18`, see `relate_database_open_read_only`). `relate_database_clone_from_bytes(ptr, len, dest, &err)` publishes the same bytes into a new writable store at `dest` (suffix-inferred format, exclusive create, failure cleanup; a refused source never creates the destination). `ptr`/`len` follow the trusted-length contract (the buffer must hold `len` bytes); a NULL `ptr` with `len` 0 is the empty buffer, NULL with bytes to read refuses. Compiled example: `docs/api/c/examples/bundle_bytes.c`.
+- **Create mode (ADR-0890)** — `relate_database_open_with_create(uri, RELATE_CREATE_MUST_EXIST, &db, &err)` never creates (a missing store fails with `kind "StoreNotFound"`; a zero-length `.rl` file with the invalid-store-file refusal), and `RELATE_CREATE_MUST_NOT_EXIST` creates only (an existing store fails with `kind "StoreAlreadyExists"`; of concurrent opens exactly one wins). `relate_database_open` stays the `RELATE_CREATE_IF_MISSING` spelling; an unknown enum value is a refused call. Compiled example: `docs/api/c/examples/create_mode.c`.

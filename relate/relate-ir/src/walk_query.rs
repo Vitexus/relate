@@ -31,7 +31,8 @@ mod clause;
 
 use clause::{call_import_vars, clause_anchor_names, walk_clause};
 pub use clause::{
-    call_scope_imports, clause_patterns, clause_read_vars, try_for_each_pattern_expr,
+    call_scope_imports, clause_patterns, clause_read_var_names, clause_read_vars,
+    try_for_each_pattern_expr,
 };
 pub use pattern::{
     any_pattern_payload, for_each_payload_field, pattern_anchor_variables,
@@ -168,12 +169,23 @@ pub trait ClauseVisitor<'a, B = ()> {
         ControlFlow::Continue(())
     }
 
+    /// Whether [`Self::on_nested_query`] skips descending into `clause`'s
+    /// nested query body (default `false`), keeping `descend_body` as the one
+    /// descent so `nested = true` stays intact.
+    fn skips_nested_query(&self, _clause: &'a Clause) -> bool {
+        false
+    }
+
     /// A nested query body (`CALL { … }`, `WHEN`/`ELSE` arm). Defaults to
-    /// descending when [`Self::descent`] walks nested bodies.
-    fn on_nested_query(&mut self, _clause: &'a Clause, query: &'a Query) -> ControlFlow<B>
+    /// descending when [`Self::descent`] walks nested bodies unless
+    /// [`Self::skips_nested_query`] vetoes it.
+    fn on_nested_query(&mut self, clause: &'a Clause, query: &'a Query) -> ControlFlow<B>
     where
         Self: Sized,
     {
+        if self.skips_nested_query(clause) {
+            return ControlFlow::Continue(());
+        }
         descend_body(query, self)
     }
 

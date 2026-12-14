@@ -2,9 +2,9 @@
 
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
-from relate._native import RelateNativeError, Database
+from relate._native import Database, RelateNativeError
 from relate.cursor import Cursor
-from relate.result_summary import ResultSummary
+from relate.result_summary import ResultSummary, _STAT_KEYS, _summary_of
 from relate.exceptions import (
     NATIVE_ERROR_ATTRS,
     DataError,
@@ -13,23 +13,6 @@ from relate.exceptions import (
     ProgrammingError,
     exception_for,
 )
-
-# All 11 mutation counters, always present on ``Cursor.stats``. The native
-# module already emits all 11 (zeros included); this is a defensive pad.
-_STAT_KEYS = (
-    "nodes_created",
-    "nodes_deleted",
-    "relationships_created",
-    "relationships_deleted",
-    "properties_set",
-    "labels_added",
-    "labels_removed",
-    "indexes_added",
-    "indexes_removed",
-    "constraints_added",
-    "constraints_removed",
-)
-
 
 # The native error-fact vocabulary lives in ``exceptions`` (one source:
 # ``NATIVE_ERROR_ATTRS`` also derives the ``Error`` class defaults there).
@@ -40,13 +23,13 @@ _STAT_KEYS = (
 # here.
 
 
-def _map_native_error(exc: RelateNativeError) -> Exception:
+def _map_native_error(exc: RelateNativeError) -> Error:
     """Map a native engine error onto the DB-API exception tree, using the
     ``.kind`` / ``.tck_class`` attributes the native module attaches, and
     carry every native attribute over to the mapped exception. The native
-    module attaches all six to every error it raises; an instance raised
-    by hand (a test double) carries none, and maps by the ``None`` pair
-    to :class:`DatabaseError`, as before."""
+    module attaches every attribute in ``NATIVE_ERROR_ATTRS`` to every error
+    it raises; an instance raised by hand (a test double) carries none, and
+    maps by the ``None`` pair to :class:`DatabaseError`, as before."""
     attrs = {name: getattr(exc, name, None) for name in NATIVE_ERROR_ATTRS}
     mapped = exception_for(attrs["kind"], attrs["tck_class"])(str(exc))
     for name, value in attrs.items():
@@ -54,7 +37,7 @@ def _map_native_error(exc: RelateNativeError) -> Exception:
     return mapped
 
 
-def _map_call_error(exc: Exception) -> Exception:
+def _map_call_error(exc: Exception) -> Error:
     """The single mapping policy for a native call boundary: engine errors
     (``RelateNativeError``) map by their ``.kind`` / ``.tck_class``;
     pyo3 also surfaces native failures as plain ``RuntimeError``, which is
@@ -64,23 +47,25 @@ def _map_call_error(exc: Exception) -> Exception:
     return OperationalError(str(exc))
 
 
-def _native(op: Callable[[], Any]) -> Any:
+def _native(op: Callable[..., Any], *args: Any) -> Any:
     """Run one native call; a native failure raises mapped onto the DB-API
     tree (see :func:`_map_call_error`). Returns the call's result."""
     try:
-        return op()
+        return op(*args)
     except (RelateNativeError, RuntimeError) as e:
         raise _map_call_error(e) from None
 
 
-def _native_statement(op: Callable[[], Any]) -> Any:
+def _native_statement(fn: Callable[..., Any], *args: Any) -> Any:
     """``_native`` plus the parameter-conversion mapping every
     statement-bearing call (`execute`, `classify`) shares: an integer out
     of 64-bit range is a ``DataError``, an unconvertible parameter type a
     ``ProgrammingError`` — one home, so the wording and the exception
     choice cannot drift between the two."""
     try:
-        return _native(op)
+        return fn(*args)
+    except (RelateNativeError, RuntimeError) as e:
+        raise _map_call_error(e) from None
     except OverflowError as e:
         # A parameter integer out of 64-bit range.
         raise DataError(str(e)) from None
@@ -89,41 +74,16 @@ def _native_statement(op: Callable[[], Any]) -> Any:
         raise ProgrammingError(str(e)) from None
 
 
-def _capture_native_error(op: Callable[[], Any]) -> Optional[Exception]:
+def _capture_native_error(op: Callable[[], Any]) -> Optional[Error]:
     """Run one native call through the canonical :func:`_native` boundary,
-    returning the mapped DB-API exception instead of raising it — for
-    ``close()``, which runs a second step regardless. An error a nested
-    boundary already mapped (the transaction probe inside
-    ``_rollback_open_transaction``) passes ``_native`` through unchanged
-    and is captured as-is — so a probe failure never skips the native
-    close."""
+    returning the mapped DB-API exception instead of raising it. An error a
+    nested boundary already mapped passes ``_native`` through unchanged and
+    is captured as-is."""
     try:
         _native(op)
     except Error as e:
         return e
     return None
-
-
-def _summary_of(result: Any) -> ResultSummary:
-    """The :class:`ResultSummary` of one native result — the one assembly
-    every result-bearing native call (`execute`, `classify`) shares. The
-    engine stamps every result with the statement's elapsed (ADR-0221) and
-    its PARSE / PLAN / EXECUTE split (ADR-0491); the native module is
-    co-packaged in the same wheel, so the stamps are always present."""
-    stats = dict.fromkeys(_STAT_KEYS, 0)
-    stats.update(result.stats)
-    return ResultSummary(
-        counters=stats,
-        namespace=result.namespace,
-        query_type=result.query_type,
-        elapsed_ms=result.elapsed_ms,
-        parse_ms=result.parse_ms,
-        plan_ms=result.plan_ms,
-        execute_ms=result.execute_ms,
-        notifications=result.notifications,
-        plan=result.plan,
-        bookmark=result.bookmark,
-    )
 
 
 class MemoryUsage(NamedTuple):
@@ -161,19 +121,21 @@ class Connection:
         namespace: str = "neo4j",
         read_only: bool = False,
         preview: Optional[str] = None,
+        create: str = "if_missing",
     ):
         self._database = database
-        self._closed = False
         self._autocommit = True
         # Engine errors carry .kind/.tck_class (e.g. an unknown namespace
         # is DatabaseNotFound -> OperationalError). Whether a transaction is
-        # open is the engine's own fact (``transaction_active()``) — the
-        # binding keeps no mirror of it. ``preview`` is the typed opt-in
-        # (ADR-0719), riding the open's union with ``RELATE_PREVIEW`` and
-        # the store's ``relate.yaml``.
+        # open (``transaction_active()``) and whether the handle is closed
+        # (``closed``) are the engine's own facts — the binding keeps no
+        # Python-side mirrors. ``preview`` is the typed opt-in (ADR-0719),
+        # riding the open's union with ``RELATE_PREVIEW`` and the store's
+        # ``relate.yaml``. ``create`` is ADR-0890's create mode, parsed at
+        # the native boundary (a bad value is a ProgrammingError).
         self._db = _native(
             lambda: Database(
-                database, namespace, read_only=read_only, preview=preview
+                database, namespace, read_only=read_only, preview=preview, create=create
             )
         )
 
@@ -239,6 +201,41 @@ class Connection:
             raise TypeError("statement_timeout must be a number of seconds or None")
         _native(lambda: self._db.set_statement_timeout(seconds))
 
+    def begin(self, *, read_only: bool = False) -> None:
+        """Open a transaction now, in either autocommit mode, until
+        ``commit()`` / ``rollback()`` ends it.
+
+        With ``read_only=True`` every statement of the transaction runs under
+        the engine's read access mode (ADR-0887, ADR-0742): a write is refused
+        at admission with the AccessMode error (``OperationalError``), which
+        fails the transaction like any statement error, so the caller rolls
+        back. The mode ends with the transaction and narrows only -- it never
+        widens a read-only connection.
+
+        Raises:
+            OperationalError: If a transaction is already open.
+        """
+        self._check_closed()
+        _native(lambda: self._db.begin_transaction(read_only=read_only))
+
+    # --- Cancellation (ADR-0906) -----------------------------------------
+
+    def cancel(self) -> None:
+        """End the statement running on this connection, from any thread.
+
+        The one connection method that is safe to call from a thread other
+        than the one that opened it (``threadsafety`` stays 1 for
+        everything else): it takes no connection lock and skips the
+        thread-affinity check. The running statement raises
+        ``OperationalError`` (``query cancelled``) and the connection stays
+        usable. A cancel with no statement running is dropped, not queued,
+        so a late cancel never aborts the next statement -- a caller that
+        must be sure repeats it until the statement returns. A no-op once
+        the connection is closed. In an open transaction a cancelled
+        statement fails the transaction (``rollback()`` ends it), as a
+        timed-out one does."""
+        self._db.cancel()
+
     def commit(self) -> Optional[str]:
         """Commit the open transaction (a no-op in autocommit mode).
 
@@ -267,16 +264,15 @@ class Connection:
     # --- Query execution -------------------------------------------------
 
     def _raw_execute(
-        self, query: str, params: Optional[Dict[str, Any]] = None
-    ) -> Tuple[List[str], List[str], List[Dict[str, Any]], ResultSummary]:
+        self,
+        query: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        read_only: bool = False,
+    ) -> Any:
         """Run a query, opening a transaction first if needed, and return
-        ``(columns, column_types, rows, summary)`` — the column types are the
-        engine-reported per-column names (ADR-0224) and feed
-        ``Cursor.description``; the summary feeds
-        ``Cursor.consume()`` (ADR-0215; its ``elapsed_ms`` is the
-        engine-reported value, ADR-0221, and ``parse_ms``/``plan_ms``/
-        ``execute_ms`` its phase split, ADR-0491). Native errors are mapped
-        to the DB-API exception tree. Internal; used by :class:`Cursor`."""
+        the native ``QueryResult``. Native errors are mapped to the DB-API
+        exception tree. Internal; used by :class:`Cursor`."""
         self._check_closed()
         # Whether a transaction is open is the engine's own fact (read
         # through :meth:`_transaction_open`, the one accessor) — no
@@ -285,23 +281,20 @@ class Connection:
         # call.
         if not self._autocommit and not self._transaction_open():
             _native(lambda: self._db.begin_transaction())
-        result = _native_statement(lambda: self._db.execute(query, params))
-        summary = _summary_of(result)
-        return (
-            list(result.columns),
-            list(result.column_types),
-            list(result.data),
-            summary,
-        )
+        return _native_statement(self._db.execute, query, params, read_only)
 
     def execute(
-        self, query: str, params: Optional[Dict[str, Any]] = None
+        self,
+        query: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        read_only: bool = False,
     ) -> Cursor:
         """Execute a Cypher query and return a result-bearing cursor
-        (sqlite3-style convenience)."""
-        cursor = self.cursor()
-        cursor.execute(query, params)
-        return cursor
+        (sqlite3-style convenience). ``read_only=True`` arms the read access
+        mode for this statement alone (see :meth:`Cursor.execute`)."""
+        result = self._raw_execute(query, params, read_only=read_only)
+        return Cursor._from_native(self, result)
 
     def executemany(
         self, query: str, params_list: List[Dict[str, Any]]
@@ -334,7 +327,7 @@ class Connection:
                 statement fails to parse or plan.
         """
         self._check_closed()
-        result = _native_statement(lambda: self._db.classify(statement, parameters))
+        result = _native_statement(self._db.classify, statement, parameters)
         return _summary_of(result)
 
     # --- Memory charge (ADR-0042) -----------------------------------------
@@ -385,26 +378,21 @@ class Connection:
     def close(self) -> None:
         """Close the connection. Any open transaction is rolled back first
         (per the DB-API), then file-backed databases are flushed to disk.
-        The native close is never skipped — even when the rollback failed —
-        and the Python side only reports done after it ran."""
-        if not self._closed:
-            # Both steps run unconditionally — `or` would short-circuit the
-            # native close whenever the rollback failed. First error wins;
-            # the state settles in the finally before it re-raises.
-            error = _capture_native_error(self._rollback_open_transaction)
-            try:
-                close_error = _capture_native_error(self._db.close)
-            finally:
-                self._closed = True
-            if error is None:
-                error = close_error
-            if error is not None:
-                raise error from None
+        Both steps run; if both fail the rollback error is raised chained
+        from the close error, and ``closed`` reflects the native handle's
+        own liveness."""
+        if not self.closed:
+            rollback_error = _capture_native_error(self._rollback_open_transaction)
+            close_error = _capture_native_error(self._db.close)
+            if rollback_error is not None:
+                raise rollback_error from close_error
+            if close_error is not None:
+                raise close_error from None
 
     @property
     def closed(self) -> bool:
         """Whether this connection is closed."""
-        return self._closed
+        return self._db.closed
 
     def __enter__(self) -> "Connection":
         return self
@@ -419,5 +407,5 @@ class Connection:
             pass
 
     def _check_closed(self) -> None:
-        if self._closed:
+        if self.closed:
             raise ProgrammingError("Cannot operate on a closed connection")

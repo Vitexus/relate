@@ -14,29 +14,39 @@ fn reversible_var_length_rel(qpp: &QuantifiedPathPattern) -> Option<&RelPattern>
         .filter(|r| r.variable.is_none() && r.properties.is_none() && r.where_clause.is_none())
 }
 
-/// Decompose a reversible single-quantifier `elements`-backed chain
-/// `[Node, Quantified(qpp), Node]` (with no path-level GPM features) into its
-/// `(first, rel, last)` parts. Multi-step mixed chains stay on
-/// `order/junction.rs` so junction splitting and mid-node predicate pruning
-/// keep their written orientation.
-fn reversible_element_parts(
-    path: &PathPattern,
-) -> Option<(&NodePattern, &RelPattern, &NodePattern)> {
-    if path.has_path_level_gpm() {
-        return None;
+/// Whether `path` is a reversible `elements`-backed chain of alternating
+/// `[Node, Rel | Quantified, Node, ...]` (at least one hop, no path-level GPM
+/// features, no named variable-length relationships, and every quantified group
+/// reducible to an unnamed implicit variable-length relationship).
+///
+/// Covers both lone quantified segments (`(a)-[:R*0..3]->(b)`) and multi-step
+/// mixed fixed + variable-length chains
+/// (`(p:Product)-[:HAS_INGREDIENT]->(:Ingredient)-[:IS_A*0..3]->(i)`).
+pub(super) fn has_reversible_quantified_elements(path: &PathPattern) -> bool {
+    if path.has_path_level_gpm() || path.elements.len() < 3 || path.elements.len().is_multiple_of(2)
+    {
+        return false;
     }
-    let [PatternElement::Node(first), PatternElement::Quantified(qpp), PatternElement::Node(last)] =
-        path.elements.as_slice()
-    else {
-        return None;
-    };
-    let rel = reversible_var_length_rel(qpp)?;
-    Some((first, rel, last))
-}
-
-/// Whether `path` is a reversible single-quantifier `elements`-backed chain.
-fn has_reversible_quantified_elements(path: &PathPattern) -> bool {
-    reversible_element_parts(path).is_some()
+    if !path.nodes.is_empty()
+        && (path.elements.len() != path.nodes.len() + path.rels.len()
+            || path
+                .rels
+                .iter()
+                .any(|rel| rel.var_length && rel.variable.is_some()))
+    {
+        return false;
+    }
+    path.elements.iter().enumerate().all(|(i, el)| {
+        if i % 2 == 0 {
+            matches!(el, PatternElement::Node(_))
+        } else {
+            match el {
+                PatternElement::Relationship(rel) => !(rel.var_length && rel.variable.is_some()),
+                PatternElement::Quantified(qpp) => reversible_var_length_rel(qpp).is_some(),
+                PatternElement::Node(_) => false,
+            }
+        }
+    })
 }
 
 /// The first and last node patterns of `path`, reading the compact `nodes`
@@ -75,57 +85,75 @@ pub fn can_reverse_path(path: &PathPattern, bound: Bound<'_>) -> bool {
     !orientation_locked(path) && reversal_safe(path, bound)
 }
 
-fn collect_node_refs(node: &NodePattern, out: &mut HashSet<String>) {
-    let mut node_refs = HashSet::new();
-    if let Some(e) = &node.properties {
-        relate_ir::expr_vars(e, &mut node_refs);
-    }
-    if let Some(e) = &node.where_clause {
-        relate_ir::expr_vars(e, &mut node_refs);
-    }
-    if let Some(le) = &node.label_expr {
-        relate_ir::label_expr_vars(le, &mut node_refs);
-    }
-    // An inline predicate on `node` naturally names `node`'s own variable,
-    // which is bound when `node` is visited in either direction; only
-    // references to *other* pattern variables depend on walk order.
-    if let Some(self_var) = &node.variable {
-        self_var.with_str(|s| {
-            node_refs.remove(s);
+/// Collect all variable names referenced by inline predicates on `path`
+/// (node/relationship property maps, inline `WHERE` clauses, dynamic label/type
+/// expressions, quantified group `WHERE` clauses, and path-level `WHERE`),
+/// excluding each payload's own variable from its own inline predicates.
+///
+/// Built on [`relate_ir::walk_pattern_payloads`] and
+/// [`relate_ir::for_each_payload_field`] so one post-rewrite view precedence
+/// and payload field list serves the planner.
+pub(super) fn pattern_inline_refs(path: &PathPattern) -> HashSet<String> {
+    let mut refs = HashSet::new();
+    relate_ir::walk_pattern_payloads(path, &mut |payload| {
+        let mut local = HashSet::new();
+        relate_ir::for_each_payload_field(payload, &mut |expr| {
+            relate_ir::expr_vars(expr, &mut local);
         });
-    }
-    out.extend(node_refs);
-}
-
-fn collect_rel_refs(rel: &RelPattern, out: &mut HashSet<String>) {
-    let mut rel_refs = HashSet::new();
-    if let Some(e) = &rel.properties {
-        relate_ir::expr_vars(e, &mut rel_refs);
-    }
-    if let Some(e) = &rel.where_clause {
-        relate_ir::expr_vars(e, &mut rel_refs);
-    }
-    if let Some(self_var) = &rel.variable {
-        self_var.with_str(|s| {
-            rel_refs.remove(s);
-        });
-    }
-    out.extend(rel_refs);
-}
-
-fn collect_element_refs(elements: &[PatternElement], out: &mut HashSet<String>) {
-    for el in elements {
-        match el {
-            PatternElement::Node(n) => collect_node_refs(n, out),
-            PatternElement::Relationship(r) => collect_rel_refs(r, out),
-            PatternElement::Quantified(qpp) => {
-                if let Some(e) = &qpp.where_clause {
-                    relate_ir::expr_vars(e, out);
-                }
-                collect_element_refs(&qpp.elements, out);
-            }
+        // An inline predicate on a payload naturally names its own variable,
+        // which is bound when the payload is visited in either direction; only
+        // references to *other* variables depend on evaluation order.
+        if let Some(self_var) = payload.variable() {
+            self_var.with_str(|s| {
+                local.remove(s);
+            });
         }
+        refs.extend(local);
+    });
+    if let Some(w) = &path.where_clause {
+        relate_ir::expr_vars(w, &mut refs);
     }
+    refs
+}
+
+/// The set of anchor variables introduced by `path`.
+pub(super) fn pattern_own_vars(path: &PathPattern) -> HashSet<String> {
+    relate_ir::pattern_anchor_variables(path)
+        .into_iter()
+        .map(|name| name.to_string())
+        .collect()
+}
+
+/// True when `refs` names an unbound variable not owned by this pattern (`own`)
+/// that is introduced by a peer pattern (`peer_own`).
+pub(super) fn inline_refs_need_peer(
+    refs: &HashSet<String>,
+    own: &HashSet<String>,
+    peer_own: &HashSet<String>,
+    bound: Bound<'_>,
+) -> bool {
+    refs.iter()
+        .any(|var| !bound(var.as_str()) && !own.contains(var) && peer_own.contains(var))
+}
+
+/// True when either `left` or `right` has an inline predicate referencing a
+/// variable that is neither already `bound` nor owned by itself, and is
+/// introduced by the peer pattern — meaning the two patterns cannot be
+/// evaluated independently (e.g. as build/probe sides of a hash join).
+pub fn patterns_have_cross_inline_refs(
+    left: &PathPattern,
+    right: &PathPattern,
+    bound: Bound<'_>,
+) -> bool {
+    let left_refs = pattern_inline_refs(left);
+    let right_refs = pattern_inline_refs(right);
+    if left_refs.is_empty() && right_refs.is_empty() {
+        return false;
+    }
+    let left_own = pattern_own_vars(left);
+    let right_own = pattern_own_vars(right);
+    inline_refs_need_peer(&left_refs, &left_own, &right_own, bound)
+        || inline_refs_need_peer(&right_refs, &right_own, &left_own, bound)
 }
 
 /// The reversal's evaluation-order gate — the planner-side twin of the
@@ -149,17 +177,7 @@ pub(super) fn reversal_safe(path: &PathPattern, bound: Bound<'_>) -> bool {
                 hit
             })
     };
-    let mut refs = HashSet::new();
-    if !path.nodes.is_empty() {
-        for node in &path.nodes {
-            collect_node_refs(node, &mut refs);
-        }
-        for rel in &path.rels {
-            collect_rel_refs(rel, &mut refs);
-        }
-    } else {
-        collect_element_refs(&path.elements, &mut refs);
-    }
+    let refs = pattern_inline_refs(path);
     !refs.iter().any(|var| own(var) && !bound(var.as_str()))
 }
 
@@ -192,14 +210,60 @@ pub fn reverse_path(path: &mut PathPattern) {
     }
 }
 
-/// Extract the hop for a reversible single-quantifier `elements`-backed pattern
-/// (`[Node, Quantified(qpp), Node]`) so `direction_cost` can price both
-/// orientations with the same `walk_cost` and `walk_uncertainty` model used
-/// for compact patterns.
-pub(super) fn element_hops(path: &PathPattern, reversed: bool) -> Option<Hop<'_>> {
-    let (first, rel, last) = reversible_element_parts(path)?;
-    let seed = if reversed { last } else { first };
-    Some(Hop::new(seed, rel, seed_on_rel_start(rel, reversed)))
+/// Oriented hop iterator for a reversible `elements`-backed `PathPattern`
+/// (written or reversed) carrying its exact hop count via [`ExactSizeIterator`].
+pub(super) struct ElementHops<'a> {
+    elements: &'a [PatternElement],
+    next_hop: usize,
+    hop_count: usize,
+    reversed: bool,
+}
+
+impl<'a> Iterator for ElementHops<'a> {
+    type Item = Hop<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next_hop >= self.hop_count {
+            return None;
+        }
+        let k = self.next_hop;
+        self.next_hop += 1;
+        let (node_idx, rel_idx) = if self.reversed {
+            let rel_idx = self.elements.len() - 2 - 2 * k;
+            (rel_idx + 1, rel_idx)
+        } else {
+            (2 * k, 2 * k + 1)
+        };
+        let PatternElement::Node(node) = &self.elements[node_idx] else {
+            return None;
+        };
+        let rel = match &self.elements[rel_idx] {
+            PatternElement::Relationship(rel) => rel,
+            PatternElement::Quantified(qpp) => reversible_var_length_rel(qpp)?,
+            PatternElement::Node(_) => return None,
+        };
+        Some(Hop::new(node, rel, seed_on_rel_start(rel, self.reversed)))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.hop_count.saturating_sub(self.next_hop);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for ElementHops<'_> {}
+
+/// Oriented hop iterator for a reversible `elements`-backed `PathPattern`
+/// (written or reversed), so `direction_cost` can price both orientations with
+/// the same `walk_cost` and `score_multi_hop_work` model used for compact
+/// patterns.
+pub(super) fn element_hops(path: &PathPattern, reversed: bool) -> ElementHops<'_> {
+    ElementHops {
+        elements: &path.elements,
+        next_hop: 0,
+        hop_count: path.elements.len() / 2,
+        reversed,
+    }
 }
 
 /// Oriented hop iterator for a compact `PathPattern` (written or reversed)

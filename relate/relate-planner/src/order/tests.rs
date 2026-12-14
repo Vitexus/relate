@@ -411,6 +411,10 @@ fn starts_with_label(path: &PathPattern, label: &str) -> bool {
         .is_some_and(|node| node.label_names().any(|got| got == label))
 }
 
+fn node_var_name(path: &PathPattern, idx: usize) -> Option<String> {
+    path.nodes[idx].variable.as_ref().map(|v| v.to_string())
+}
+
 #[test]
 fn no_stats_reorders_q22_and_q27_and_keeps_equal_scores() {
     let stats = NoPatternStats;
@@ -421,15 +425,10 @@ fn no_stats_reorders_q22_and_q27_and_keeps_equal_scores() {
          WHERE o.name = 'Linxair' RETURN p",
         &stats,
     );
+    assert_eq!(q22.len(), 1, "q22 3-pattern chain splices into one chain");
     assert!(starts_with_label(&q22[0], "Organisation"));
-    assert_eq!(
-        q22[1].nodes[0].variable.as_ref().map(|v| v.to_string()),
-        Some("p".to_string())
-    );
-    assert_eq!(
-        q22[2].nodes[0].variable.as_ref().map(|v| v.to_string()),
-        Some("c".to_string())
-    );
+    assert_eq!(node_var_name(&q22[0], 1), Some("p".to_string()));
+    assert_eq!(node_var_name(&q22[0], 2), Some("c".to_string()));
 
     let q27 = patterns_of(
         "MATCH (c:Comment)-[:commentHasCreator]->(p:Person), \
@@ -439,28 +438,17 @@ fn no_stats_reorders_q22_and_q27_and_keeps_equal_scores() {
          RETURN c",
         &stats,
     );
+    assert_eq!(q27.len(), 1, "q27 3-pattern chain splices into one chain");
     assert!(starts_with_label(&q27[0], "Place"));
-    assert_eq!(
-        q27[1].nodes[0].variable.as_ref().map(|v| v.to_string()),
-        Some("p".to_string())
-    );
-    assert_eq!(
-        q27[2].nodes[0].variable.as_ref().map(|v| v.to_string()),
-        Some("c".to_string())
-    );
+    assert_eq!(node_var_name(&q27[0], 1), Some("p".to_string()));
+    assert_eq!(node_var_name(&q27[0], 2), Some("c".to_string()));
 
     let tied = patterns_of(
         "MATCH (a:A)-[:R]->(b:B), (c:C)-[:S]->(d:D) RETURN a",
         &stats,
     );
-    assert_eq!(
-        tied[0].nodes[0].variable.as_ref().map(|v| v.to_string()),
-        Some("a".to_string())
-    );
-    assert_eq!(
-        tied[1].nodes[0].variable.as_ref().map(|v| v.to_string()),
-        Some("c".to_string())
-    );
+    assert_eq!(node_var_name(&tied[0], 0), Some("a".to_string()));
+    assert_eq!(node_var_name(&tied[1], 0), Some("c".to_string()));
     assert_eq!(tied[0].rels[0].direction, relate_ir::Direction::Outgoing);
 }
 
@@ -545,11 +533,9 @@ fn label_and_index_counts_seed_q19_and_q28() {
          WHERE t.name CONTAINS 'Copernicus' RETURN l",
         &stats,
     );
+    assert_eq!(q19.len(), 1, "q19 comma pair splices into one chain");
     assert!(starts_with_label(&q19[0], "Tag"));
-    assert_eq!(
-        q19[1].nodes[0].variable.as_ref().map(|v| v.to_string()),
-        Some("c".to_string())
-    );
+    assert_eq!(node_var_name(&q19[0], 1), Some("c".to_string()));
 
     let q28 = patterns_of(
         "MATCH (t:Tag)-[:hasType]->(tc:Tagclass), \
@@ -558,9 +544,10 @@ fn label_and_index_counts_seed_q19_and_q28() {
          WHERE tc.name = 'BritishRoyalty' AND l.name = 'Manila' RETURN p",
         &stats,
     );
+    assert_eq!(q28.len(), 1, "q28 3-pattern chain splices into one chain");
     assert!(starts_with_label(&q28[0], "Place"));
-    assert!(q28[1].rels[0].type_names().any(|ty| ty == "hasInterest"));
-    assert!(q28[2].rels[0].type_names().any(|ty| ty == "hasType"));
+    assert!(q28[0].rels[1].type_names().any(|ty| ty == "hasInterest"));
+    assert!(q28[0].rels[2].type_names().any(|ty| ty == "hasType"));
 }
 
 #[test]
@@ -654,14 +641,9 @@ fn sampled_contains_scan_floor_keeps_a_selective_seed_over_a_pricier_walk() {
          WHERE b.x CONTAINS 'needle' RETURN p",
         &stats,
     );
+    assert_eq!(patterns.len(), 1);
     assert_eq!(first_label(&patterns[0]), "B");
-    assert_eq!(
-        patterns[1].nodes[0]
-            .variable
-            .as_ref()
-            .map(|v| v.to_string()),
-        Some("c".to_string())
-    );
+    assert_eq!(node_var_name(&patterns[0], 1), Some("c".to_string()));
 }
 
 /// The TEXT-indexed measurement carries no scan floor (ADR-0474): the
@@ -872,6 +854,83 @@ fn right_bound_quantified_and_var_length_patterns_reverse_to_bound_endpoint() {
             first.variable.as_ref().map(ToString::to_string),
             Some("v".to_string()),
             "expected locked {locked} to stay in written order"
+        );
+    }
+}
+
+#[test]
+fn right_bound_mixed_fixed_and_var_length_chains_reverse_to_bound_endpoint() {
+    let stats = Stub {
+        labels: &[("Product", 50_000), ("Ingredient", 1_300), ("Recall", 10)],
+        equals: &[("Ingredient", "id", "i0", 1)],
+        rels: &[("HAS_INGREDIENT", 200_000), ("IS_A", 1_260)],
+        ..Stub::EMPTY
+    };
+
+    // Cross-clause right-bound mixed chains (fixed hop followed by var-length /
+    // postfixed quantifier, and var-length followed by fixed hop) must reverse
+    // to seed at the bound endpoint `i`.
+    for query in [
+        "MATCH (i:Ingredient {id: 'i0'}) WITH DISTINCT i MATCH (p:Product)-[:HAS_INGREDIENT]->(:Ingredient)-[:IS_A*0..3]->(i) RETURN count(DISTINCT p)",
+        "MATCH (i:Ingredient {id: 'i0'}) WITH DISTINCT i MATCH (p:Product)-[:HAS_INGREDIENT]->(:Ingredient)-[:IS_A]->{0,3}(i) RETURN count(DISTINCT p)",
+        "MATCH (i:Ingredient {id: 'i0'}) WITH DISTINCT i MATCH (p:Product)-[:IS_A*1..2]->(:Ingredient)-[:HAS_INGREDIENT]->(i) RETURN count(DISTINCT p)",
+    ] {
+        let stmt = relate_front::parse_and_lower(query).expect("parse");
+        let plan = plan_with_stats(stmt, &mut |_| false, &stats).expect("plan");
+        let second_match = match &plan.parts[0].clauses[2] {
+            relate_ir::Clause::Match { patterns, .. } => &patterns[0],
+            other => panic!("expected second MATCH for {query}, got {other:?}"),
+        };
+        let (first, last) = second_match.boundary_nodes().expect("boundary nodes");
+        assert_eq!(
+            first.variable.as_ref().map(ToString::to_string),
+            Some("i".to_string()),
+            "expected cross-clause {query} to reverse to bound i"
+        );
+        assert_eq!(
+            last.variable.as_ref().map(ToString::to_string),
+            Some("p".to_string()),
+            "expected cross-clause {query} to end at p"
+        );
+    }
+
+    // Inline right-bound mixed chain also reverses to the selective endpoint `i`.
+    for query in [
+        "MATCH (p:Product)-[:HAS_INGREDIENT]->(:Ingredient)-[:IS_A*0..3]->(i:Ingredient {id: 'i0'}) RETURN count(DISTINCT p)",
+        "MATCH (p:Product)-[:HAS_INGREDIENT]->(:Ingredient)-[:IS_A]->{0,3}(i:Ingredient {id: 'i0'}) RETURN count(DISTINCT p)",
+    ] {
+        let patterns = patterns_of(query, &stats);
+        let (first, last) = patterns[0].boundary_nodes().expect("boundary nodes");
+        assert_eq!(
+            first.variable.as_ref().map(ToString::to_string),
+            Some("i".to_string()),
+            "expected inline {query} to reverse to selective i"
+        );
+        assert_eq!(
+            last.variable.as_ref().map(ToString::to_string),
+            Some("p".to_string()),
+            "expected inline {query} to end at p"
+        );
+    }
+
+    // Named paths, named var-length rels, and cross-variable inline WHERE
+    // predicates on mixed chains remain locked in written order.
+    for locked in [
+        "MATCH (i:Ingredient {id: 'i0'}) WITH DISTINCT i MATCH path = (p:Product)-[:HAS_INGREDIENT]->(:Ingredient)-[:IS_A*0..3]->(i) RETURN count(path)",
+        "MATCH (i:Ingredient {id: 'i0'}) WITH DISTINCT i MATCH (p:Product)-[:HAS_INGREDIENT]->(:Ingredient)-[r:IS_A*0..3]->(i) RETURN count(r)",
+        "MATCH (i:Ingredient {id: 'i0'}) WITH DISTINCT i MATCH (p:Product)-[:HAS_INGREDIENT]->(m:Ingredient WHERE m.id = p.id)-[:IS_A*0..3]->(i) RETURN count(p)",
+    ] {
+        let stmt = relate_front::parse_and_lower(locked).expect("parse");
+        let plan = plan_with_stats(stmt, &mut |_| false, &stats).expect("plan");
+        let second_match = match &plan.parts[0].clauses[2] {
+            relate_ir::Clause::Match { patterns, .. } => &patterns[0],
+            other => panic!("expected second MATCH for {locked}, got {other:?}"),
+        };
+        let (first, _) = second_match.boundary_nodes().expect("boundary nodes");
+        assert_eq!(
+            first.variable.as_ref().map(ToString::to_string),
+            Some("p".to_string()),
+            "expected locked mixed chain {locked} to stay in written order"
         );
     }
 }

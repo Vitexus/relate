@@ -6,10 +6,11 @@ use std::cell::Cell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
-use relate_executor::{PinHandle, RedoOp};
+use relate_executor::PinHandle;
 use web_time::Instant;
 
 use super::admission;
+use super::gate::AdmittedRedo;
 use super::preflight::commit_preflighted;
 use super::records::{encode_for_append, fail_waiters, CommitSlot, CommitWaiter, Waiters};
 use crate::checkpoint::{begin_commit_publication, lock_wal_checked};
@@ -34,7 +35,7 @@ impl<'a> LeaderGuard<'a> {
                 let mut gc = shared.group.lock()?;
                 let batch = std::mem::take(&mut gc.queue);
                 if batch.is_empty() {
-                    gc.has_leader = false;
+                    gc.end_leadership();
                     guard.shared = None;
                     return Ok(());
                 }
@@ -56,8 +57,7 @@ impl<'a> LeaderGuard<'a> {
         };
         let rest = {
             let mut gc = shared.group.lock().unwrap_or_else(PoisonError::into_inner);
-            gc.has_leader = false;
-            std::mem::take(&mut gc.queue)
+            gc.end_leadership()
         };
         fail_waiters(rest.into_iter().map(|slot| slot.waiter), error);
     }
@@ -78,6 +78,14 @@ pub(crate) struct GroupCommit {
 }
 
 impl GroupCommit {
+    /// The one place leadership ends: clears `has_leader` and hands back
+    /// whatever is still queued (empty on the normal exit, the residue to
+    /// fail on an error or unwind exit).
+    fn end_leadership(&mut self) -> Vec<CommitSlot> {
+        self.has_leader = false;
+        std::mem::take(&mut self.queue)
+    }
+
     /// No leader flushing a batch and nothing waiting to join one —
     /// the drain target [`Database::demote`] (ADR-0440) polls for once
     /// `ensure_writable` has refused every new admission, so this can
@@ -106,18 +114,22 @@ impl GroupCommit {
 }
 
 /// WAL append is the serialize point. Independent waiters share one fsync
-/// (ADR-0019). Conflict is returned to the client (ADR-0017). On success
-/// returns the commit timestamp this record was assigned at admission —
-/// the value the per-batch sink (`GroupBatchCommit`) must rebase onto,
-/// not a re-read of the live commit clock.
+/// (ADR-0019). Conflict is returned to the client (ADR-0017). It takes
+/// only redo the store's commit gate admitted ([`AdmittedRedo`]), and on a
+/// checked folder store records the nodes it wrote as pending once it
+/// landed (ADR-0837 §1). On success returns the commit timestamp this
+/// record was assigned at admission — the value the per-batch sink
+/// (`GroupBatchCommit`) must rebase onto, not a re-read of the live commit
+/// clock.
 pub(crate) fn try_wal_commit(
     shared: &Arc<Shared>,
     snapshot_ts: u64,
     txn_id: u64,
-    ops: Vec<RedoOp>,
+    redo: AdmittedRedo<'_>,
     timing: CommitTiming,
     pin: Option<PinHandle>,
 ) -> Result<u64> {
+    let (ops, landing) = redo.into_parts();
     shared.check_healthy()?;
     crate::ensure_writable(shared)?;
     let (encoded, _wal_workspace) = encode_for_append(shared, &ops)?;
@@ -134,17 +146,23 @@ pub(crate) fn try_wal_commit(
     };
     GroupCommit::commit(shared, slot)?;
     let ts = waiter.wait()?;
+    // ADR-0837 §1: a checked folder store's pending set is bounded by
+    // checkpoints — the commit that passes the bound asks for one, the
+    // same scheduled checkpoint a WAL rotation asks for.
+    if landing.is_some_and(|landing| landing.landed(ts)) {
+        crate::checkpoint::schedule_checkpoint(shared);
+    }
     shared.check_healthy()?;
     Ok(ts)
 }
 
 /// ADR-0210 per-batch commit sink for `CALL { … } IN TRANSACTIONS`: each
-/// batch's redo ops go through the same group-commit pipeline as a whole
-/// statement (`try_wal_commit`), so every batch is WAL-logged and applied
-/// before the next one starts. `snapshot_ts` is the batch's base — the
-/// previous batch's commit (or the statement's start for the first).
+/// batch's admitted redo goes through the same group-commit pipeline as a
+/// whole statement (`try_wal_commit`), so every batch is WAL-logged and
+/// applied before the next one starts. The executor reaches it through
+/// [`super::AdmittingBatch`], which admits each batch first.
 pub(super) struct GroupBatchCommit {
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
     pin: PinHandle,
     /// The last committed batch's own commit timestamp (ADR-0502 §7), or
     /// `None` while no batch has committed — the statement's commit
@@ -154,8 +172,11 @@ pub(super) struct GroupBatchCommit {
     last_commit_ts: Cell<Option<u64>>,
 }
 
-impl relate_executor::BatchCommit for GroupBatchCommit {
-    fn commit_batch(&self, ops: Vec<RedoOp>, snapshot_ts: u64) -> Result<u64> {
+impl GroupBatchCommit {
+    /// Commit one batch's admitted `redo`. `snapshot_ts` is the batch's
+    /// base — the previous batch's commit (or the statement's start for
+    /// the first).
+    pub(super) fn commit(&self, redo: AdmittedRedo<'_>, snapshot_ts: u64) -> Result<u64> {
         let txn_id = self.shared.next_txn_id.fetch_add(1, Ordering::SeqCst);
         // The batch's own assigned commit timestamp, handed back by the
         // commit pipeline — never `graph.commit_ts()` re-read after the
@@ -167,16 +188,14 @@ impl relate_executor::BatchCommit for GroupBatchCommit {
             &self.shared,
             snapshot_ts,
             txn_id,
-            ops,
+            redo,
             CommitTiming::default(),
             Some(self.pin),
         )?;
         self.last_commit_ts.set(Some(commit_ts));
         Ok(commit_ts)
     }
-}
 
-impl GroupBatchCommit {
     /// A sink over `shared` with no batch committed yet — the one
     /// construction, so the tracker always starts unset.
     pub(super) fn new(shared: Arc<Shared>, pin: PinHandle) -> Self {

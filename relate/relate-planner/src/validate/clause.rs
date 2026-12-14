@@ -149,16 +149,10 @@ pub(super) fn check_create_clause(
 pub(super) fn check_merge_clause(
     scope: &mut Scope,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
-    clause: &Clause,
+    pattern: &PathPattern,
+    on_create: &[SetItem],
+    on_match: &[SetItem],
 ) -> Result<()> {
-    let Clause::Merge {
-        pattern,
-        on_create,
-        on_match,
-    } = clause
-    else {
-        unreachable!("clause arm");
-    };
     check_write_patterns(
         scope,
         is_write_procedure,
@@ -692,10 +686,15 @@ pub(super) fn check_conditional_clause(
             ));
         }
     }
-    let next: Env = expected
+    let mut next: Env = expected
         .iter()
         .map(|name| (name.clone(), Binding::Value))
         .collect();
+    for import in &scope.imports {
+        if let Some(binding) = scope.env.get(import) {
+            next.entry(import.clone()).or_insert(*binding);
+        }
+    }
     scope.advance_projection(next, &expected);
 
     Ok(())

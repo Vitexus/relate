@@ -2,7 +2,6 @@
 //! Python conversion (nodes, relationships, points, ordered maps).
 
 use super::*;
-use crate::result::stats_to_map;
 
 /// The keys of a Python dict, in iteration order.
 fn dict_keys(dict: &Bound<'_, PyAny>) -> Vec<String> {
@@ -24,26 +23,31 @@ fn test_write_query_has_no_columns() {
 
 #[test]
 fn test_stats_map_has_all_eleven() {
-    let mut db = new_database(":memory:");
-    let result = raw_query(&mut db, "CREATE (:Person {name: 'Alice'})");
-    let map = stats_to_map(&result.stats);
-    assert_eq!(map.len(), 11);
-    for key in [
-        "nodes_created",
-        "nodes_deleted",
-        "relationships_created",
-        "relationships_deleted",
-        "properties_set",
-        "labels_added",
-        "labels_removed",
-        "indexes_added",
-        "indexes_removed",
-        "constraints_added",
-        "constraints_removed",
-    ] {
-        assert!(map.contains_key(key), "missing stat {key}");
-    }
-    assert_eq!(map["nodes_created"], 1);
+    with_py(|py| {
+        let db = new_database(":memory:");
+        let res = db
+            .execute(py, "CREATE (:Person {name: 'Alice'})", None, false)
+            .unwrap();
+        let py_dict = res.stats(py).unwrap();
+        let map: std::collections::HashMap<String, i64> = py_dict.bind(py).extract().unwrap();
+        assert_eq!(map.len(), 11);
+        for key in [
+            "nodes_created",
+            "nodes_deleted",
+            "relationships_created",
+            "relationships_deleted",
+            "properties_set",
+            "labels_added",
+            "labels_removed",
+            "indexes_added",
+            "indexes_removed",
+            "constraints_added",
+            "constraints_removed",
+        ] {
+            assert!(map.contains_key(key), "missing stat {key}");
+        }
+        assert_eq!(map["nodes_created"], 1);
+    });
 }
 
 #[test]
@@ -52,12 +56,17 @@ fn test_execute_exposes_engine_column_types() {
         let mut db = new_database(":memory:");
         raw_query(&mut db, "CREATE (:P)");
         let typed = db
-            .execute(py, "MATCH (n:P) RETURN n, n.name AS name, 1 AS i", None)
+            .execute(
+                py,
+                "MATCH (n:P) RETURN n, n.name AS name, 1 AS i",
+                None,
+                false,
+            )
             .unwrap();
         assert_eq!(typed.columns, ["n", "name", "i"]);
         assert_eq!(typed.column_types, ["NODE", "ANY", "INTEGER"]);
         let empty = db
-            .execute(py, "MATCH (n:Missing) RETURN n.name AS name", None)
+            .execute(py, "MATCH (n:Missing) RETURN n.name AS name", None, false)
             .unwrap();
         assert_eq!(empty.column_types, ["ANY"]);
     });
@@ -123,10 +132,12 @@ fn database_execute_and_introspection() {
     with_py(|py| {
         let db = new_database(":memory:");
         let created = db
-            .execute(py, "CREATE (:Person)-[:KNOWS]->(:Person)", None)
+            .execute(py, "CREATE (:Person)-[:KNOWS]->(:Person)", None, false)
             .unwrap();
-        assert_eq!(created.stats["nodes_created"], 2);
-        assert_eq!(created.stats.len(), 11);
+        let stats_dict = created.stats(py).unwrap();
+        let stats: std::collections::HashMap<String, i64> = stats_dict.bind(py).extract().unwrap();
+        assert_eq!(stats["nodes_created"], 2);
+        assert_eq!(stats.len(), 11);
         assert_eq!(db.node_count(py).unwrap(), 2);
         assert_eq!(db.relationship_count(py).unwrap(), 1);
         assert_eq!(db.labels(py).unwrap(), vec!["Person"]);
@@ -164,5 +175,25 @@ fn test_returned_map_preserves_engine_key_order() {
         assert_eq!(dict_keys(&dict), vec!["zeta", "alpha", "mid"]);
         let nested = dict.get_item("mid").unwrap();
         assert_eq!(dict_keys(&nested), vec!["y", "b"]);
+    });
+}
+
+#[test]
+fn test_has_columns_and_pylist_data() {
+    with_py(|py| {
+        let db = new_database(":memory:");
+        let res = db
+            .execute(py, "RETURN 1 AS a, 2 AS b", None, false)
+            .unwrap();
+        assert!(res.has_columns());
+        assert_eq!(res.data.bind(py).len(), 1);
+        assert_eq!(
+            res.__repr__(py),
+            "QueryResult(columns=[\"a\", \"b\"], rows=1)"
+        );
+
+        let write_res = db.execute(py, "CREATE (:Thing)", None, false).unwrap();
+        assert!(!write_res.has_columns());
+        assert_eq!(write_res.data.bind(py).len(), 0);
     });
 }

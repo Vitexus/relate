@@ -8,8 +8,7 @@ use std::sync::Arc;
 use web_time::Instant;
 
 use relate_executor::{
-    result_rows_bytes, ExecGraph, ExecRequest, Graph, QueryResult as ExecResult, RedoOp,
-    SnapshotPin, WriteScratch,
+    ExecGraph, ExecRequest, QueryResult as ExecResult, RedoOp, SnapshotPin, WriteScratch,
 };
 
 use crate::checkpoint::{begin_commit_publication, lock_wal_checked};
@@ -21,11 +20,15 @@ use relate_core::tokens::WorkspaceCharge;
 
 mod admission;
 mod bulk_batch;
+mod gate;
 mod group;
 mod preflight;
 mod records;
 
+pub(crate) use gate::{AdmittedRedo, CommitGate, CommitTicket};
+
 use bulk_batch::BulkBatchPlan;
+use gate::AdmittingBatch;
 #[cfg(test)]
 use group::flush_group;
 use group::GroupBatchCommit;
@@ -69,91 +72,140 @@ pub(crate) fn bookmark_sequence(bookmark: &str) -> Option<u64> {
 pub(crate) fn commit_write(
     shared: &Arc<Shared>,
     request: &ExecRequest<'_>,
+    admitted: &crate::plan_coherence::AdmittedPlan,
     parse_plan_ns: u64,
     cancel: &CancelToken,
-) -> Result<(ExecResult, Option<u64>)> {
-    match BulkBatchPlan::prepare(shared, request.plan)? {
-        // ADR-0209 bulk batches run their own clause loop (the batched
-        // commit pipeline): neither of the request's per-statement facts
-        // applies — the bulk loop records no PROFILE metrics, and its
-        // redo ops carry no principal (they are already validated
-        // statement output).
-        Some(plan) => plan.run(shared, request.params, parse_plan_ns, cancel),
-        None => commit_optimistic(shared, request, parse_plan_ns, cancel),
+) -> Result<crate::plan_coherence::Coherent<(ExecResult, Option<u64>)>> {
+    match BulkBatchPlan::prepare(shared, admitted)? {
+        crate::plan_coherence::Coherent::Ready(Some(plan)) => plan
+            .run(shared, request.params, parse_plan_ns, cancel)
+            .map(crate::plan_coherence::Coherent::Ready),
+        crate::plan_coherence::Coherent::Ready(None) => {
+            commit_optimistic(shared, request, admitted, parse_plan_ns, cancel)
+        }
+        crate::plan_coherence::Coherent::StalePlan => {
+            Ok(crate::plan_coherence::Coherent::StalePlan)
+        }
     }
 }
 
-/// The guard-and-pin acquisition every optimistic write commit starts
-/// with: under the publication read guard, check health and pin the
-/// graph. The GraphCell swap protocol requires the pin to be taken while
-/// the publication read guard is held, in ALL paths: the reload-swap path
-/// (follow.rs) checks `snapshot_pinned()` and replaces the graph under
-/// the WRITE lock, so a guardless `pin_now` could interleave between that
-/// check and the replace and leave the statement's pin/reference on a
-/// graph being overwritten in place through the UnsafeCell. The caller
-/// chooses the guard's lifetime — drop it before execution only when
-/// batch commits take the publication WRITE lock from inside `execute`
-/// (ADR-0210); the pin outlives the guard either way (the read-path
-/// pattern, ADR-0137).
-fn acquire_guarded_pin(
-    shared: &Arc<Shared>,
-) -> Result<(crate::shared::ReadGuard<'_>, SnapshotPin<'_>)> {
-    let read_guard = shared.read_guard()?;
-    let pin = shared.graph.pin_now()?;
-    Ok((read_guard, pin))
-}
-
 /// The guard-agnostic execute-on-fresh-scratch step: build a fresh
-/// `WriteScratch` at `snapshot_ts` over the pinned graph and run `f` on
+/// `WriteScratch` at `pin`'s snapshot over the pinned graph and run `f` on
 /// its write view. Returns the scratch's final snapshot timestamp — the
 /// pin's own unless `f` rebased the scratch (ADR-0210 batch commits) —
 /// then `f`'s output, the scratch's redo, and the reservation that keeps
-/// that write workspace admitted through its WAL boundary. The caller holds
-/// the guard/pin its lock protocol requires; this step touches neither.
-fn run_on_scratch<T>(
+/// that write workspace admitted through its WAL boundary — the redo
+/// admitted through `ticket`, the gate the caller entered before it took
+/// its pin (ADR-0837 §1). The caller holds the guard/pin its lock protocol
+/// requires; this step touches neither.
+fn run_on_scratch<'t, T>(
     shared: &Arc<Shared>,
-    snapshot_ts: u64,
+    pin: &SnapshotPin<'_>,
     cancel: &CancelToken,
     ontology_document: Option<&str>,
+    ticket: &'t CommitTicket,
     f: impl FnOnce(&ExecGraph<'_>) -> Result<T>,
-) -> Result<(u64, T, Vec<RedoOp>, WorkspaceCharge)> {
+) -> Result<(u64, T, AdmittedRedo<'t>, WorkspaceCharge)> {
     let scratch = RefCell::new(WriteScratch::new(
-        snapshot_ts,
+        pin.ts(),
         Arc::clone(&shared.next_node_id),
         Arc::clone(&shared.next_rel_id),
     ));
-    let out = {
-        let view = ExecGraph::write(&shared.graph, &scratch)
-            .with_cancel(Some(cancel))
-            .with_ontology_document(ontology_document);
-        f(&view)?
-    };
-    let mut scratch = scratch.into_inner();
-    let final_ts = scratch.snapshot_ts();
-    let (ops, workspace) = scratch.take_redo_with_workspace()?;
-    Ok((final_ts, out, ops, workspace))
+    let view = ExecGraph::write(&shared.graph, &scratch)
+        .with_cancel(Some(cancel))
+        .with_ontology_document(ontology_document);
+    let out = f(&view)?;
+    let (ops, workspace) = scratch.borrow_mut().take_redo_with_workspace()?;
+    let final_ts = scratch.borrow().snapshot_ts();
+    let redo = ticket.admit(shared, pin, &view, final_ts, ops)?;
+    Ok((final_ts, out, redo, workspace))
 }
 
-/// The guard-and-pin ceremony every optimistic write commit starts with:
-/// acquire the guard and pin, then run `f` on the pinned graph at the
-/// pin's snapshot timestamp.
-fn with_pinned_graph<T>(
-    shared: &Arc<Shared>,
-    f: impl FnOnce(&Graph, u64) -> Result<T>,
-) -> Result<T> {
-    let (_read, pin) = acquire_guarded_pin(shared)?;
-    let out = f(&shared.graph, pin.ts());
-    drop(pin);
-    out
-}
-
-struct OptimisticRun {
+struct OptimisticRun<'t> {
     result: ExecResult,
     commit_base_ts: u64,
-    ops: Vec<RedoOp>,
+    redo: AdmittedRedo<'t>,
     execute_ns: u64,
     write_workspace: WorkspaceCharge,
     last_batch_commit_ts: Option<u64>,
+}
+
+fn run_pinned<'t>(
+    shared: &Arc<Shared>,
+    request: &ExecRequest<'_>,
+    admitted: &crate::plan_coherence::AdmittedPlan,
+    ticket: &'t CommitTicket,
+    cancel: &CancelToken,
+) -> Result<crate::plan_coherence::Coherent<OptimisticRun<'t>>> {
+    let timing = shared.timing_on.load(Ordering::Relaxed);
+    // ADR-0210: a statement carrying `CALL { … } IN TRANSACTIONS` commits
+    // each batch through the group-commit pipeline from inside execution,
+    // which needs the publication WRITE lock — so it must not hold the
+    // publication read guard across `execute` (same-thread read→write
+    // would deadlock). The snapshot pin alone keeps the graph version
+    // alive (a pin already outlives the read guard on the read path,
+    // ADR-0137), and timestamped version retention keeps mid-execution
+    // reads consistent while own batches apply at newer timestamps.
+    let batched = relate_planner::plan_contains_in_transactions(request.plan);
+    let crate::plan_coherence::Coherent::Ready(crate::shared::Pinned {
+        guard: read_guard,
+        pin,
+        ..
+    }) = shared.acquire_coherent_pin(admitted, |s| &s.graph)?
+    else {
+        return Ok(crate::plan_coherence::Coherent::StalePlan);
+    };
+    let sink = batched.then(|| GroupBatchCommit::new(Arc::clone(shared), pin.handle()));
+    // The ontology document the statement reads (ADR-0121 §3), captured
+    // with the pin under the publication guard: `db.ontology.get` /
+    // `db.ontology.apply` see this admission-time document even if a
+    // concurrent store-level ontology commit lands mid-statement. A
+    // shared handle — the capture is an `Arc` pointer clone.
+    let ontology_document = shared.ontology.get();
+    // The two lock protocols share one linear flow; `batched` decides
+    // only the guard's lifetime and the batch-commit sink:
+    // - batched: drop the guard BEFORE `execute` — batch commits take
+    //   the publication WRITE lock from inside `execute`, where a held
+    //   read guard would deadlock (the pin outlives the guard, the
+    //   read-path pattern, ADR-0137);
+    // - unbatched: hold the guard across `execute` (it stays in scope
+    //   to the end of the block) — `validate_constraints`'s
+    //   live-theater fallback relies on it (overlay/catalog.rs).
+    if batched {
+        drop(read_guard);
+    }
+    let (commit_base_ts, (result, execute_ns), redo, write_workspace) = run_on_scratch(
+        shared,
+        &pin,
+        cancel,
+        ontology_document.as_deref(),
+        ticket,
+        |view| {
+            let t_exec = timing.then(Instant::now);
+            let mut request = *request;
+            let batches = sink.as_ref().map(|sink| AdmittingBatch {
+                sink,
+                ticket,
+                pin: &pin,
+                view,
+            });
+            request.batch_commit = batches
+                .as_ref()
+                .map(|batches| batches as &dyn relate_executor::BatchCommit);
+            let result = shared.graph.execute(view, &request)?;
+            Ok((result, elapsed_nanos(t_exec)))
+        },
+    )?;
+    let last_batch_commit_ts = sink.as_ref().and_then(GroupBatchCommit::last_commit_ts);
+    drop(pin);
+    Ok(crate::plan_coherence::Coherent::Ready(OptimisticRun {
+        result,
+        commit_base_ts,
+        redo,
+        execute_ns,
+        write_workspace,
+        last_batch_commit_ts,
+    }))
 }
 
 /// Returns the raw executor result beside the statement's commit sequence
@@ -166,91 +218,39 @@ struct OptimisticRun {
 fn commit_optimistic(
     shared: &Arc<Shared>,
     request: &ExecRequest<'_>,
+    admitted: &crate::plan_coherence::AdmittedPlan,
     parse_plan_ns: u64,
     cancel: &CancelToken,
-) -> Result<(ExecResult, Option<u64>)> {
+) -> Result<crate::plan_coherence::Coherent<(ExecResult, Option<u64>)>> {
+    // ADR-0837 §1: the commit gate, entered before the pin and held
+    // through the WAL append, so the state it validates is the state that
+    // lands.
+    let ticket = shared.commit_gate.enter(cancel)?;
     let txn_id = shared.next_txn_id.fetch_add(1, Ordering::SeqCst);
-    let timing = shared.timing_on.load(Ordering::Relaxed);
-    // ADR-0210: a statement carrying `CALL { … } IN TRANSACTIONS` commits
-    // each batch through the group-commit pipeline from inside execution,
-    // which needs the publication WRITE lock — so it must not hold the
-    // publication read guard across `execute` (same-thread read→write
-    // would deadlock). The snapshot pin alone keeps the graph version
-    // alive (a pin already outlives the read guard on the read path,
-    // ADR-0137), and timestamped version retention keeps mid-execution
-    // reads consistent while own batches apply at newer timestamps.
-    let batched = relate_planner::plan_contains_in_transactions(request.plan);
-    // The base timestamp the statement's own final commit conflict-checks
-    // against: the statement's snapshot normally, the last batch's commit
-    // after ADR-0210 rebases.
-    let run = {
-        let (read_guard, pin) = acquire_guarded_pin(shared)?;
-        let sink = batched.then(|| GroupBatchCommit::new(Arc::clone(shared), pin.handle()));
-        // The ontology document the statement reads (ADR-0121 §3), captured
-        // with the pin under the publication guard: `db.ontology.get` /
-        // `db.ontology.apply` see this admission-time document even if a
-        // concurrent store-level ontology commit lands mid-statement. A
-        // shared handle — the capture is an `Arc` pointer clone.
-        let ontology_document = shared.ontology.get();
-        // The two lock protocols share one linear flow; `batched` decides
-        // only the guard's lifetime and the batch-commit sink:
-        // - batched: drop the guard BEFORE `execute` — batch commits take
-        //   the publication WRITE lock from inside `execute`, where a held
-        //   read guard would deadlock (the pin outlives the guard, the
-        //   read-path pattern, ADR-0137);
-        // - unbatched: hold the guard across `execute` (it stays in scope
-        //   to the end of the block) — `validate_constraints`'s
-        //   live-theater fallback relies on it (overlay/catalog.rs).
-        if batched {
-            drop(read_guard);
-        }
-        let (commit_base_ts, (result, execute_ns), ops, write_workspace) = run_on_scratch(
-            shared,
-            pin.ts(),
-            cancel,
-            ontology_document.as_deref(),
-            |view| {
-                let t_exec = timing.then(Instant::now);
-                // The request's own facts ride through; the batch-commit
-                // sink is this path's one addition.
-                let mut request = *request;
-                request.batch_commit = sink
-                    .as_ref()
-                    .map(|s| s as &dyn relate_executor::BatchCommit);
-                let result = shared.graph.execute(view, &request)?;
-                Ok((result, elapsed_nanos(t_exec)))
-            },
-        )?;
-        let last_batch_commit_ts = sink.as_ref().and_then(GroupBatchCommit::last_commit_ts);
-        drop(pin);
-        OptimisticRun {
-            result,
-            commit_base_ts,
-            ops,
-            execute_ns,
-            write_workspace,
-            last_batch_commit_ts,
-        }
+    let crate::plan_coherence::Coherent::Ready(run) =
+        run_pinned(shared, request, admitted, &ticket, cancel)?
+    else {
+        return Ok(crate::plan_coherence::Coherent::StalePlan);
     };
     // The result remains resident after the write commits, until the
     // surface has consumed it. Reserve it before the WAL boundary: once a
     // WAL record is accepted, this request must report its committed write,
     // never turn into a retryable token-limit error.
-    let result_reservation = WorkspaceCharge::retain_with(|| result_rows_bytes(&run.result.rows))?;
+    let result_reservation = crate::token_budget::reserve_result_rows(&run.result.rows)?;
     // The statement's own final commit supersedes any batch's: its
     // timestamp is greater (the sequence is monotonic) and covers the
     // remaining redo. With no final redo (ADR-0502 §7: a batched statement
     // whose redo drained through the sink, or a write-shaped statement that
     // produced none) the bookmark is the last batch's commit timestamp
     // the sink recorded, or `None` when no batch committed.
-    let sequence = if run.ops.is_empty() {
+    let sequence = if run.redo.is_empty() {
         run.last_batch_commit_ts
     } else {
         Some(try_wal_commit(
             shared,
             run.commit_base_ts,
             txn_id,
-            run.ops,
+            run.redo,
             CommitTiming::new(parse_plan_ns, run.execute_ns),
             None,
         )?)
@@ -260,20 +260,28 @@ fn commit_optimistic(
     drop(run.write_workspace);
     result_reservation.transfer_to_ledger();
     shared.check_healthy()?;
-    Ok((run.result, sequence))
+    Ok(crate::plan_coherence::Coherent::Ready((
+        run.result, sequence,
+    )))
 }
 
 /// Apply one replicated record through the shared commit core — the replica
 /// write path's whole choreography, every step delegated to its named
 /// canonical helper (`ensure_writable`, `begin_commit_publication`,
 /// `admit_redo_capacity`, `lock_wal_checked`) beside the group-commit
-/// leader, so the entry is self-fencing like `try_wal_commit`.
+/// leader, so the entry is self-fencing like `try_wal_commit`. On a folder
+/// store whose codec checks commits the record applies unchecked under
+/// the store's turn and its nodes join the pending set
+/// ([`CommitGate::enter_replicated`], ADR-0837 §1).
 pub(crate) fn commit_replicated(
     shared: &Arc<Shared>,
     commit_ts: u64,
     ops: Vec<RedoOp>,
 ) -> Result<u64> {
     crate::ensure_writable(shared)?;
+    // ADR-0837 §1: unchecked, but under a checked folder store's turn,
+    // its nodes recorded as pending once it lands.
+    let replica = shared.commit_gate.enter_replicated(shared, &ops)?;
     let (encoded, _wal_workspace) = encode_for_append(shared, &ops)?;
     let publication = begin_commit_publication(shared)?;
     // Authoritative admission. This path never joins the group-commit
@@ -295,6 +303,9 @@ pub(crate) fn commit_replicated(
         publication,
         TimingSink::Off,
     )?;
+    if replica.is_some_and(|replica| replica.landed(commit_ts)) {
+        crate::checkpoint::schedule_checkpoint(shared);
+    }
     shared.check_healthy()?;
     Ok(committed.last_lsn)
 }

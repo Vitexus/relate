@@ -64,6 +64,16 @@ impl RelReadGuard<'_> {
 pub(crate) struct NodeReadGuard<'a>(IdReadGuard<'a, Chain<LiveNode>>);
 
 impl NodeReadGuard<'_> {
+    /// Whether `id`'s version visible at `ts` exists and carries interned label
+    /// `lid`.
+    #[inline]
+    pub(crate) fn has_label_at(&self, id: NodeId, lid: u32, ts: u64) -> bool {
+        self.0
+            .get(&id)
+            .and_then(|vers| visible_version(vers, ts))
+            .is_some_and(|v| v.live.has_label(lid))
+    }
+
     /// Whether `id`'s version visible at `ts` exists and satisfies `req`.
     #[inline]
     pub(crate) fn admits_labels_at(&self, id: NodeId, ts: u64, req: LabelRequest<'_>) -> bool {
@@ -82,6 +92,19 @@ impl NodeReadGuard<'_> {
                 .any_of
                 .iter()
                 .any(|&(_, lid)| lid.is_some_and(|l| v.live.has_label(l)))
+    }
+
+    /// Borrow an interned property value on `id` visible at `ts` under the held
+    /// per-morsel node read guard (zero per-node lock acquisition or cloning).
+    ///
+    /// Callers must only use this when `Graph::serving_store(ts).is_none()`
+    /// (live MVCC records hold the authoritative properties).
+    #[inline]
+    pub(crate) fn prop_ref_at(&self, id: NodeId, kid: u32, ts: u64) -> Option<&relate_core::Value> {
+        self.0
+            .get(&id)
+            .and_then(|vers| visible_version(vers, ts))
+            .and_then(|v| v.live.props.get(kid))
     }
 }
 

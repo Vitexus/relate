@@ -231,8 +231,8 @@ by surface: Python raises `DataError` for the expression cap,
 `ProgrammingError` for the traversal cap and `OperationalError` for the
 nested-evaluation budget (Bolt and HTTP report the traversal cap as a syntax
 error, 42N06). The expression cap is checked per value: a `range(1, N)` list
-is refused above about 5.6 million elements (5 592 404 elements are
-accepted, one more is refused at the default: a list slot is 48 bytes), while `UNWIND range(1, 9000000)`
+is refused above about 8.4 million elements (8 388 607 elements are
+accepted, one more is refused at the default: a list slot is 32 bytes), while `UNWIND range(1, 9000000)`
 streams and is not. Raising the cap does not make the value cheaper: it is
 still held in memory.
 
@@ -262,15 +262,16 @@ watermarks (a 1M-row `UNWIND` materializes 48 MB in its row buffer).
 ## Safe mode
 
 Safe mode ([ADR-0477](https://github.com/relatedb/relate/blob/main/docs/adr/0477-safe-mode.md))
-is an opt-in policy for agent-driven use. It refuses two statement shapes
+is an opt-in policy for agent-driven use. It refuses three statement shapes
 an agent commonly gets wrong, at admission and before anything runs, as the
-syntax error `SafeModeViolation` (CLI exit 6, HTTP 400/`42N06`, Bolt
-`Neo.ClientError.Statement.SyntaxError`):
+semantic error `SafeModeViolation` (CLI exit 6, HTTP 400/`42000`, Bolt
+`Neo.ClientError.Statement.SemanticError`):
 
 | Refused shape | Exemptions | Remedy |
 |---|---|---|
 | `CREATE`/`MERGE` of a new named node without a label | anonymous `()` endpoints (the relationship-only `CREATE ()-[r:X]->()` form) and endpoints bound earlier in the body | give the node a label, e.g. `CREATE (n:Person)` |
-| a `MATCH` body whose final `RETURN`/`WITH` has no `LIMIT` and no reducing aggregate | constant-only `RETURN`/`WITH`, `SHOW`/`CALL`-only statements, and write tails (`MATCH … SET`/`DELETE`); `collect()` does **not** count as a reducing aggregate because it buffers every row | add `LIMIT <n>`, or return `count(*)`/another reducing aggregate |
+| a `MATCH` body whose final `RETURN`/`WITH` has no `LIMIT` and no reducing aggregate | constant-only `RETURN`/`WITH`, `SHOW`/`CALL`-only statements, and write tails (`MATCH … SET`/`DELETE`); `collect()` does **not** count as a reducing aggregate because it buffers every row, and a grouping key beside an aggregate (`RETURN n.name, count(*)`) is refused because it is one row per distinct key | add `LIMIT <n>`, or return only aggregates such as `count(*)` |
+| an unfiltered whole-store `MATCH (n)` (no label, property map or `WHERE`, on a variable no earlier clause bound) directly followed by a `DELETE`, `DETACH DELETE`, `SET` or `REMOVE` of `n` ([ADR-0849](https://github.com/relatedb/relate/blob/main/docs/adr/0849-safe-mode-refuses-whole-store-write.md)) | any label or property constraint, any `WHERE`, a relationship in the pattern, a variable bound earlier, and any clause between the `MATCH` and the write (`MATCH (n) WITH n LIMIT 10 DELETE n`) | add a label and a `WHERE`, e.g. `MATCH (n:Temp) DETACH DELETE n` |
 
 | | |
 |---|---|

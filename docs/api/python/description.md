@@ -106,3 +106,25 @@ with `srid` and coordinate keys is an ordinary map, never silently
 reinterpreted; build a point with `relate.Point(...)` or `point($coords)`.
 Parameter-shape mistakes (a non-dict `params`, a non-string key) raise
 `relate.ProgrammingError` with wording that says so.
+
+A host that runs stored, user-supplied Cypher on a writable connection can
+arm the engine's read access mode per statement (`execute(...,
+read_only=True)`) or per transaction (`begin(read_only=True)`): a write is
+refused at admission with the AccessMode error before any work is done
+(ADR-0887), so the guarantee is the engine's, not a check of the statement
+text. With a statement timeout it is the embedded contract for untrusted
+stored queries.
+
+A host that manages one store file per tenant guards the open itself
+(ADR-0890): `connect(..., create="must_exist")` never creates — a
+tenant with no store raises with `kind = "StoreNotFound"`, never an
+empty store minted by the read — and `create="must_not_exist"` creates
+only, so two concurrent first opens have exactly one winner (the loser
+raises `kind = "StoreAlreadyExists"`). The default
+`create="if_missing"` keeps today's adopt-or-create behavior; an
+unknown value is a `ProgrammingError`.
+
+An asyncio host calls the synchronous driver through one dedicated owner thread
+per connection (`run_in_executor` on a single-thread executor); the driver
+adds no async API, and the recipe is in the spec's
+[Using the driver from asyncio](spec.md#using-the-driver-from-asyncio).

@@ -8,7 +8,15 @@ with in-process store and WAL. `Database::open_vfs` runs that path on a caller-s
 (ADR-0074). Persistent URIs use the configured `OpenOptions.durability_mode`
 and checkpoint with
 the snapshot codec (Parquet by default when the `parquet` Cargo feature is
-compiled in, JSON GraphData otherwise; ADR-0050, ADR-0105). Close paths —
+compiled in, JSON GraphData otherwise; ADR-0050, ADR-0105). The open's
+create mode (ADR-0890, `OpenOptions::create`) is the embedder's
+per-store guard: a server that serves one `.rl` store per user reads
+with `MustExist` — a request for a user with no store fails with the
+typed store-not-found error instead of minting one, and a store deleted
+underneath the open is never recreated empty — and creates with
+`MustNotExist`, so a duplicate-create race is a typed error, not a
+silent adopt. `IfMissing` (the default of every existing entry point)
+keeps the adopt-or-create behavior. Close paths —
 persist-on-drop and the surfaces' exit checkpoints — run
 `Database::checkpoint_if_pending()`, which writes nothing when the session
 has nothing pending over the published snapshot (ADR-0646); an explicit
@@ -189,6 +197,22 @@ wasm32 (ADR-0836), where the browser surface spells them
 clone takes the destination store's own open request and returns the
 opened clone with its one connection, in the codec it published, every
 failed exit owing the destination the emptiness a failed publish left.
+
+A folder of foreign files opens as a live store through a folder codec
+(ADR-0834): the embedder hands one in through `OpenOptions.folder_codec`, or
+the store names its own in `relate.yaml` (`folder.codec`, optionally pinned
+to a version requirement and a SHA-256) and the open resolves that name
+through the one provider the process installed with
+`relate::folder_codec::set_codec_provider` — so a committed folder
+repository opens by its path alone. The store names a codec and never
+supplies one: the provider answers only codecs its host already has, and a
+missing provider, an unknown name or a pin miss refuses the open with
+`Error::CodecUnresolved` naming the codec. The engine never runs or
+digests a codec: a provider verifies the `sha256` pin of what it will run,
+and a codec handed in through `OpenOptions` is the embedder's to vouch for.
+`folder_codec::is_codec_name` and `folder_codec::check_view_file_name` are
+the names a store, a sidecar and a codec may use. See the
+[runnable folder codec example](examples/folder_codec.md).
 
 Older Native roots with an untyped direct `wal/` cannot be safely reopened or
 reset automatically: a closed independent root at that path can have the same
@@ -489,3 +513,7 @@ Use this surface from Rust applications and from the CLI. The C ABI is
 `relate_*` (`relate-ffi`; ADR-0054).
 
 Plan trees from `EXPLAIN` and `PROFILE` describe a seek-started `MATCH` as a pipeline: the clause operator nests display-only fused children — the index seek step and one `Expand` per hop (ADR-0622). They are narration, not executed operators: execution is unchanged, and a child carries a number only where a real counter measured it (the seek step's seek time and node reads), never a share of the parent's rows, time or memory.
+
+An async host runs the synchronous `Connection` on a blocking task (a thread,
+or `tokio::task::spawn_blocking`) and awaits the answer; the crate adds no
+async API. See the spec's `Connection` section and its runnable example.

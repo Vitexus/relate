@@ -272,8 +272,8 @@ pub fn state_json(graph: &Graph) -> JsonValue {
         .map(|n| {
             json!({
                 "id": n.id,
-                "labels": n.labels,
-                "props": Value::map((*n.properties).clone()).to_json_tagged(),
+                "labels": n.labels(),
+                "props": Value::map((*n.properties()).clone()).to_json_tagged(),
             })
         })
         .collect();
@@ -286,8 +286,8 @@ pub fn state_json(graph: &Graph) -> JsonValue {
                 "id": r.id,
                 "start": r.start,
                 "end": r.end,
-                "type": r.rel_type,
-                "props": Value::map((*r.properties).clone()).to_json_tagged(),
+                "type": r.rel_type(),
+                "props": Value::map((*r.properties()).clone()).to_json_tagged(),
             })
         })
         .collect();
@@ -577,7 +577,7 @@ fn temporal_value() -> impl Strategy<Value = Value> {
     ];
     let values: Vec<Value> = SAMPLES
         .iter()
-        .map(|(kind, text)| Value::Temporal(parse_iso(kind, text).expect("temporal sample parses")))
+        .map(|(kind, text)| Value::temporal(parse_iso(kind, text).expect("temporal sample parses")))
         .collect();
     prop::sample::select(values)
 }
@@ -586,9 +586,9 @@ fn temporal_value() -> impl Strategy<Value = Value> {
 fn point_value() -> impl Strategy<Value = Value> {
     prop_oneof![
         (any::<f64>(), any::<f64>())
-            .prop_map(|(x, y)| Value::Point(PointValue::cartesian_2d(x, y))),
+            .prop_map(|(x, y)| Value::point(PointValue::cartesian_2d(x, y))),
         (any::<f64>(), any::<f64>(), any::<f64>())
-            .prop_map(|(x, y, z)| Value::Point(PointValue::cartesian_3d(x, y, z))),
+            .prop_map(|(x, y, z)| Value::point(PointValue::cartesian_3d(x, y, z))),
     ]
 }
 

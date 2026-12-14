@@ -610,3 +610,16 @@ those numbers.
   and loads directly into memory with zero disk mutations by deferring
   bootstrap sidecar publication to writable opens and attaching an in-memory
   empty read-only WAL. Bootstrapped vaults keep this ADR's path unchanged.
+- [ADR-0877](./0877-markdown-is-the-built-in-folder-codec.md) serves
+  this codec through the one folder host as the built-in `FolderCodec`:
+  the vault's `relate.yaml` and committed ontology become guarded files,
+  older sidecars' relationship identities are read once and rewritten,
+  refusals read `folder codec 'markdown': …`, and two parallel identical
+  relationships refuse the checkpoint instead of collapsing to one link.
+- [ADR-0875](./0875-markdown-vault-inference-and-label-guards.md) revises
+  §2's key inference and §6's label-less refusal: key inference skips a
+  label's resolved body properties (and both codec sides refuse a body
+  property resolved as key), produced file stems and folder paths are
+  bounded before the apply, and the markdown codec switches to
+  `RefusalPoint::Commit` so label-less writes are refused at commit before
+  reaching the WAL.

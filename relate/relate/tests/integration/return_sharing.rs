@@ -10,12 +10,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::common;
+
 use relate::{Database, Value};
 
 fn rows(query: &str) -> Vec<Vec<Value>> {
-    let db = Database::open(":memory:").unwrap();
-    let mut conn = db.connect().unwrap();
-    conn.query(query).unwrap().rows
+    common::rows::rows(&mut common::fixtures::connection(), query)
 }
 
 /// Collects the column-0 payload of every row, expecting one variant.
@@ -115,7 +115,7 @@ fn returned_list_refreshes_node_set_later_in_statement() {
     let [Value::Node(n)] = xs.as_slice() else {
         panic!("expected one node, got {xs:?}");
     };
-    assert_eq!(n.properties.get("v"), Some(&Value::Int(2)));
+    assert_eq!(n.properties().get("v"), Some(&Value::Int(2)));
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn returned_map_refreshes_node_beside_scalar_payloads() {
     let Value::Node(n) = &m["node"] else {
         panic!("expected a node, got {:?}", m["node"]);
     };
-    assert_eq!(n.properties.get("v"), Some(&Value::Int(2)));
+    assert_eq!(n.properties().get("v"), Some(&Value::Int(2)));
     let Value::Map(inner) = &m["inner"] else {
         panic!("expected a map, got {:?}", m["inner"]);
     };
@@ -142,7 +142,7 @@ fn returned_map_refreshes_node_beside_scalar_payloads() {
     let [Value::Node(n)] = xs.as_slice() else {
         panic!("expected one node, got {xs:?}");
     };
-    assert_eq!(n.properties.get("v"), Some(&Value::Int(2)));
+    assert_eq!(n.properties().get("v"), Some(&Value::Int(2)));
     assert_eq!(
         m["ns"],
         Value::List(vec![Value::Int(1), Value::Int(2), Value::Int(3)].into())

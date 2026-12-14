@@ -61,6 +61,27 @@ result = db.execute(query, {
 })
 ```
 
+## Read an index's dimension and similarity function
+
+The default `SHOW INDEXES` columns show `type: VECTOR` but not the
+dimension or similarity function (the same shape as Neo4j). They are in the
+`options` column, under `indexConfig`; read them with `YIELD options`:
+
+```cypher
+SHOW INDEXES YIELD name, type, options
+WHERE type = 'VECTOR'
+RETURN name,
+       options.indexConfig['vector.dimensions'] AS dimensions,
+       options.indexConfig['vector.similarity_function'] AS similarity;
+```
+
+```text
+name  dimensions  similarity
+emb   4           COSINE
+```
+
+The similarity function is reported upper-case.
+
 ## Index-backed search: the SEARCH clause
 
 The examples above score every candidate (`vector.similarity.cosine` + `ORDER
@@ -84,7 +105,18 @@ grammar).
 
 `search` filters candidates by the index's `WITH [...]`-declared properties
 with simple comparisons joined by `AND` — applied before the ranking and the
-`LIMIT`, so the filter cannot be starved by non-matching near neighbours:
+`LIMIT`, so the filter cannot be starved by non-matching near neighbours. The
+filter is also the scan's pre-filter: the exact search evaluates the declared
+predicates on the candidate population first and scores only the surviving
+rows, so a selective filter's cost follows the surviving rows, not the whole
+label (served from a declared `RANGE` index or the engine's lazy equality
+postings when one covers the predicate, else one property read per label
+row). On a BINARY-quantized index (the default) the companion's approximate
+sweep is gated the same way: the survivor set is computed first as a
+one-bit-per-id mask from the served candidate list, and the popcount sweep
+skips every non-surviving row, so a selective filter's estimate pass costs
+~the survivors' codes plus one bit test per coded row. Which rows can be
+returned is unchanged either way:
 
 ```cypher
 MATCH (a:Article)
@@ -94,6 +126,17 @@ SEARCH a IN (VECTOR INDEX article_embed FOR $queryVector
 SCORE AS similarity
 RETURN a.title, similarity;
 ```
+
+The plan shows both halves of this. `EXPLAIN` marks an eligible filtered
+search's `MATCH` operator `filter-first: eligible` in its details — the
+static gate (a single-label node vector index with at least one property
+filter, the engine switch on), never a claim about the run. `PROFILE`
+reports what actually served: the scan operator's
+`VectorScanFilterFirst` counter is `1` when the pre-filter engaged and `0`
+beside a nonzero `VectorScanValue` when the run declined to score-first
+(pending writes in the view, a served candidate list past the engagement
+bound, a non-property filter). See
+[ADR-0894](../adr/0894-filter-first-plan-visibility.md).
 
 Filtering on a property the index does not declare in `WITH [...]` raises
 `WrongPropertyForVectorSearchFilter`. `SKIP` is not allowed on vector searches
@@ -129,6 +172,16 @@ For rank-fusion hybrid retrieval (combining both ranked lists with weighted
 reciprocal rank fusion rather than intersecting them), see Neo4j's
 [hybrid search guide](https://neo4j.com/developer/genai-ecosystem/hybrid-search/) --
 the same WRRF pattern composes over the `SEARCH` clause's `SCORE AS` output.
+
+The `COMBINE` source specification (preview `hybrid-search`, ADR-0379) fuses
+the lists inside one `SEARCH`. Its plan shows what each source did: `EXPLAIN`
+marks every vector source the filter-first gate accepts
+`(filter-first: eligible)` inside the `COMBINE (…)` details, and `PROFILE`
+reports one record per source — its path, kind, index, candidates fetched
+and the scan facts of its kind (a vector source's serving path including
+`filter_first`; a fulltext source's postings read, documents scored and
+corpus warm or built) — beside the fused set's size and workspace charge
+(ADR-0897). Nothing about rows, order or scores changes with `PROFILE`.
 
 ## Hybrid: vector search + graph traversal
 

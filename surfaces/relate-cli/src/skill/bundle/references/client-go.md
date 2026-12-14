@@ -43,6 +43,12 @@ bookmark, _ := conn.Commit()                    // "" when nothing committed
 
 ## Gotchas
 
+- **Read-only means a frozen snapshot** — the handle does not see later commits from a writer, and this client has no live (follow) mode (only the Rust engine and the CLI have). Reopen for a fresh view, or query `relate serve --read-only=live`, which tails the writer's WAL.
+- **A folder store that names its codec opens with no codec argument** —
+  the C ABI registers the installed `kind: codec` extensions at its first
+  path open, so a store whose `relate.yaml` declares `folder.codec` (or
+  whose sidecar records a codec) resolves it; an uninstalled codec or one
+  outside the store's pin fails the open with a `StorageError`.
 - **PROFILE `Actual.Rows` is a `*int64`:** `nil` when the engine did not count the operator's rows (a fold with no tally, ADR-0866) — check for `nil` before dereferencing.
 
 - **Metadata vocabularies are closed** — a `QueryType`, `Namespace`, notification
@@ -56,6 +62,11 @@ bookmark, _ := conn.Commit()                    // "" when nothing committed
   holding `librelate_ffi.dylib` / `.so`. On macOS the linker needs the
   `.dylib` — a Linux `.so` left in `target/debug` fails with
   `unknown file type`.
+- **One transaction per connection** — a second `Begin` fails with `already in a transaction`, and `Query` calls on a connection with an open transaction run inside it (no autocommit beside it). A failed statement fails the
+  transaction (every later statement and commit is refused with
+  `transaction failed; rollback required` until rollback). Concurrent work, or
+  a read that must not join the transaction, goes on another `Connection` from the same `Database`: it reads only
+  committed data and runs its own transactions.
 - **Every value is typed** — `int64` (lossless, 2^53+1 round-trips),
   `string` (interior NULs kept), `[]any` / `map[string]any`, `Node` /
   `Relationship` (element ids, labels / type, properties), `Path`, temporals
@@ -104,6 +115,8 @@ bookmark, _ := conn.Commit()                    // "" when nothing committed
   typed `*relate.Error` refusals, never an empty database. Runnable
   example: `docs/api/go/examples/bundle_bytes.go`.
 - **Statement timeout (ADR-0692):** `conn.SetStatementTimeout(d)` bounds each statement on the connection (`0` clears; the default is none). A statement past it returns an `*Error` with code `…TransactionTimedOutClientConfiguration`; the connection stays usable.
+- **Cancellation (ADR-0906):** `conn.QueryContext(ctx, cypher)` / `conn.QueryParamsContext(ctx, cypher, params)` cancel the running statement when `ctx` ends; the error wraps `ctx.Err()` (`errors.Is(err, context.DeadlineExceeded)`) and the engine's `*Error` (`query cancelled`). `conn.Cancel()` does the same from another goroutine, never waits for the statement, and is a no-op between statements and after `Close`. A cancelled statement inside an explicit transaction fails it like any failed statement: `Rollback`. Runnable example: `docs/api/go/examples/cancel.go`.
+- **Read-only scope (ADR-0887):** `conn.ReadOnly(func() error {...})` runs the body with the connection armed read-only and restores the previous mode: a write is refused at admission with code `Neo.ClientError.Statement.AccessMode` (`42N02`), reads run, a transaction begun and ended inside is read-only, arming only narrows, and a read-only open keeps its own `42N18` refusal. Untrusted-query recipe: read-only scope + statement timeout + a row bound you apply.
 - **Classification without execution (ADR-0773):** `conn.Classify(cypher)` / `conn.ClassifyParams(cypher, params)` plan the statement **as sent** and never execute it: the `Result` carries `QueryType`, `Plan` and `Notifications`, no rows. `Classify("PROFILE CREATE (n)")` answers `QueryTypeWrite` and creates nothing; a syntax error returns the same `*Error` text `Query` reports (no `EXPLAIN` prefix).
 
 ## Spec

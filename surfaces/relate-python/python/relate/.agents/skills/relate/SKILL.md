@@ -40,8 +40,16 @@ write's bookmark is `cursor.consume().bookmark`. Read-only access (multiple read
 per database, no writes or checkpoints):
 `relate.connect(path, read_only=True)` — the store must exist. Readers
 share a **directory** store with one writer; a `.rl` bundle admits one
-process at a time, so a reader beside a live writer fails
-`storage locked: <path>`.
+process at a time, so a reader beside a live writer fails `OperationalError`
+(`storage locked: <path>`).
+
+Create mode (keyword-only, ADR-0890): `relate.connect(path,
+create="must_exist")` never creates — a missing store raises
+`OperationalError` (`kind "StoreNotFound"`, never an empty store minted
+by the read); `create="must_not_exist"` creates only (`kind
+"StoreAlreadyExists"` when the store is there; of concurrent first
+opens exactly one wins). Default `"if_missing"` keeps the
+adopt-or-create behavior; an unknown value is a `ProgrammingError`.
 
 Preview opt-in (keyword-only, ADR-0719): `relate.connect(path,
 preview="ontology")` / `relate.Database(path, preview="ontology")` —
@@ -93,12 +101,19 @@ provably replaced with the correct empty survivor set via the chunk's
 derived per-column min/max zone, and — only when a memo was probed —
 `memo`: `{probes, hits, inserts, refused, bytes, disabled_count}`, the
 expression-memo counters, `kinds` on the root; and, each only when its
-operator ran, `vector_scan` — `{value_scan, companion}`, which path served a
-vector search, so `value_scan: 1` means the companion declined to the exact
-sweep and `companion: 1` the binary companion (on by default for a
+operator ran, `vector_scan` — `{value_scan, companion, filter_first}`, which
+path served a vector search, so `value_scan: 1` means the companion declined
+to the exact sweep and `companion: 1` the binary companion (on by default for a
 BINARY-quantized index; `RELATE_VECTOR_COMPANION=off` sends it back to the
-exact paths) —
-`expand_into` and `hash_join`) and the
+exact paths); `filter_first: 1` beside `value_scan: 1` or `companion: 1` marks a
+filtered search the filter-first pre-filter served (ADR-0894) — the exact
+sweep's fused arm or the companion's survivor-mask arm (ADR-0893) —
+`fulltext_scan` (`{postings_read, docs_scored, corpus_warm, corpus_built}`,
+ADR-0897), `combine` on a `COMBINE` operator (`{fused_entries, fused_bytes,
+sources: [{source, kind, index, candidates, vector_scan | fulltext_scan}]}`:
+each source's own serving path and counts; EXPLAIN marks a
+filter-first-eligible vector source `(filter-first: eligible)` inside the
+`COMBINE (…)` details), `expand_into` and `hash_join`) and the
 operator's remedy-bearing warnings. Reach for `summary.plan` when a query is slow:
 the `actual` numbers and the warnings name the operator to fix.
 `cursor.description` type codes come from the engine-reported column
@@ -150,12 +165,22 @@ params=None)`, mirroring `execute`.
 ## Gotchas
 
 - `:memory:` vanishes on close — use a path for durable work.
+- **A folder store that names its codec opens with no codec argument** —
+  `relate.yaml` `folder.codec: lines` (or `{name, version, sha256}`):
+  importing `relate` registers the installed `kind: codec` extensions
+  (`relate extension install`) as the codec provider. An uninstalled codec
+  raises `folder codec 'F' is not available`; a package outside the pin
+  (version, or executable SHA-256) raises `… does not match the store's
+  pin`. The store never supplies a codec; only installed packages run.
 - One writer per database; multiple read-only processes are fine.
 - Connections are thread-affine (`threadsafety` 1): use one only on the
   thread that opened it — any other thread gets a `ProgrammingError` (not
   fatal for the owning thread), and a foreign-thread drop is safe. In
   threaded servers, own the connection on one dedicated worker thread (or
-  use `:memory:` per thread).
+  use `:memory:` per thread). From asyncio, that thread is a
+  `ThreadPoolExecutor(max_workers=1)`: open, query and close the connection
+  through `loop.run_in_executor` on it (not `asyncio.to_thread`, whose worker
+  varies per call); the query call releases the GIL.
 - Errors carry the engine's classification on every `relate.Error`:
   `e.neo4j_code`, `e.gql_status`, `e.stage` (`compile`/`runtime`/
   `internal`) and `e.retryable` — retry a transaction only when
@@ -190,5 +215,7 @@ params=None)`, mirroring `execute`.
 
 Full spec: https://github.com/relatedb/relate — `docs/api/python/`.
 - **Statement timeout (ADR-0692):** `conn.statement_timeout = seconds` bounds each statement on the connection (`None`/`0` clears; the default is none). A statement past it raises `OperationalError` (`query timed out after …`); the connection stays usable.
+- **Cancel (ADR-0906):** `conn.cancel()` ends the running statement and is the one connection method callable from another thread. The statement raises `OperationalError` (`query cancelled`); the connection stays usable. A cancel between statements does nothing, so repeat it until the statement returns; a no-op after `close()`.
+- **Read-only statements and transactions (ADR-0887):** `conn.execute(q, params, read_only=True)` refuses a write for that statement; `conn.begin(read_only=True)` does so for a transaction until `commit()`/`rollback()`. A refused write raises `OperationalError` (`kind == "AccessMode"`, 42N02) at admission and writes nothing; it narrows only and never lifts a `read_only=True` handle. Pair with `statement_timeout` to run untrusted stored queries.
 - **Memory charge (ADR-0042):** `conn.memory_usage()` returns `relate.MemoryUsage(used, limit)` — the logical graph+index bytes the `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` cap is enforced on (a vector is `16 + 2|4|8·dim`), not RSS; `limit` is `None` when unlimited.
 - **Safety limits (env, read at `connect()`):** there are no kwargs; set `RELATE_EXPRESSION_MEMORY_LIMIT` (default 256 MiB; `none`/`0` = no cap) or `RELATE_MAX_TRAVERSAL_DEPTH` (default 500, 1–10000) in `os.environ` **before** `relate.connect(...)`. Refusals say `--expression-memory-limit` / `--max-traversal-depth` (the CLI spelling) and raise `DataError` / `ProgrammingError`; the 1 000 000-pass nested-evaluation budget raises `OperationalError` and has no setting. An unbounded `*` is exempt from the traversal cap; only an explicit bound above it is refused.

@@ -47,12 +47,7 @@ transaction. `--read-only` is the fence for that.
   `local-callables` (`DEFINE PROCEDURE`/`DEFINE FUNCTION`),
   `mixed-label-syntax` (colon-conjunction, GQL label symbols and
   `IS` may mix within a clause's label expressions — ADR-0456),
-  `chronological-comparisons` (Cypher 25's `IS [NOT] BEFORE | AFTER |
-  SAME INSTANT | SAME REPRESENTATION` temporal comparisons — ADR-0467,
-  reopened per ADR-0756),
-  `coll-zip` (the `coll.zip` function, ADR-0497's name gate — while
-  off the name is the ordinary unknown-function rejection with no
-  `SHOW FUNCTIONS` row), `path-concatenation` (`p1 || p2` path
+  `path-concatenation` (`p1 || p2` path
   concatenation joining two paths at a shared boundary node, ADR-0637 —
   while off, `||` on paths keeps the existing `||` operand type error),
   `gql-value` (`VALUE x = 1, y = 2` constant
@@ -62,11 +57,18 @@ transaction. `--read-only` is the fence for that.
   constructor, ADR-0637, ADR-0872), `varlen-param-bounds` (a parameter as a
   variable-length bound: `[:R*1..$n]`, `*$n`, `*$lo..$hi` — an extension,
   Neo4j rejects it; off, the parameter keeps its floor refusal, ADR-0869), and
-  `ontology` — the four `db.ontology.*` procedures (ADR-0378); while it is
-  disabled they fail with
+  `ontology` — the four `db.ontology.*` procedures (ADR-0378) plus MCP's
+  `get_ontology` (ADR-0912); while it is disabled the procedures fail with
   `preview feature 'ontology' is not enabled`, `SHOW PROCEDURES` omits
-  them, and `dbms.listCapabilities` lists no `ontology.supported_version`
-  row (ADR-0741).
+  them, `dbms.listCapabilities` lists no `ontology.supported_version`
+  row (ADR-0741), and MCP hides `get_ontology` — and `ontology-tools`
+  (ADR-0912), which independently gates MCP's `--tools list|search` ontology
+  tool exposure (catalog tools and discovery meta-tools); while
+  `ontology-tools` is disabled, MCP hides all ontology catalog and discovery
+  tools and explicit `relate serve --mcp … --tools list|search` fails closed
+  at startup. Under `--read-only`, MCP also hides `CANONICAL_WRITE_QUERY`
+  tools and `run_write_tool`, and `CANONICAL_READ_QUERY` tools are always
+  runtime-gated against mutations.
 - The engine caps the live graph and indexes with
   `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` / `--logical-graph-size-limit`
   (logical bytes; 0/unset = unlimited) — set it for untrusted
@@ -116,7 +118,9 @@ transaction. `--read-only` is the fence for that.
 - Directory backup: `relate clone ./mydata ./my-clone`. This opens the
   directory read-only, writes a checkpoint only into the new directory, and
   exits. It can run beside a writer. The clone is the LSN visible at open
-  and does not follow later commits. Refused for `:memory:`.
+  and does not follow later commits. Refused for `:memory:`. It copies
+  Relate stores only; a Neo4j `.dump` is refused (restore it into a temporary
+  Neo4j and `relate pull` it, see the pull reference).
 - Move a directory to a single file and back: `relate clone ./mydata
   ./backup.rl`, later `relate clone ./backup.rl ./restored`
   (ADR-0282). Read-only source, destination must not exist, codec
@@ -126,7 +130,9 @@ transaction. `--read-only` is the fence for that.
   (a writer-held `.rl` source fails locked). The WAL and snapshot are one
   unit — never copy a snapshot without its WAL.
 - Snapshot before large destructive operations so a mistake is a file copy
-  away from undo.
+  away from undo. Backups are never automatic: a silent clone before every
+  mutation would copy a multi-GB store per statement — take the backup
+  explicitly when you want one.
 
 ## Destructive operations
 

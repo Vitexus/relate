@@ -63,6 +63,72 @@ public class DatabaseTest {
     }
 
     @Test
+    void readOnlyScopeRefusesWritesAndRestores() {
+        Database db = Database.open(":memory:");
+        Database.Connection conn = db.connect();
+        RelateException e = assertThrows(RelateException.class,
+                () -> conn.readOnly(() -> conn.query("CREATE (:Probe {k: 1})")));
+        assertEquals("Neo.ClientError.Statement.AccessMode", e.getCode());
+        assertEquals(1, ((Number) conn.readOnly(() -> conn.query("RETURN 1 AS n"))
+                .rows().get(0).get(0)).intValue());
+        // The mode is restored: the connection writes again, nothing leaked.
+        conn.query("CREATE (:Probe {k: 1})");
+        assertEquals(1, ((Number) conn.query("MATCH (n:Probe) RETURN count(n) AS n")
+                .rows().get(0).get(0)).intValue());
+    }
+
+    @Test
+    void readOnlyScopeCoversATransactionNestsAndRestoresOnThrow() {
+        Database db = Database.open(":memory:");
+        Database.Connection conn = db.connect();
+        assertThrows(RelateException.class, () -> conn.readOnly(() -> {
+            conn.begin();
+            try {
+                conn.query("CREATE (:Probe)");
+            } finally {
+                conn.rollback();
+            }
+            return null;
+        }));
+        // A nested scope restores the outer read mode, not write.
+        conn.readOnly(() -> {
+            conn.readOnly(() -> conn.query("RETURN 1 AS n"));
+            assertThrows(RelateException.class, () -> conn.query("CREATE (:Probe)"));
+            return null;
+        });
+        // An exception in the body still restores the mode.
+        assertThrows(IllegalStateException.class, () -> conn.readOnly(() -> {
+            throw new IllegalStateException("boom");
+        }));
+        conn.query("CREATE (:Probe)");
+    }
+
+    @Test
+    void overlappingReadOnlyScopesKeepTheModeArmed() throws Exception {
+        Database db = Database.open(":memory:");
+        Database.Connection conn = db.connect();
+        java.util.concurrent.CountDownLatch inside = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CompletableFuture<RelateException> first =
+                java.util.concurrent.CompletableFuture.supplyAsync(() -> assertThrows(RelateException.class,
+                        () -> conn.readOnly(() -> {
+                            inside.countDown();
+                            try {
+                                release.await();
+                            } catch (InterruptedException e) {
+                                throw new IllegalStateException(e);
+                            }
+                            return conn.query("CREATE (:Probe)");
+                        })));
+        inside.await();
+        // A second scope ends while the first still runs: it must not lift the first's refusal.
+        conn.readOnly(() -> conn.query("RETURN 1 AS n"));
+        release.countDown();
+        assertEquals("Neo.ClientError.Statement.AccessMode", first.get().getCode());
+        conn.query("CREATE (:Probe)");
+    }
+
+    @Test
     void setNamespaceCaseInsensitive() {
         Database db = Database.open(":memory:");
         Database.Connection conn = db.connect();
@@ -285,7 +351,15 @@ public class DatabaseTest {
                 + "\"budget_fraction\":0.5},\"frontier_decline\":\"table-budget\",\"start\":null,"
                 + "\"memo\":{\"probes\":20,\"hits\":18,\"inserts\":2,\"refused\":1,"
                 + "\"bytes\":4096,\"disabled_count\":1,\"kinds\":[\"datetime\"]},"
-                + "\"vector_scan\":{\"value_scan\":22,\"companion\":28},"
+                + "\"vector_scan\":{\"value_scan\":22,\"companion\":28,\"filter_first\":29},"
+                + "\"fulltext_scan\":{\"postings_read\":30,\"docs_scored\":31,"
+                + "\"corpus_warm\":32,\"corpus_built\":33},"
+                + "\"combine\":{\"fused_entries\":34,\"fused_bytes\":35,\"sources\":["
+                + "{\"source\":\"0\",\"kind\":\"vector\",\"index\":\"v\",\"candidates\":36,"
+                + "\"vector_scan\":{\"value_scan\":1,\"companion\":0,\"filter_first\":1}},"
+                + "{\"source\":\"1\",\"kind\":\"fulltext\",\"index\":\"f\",\"candidates\":37,"
+                + "\"fulltext_scan\":{\"postings_read\":2,\"docs_scored\":3,"
+                + "\"corpus_warm\":1,\"corpus_built\":0}}]},"
                 + "\"expand_into\":{\"probes\":23,\"reversed\":24},"
                 + "\"hash_join\":{\"build_rows\":25,\"probe_rows\":26,"
                 + "\"semi_mask_rejected\":27},"
@@ -308,6 +382,18 @@ public class DatabaseTest {
         assertEquals(java.util.List.of("datetime"), a.memo.kinds);
         assertEquals(22, a.vectorScan.valueScan);
         assertEquals(28, a.vectorScan.companion);
+        assertEquals(29, a.vectorScan.filterFirst);
+        assertEquals(31, a.fulltextScan.docsScored);
+        assertEquals(33, a.fulltextScan.corpusBuilt);
+        assertEquals(34, a.combine.fusedEntries);
+        assertEquals(35, a.combine.fusedBytes);
+        assertEquals(2, a.combine.sources.size());
+        assertEquals("vector", a.combine.sources.get(0).kind);
+        assertEquals(1, a.combine.sources.get(0).vectorScan.filterFirst);
+        assertNull(a.combine.sources.get(0).fulltextScan);
+        assertEquals("f", a.combine.sources.get(1).index);
+        assertEquals(3, a.combine.sources.get(1).fulltextScan.docsScored);
+        assertNull(a.combine.sources.get(1).vectorScan);
         assertEquals(23, a.expandInto.probes);
         assertEquals(24, a.expandInto.reversed);
         assertEquals(25, a.hashJoin.buildRows);

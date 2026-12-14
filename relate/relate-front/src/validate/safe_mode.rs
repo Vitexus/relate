@@ -17,6 +17,9 @@ use crate::agg::{
 };
 use crate::ast::collect::{clause_node_names, projected_node_scope};
 use crate::ast::naming::effective_expr;
+use crate::validate::UniqueNodeKey;
+
+mod write_tail;
 
 /// The opt-in safe-mode shape rules (LABS-680, ADR-0477).
 ///
@@ -28,7 +31,7 @@ use crate::ast::naming::effective_expr;
 /// battery, so it sees every nested body at every depth before anything
 /// lowers.
 ///
-/// Two guardrails:
+/// Three guardrails:
 ///
 /// 1. **Label-less new nodes.** A `CREATE`/`MERGE` node pattern with a
 ///    variable outside the live scope at the write and no label is refused.
@@ -42,9 +45,15 @@ use crate::ast::naming::effective_expr;
 ///    refuses even beside a reducing aggregate, because collect() buffers
 ///    and returns every row. A constant-only `RETURN 1`, a SHOW/CALL-only
 ///    statement, and a write tail (`WITH … SET`/`DELETE`) are exempt.
+/// 3. **Whole-store writes** (ADR-0849). A non-optional `MATCH (n)` with no
+///    label, property map or `WHERE`, on a variable no earlier clause
+///    bound, directly followed by a `DELETE`, `DETACH DELETE`, `SET` or
+///    `REMOVE` of `n` is refused; any narrowing or intervening clause
+///    keeps it legal.
 pub(crate) fn validate_statement_shape(
     clauses: &[Clause],
     safe_mode: bool,
+    unique_keys: &[UniqueNodeKey],
 ) -> Result<(), EngineError> {
     // The bool resolves to the default feature set carried on the one
     // registry. The `SafetyFeature` vocabulary and its default flag are the
@@ -52,7 +61,7 @@ pub(crate) fn validate_statement_shape(
     // selects a subset of these rows without moving any guardrail code.
     for (_, check, default_on) in SAFETY_CHECKS {
         if safe_mode && *default_on {
-            check(clauses)?;
+            check(clauses, unique_keys)?;
         }
     }
     Ok(())
@@ -62,13 +71,15 @@ pub(crate) fn validate_statement_shape(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SafetyFeature {
     /// Guardrail 1: label-less new nodes.
-    RefuseLabelLessCreate,
+    LabelLessCreate,
     /// Guardrail 2: unbounded reads.
-    RefuseUnboundedRead,
+    UnboundedRead,
+    /// Guardrail 3: an unfiltered whole-store `MATCH (n)` feeding a write.
+    WholeStoreWrite,
 }
 
 /// The per-guardrail check signature.
-type ShapeCheck = fn(&[Clause]) -> Result<(), EngineError>;
+type ShapeCheck = fn(&[Clause], &[UniqueNodeKey]) -> Result<(), EngineError>;
 
 /// The feature-to-check table: one row per guardrail, in error-precedence
 /// order (the historical label check runs before the read check). The third
@@ -76,13 +87,14 @@ type ShapeCheck = fn(&[Clause]) -> Result<(), EngineError>;
 /// declarative `--safe=<feature list>` will select a subset of these rows.
 const SAFETY_CHECKS: &[(SafetyFeature, ShapeCheck, bool)] = &[
     (
-        SafetyFeature::RefuseLabelLessCreate,
+        SafetyFeature::LabelLessCreate,
         validate_labeled_writes,
         true,
     ),
+    (SafetyFeature::UnboundedRead, validate_bounded_reads, true),
     (
-        SafetyFeature::RefuseUnboundedRead,
-        validate_bounded_reads,
+        SafetyFeature::WholeStoreWrite,
+        write_tail::validate_whole_store_writes,
         true,
     ),
 ];
@@ -110,7 +122,10 @@ fn safe_mode_violation(shape: &str, remedy: &str) -> EngineError {
 /// existing node (a `CREATE` over it stays subject to the guardrail). `WITH *`
 /// keeps the current scope and adds its other projections, via
 /// [`projected_node_scope`]'s star handling.
-fn validate_labeled_writes(clauses: &[Clause]) -> Result<(), EngineError> {
+fn validate_labeled_writes(
+    clauses: &[Clause],
+    _unique_keys: &[UniqueNodeKey],
+) -> Result<(), EngineError> {
     let mut scope: IdentHashSet<SmallName> = IdentHashSet::default();
     for clause in clauses {
         match clause {
@@ -218,7 +233,10 @@ fn check_element_labeled(
 }
 
 /// Guardrail 2: a read that starts with MATCH must bound its result.
-fn validate_bounded_reads(clauses: &[Clause]) -> Result<(), EngineError> {
+fn validate_bounded_reads(
+    clauses: &[Clause],
+    unique_keys: &[UniqueNodeKey],
+) -> Result<(), EngineError> {
     // The body's own final projection drives the write-tail check.
     if let Some((position, _, _)) = last_projection(clauses) {
         // A write tail (`WITH … SET`/`CREATE`/`DELETE`) is the point of the
@@ -261,13 +279,18 @@ fn validate_bounded_reads(clauses: &[Clause]) -> Result<(), EngineError> {
     }
     // A pattern comprehension reads the whole graph wherever it sits (a
     // projection item, a `WHERE`/`ORDER BY`); only a `LIMIT` bounds it, so no
-    // aggregate exemption applies.
+    // aggregate or unique-key exemption applies.
     if has_pattern_comprehension_read(clauses) {
         return Err(safe_mode_violation(
             UNBOUNDED_READ_SHAPE,
             "add `LIMIT <n>` — a pattern comprehension reads the whole graph, so an \
              aggregate does not bound it",
         ));
+    }
+    // A single-node lookup pinned by equality on every property of an active
+    // node uniqueness or node-key constraint returns at most one row.
+    if is_unique_key_lookup(clauses, unique_keys) {
+        return Ok(());
     }
     // The projection *immediately* before the final one bounds the stream:
     // its own `LIMIT` caps it, or it reduces every item (`WITH count(n) AS c`)
@@ -314,8 +337,9 @@ fn validate_bounded_reads(clauses: &[Clause]) -> Result<(), EngineError> {
     }
     Err(safe_mode_violation(
         UNBOUNDED_READ_SHAPE,
-        "add `LIMIT <n>`, or return an aggregate such as `count(*)`, so the read has \
-         a bounded result",
+        "add `LIMIT <n>`, or return only aggregates such as `count(*)` (a grouping key \
+         beside an aggregate, as in `RETURN n.name, count(*)`, returns one row per \
+         distinct key, so it is still unbounded)",
     ))
 }
 
@@ -468,6 +492,159 @@ fn last_projection(clauses: &[Clause]) -> Option<(usize, &Option<Expr>, &[Return
     found
 }
 
+/// Whether `clauses` is a single-node lookup pinned by equality on every
+/// property of at least one active node uniqueness or node-key constraint.
+/// Any row-multiplying clause (`UNWIND`, `LOAD CSV`, `CALL`, second `MATCH`),
+/// relationship pattern, or disjunction declines so the exemption stays
+/// strictly bounded to at most one row.
+fn is_unique_key_lookup(clauses: &[Clause], unique_keys: &[UniqueNodeKey]) -> bool {
+    if unique_keys.is_empty() {
+        return false;
+    }
+    let mut single_match = None;
+    for clause in clauses {
+        match clause {
+            Clause::Match(mc) => {
+                if single_match.is_some() {
+                    return false;
+                }
+                single_match = Some(mc);
+            }
+            Clause::Unwind(_)
+            | Clause::LoadCSV(_)
+            | Clause::CallProcedure(_)
+            | Clause::CallSubquery(_) => return false,
+            _ => {}
+        }
+    }
+    let Some(mc) = single_match else {
+        return false;
+    };
+    if mc.search.is_some() || mc.pattern.len() != 1 {
+        return false;
+    }
+    let path = &mc.pattern[0].node;
+    if path.elements.len() != 1 {
+        return false;
+    }
+    let PatternElement::Node(node) = &path.elements[0] else {
+        return false;
+    };
+    let mut required_labels = IdentHashSet::<SmallName>::default();
+    if let Some(le) = &node.label_expr {
+        collect_required_labels(&le.node, &mut required_labels);
+    }
+    if required_labels.is_empty() {
+        return false;
+    }
+    let mut pinned_props = IdentHashSet::<SmallName>::default();
+    let var = node.variable.as_ref();
+    for (prop, rhs) in &node.properties {
+        if !rhs_disqualifies_unique_key(rhs, var) {
+            pinned_props.insert(prop.clone());
+        }
+    }
+    if let Some(var) = var {
+        for where_expr in [
+            node.where_expr.as_ref(),
+            path.where_expr.as_ref(),
+            mc.where_expr.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            collect_equality_pinned_props(where_expr, var, &mut pinned_props);
+        }
+    }
+    unique_keys.iter().any(|uk| {
+        !uk.properties.is_empty()
+            && required_labels
+                .iter()
+                .any(|l| l.with_str(|s| s == uk.label))
+            && uk
+                .properties
+                .iter()
+                .all(|prop| pinned_props.iter().any(|p| p.with_str(|s| s == prop)))
+    })
+}
+
+fn collect_required_labels(expr: &relate_parser::LabelExpr, out: &mut IdentHashSet<SmallName>) {
+    match expr {
+        relate_parser::LabelExpr::Label(name) => {
+            out.insert(name.clone());
+        }
+        relate_parser::LabelExpr::And(terms) => {
+            for term in terms {
+                collect_required_labels(term, out);
+            }
+        }
+        relate_parser::LabelExpr::Wildcard
+        | relate_parser::LabelExpr::Dynamic(_)
+        | relate_parser::LabelExpr::Not(_)
+        | relate_parser::LabelExpr::Or(_) => {}
+    }
+}
+
+fn collect_equality_pinned_props(expr: &Expr, var: &SmallName, out: &mut IdentHashSet<SmallName>) {
+    match &expr.unparen().kind {
+        ExprKind::Binary(bin) if bin.op.eq_ignore_ascii_case("AND") => {
+            collect_equality_pinned_props(&bin.left, var, out);
+            collect_equality_pinned_props(&bin.right, var, out);
+        }
+        ExprKind::Comparison(cmp) if cmp.op == "=" => {
+            if let Some(prop) = var_static_property(&cmp.left, var) {
+                if !rhs_disqualifies_unique_key(&cmp.right, Some(var)) {
+                    out.insert(prop.clone());
+                }
+            } else if let Some(prop) = var_static_property(&cmp.right, var) {
+                if !rhs_disqualifies_unique_key(&cmp.left, Some(var)) {
+                    out.insert(prop.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn var_static_property<'a>(expr: &'a Expr, var: &SmallName) -> Option<&'a SmallName> {
+    let ExprKind::Property(prop) = &expr.unparen().kind else {
+        return None;
+    };
+    if prop.key_expr.is_some() {
+        return None;
+    }
+    match &prop.expr.unparen().kind {
+        ExprKind::Variable(name) if name == var => Some(&prop.property),
+        _ => None,
+    }
+}
+
+/// True when a unique-key equality RHS cannot be treated as a single scalar key:
+/// it references the matched node variable itself (`p.code = p.other`), embeds
+/// a graph-reading expression (pattern comprehension, pattern predicate, or
+/// `EXISTS`/`COUNT`/`COLLECT` subquery), or fails the expression walk.
+fn rhs_disqualifies_unique_key(expr: &Expr, var: Option<&SmallName>) -> bool {
+    let mut disqualified = false;
+    let walked = crate::ast::tree::walk_expr(expr, &mut |e| {
+        match &e.kind {
+            ExprKind::Variable(name) if var.is_some_and(|target| name == target) => {
+                disqualified = true;
+            }
+            ExprKind::PatternComprehension(_)
+            | ExprKind::PatternPredicate(_)
+            | ExprKind::ExistsSubquery(_)
+            | ExprKind::CountSubquery(_)
+            | ExprKind::CollectSubquery(_) => {
+                disqualified = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    // Fail closed if the expression walk itself errors (e.g. depth cap).
+    walked.is_err() || disqualified
+}
+
 /// The clauses whose presence after a projection makes the tail a write.
 #[cfg(test)]
 mod tests {
@@ -605,8 +782,9 @@ mod tests {
             "MATCH (n) WITH count(n) AS c RETURN c",
             // A LIMIT on the immediately-preceding projection bounds it too.
             "MATCH (n) WITH n LIMIT 5 RETURN n",
-            "MATCH (n) SET n.seen = true",
-            "MATCH (n) DELETE n",
+            // A write tail is not a read (the whole-store form is ADR-0849's).
+            "MATCH (n:Temp) SET n.seen = true",
+            "MATCH (n:Temp) DELETE n",
             "MATCH (n) WITH n SET n.seen = true",
             "MATCH (n) WITH n LIMIT 5 RETURN n LIMIT 5",
             "WITH 1 AS n RETURN n",
@@ -684,6 +862,13 @@ mod tests {
             let error = parse_and_lower_safe(query).unwrap_err();
             assert!(error.contains("SafeModeViolation"), "{query}: {error}");
             assert!(error.contains("unbounded read"), "{query}: {error}");
+            // The remedy names the grouping key, not "return an aggregate",
+            // which the statement already did.
+            assert!(error.contains("grouping key"), "{query}: {error}");
+            assert!(
+                error.contains("one row per distinct key"),
+                "{query}: {error}"
+            );
         }
         // All-aggregate (or constant) projections reduce to one row per group.
         for query in [

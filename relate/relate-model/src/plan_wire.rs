@@ -11,8 +11,8 @@ use super::plan_args::{
 };
 use super::plan_keys;
 use super::plan_metrics_wire::{
-    KernelRungWire, PlanExpandIntoWire, PlanFrontierWire, PlanHashJoinWire, PlanInTxWire,
-    PlanMetricsWire, PlanPhasesWire, PlanProfiledFacts, PlanReadsWire, PlanStartWire,
+    KernelRungWire, PlanExpandIntoWire, PlanFrontierWire, PlanFulltextScanWire, PlanHashJoinWire,
+    PlanInTxWire, PlanMetricsWire, PlanPhasesWire, PlanProfiledFacts, PlanReadsWire, PlanStartWire,
     PlanVectorScanWire,
 };
 use super::plan_warning::PlanWarning;
@@ -110,11 +110,12 @@ impl PlanNodeWire<'_> {
 /// claim a planner this engine does not run.
 pub const NEO4J_PLANNER_IMPL: &str = "relate";
 
-/// The Cypher language version the plan's `version` arg reports (ADR-0357):
-/// this engine's front-end is openCypher 5-compatible (ADR-0046), so the
-/// Neo4j-shaped `version` arg says `5` — the language version, not a
-/// product version.
-pub const CYPHER_VERSION: &str = "5";
+/// The Cypher language version the plan's `version` arg and the
+/// representation header report (ADR-0882): the language the statement ran
+/// under. The engine runs one — Cypher 25 (ADR-0002) — and refuses a
+/// `CYPHER 5` preamble, so the one constant is the whole truth; the
+/// language version, not a product version.
+pub const CYPHER_VERSION: &str = "25";
 
 /// One optional PROFILE-only integer metric key, decoded: absent → `None`,
 /// present on a PROFILE node → `Some(value)`, present on a non-PROFILE node →
@@ -405,11 +406,11 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
     let zone_skips = profile_optional_int(args, has_metrics, plan_keys::ZONE_SKIPS).unwrap_or(0);
     let peak_working_set_bytes =
         profile_optional_int(args, has_metrics, plan_keys::PEAK_WORKING_SET_BYTES).unwrap_or(0);
-    let statement_peak_working_set_bytes = profile_optional_int(
-        args,
-        has_metrics,
-        plan_keys::STATEMENT_PEAK_WORKING_SET_BYTES,
-    );
+    // StatementPeakWorkingSetBytes is a statement-root PROFILE metric (ADR-0871),
+    // so multi-part roots (`Union` / `UnionAll` / `Next`) carry it even when the
+    // root itself has no per-clause `metrics` (`has_metrics == false`).
+    let statement_peak_working_set_bytes =
+        optional_int(args, plan_keys::STATEMENT_PEAK_WORKING_SET_BYTES);
     let expand_into = decode_metric_group(
         args,
         has_metrics,
@@ -433,11 +434,26 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
         args,
         has_metrics,
         plan_keys::VECTOR_SCAN_GROUP_KEYS,
-        |[value_scan, companion]| PlanVectorScanWire {
+        |[value_scan, companion, filter_first]| PlanVectorScanWire {
             value_scan: metric_u64(value_scan),
             companion: metric_u64(companion),
+            filter_first: metric_u64(filter_first),
         },
     );
+    // ADR-0897 §9: the fulltext scans' work facts and the COMBINE clause's
+    // per-source records ride the same all-or-none, PROFILE-only policy.
+    let fulltext_scan = decode_metric_group(
+        args,
+        has_metrics,
+        plan_keys::FULLTEXT_SCAN_GROUP_KEYS,
+        |[postings_read, docs_scored, corpus_warm, corpus_built]| PlanFulltextScanWire {
+            postings_read: metric_u64(postings_read),
+            docs_scored: metric_u64(docs_scored),
+            corpus_warm: metric_u64(corpus_warm),
+            corpus_built: metric_u64(corpus_built),
+        },
+    );
+    let combine = super::plan_combine::combine_group(args, has_metrics);
     // The frontier family's run counters (ADR-0478) with the NFA rung's
     // own facts: the producer emits the ten integers and the budget
     // fraction together, only when the family ran the clause, and only
@@ -550,6 +566,8 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
                 expand_into,
                 hash_join,
                 vector_scan,
+                fulltext_scan,
+                combine,
             },
         );
     let children = match node.get(plan_keys::CHILDREN) {
@@ -804,21 +822,26 @@ mod tests {
         let _ = plan_node_wire(&node);
     }
 
-    /// ADR-0424: the vector-scan group decodes to the typed pair on a PROFILE
-    /// node, the group's two keys in the vocabulary's wire order.
+    /// ADR-0424, ADR-0894: the vector-scan group decodes to the typed
+    /// triple on a PROFILE node, the group's three keys in the
+    /// vocabulary's wire order.
     #[test]
-    fn the_vector_scan_group_decodes_to_the_typed_pair() {
+    fn the_vector_scan_group_decodes_to_the_typed_triple() {
         let mut node = plan_wire_node("Match", 0, Some(1), vec![]);
-        for (key, count) in plan_keys::VECTOR_SCAN_GROUP_KEYS.into_iter().zip([0, 5]) {
+        for (key, count) in plan_keys::VECTOR_SCAN_GROUP_KEYS.into_iter().zip([0, 5, 1]) {
             args_mut(&mut node).insert(key.to_string(), CypherValue::Int(count));
         }
         let wire = plan_node_wire(&node);
         let scans = wire.metrics.expect("a PROFILE node").vector_scan;
-        assert_eq!((scans.value_scan, scans.companion), (0, 5));
+        assert_eq!(
+            (scans.value_scan, scans.companion, scans.filter_first),
+            (0, 5, 1)
+        );
     }
 
-    /// A node with no vector scan decodes to the default pair, and the
-    /// group's two keys are distinct names (a copied key would alias them).
+    /// A node with no vector scan decodes to the default triple, and the
+    /// group's three keys are distinct names (a copied key would alias
+    /// them).
     #[test]
     fn a_node_without_the_vector_scan_group_decodes_to_zeros() {
         let node = plan_wire_node("Match", 0, Some(1), vec![]);
@@ -826,9 +849,14 @@ mod tests {
             .metrics
             .expect("a PROFILE node")
             .vector_scan;
-        assert_eq!((scans.value_scan, scans.companion), (0, 0));
-        let [value, companion] = plan_keys::VECTOR_SCAN_GROUP_KEYS;
+        assert_eq!(
+            (scans.value_scan, scans.companion, scans.filter_first),
+            (0, 0, 0)
+        );
+        let [value, companion, filter_first] = plan_keys::VECTOR_SCAN_GROUP_KEYS;
         assert_ne!(value, companion);
+        assert_ne!(value, filter_first);
+        assert_ne!(companion, filter_first);
     }
 
     /// Half the group is the wire-contract break every other group keeps

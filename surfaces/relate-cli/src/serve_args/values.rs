@@ -81,14 +81,15 @@ pub(super) fn parse_durability_mode(
         .map_err(|e| expects(flag, "a durability mode", value, e).into())
 }
 
-// ADR-0163: the flag's values are the codec names, the same grammar the
-// query session's `--snapshot-format` parses (flags.rs), so serve and
-// the query session cannot drift on one store.
+// ADR-0163, ADR-0834: the query session's `--snapshot-format` parser
+// (flags.rs) — a built-in codec name, or an installed codec extension's
+// format resolved at setup — so serve and the query session cannot drift
+// on one store.
 pub(super) fn parse_snapshot_format(
     flag: &str,
     value: &str,
-) -> Result<relate::SnapshotCodecKind, ParseError> {
-    crate::flags::parse_snapshot_format(value)
+) -> Result<crate::flags::SnapshotFormat, ParseError> {
+    crate::flags::parse_session_format(value)
         .map_err(|e| expects(flag, "a snapshot format", value, e).into())
 }
 
@@ -131,6 +132,19 @@ pub(super) fn parse_mcp(flag: &str, value: &str) -> Result<McpMode, ParseError> 
         // error cannot know about.
         Err(err) => Err(format!("{err} (or stdio)").into()),
     }
+}
+
+/// `--tools`'s value parse (ADR-0912): delegates to [`relate_mcp::OntologyToolsMode`]'s
+/// `FromStr` (whose error names only the accepted values) and wraps it in the
+/// module's one `expects` frame so the CLI owns flag/value wording.
+#[cfg(feature = "mcp")]
+pub(super) fn parse_ontology_tools_mode(
+    flag: &str,
+    value: &str,
+) -> Result<relate_mcp::OntologyToolsMode, ParseError> {
+    value
+        .parse::<relate_mcp::OntologyToolsMode>()
+        .map_err(|reason| expects(flag, "an ontology tools mode", value, reason).into())
 }
 
 /// [`value_flag`]'s pass-through parser for a string-valued flag (`--auth`,

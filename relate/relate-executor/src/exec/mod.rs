@@ -22,9 +22,11 @@ use crate::overlay::ExecGraph;
 use crate::procedure_registry::call_writes_store;
 use crate::StatementEffect;
 pub(crate) use profiling::{
-    arm_store_profiling, count_frontier, count_neighbor_walks, count_vector_scan, count_zone_skip,
-    record_memos, record_walk_start, restore_store_profiling, take_walk_start, DeltaSnapshot,
-    StageDelta, WalkStartSwap, WalkTallies,
+    arm_store_profiling, combine_path, combine_path_guard, count_frontier, count_fulltext_scan,
+    count_hop_expands, count_neighbor_walks, count_vector_scan, count_zone_skip,
+    fulltext_scan_counters, note_combine_fused, note_combine_source, record_memos,
+    record_walk_start, restore_store_profiling, take_combine_profile, take_walk_start,
+    vector_scan_counters, CombinePathGuard, DeltaSnapshot, StageDelta, WalkStartSwap, WalkTallies,
 };
 #[cfg(test)]
 pub(crate) use profiling::{
@@ -45,6 +47,7 @@ pub(crate) mod catalog_show;
 pub(crate) mod chain_dp;
 #[cfg(test)]
 mod chain_dp_tests;
+mod closed_conjuncts;
 pub(crate) mod create_admission;
 mod cross_filter_prepared;
 // ADR-0468's SoA chunk type layer: the types, the conversion, and the
@@ -57,7 +60,9 @@ mod closed_expression_tests;
 pub(crate) mod compose;
 mod conditional_branches;
 pub(crate) mod constraint_validation;
-pub use constraint_validation::{deferred_existence_owed, validate_deferred_existence};
+pub use constraint_validation::{
+    deferred_existence_owed, graph_type_violation, validate_deferred_existence, GraphTypeViolation,
+};
 pub(crate) mod create;
 pub(crate) mod ddl;
 pub(crate) mod ddl_notifications;
@@ -72,7 +77,7 @@ pub(crate) mod expand;
 pub(crate) mod expand_into;
 #[cfg(test)]
 mod expand_into_tests;
-mod expr_safety;
+pub(crate) mod expr_safety;
 #[cfg(test)]
 mod expression_budget_charge_tests;
 pub(crate) mod implicit_keys;
@@ -138,6 +143,7 @@ pub(crate) mod order_basis;
 pub(crate) mod ordered_source;
 pub(crate) mod parallel;
 mod parallel_budget;
+mod rel_id_scan;
 // The one engine fork (`match_one_path`) every per-path consumer routes
 // through — the driver's pattern loop (match_clause), the hub join's
 // plain-side enumeration, and the exists probe's dispatch — hoisted
@@ -177,6 +183,7 @@ pub(crate) mod union;
 pub(crate) mod unwind;
 pub(crate) mod vector;
 pub(crate) mod walk_plans;
+mod walk_sampler;
 pub(crate) mod write;
 pub(crate) mod write_boundary;
 
@@ -353,6 +360,9 @@ pub struct QueryResult {
     /// the one place that names it. See [`StatementEffect`] for why neither
     /// the plan's query type nor the mutation counters can answer this.
     pub effect: StatementEffect,
+    /// Execution-time notifications emitted during the statement (e.g.
+    /// `db.ontology.set` tool validation warnings).
+    pub notifications: Vec<relate_model::wire::Notification>,
 }
 
 impl QueryResult {
@@ -373,7 +383,12 @@ impl QueryResult {
             rows,
             stats,
             effect,
+            notifications: Vec::new(),
         }
+    }
+
+    pub fn new(columns: Vec<String>, rows: Vec<Vec<Value>>, stats: QueryStats) -> Self {
+        Self::intermediate(columns, rows, stats)
     }
 
     /// A result built *inside* a statement — a clause's rows, a nested
@@ -418,6 +433,10 @@ pub struct ExecRequest<'a> {
     /// clauses; `None` on every non-PROFILE run. The dispatch loop
     /// records one entry per clause operator; nested execution strips it.
     pub plan_metrics: Option<&'a dyn crate::metrics::PlanMetricsSink>,
+    /// ADR-0914: the opt-in cached physical execution plan; `None` when the
+    /// feature is off, when admission declined physical lowering, or when
+    /// profiling.
+    pub physical: Option<&'a crate::physical::PhysicalPlan>,
 }
 
 impl<'a> ExecRequest<'a> {
@@ -437,6 +456,7 @@ impl<'a> ExecRequest<'a> {
             principal: None,
             batch_commit: None,
             plan_metrics: None,
+            physical: None,
         }
     }
 }
@@ -591,8 +611,9 @@ fn begin_statement_entry<'q>(
     })
 }
 
-/// Name the statement's effect and finish the result — the one assignment to
-/// [`QueryResult::effect`], and the one token-ledger poll. Every entry into a
+/// Name the statement's effect, drain execution-time notifications, and finish
+/// the result — the one assignment to [`QueryResult::effect`], the one
+/// notification drain, and the one token-ledger poll. Every entry into a
 /// statement (the write path, the unvalidated path, a read admission) runs
 /// the un-finished runner and ends here exactly once, so no entry can return
 /// a fabricated effect for a statement that wrote, and none stamps twice.
@@ -601,12 +622,13 @@ fn begin_statement_entry<'q>(
 /// walk at statement entry, `applied` from the statement's own change count —
 /// zeroed by the same entry reset as the stats and grown by every redo push,
 /// so no baseline has to travel beside it.
-fn finish_statement(
+pub(crate) fn finish_statement(
     mut result: QueryResult,
     graph: &ExecGraph<'_>,
     attempted: bool,
 ) -> Result<QueryResult> {
     result.effect = StatementEffect::from_facts(attempted, graph.applied_ops() > 0);
+    result.notifications = graph.take_notifications();
     let result = finish_tokens(result)?;
     // ADR-0691: last, so the effect stamp and the token poll stay the
     // boundary's exactly-once steps and a refusal is only ever the cap's.

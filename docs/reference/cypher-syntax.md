@@ -154,12 +154,10 @@ RETURN p.name;
 | `<=` | Less than or equal |
 | `>=` | Greater than or equal |
 
-#### Chronological comparisons (preview)
+#### Chronological comparisons
 
-Cypher 25's four temporal comparison operators sit behind the
-`RELATE_PREVIEW=chronological-comparisons` preview gate (ADR-0371, ADR-0467,
-reopened per ADR-0756); without it a statement using one fails closed with the
-authored preview error before anything of it plans:
+Cypher 25's four temporal comparison operators are default dialect
+(ADR-0922) — no preview opt-in, valid wherever a comparison is:
 
 | Operator | Meaning |
 |----------|---------|
@@ -247,7 +245,15 @@ Rules, matching Neo4j:
   the entity's own properties, whatever they are), test the entity itself
   (`n IN <expr>`, the match filter), or test its id (`id(n) IN <expr>`). A
   right-hand side may be any expression over the incoming row, a correlated
-  `COLLECT` subquery included
+  `COLLECT` subquery included. The admitted property predicates are the
+  simple comparisons (`=`, `<`, `<=`, `>`, `>=`), `IS [NOT] NULL` and
+  `IN <list>`, joined by `AND` (at most one predicate per property, or one
+  lower plus one upper bound); `OR`, general `NOT`, `STARTS WITH`,
+  `ENDS WITH`, `CONTAINS` and `=~` are rejected with
+  `InvalidSearchFilterPredicate`. On a vector source the engine evaluates
+  the admitted property predicates as a pre-filter on the candidate scan
+  where that pays (the exact scan then scores only rows whose filter
+  properties pass); the answer is unchanged either way
 - `SKIP`/`OFFSET` is **full-text only**; on a vector search it is rejected
 - `WITH ANALYZER <expr>` is accepted on full-text searches: a STRING names
   one of the admitted analyzers (`db.index.fulltext.listAvailableAnalyzers`
@@ -520,6 +526,8 @@ CREATE VECTOR INDEX idx FOR (n:Label) ON (n.embedding)
   OPTIONS {indexConfig: {`vector.dimensions`: 384, `vector.similarity_function`: 'cosine'}};
 CREATE VECTOR INDEX idx FOR (n:Label) ON (n.embedding) WITH [n.category];
 CREATE FULLTEXT INDEX idx FOR (n:Label) ON EACH [n.title, n.body];
+CREATE FULLTEXT INDEX en FOR (n:Label) ON EACH [n.title, n.body]
+  OPTIONS {indexConfig: {`fulltext.analyzer`: 'english'}};
 CREATE POINT INDEX idx FOR (n:Label) ON (n.location);
 ```
 
@@ -532,7 +540,13 @@ pattern form: `CREATE VECTOR INDEX idx FOR ()-[r:TYPE]-() ON
 
 `WITH [...]` declares the additional properties a vector search may filter
 on (see SEARCH). `CREATE FULLTEXT INDEX` indexes one or more string
-properties for full-text search.
+properties for full-text search. The default analyzer does no stemming
+(`deploy` does not match `Deploying`); set the `fulltext.analyzer` index
+config key to stem — `english` drops stop words and Porter-stems, and
+`CALL db.index.fulltext.listAvailableAnalyzers()` lists every admitted name.
+`SHOW INDEXES` reports the index's analyzer in its `options` column
+(`options.indexConfig.\`fulltext.analyzer\``). The query syntax and the
+analyzers' effects are under CALL procedures.
 
 ### DROP INDEX
 
@@ -934,11 +948,35 @@ CALL apoc.meta.schema({sample: 1000}) YIELD value RETURN value;
 ```
 
 `db.stats.retrieve('GRAPH COUNTS')` (ADR-0497, ADR-0696) returns one row of
-`section` (the argument echoed back) and `data`, a map with three lists:
+`section` (the argument echoed back) and `data`, a map with five lists:
 `constraints` and `indexes` (one entry per named constraint or index, the
-rows `SHOW CONSTRAINTS` and `SHOW INDEXES` render) and `keyStatistics`, the
-per-key value statistics the engine has built. Any other section name is an
-`InvalidArgumentValue` error, and a `null` section is rejected the same way.
+rows `SHOW CONSTRAINTS` and `SHOW INDEXES` render), `keyStatistics`, the
+per-key value statistics the engine has built, and `nodes` and
+`relationships`, the live entity counts the engine maintains. Any other
+section name is an `InvalidArgumentValue` error, and a `null` section is
+rejected the same way.
+
+`nodes` and `relationships` carry the exact live counts the counting
+operator itself answers from — read in one consistent snapshot, never a
+scan. Each list leads with a total entry carrying only `count` (the exact
+whole-population count, label-less nodes and every type included), then one
+entry per label (`{label, count}`) or relationship type
+(`{relationshipType, count}`) carrying live entities, ordered by name. A
+multi-labeled node counts once per label entry, so the per-label counts may
+sum above the total entry. A label or type with no live entity has no
+entry. The counts describe the last committed state; a concurrent commit
+that stays in flight for the whole read window fails the call with an
+execution error instead of reporting torn numbers — issuing the call again
+after the commit lands is the caller's choice, not a driver-managed retry.
+
+```cypher
+CREATE (:Person {name: 'Alice'})-[:KNOWS {since: 2020}]->(:Person {name: 'Bob'});
+CALL db.stats.retrieve('GRAPH COUNTS')
+YIELD data
+RETURN data.nodes AS nodeCounts, data.relationships AS relCounts;
+-- nodeCounts: [{count: 2}, {label: 'Person', count: 2}]
+-- relCounts: [{count: 1}, {relationshipType: 'KNOWS', count: 1}]
+```
 
 `keyStatistics` lists one entry per `(label, property)` whose statistics are
 **currently built**, ordered by label then property. The engine builds a
@@ -1034,6 +1072,11 @@ Filter and transform lists:
 RETURN [x IN range(1, 10) WHERE x % 2 = 0 | x * x] AS squares;
 -- Returns [4, 16, 36, 64, 100]
 ```
+
+There is no expression-local binding form (`LET` is a clause). A singleton
+comprehension such as `head([x IN [e] | f(x)])` works as one, but costs about
+2x the direct form in a hot loop (it builds a list and a scope per evaluation),
+so repeat the sub-expression where it is cheap.
 
 ### Map comprehensions and map addition
 
@@ -1295,9 +1338,11 @@ MATCH (n) CALL { WITH n DETACH DELETE n } IN TRANSACTIONS OF 100 ROWS;
 CALL { MATCH (n:Row) RETURN n } IN TRANSACTIONS;
 ```
 
-`ON ERROR RETRY` parses but does not retry yet: a failed batch is handled as under its `THEN` fallback (`FAIL` when none is given), never re-run, and the `FOR` duration is unused. `IN n CONCURRENT TRANSACTIONS` (adapted to sequential batching in the embedded engine), and per-batch rollback are supported. Each batch commits independently (ADR-0210): a committed batch stays committed and durable even when a later batch fails under `ON ERROR FAIL`, and live memory during the statement is bounded by the batch size rather than the total write volume. This independent-commit behavior applies to auto-commit statements; inside an explicit transaction the batches accumulate in the statement's overlay and commit with the enclosing transaction (ADR-0210 Consequences).
+`ON ERROR RETRY` parses but does not retry yet: a failed batch is handled as under its `THEN` fallback (`FAIL` when none is given), never re-run, and the `FOR` duration is unused. `IN [n] CONCURRENT TRANSACTIONS` (with an optional `DISJOINT BY (…)` key) is accepted and its `n` is validated, but it does not run batches in parallel: the embedded engine has a single writer, so the batches run one after another exactly as `IN TRANSACTIONS` does, with the same results and no speedup. Per-batch rollback is supported. Each batch commits independently (ADR-0210): a committed batch stays committed and durable even when a later batch fails under `ON ERROR FAIL`, and live memory during the statement is bounded by the batch size rather than the total write volume. This independent-commit behavior applies to auto-commit statements; inside an explicit transaction the batches accumulate in the statement's overlay and commit with the enclosing transaction (ADR-0210 Consequences).
 
 Within a batch, each execution of the body observes the writes of the earlier executions of the same batch — and nothing of the later ones — matching Neo4j's nested loop at every batch size (ADR-0748). A body whose graph reads and writes sit in different clauses — in either order — runs one execution per row; reads and writes inside one same clause are coincident when the read is the clause's own pattern matching (a lone `MERGE` upsert keeps the batch pass), while a graph-reading expression inside a write clause (a pattern comprehension, an `EXISTS`/`COUNT`/`COLLECT` subquery) is never coincident — the batch evaluates the clause's expressions for every row before its writes land — so it runs per row. A body carrying a procedure call runs per row. `EXPLAIN` names which path a body takes on the `CallSubquery` operator (`batch pass` / `per-row`).
+
+An unbatched write (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`, `FOREACH`, or a writing procedure `CALL`) cannot precede `CALL { … } IN TRANSACTIONS` in the same statement — including across an earlier `NEXT` stage (`WriteBeforeCallInTransactions`). Run the write as a separate statement first, or move it inside the subquery. `LOAD CSV` and an earlier `CALL { … } IN TRANSACTIONS` are not unbatched writes and may precede it.
 
 #### Loops that end on an error: the final round rolls back
 
@@ -1545,6 +1590,19 @@ ALTER CURRENT GRAPH TYPE SET GRAPH TYPE SOGraph;
 SHOW CURRENT GRAPH TYPE AS GRAPH;
 ```
 
+A relationship type is declared once in a graph type: `CREATE GRAPH TYPE`
+refuses a second declaration of the same type (`duplicate identifying
+label`), and an endpoint cannot be a label alternation (`(:A|:B)`), so a
+type that legitimately runs between two label pairs cannot be given a
+current graph type. An endpoint rule that data or a write breaks fails with
+`ConstraintValidationFailed: endpoint label presence verification failed`,
+naming the missing label, which end of the relationship lacks it, the
+relationship type, the relationship's `id(r)` and the labels the endpoint node
+carries — for example `expected A on the start node of relationship type R
+(relationship id 0; the node has labels B)` — so `MATCH ()-[r:R]->() WHERE
+id(r) = 0` finds the edge. `CREATE GRAPH TYPE` with an existing name replaces
+that declaration; there is no `DROP GRAPH TYPE`.
+
 Three element-type constructs are registered but not supported in this
 build: a statement using one fails closed with a plain not-supported
 error, and none has an opt-in (ADR-0756). Their semantics, for the day
@@ -1632,15 +1690,9 @@ The GQL standard-deviation spellings `stddev_samp` and `stddev_pop` are
 default dialect (ADR-0873): aliases of `stDev` and `stDevP`, with the
 `DISTINCT`/`ALL` set quantifiers, and listed by `SHOW FUNCTIONS`.
 
-One further function family the engine has implemented is not part of
-the dialect in this build (ADR-0497 §4, hidden with its scope,
-ADR-0756): `coll.hasAnyOf`/`coll.hasAllOf`/`coll.hasNoneOf`. Each answers
-as the ordinary unknown-function error (42N48), and the default dialect
-lists none of them in `SHOW FUNCTIONS`. The implemented `coll.zip` is
-preview-gated instead (ADR-0497 §4's name gate):
-`RELATE_PREVIEW=coll-zip` makes it callable and `SHOW FUNCTIONS`-listed,
-and without the opt-in the name answers as the ordinary unknown-function
-error (42N48) with no catalogue row.
+The collection functions `coll.zip`, `coll.hasAnyOf`, `coll.hasAllOf` and
+`coll.hasNoneOf` are default dialect (ADR-0881): callable with no opt-in
+and listed by `SHOW FUNCTIONS`.
 
 ### Path construction and concatenation
 

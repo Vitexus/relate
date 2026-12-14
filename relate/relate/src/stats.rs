@@ -64,12 +64,35 @@ pub(crate) trait PlanStats: PatternStats {
         None
     }
 
+    /// The string start one `WHERE` conjunct on `var` expresses over
+    /// `label` (the plan's index-start narration): the live graph answers
+    /// through the executor funnel's own string recognizer, with the
+    /// indexed property, the predicate and the index's candidate count;
+    /// test fakes decline (`None`) unless they carry a string table.
+    fn string_rows(
+        &self,
+        _label: &str,
+        _var: &SmallName,
+        _conjunct: &Expr,
+    ) -> Option<relate_executor::StringRows> {
+        None
+    }
+
     /// The store's active pattern-engine rung (LABS-1117), stamped on
     /// every `MATCH` plan node so EXPLAIN carries the one static fact
     /// about which rung governs the clause's gates. The live graph
     /// answers; test fakes decline (`None`), so their trees carry no rung.
     fn pattern_engine(&self) -> Option<relate_executor::PatternEngine> {
         None
+    }
+
+    /// Whether a `SEARCH` on the given index spec may engage the
+    /// filter-first pre-filter (ADR-0892 §6's static gate, ADR-0894) — the
+    /// fact the plan node's `filter-first: eligible` detail reads. The
+    /// live graph answers through the executor's one predicate; test
+    /// fakes decline (`false`), so their trees carry no marker.
+    fn vector_filter_first_eligible(&self, _spec: &relate_ir::SearchIndexSpec) -> bool {
+        false
     }
 }
 
@@ -164,10 +187,27 @@ impl PlanStats for GraphPatternStats<'_> {
         relate_executor::GraphStats::new(self.graph, self.params).spatial_rows(label, var, conjunct)
     }
 
+    /// The string start rides the executor's one recognizer and count.
+    fn string_rows(
+        &self,
+        label: &str,
+        var: &SmallName,
+        conjunct: &Expr,
+    ) -> Option<relate_executor::StringRows> {
+        relate_executor::GraphStats::new(self.graph, self.params).string_rows(label, var, conjunct)
+    }
+
     /// The store's static pattern-engine rung (LABS-1117): the
     /// `RELATE_PATTERN_ENGINE` value read once at `Database::open`.
     fn pattern_engine(&self) -> Option<relate_executor::PatternEngine> {
         Some(self.graph.pattern_engine())
+    }
+
+    /// The filter-first static gate rides the executor's one predicate
+    /// (ADR-0894): the plan marker and the runtime engagement gate read
+    /// the same eligibility facts, so the two cannot drift.
+    fn vector_filter_first_eligible(&self, spec: &relate_ir::SearchIndexSpec) -> bool {
+        relate_executor::filter_first_plan_eligible(self.graph, &spec.index_name, &spec.filters)
     }
 }
 
@@ -305,6 +345,21 @@ impl PatternStats for GraphPatternStats<'_> {
             mid_label,
             first_type,
             second_type,
+        )
+    }
+
+    fn sample_walk_work(
+        &self,
+        path: &relate_ir::PathPattern,
+        reverse: bool,
+        where_conjuncts: &[&Expr],
+        budget: usize,
+    ) -> Option<u128> {
+        relate_executor::GraphStats::new(self.graph, self.params).sample_walk_work(
+            path,
+            reverse,
+            where_conjuncts,
+            budget,
         )
     }
 }

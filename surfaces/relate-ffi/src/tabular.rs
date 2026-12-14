@@ -33,13 +33,15 @@ use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 
-use relate::{CloneOptions, Connection, Database, OpenMode, OpenOptions};
+use relate::{
+    AccessMode, CancelHandle, CloneOptions, Connection, CreateMode, Database, OpenMode, OpenOptions,
+};
 
 use crate::abi::{
-    boundary_error_json, engine_error_json, panic_message, read_bytes, read_cstr, relate_status,
-    report, RenderedError,
+    boundary_error_json, engine_error_json, panic_message, read_bytes, read_cstr,
+    read_cstr_borrowed, relate_status, report, RenderedError,
 };
 use crate::params::{self, relate_params};
 use crate::result::{pack_error_result, pack_result, relate_query_result};
@@ -62,6 +64,9 @@ pub struct relate_database {
 
 pub struct relate_connection {
     conn: Mutex<Connection>,
+    /// The connection's cancel handle (ADR-0906), kept outside the mutex a
+    /// running statement holds, so handing out a handle never waits for it.
+    cancel: CancelHandle,
     /// Set once a panic has been caught while operating on this connection.
     poisoned: AtomicBool,
 }
@@ -222,6 +227,15 @@ unsafe fn open_into(
     })
 }
 
+/// The installed folder codec extensions become the process's codec
+/// provider at the first path open, so a store that names its folder codec
+/// opens with no codec argument. Only a path open can reach a folder store:
+/// the bytes grammar opens a `.rl` bundle and clones into a new store.
+fn ensure_codec_provider() {
+    static REGISTERED: Once = Once::new();
+    REGISTERED.call_once(|| relate_codec_host::register(|_| None));
+}
+
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 unsafe fn database_open(
@@ -234,6 +248,7 @@ unsafe fn database_open(
         // SAFETY: `uri` is null or a valid C string per the caller
         // contract; the one decode idiom, like every other boundary read.
         let uri = unsafe { read_cstr(uri) }.map_err(|m| boundary_error_json(&m))?;
+        ensure_codec_provider();
         Database::open_with(&uri, OpenOptions::with_mode(mode)).map_err(|e| engine_error_json(&e))
     };
     // SAFETY: forwarded contract; `open_into` checks `out`.
@@ -262,6 +277,83 @@ pub unsafe extern "C" fn relate_database_open_read_only(
 ) -> relate_status {
     // SAFETY: forwarded to `database_open`, which checks `out` and `uri`.
     unsafe { report(database_open(uri, out, OpenMode::ReadOnly), error_json) }
+}
+
+/// ADR-0890's create-mode values, the ABI spelling of
+/// `OpenOptions::create` — the header's `relate_create_mode` enum with
+/// its explicit values (so the ABI never depends on declaration order).
+/// A raw `i32` crosses the boundary, so an unknown value is a typed
+/// error, never an invalid enum — the access-mode precedent.
+/// [`relate_database_open`] stays the `RELATE_CREATE_IF_MISSING`
+/// spelling; the read-only entry point keeps its own.
+pub(crate) const CREATE_IF_MISSING: i32 = 0;
+pub(crate) const CREATE_MUST_EXIST: i32 = 1;
+pub(crate) const CREATE_MUST_NOT_EXIST: i32 = 2;
+
+/// The writable open carrying a create mode (ADR-0890):
+/// `RELATE_CREATE_IF_MISSING` is exactly [`relate_database_open`];
+/// `RELATE_CREATE_MUST_EXIST` never creates — a missing store is the
+/// kind `StoreNotFound` refusal, a zero-length `.rl` file the
+/// invalid-store-file one; `RELATE_CREATE_MUST_NOT_EXIST` creates
+/// only — an existing store is the kind `StoreAlreadyExists` refusal,
+/// and of N concurrent opens exactly one wins. An unknown enum value
+/// is a refused call. Same out-param and error channel rules as
+/// [`relate_database_open`].
+///
+/// # Safety
+/// Pointer arguments must be null or valid for this call, matching the C header.
+#[no_mangle]
+pub unsafe extern "C" fn relate_database_open_with_create(
+    uri: *const c_char,
+    mode: i32,
+    out: *mut *mut relate_database,
+    error_json: *mut *mut c_char,
+) -> relate_status {
+    // An unknown value is a refused call, never an implicit default:
+    // a caller passing 7 gets the boundary refusal, not IF_MISSING.
+    let create = match mode {
+        CREATE_IF_MISSING => CreateMode::IfMissing,
+        CREATE_MUST_EXIST => CreateMode::MustExist,
+        CREATE_MUST_NOT_EXIST => CreateMode::MustNotExist,
+        other => {
+            // The out-param contract holds on every exit: a refused call
+            // leaves `*out` NULL (the guarantee `open_into` gives the
+            // other paths, which this arm bypasses).
+            if !out.is_null() {
+                // SAFETY: `out` is non-null (checked above) and writable
+                // per the caller contract.
+                unsafe {
+                    *out = ptr::null_mut();
+                }
+            }
+            return unsafe {
+                report(
+                    Err(boundary_error_json(&format!(
+                        "unknown relate_create_mode value {other}: expected 0 (if_missing), 1 (must_exist) or 2 (must_not_exist)"
+                    ))),
+                    error_json,
+                )
+            };
+        }
+    };
+    let open = move || {
+        // SAFETY: `uri` is null or a valid C string per the caller
+        // contract; the one decode idiom, like every other boundary read.
+        let uri = unsafe { read_cstr(uri) }.map_err(|m| boundary_error_json(&m))?;
+        ensure_codec_provider();
+        Database::open_with(
+            &uri,
+            OpenOptions {
+                create,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| engine_error_json(&e))
+    };
+    // SAFETY: `open_into` checks `out`.
+    let result = unsafe { open_into(out, open) };
+    // SAFETY: `error_json` is null or a writable out-param per the caller contract.
+    unsafe { report(result, error_json) }
 }
 
 /// The ephemeral bytes grammar (ADR-0835): the store a `.rl` bundle's
@@ -375,9 +467,11 @@ pub unsafe extern "C" fn relate_connect_namespace(
             };
             match conn {
                 Ok(conn) => {
+                    let cancel = conn.cancel_handle();
                     // SAFETY: `out` is non-null (checked above) and writable per the caller contract.
                     *out = Box::into_raw(Box::new(relate_connection {
                         conn: Mutex::new(conn),
+                        cancel,
                         poisoned: AtomicBool::new(false),
                     }));
                     Ok(())
@@ -434,6 +528,67 @@ pub unsafe extern "C" fn relate_conn_set_statement_timeout(
     unsafe { report(result, error_json) }
 }
 
+/// The access-mode codes of the C ABI (ADR-0887): `relate_access_mode` in
+/// the header. A raw `i32` crosses the boundary, so an unknown value is a
+/// typed error, never an invalid enum.
+pub(crate) const ACCESS_WRITE: i32 = 0;
+pub(crate) const ACCESS_READ: i32 = 1;
+
+/// Set the connection's access mode (ADR-0742, ADR-0887): `1` arms the read
+/// mode, under which the plan gate refuses every statement that would change
+/// the graph or the catalog at admission (`42N02`); `0` restores the default
+/// write mode. Sticky until set again. A read-only handle's own refusal is a
+/// separate gate and is not lifted by `0`.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for this call, matching the C header.
+#[no_mangle]
+pub unsafe extern "C" fn relate_conn_set_access_mode(
+    conn: *mut relate_connection,
+    mode: i32,
+    error_json: *mut *mut c_char,
+) -> relate_status {
+    let result = unsafe {
+        guard_conn(conn, |c| {
+            let mode = match mode {
+                ACCESS_WRITE => AccessMode::Write,
+                ACCESS_READ => AccessMode::Read,
+                other => {
+                    return Err(boundary_error_json(&format!(
+                        "unknown access mode {other}: expected 0 (write) or 1 (read)"
+                    )))
+                }
+            };
+            c.set_access_mode(mode);
+            Ok(())
+        })
+    };
+    // SAFETY: `error_json` is null or a writable out-param per the caller contract.
+    unsafe { report(result, error_json) }
+}
+
+/// The connection's access mode as armed by `relate_conn_set_access_mode`:
+/// `0` write, `1` read, `-1` for a null or poisoned handle. A
+/// scoped helper reads it to restore the previous mode.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for this call, matching the C header.
+#[no_mangle]
+pub unsafe extern "C" fn relate_conn_access_mode(conn: *mut relate_connection) -> i32 {
+    let mut mode = -1;
+    // SAFETY: forwarded contract.
+    let _ = unsafe {
+        guard_conn(conn, |c| {
+            mode = match c.access_mode() {
+                AccessMode::Write => ACCESS_WRITE,
+                AccessMode::Read => ACCESS_READ,
+            };
+            Ok(())
+        })
+    };
+    mode
+}
+
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
@@ -446,6 +601,83 @@ pub unsafe extern "C" fn relate_disconnect(conn: *mut relate_connection) -> rela
     let boxed = unsafe { Box::from_raw(conn) };
     let _ = catch_unwind(AssertUnwindSafe(move || drop(boxed)));
     ok()
+}
+
+/// A connection's cancel handle (ADR-0906): it shares a slot with the
+/// connection, not the connection, so it outlives `relate_disconnect` and
+/// cancelling it needs no connection lock.
+pub struct relate_cancel_handle {
+    handle: CancelHandle,
+}
+
+/// Hand out the connection's cancel handle (ADR-0906) into `out`, under the
+/// connection's usual one-call-at-a-time rule. The caller owns
+/// the handle and frees it with [`relate_cancel_handle_free`]; each call
+/// returns a fresh handle onto the same connection.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for this call, matching the C header.
+#[no_mangle]
+pub unsafe extern "C" fn relate_conn_cancel_handle(
+    conn: *mut relate_connection,
+    out: *mut *mut relate_cancel_handle,
+    error_json: *mut *mut c_char,
+) -> relate_status {
+    if out.is_null() {
+        // SAFETY: the out-param is null, which `report` tolerates as opt-out.
+        return unsafe { report(Err(boundary_error_json("null out pointer")), error_json) };
+    }
+    // SAFETY: `out` is non-null (checked above) and writable per the caller contract.
+    unsafe {
+        *out = ptr::null_mut();
+    }
+    // SAFETY: `conn` is null or a valid connection per the caller contract.
+    let result = unsafe {
+        guard(conn, |handle| {
+            // SAFETY: `out` is non-null (checked above) and writable.
+            *out = Box::into_raw(Box::new(relate_cancel_handle {
+                handle: handle.cancel.clone(),
+            }));
+            Ok(())
+        })
+    };
+    // SAFETY: `error_json` is null or a writable out-param per the caller contract.
+    unsafe { report(result, error_json) }
+}
+
+/// Request the cancel of the statement running on the handle's connection
+/// (ADR-0906). Safe from any thread and lock-free against the connection;
+/// a no-op between statements, after the connection was disconnected, and
+/// for a NULL handle.
+///
+/// # Safety
+/// `handle` must be null or a live handle from [`relate_conn_cancel_handle`].
+#[no_mangle]
+pub unsafe extern "C" fn relate_cancel_handle_cancel(handle: *mut relate_cancel_handle) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: `handle` is non-null and live per the caller contract; the
+    // reference is shared, and the handle's slot is itself thread-safe.
+    let handle = unsafe { &*handle };
+    let _ = catch_unwind(AssertUnwindSafe(|| handle.handle.cancel()));
+}
+
+/// Release a cancel handle (ADR-0906); NULL is a no-op. Freeing a handle
+/// twice, or cancelling it after freeing it, is undefined behaviour like any
+/// freed C handle.
+///
+/// # Safety
+/// `handle` must be null or a live handle from [`relate_conn_cancel_handle`],
+/// not used again after this call.
+#[no_mangle]
+pub unsafe extern "C" fn relate_cancel_handle_free(handle: *mut relate_cancel_handle) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: `handle` is non-null and uniquely owned per the caller contract.
+    let boxed = unsafe { Box::from_raw(handle) };
+    let _ = catch_unwind(AssertUnwindSafe(move || drop(boxed)));
 }
 
 /// The one statement-boundary body (ADR-0220's query, ADR-0773's
@@ -482,10 +714,10 @@ unsafe fn statement_boundary(
     let result = unsafe {
         guard_conn(conn, |c| {
             // SAFETY: `cypher` is null or a valid C string per the caller contract.
-            let cypher = read_cstr(cypher).map_err(|m| boundary_error_json(&m))?;
+            let cypher = read_cstr_borrowed(cypher).map_err(|m| boundary_error_json(&m))?;
             // SAFETY: `params` is null or a live builder per the caller contract.
             let params = params::statement_params(params).map_err(|m| boundary_error_json(&m))?;
-            match run(c, &cypher, params) {
+            match run(c, cypher, params) {
                 // SAFETY: `out` is non-null (checked above) and writable per
                 // the caller contract; both halves install exactly one
                 // result the caller destroys.

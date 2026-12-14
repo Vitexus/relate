@@ -46,6 +46,9 @@ mod props;
 // The pattern-walk vocabulary both walk engines share (LABS-668): private
 // module, `pub(crate)` items — nothing re-exported at the root.
 mod pattern_walk;
+// The cached physical execution plan (ADR-0914): private module, root re-exports
+// only (one public path).
+mod physical;
 // The diagnostic pattern-engine switch (ADR-0519): private module with a
 // root re-export only (one public path) — the store's service bundle
 // (`graph/services`) holds the field, the `relate` crate's open path
@@ -117,17 +120,19 @@ pub use exec::bulk::{
 pub use exec::ddl_options::{
     committed_catalog_ops, resolve_committed_index_options, CommittedIndexFact,
 };
-pub use exec::graph_stats::{GraphStats, SpatialRows};
+pub use exec::graph_stats::{GraphStats, SpatialRows, StringRows, StringStart};
 pub use exec::implicit_keys::implicit_key_constraint_ops;
 pub use exec::procedures::{check_explicit_arity, check_implicit_passing_mode};
 pub use exec::{
     catalog_create_statements, ddl_notifications::ddl_notifications, deferred_existence_owed,
-    execute, execute_read_at, execute_read_streaming_at, validate_deferred_existence, ExecRequest,
-    GradeProbe, QueryResult, ReadAdmission,
+    execute, execute_read_at, execute_read_streaming_at, graph_type_violation,
+    validate_deferred_existence, ExecRequest, GradeProbe, GraphTypeViolation, QueryResult,
+    ReadAdmission,
 };
 pub use frontier_decline::{FrontierDecline, FrontierDeclineReason, FrontierRunDecline};
 pub use function_registry::builtin_function_deprecation;
 pub use graph::constraint_keys::admission::{ConstraintAdmission, SlotPosition};
+pub use graph::StringIndex;
 pub use graph::{
     AppliedTokenChanges, CheckpointTheater, ContainsCount, DatabaseEntry, DetachedPin, Graph,
     PinHandle, Procedure, QueryStats, SchemaSnapshot, SnapshotPin,
@@ -148,9 +153,10 @@ pub use graph::attach_vortex_store;
 #[doc(hidden)]
 pub use graph::VortexStore;
 pub use metrics::{
-    BatchFacts, ClauseMetricsRecord, ExpandIntoCounters, FrontierCounters, HashJoinCounters,
-    InTxBatches, KernelRung, MemoCounters, PhaseTimes, PlanMetricsSink, StartReason,
-    StatementMemoRecord, StoreReads, VectorScanCounters, WalkStart,
+    BatchFacts, ClauseMetricsRecord, CombineProfile, CombineSourceRecord, CombineSourceScan,
+    ExpandIntoCounters, FrontierCounters, FulltextScanCounters, HashJoinCounters, InTxBatches,
+    KernelRung, MemoCounters, PhaseTimes, PlanMetricsSink, StartReason, StatementMemoRecord,
+    StoreReads, VectorScanCounters, WalkStart,
 };
 // One public path (the graph module stays private): the whole-graph
 // index-rebuild count the facade's reopen tests read to pin the
@@ -176,6 +182,23 @@ pub use exec::vector::take_vector_companion_reranked_rows;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use exec::vector::take_vector_parallel_scans;
+// The filter-first engagement count, read by the facade's differential
+// tests to prove a filtered search took the pre-filtered pass (or, under
+// the deny-list override, provably did not).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use exec::vector::{take_vector_filter_first_parallel_scans, take_vector_filter_first_scans};
+// The filter-first plan-time eligibility gate (ADR-0894): the static half
+// of the engagement gate the plan tree's `filter-first: eligible` marker
+// reads; runtime engagement is PROFILE's `VectorScanFilterFirst` counter.
+pub use exec::vector::filter_first_plan_eligible;
+// The filter-first companion engagement count (ADR-0893), read by the
+// facade's differential tests to prove a filtered companion search served
+// its sweep from the survivor mask (or, under the deny-list override,
+// provably did not).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use exec::vector::take_vector_filter_first_companion_scans;
 // The graph-level fulltext corpus cache's build and serve counts (ADR-0781),
 // read by integration tests to pin cross-statement caching and selective
 // write-dirt invalidation without wall-clock.
@@ -190,6 +213,9 @@ pub use exec::fulltext::take_fulltext_parallel_corpus_builds;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use vector_config::set_vector_companion_labels_for_tests;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use vector_config::set_vector_filter_first_denied_labels_for_tests;
 // The adjacency side the `test-hooks` sealed-chunk count takes — the storage
 // open tests' wiring surface across the crate boundary.
 #[cfg(feature = "test-hooks")]
@@ -228,6 +254,7 @@ pub use overlay::{ExecGraph, ScratchCheckpoint, StatementMark, TxMetadata, Write
 // `relate` crate's open path (the resolver and the installer below),
 // the one public path — deliberately not advertised API beyond it.
 pub use pattern_engine::PatternEngine;
+pub use physical::{try_compile_physical, PhysicalPlan};
 // The ADR-0395 budget constant: workspace-internal (the `relate`
 // integration twin crosses the real budget with it), deliberately not
 // advertised API — the budget is a fixed contract, not a knob (ADR-0395:
@@ -258,7 +285,8 @@ pub use procedure_gate::{procedure_preview_feature, GatedCapability, GATED_CAPAB
 pub use procedure_registry::{
     builtin_procedure_deprecation, builtin_procedure_signature, call_is_write,
     is_ontology_procedure, is_ontology_store_op, is_ontology_write_procedure, is_void_procedure,
-    value_matches_proc_type, ProcSignature, BUILTIN_PROCEDURE_SIGNATURES, CHECKPOINT_PROCEDURE,
+    kind_matches_proc_type, proc_argument_type_detail, ProcSignature, BUILTIN_PROCEDURE_SIGNATURES,
+    CHECKPOINT_PROCEDURE,
 };
 pub use redo::{
     legacy_property_encoding, props_from_json, split_legacy_property_encoding, IndexDetailSpec,

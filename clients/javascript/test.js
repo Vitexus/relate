@@ -364,7 +364,7 @@ assert.throws(
   () => conn.query("MATCH (n)\nRETURN 1 AND 2"),
   (e) => e.position.line === 2 && e.position.column === 8 && e.position.offset === 17
 );
-assert.throws(() => conn.query("RETURN"), (e) => e.position === null);
+assert.throws(() => conn.query("CREATE DATABASE foo"), (e) => e.position === null);
 // The optional position group (ADR-0824): absent is null, all three is the
 // place, a partial or mistyped set is an ABI contract violation.
 assert.strictEqual(parsed.position, null);
@@ -480,6 +480,8 @@ require("../../docs/api/javascript/examples/namespace.js");
 require("../../docs/api/javascript/examples/result_metadata.js");
 // Doc example for result ergonomics.
 require("../../docs/api/javascript/examples/result_ergonomics.js");
+// Doc example for the one-transaction-per-connection model.
+require("../../docs/api/javascript/examples/two_connections.js");
 
 const readOnly = Database.open(":memory:", { readOnly: true });
 const readConn = readOnly.connect();
@@ -980,10 +982,20 @@ bmConn.rollback();
 // awaited below.
 
 const { asyncSuite } = require("./async_test.js");
+const { accessModeSuite } = require("./access_mode_test.js");
+const { cancelSuite } = require("./cancel_test.js");
 
 asyncSuite()
   .then(() => {
     console.log("async ok");
+    return accessModeSuite();
+  })
+  .then(() => {
+    console.log("access mode ok");
+    return cancelSuite();
+  })
+  .then(() => {
+    console.log("cancel ok");
     console.log("v2 ok");
   })
   .catch((e) => {

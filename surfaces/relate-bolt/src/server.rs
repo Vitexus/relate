@@ -69,6 +69,7 @@ impl Args {
             // RELATE_MARKDOWN_BODY_PROPERTIES (the open preflight);
             // the server Args carries no flag of its own.
             markdown_body_properties: None,
+            folder_codec: None,
             load_csv_dir: self.load_csv_dir.clone(),
             load_csv_max_bytes: self.load_csv_max_bytes,
             advertised_address,
@@ -82,6 +83,12 @@ impl Args {
             } else {
                 relate::OpenMode::Writable
             },
+            // ADR-0890: the standalone Bolt Args carries no create-mode
+            // flag of its own — the server opens with the default
+            // adopt-or-create, like the product serve path. A host
+            // embedding this server opts in through
+            // `OpenOptions::create` directly.
+            create: Default::default(),
             concurrent_logical_workspace_limit: self.concurrent_logical_workspace_limit,
             max_traversal_depth: self.max_traversal_depth,
             expression_memory_limit: self.expression_memory_limit,

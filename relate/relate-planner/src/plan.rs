@@ -20,8 +20,9 @@ use crate::validate::chain::{validate_query_with_env, ConcludingScope, StageSeed
 mod walk;
 
 pub use walk::{
-    plan_any_clause, plan_missing_parameters, plan_parameter_names, query_any_clause,
-    try_walk_plan_exprs, walk_plan, walk_plan_clauses, walk_plan_parts, walk_query_parts,
+    plan_any_clause, plan_missing_parameters, plan_missing_parameters_where, plan_parameter_names,
+    query_any_clause, try_walk_plan_exprs, walk_plan, walk_plan_clauses, walk_plan_parts,
+    walk_query_parts,
 };
 pub(crate) use walk::{
     plan_any_expr, plan_any_part_level_clause, plan_terminal_return_exprs, query_any_expr,
@@ -45,6 +46,10 @@ pub struct PlanPart {
 /// tree's per-part strategies) borrows.
 pub type MatchStrategyMap = BTreeMap<(usize, usize), MatchStrategy>;
 
+/// Planner-cached WCOJ plans per `(part_idx, clause_idx)` for `MATCH` clauses
+/// selected as [`MatchStrategy::WcojIntersect`].
+pub type WcojPlanMap = BTreeMap<(usize, usize), crate::order::CachedWcojPlan>;
+
 /// Logical plan is a pipeline of clauses (plus UNION).
 ///
 /// Built by `plan`, which consumes the lowered `Query`: the plan owns the
@@ -56,6 +61,16 @@ pub struct LogicalPlan {
     pub parts: Vec<PlanPart>,
     pub union_all: Vec<bool>,
     pub next: Option<Box<LogicalPlan>>,
+    /// The authored spellings of the statement's alias-resolved function
+    /// calls, one entry per call site — carried from the lowered
+    /// statement's top-level `Query` by [`plan_stages`] (the lowering
+    /// fills only a top-level `Query`, so the record lands on exactly the
+    /// top-level plan). The statement-scoped notification derivation
+    /// reads it (the lowering's alias rewrite erases these spellings from
+    /// the clauses); execution never does, and every nested `NEXT`-stage
+    /// plan carries an empty list — the top-level plan holds the whole
+    /// statement's occurrences.
+    pub authored_alias_calls: Vec<relate_names::FunctionName>,
     /// The statement's resolved `USE` target (ADR-0116 §3), lifted into the
     /// plan by [`plan`]: `Some(namespace)` when any `USE` clause is present
     /// (all `USE` clauses in one statement must agree), `None` when the
@@ -68,6 +83,9 @@ pub struct LogicalPlan {
     /// Planner-selected physical `MatchStrategy` per `(part_idx, clause_idx)`
     /// for `MATCH` clauses in this stage (ADR-0737).
     pub match_strategies: MatchStrategyMap,
+    /// Planner-cached WCOJ vertex orderings per `(part_idx, clause_idx)` for
+    /// `MATCH` clauses planned as `MatchStrategy::WcojIntersect`.
+    pub wcoj_plans: WcojPlanMap,
 }
 
 impl LogicalPlan {
@@ -102,6 +120,16 @@ impl LogicalPlan {
     /// this stage, if one was selected.
     pub fn match_strategy(&self, part_idx: usize, clause_idx: usize) -> Option<MatchStrategy> {
         self.match_strategies.get(&(part_idx, clause_idx)).copied()
+    }
+
+    /// Look up the cached [`crate::order::CachedWcojPlan`] for `clause_idx` in
+    /// `part_idx` of this stage, if WCOJ was selected.
+    pub fn wcoj_plan(
+        &self,
+        part_idx: usize,
+        clause_idx: usize,
+    ) -> Option<&crate::order::CachedWcojPlan> {
+        self.wcoj_plans.get(&(part_idx, clause_idx))
     }
 
     /// Every stage of this plan, top-level first: the plan itself, then each
@@ -365,11 +393,16 @@ struct PartFacts {
 /// first stage's do not — the fact the pipeline's entering-row-free
 /// rewrites read.
 fn plan_stages(query: Query, stats: &dyn PatternStats, entering_rows: bool) -> LogicalPlan {
+    // `authored_alias_calls` flows to this stage's plan unchanged: the
+    // lowering fills only a statement's top-level `Query` (every nested
+    // body lowers with an empty list), so the record lands on exactly the
+    // top-level plan with no policy here — a nested stage's stays empty.
     let Query {
         value_defs,
         parts,
         union_all,
         next,
+        authored_alias_calls,
     } = query;
     let stage_has_value_defs = !value_defs.is_empty();
     let mut parts: Vec<PlanPart> = parts
@@ -389,33 +422,32 @@ fn plan_stages(query: Query, stats: &dyn PatternStats, entering_rows: bool) -> L
             stats,
         );
     }
-    let match_strategies = plan_match_strategies(&parts, stats);
+    let (match_strategies, wcoj_plans) = plan_match_strategies(&parts, stats);
     let next = next.map(|next| Box::new(plan_stages(*next, stats, true)));
     LogicalPlan {
         value_defs,
         parts,
         union_all,
         next,
+        authored_alias_calls,
         use_target: None,
         match_strategies,
+        wcoj_plans,
     }
 }
 
 /// The one per-part rewrite pipeline — every rewrite a planned part's
 /// clause list passes through, in order, from the one place that owns
-/// the part loop ([`plan_stages`]): the leading constant-`WITH`
-/// propagation and elision, the length-only path rewrite, the
-/// id-order-over-node-scan drop, the `WITH`-bound list-generator hoist
-/// (REL8-3263), and the MATCH rewrites (ADR-0024). The
-/// first four are entering-row-free-part rewrites — run only when the
-/// part's stage receives no rows, the first stage's parts; a `NEXT`
-/// stage's part receives the previous stage's rows, and the elision's
-/// and the path rewrite's equivalence arguments are proven for row-free
-/// parts (their modules' docs) — while the MATCH rewrites and
-/// `elide_passthrough_with_before_return` (ADR-0847: an identity
-/// pass-through `WITH` before a non-`*` `RETURN` is a no-op regardless of
-/// entering rows) run on every part. `facts.has_value_consts` is the
-/// VALUE-constant fact the const-`WITH` elision reads.
+/// the part loop ([`plan_stages`]): OPTIONAL MATCH anti-join fusion, bare-node
+/// absorption, volatile match-key hoisting, entering-row-free rewrites
+/// (optional degree-count subquery, `WITH`-bound `UNWIND` hoist, leading
+/// const-`WITH` elision, length-only path rewrite, id-order drop), MATCH
+/// rewrites (`rewrite::rewrite_part`, ADR-0024), cost-gated pass-through
+/// `WITH` erasure and comma-pattern-to-chain merge (`REL8-2351`, re-running
+/// `rewrite::rewrite_part` when a clause changes), and terminal pass-through
+/// `WITH` elision before `RETURN` (ADR-0847). `facts.entering_rows` gates the
+/// row-free passes; `facts.has_value_consts` is the VALUE-constant fact the
+/// const-`WITH` elision reads.
 fn rewrite_part_pipeline(clauses: &mut Vec<Clause>, facts: PartFacts, stats: &dyn PatternStats) {
     // The OPTIONAL MATCH anti-join fusion (REL8-317) runs on the raw part
     // shape, unconditionally — rows entering the part or not — and ahead
@@ -429,6 +461,7 @@ fn rewrite_part_pipeline(clauses: &mut Vec<Clause>, facts: PartFacts, stats: &dy
     // pass gates itself on `entering_rows` and on a downstream `*`.
     crate::volatile_keys::hoist_volatile_match_keys(clauses, facts.entering_rows);
     if !facts.entering_rows {
+        crate::optional_degree_count::rewrite_optional_match_count_to_subquery(clauses);
         // A `WITH`-bound pure list generator whose every read is an
         // `UNWIND` streams through the generator instead of building the
         // list (REL8-3263) — ahead of the part rewrite so the unwound
@@ -441,6 +474,12 @@ fn rewrite_part_pipeline(clauses: &mut Vec<Clause>, facts: PartFacts, stats: &dy
         crate::scan_order::drop_id_order_over_node_scan(clauses);
     }
     rewrite::rewrite_part(clauses, stats);
+    let erased_with = !facts.entering_rows
+        && crate::passthrough_with::erase_passthrough_with_between_matches(clauses, stats);
+    let merged_chains = crate::comma_chain_merge::merge_comma_patterns_to_chain(clauses, stats);
+    if erased_with || merged_chains {
+        rewrite::rewrite_part(clauses, stats);
+    }
     crate::rewrite_scopes::elide_passthrough_with_before_return(clauses);
 }
 
@@ -545,5 +584,55 @@ mod create_only_tests {
         ] {
             assert!(!create_only(cypher), "{cypher}");
         }
+    }
+}
+
+/// The plan keeps the statement's alias-rewrite record (the `use_target`
+/// lift's shape): the top-level plan carries the lowered statement's
+/// whole list, a nested `NEXT` stage carries an empty one, and a plan
+/// never invents a record its statement did not lower with.
+#[cfg(test)]
+mod authored_alias_lift_tests {
+    use crate::plan_of;
+
+    fn lifted(cypher: &str) -> Vec<String> {
+        plan_of(cypher)
+            .authored_alias_calls
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn the_top_level_plan_carries_the_statements_record() {
+        assert_eq!(
+            lifted("UNWIND [1.0] AS x RETURN stdev_pop(x), STDEV_SAMP(x)"),
+            ["stdev_pop", "STDEV_SAMP"]
+        );
+        // A subquery body's occurrences ride the statement's one record.
+        assert_eq!(
+            lifted("UNWIND [1.0] AS x CALL () { RETURN stdev_pop(1) AS i } RETURN i"),
+            ["stdev_pop"]
+        );
+        assert_eq!(
+            lifted("UNWIND [1.0] AS x RETURN stDevP(x)"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A kept `NEXT` stage never carries the statement's record: the
+    /// lift lands on the top-level plan alone, so a stage boundary the
+    /// fusion pass leaves in place holds an empty list while the
+    /// statement's occurrences — the nested body's included — stay on
+    /// the top.
+    #[test]
+    fn a_kept_next_stage_carries_no_record_of_its_own() {
+        let plan = plan_of("CALL () { RETURN stdev_pop(1) AS a } NEXT RETURN a");
+        assert_eq!(plan.authored_alias_calls.len(), 1);
+        let nested = plan.next.as_ref().expect("the CALL-ended stage is kept");
+        assert!(
+            nested.authored_alias_calls.is_empty(),
+            "a nested stage never carries the statement's record"
+        );
     }
 }

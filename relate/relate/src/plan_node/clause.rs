@@ -10,7 +10,7 @@ use std::borrow::Cow;
 
 use relate_ir::{
     is_agg_expr, Clause, Expr, InTransactions, OnError, Projection, Query, RetryFallback,
-    WithOrigin,
+    SearchKind, SearchSpec, WithOrigin,
 };
 use relate_model::wire::Notification;
 use relate_planner::MatchStrategy;
@@ -95,6 +95,40 @@ impl ClauseOperator {
 /// eager notification reads the typed variant, never this string.
 const EAGER_AGGREGATION_OPERATOR: &str = "EagerAggregation";
 
+/// The index source a `SEARCH` narrates: `VECTOR INDEX <name>` or `FULLTEXT
+/// INDEX <name>` for one index, `COMBINE (<source>, ...)` over the leaf
+/// indexes in source order (a nested `COMBINE` reads flat) for a hybrid
+/// search. The operator keeps the fused scan's name; this text is what tells
+/// a reader the candidates come from the named index, not a label scan. The
+/// leaves come from the IR's one canonical walk ([`SearchSpec::indexes`]).
+/// Inside a `COMBINE`, each leaf the filter-first gate accepts carries its
+/// own `(filter-first: eligible)` marker (ADR-0897 §9, ADR-0894's marker
+/// per source): the one eligibility function [`filter_first_eligible_index`]
+/// answers for it, the same the plain `SEARCH`'s clause-level marker reads.
+fn search_source_text(spec: &SearchSpec, stats: &dyn PlanStats) -> String {
+    let sources: Vec<String> = spec
+        .indexes()
+        .into_iter()
+        .map(|index| {
+            let kind = match index.kind {
+                SearchKind::Vector => "VECTOR",
+                SearchKind::Fulltext => "FULLTEXT",
+            };
+            let marker = match spec {
+                SearchSpec::Combine(_) if filter_first_eligible_index(index, stats) => {
+                    " (filter-first: eligible)"
+                }
+                _ => "",
+            };
+            format!("{kind} INDEX {}{marker}", index.index_name)
+        })
+        .collect();
+    match spec {
+        SearchSpec::Index(_) => sources.join(", "),
+        SearchSpec::Combine(_) => format!("COMBINE ({})", sources.join(", ")),
+    }
+}
+
 /// The node for one logical clause (ADR-0344 phase 3: clause-granularity
 /// operators, Neo4j names where the mapping is natural, this engine's own
 /// elsewhere — each naming its subject: patterns carry their text, a scan
@@ -133,8 +167,17 @@ pub(super) fn clause_node(
             if *optional {
                 details += ", optional";
             }
-            if search.is_some() {
-                details += ", SEARCH";
+            if let Some(search) = search {
+                details += ", SEARCH ";
+                details += &search_source_text(&search.spec, stats);
+                // ADR-0894: the filter-first marker states static
+                // eligibility (ADR-0892 §6's plan-time half), never
+                // engagement — the runtime declines (a pre-bound binding,
+                // pending writes, the engagement bound) are PROFILE's
+                // `VectorScanFilterFirst` counter's facts.
+                if filter_first_eligible(search, stats) {
+                    details += ", filter-first: eligible";
+                }
             }
             // The residual a mixed base carries renders exactly the
             // WHERE clause's way: whichever narrows the population's
@@ -176,7 +219,7 @@ pub(super) fn clause_node(
                 ..ClauseNode::new(subject_operator, details, Vec::new())
             }
         }
-        Clause::Create { patterns } => ClauseNode::new(
+        Clause::Create { patterns, .. } => ClauseNode::new(
             "Create",
             super::subject::pattern_texts(patterns),
             Vec::new(),
@@ -202,6 +245,7 @@ pub(super) fn clause_node(
         Clause::Delete {
             detach,
             expressions,
+            ..
         } => ClauseNode::new(
             if *detach {
                 Cow::Borrowed("DetachDelete")
@@ -211,12 +255,12 @@ pub(super) fn clause_node(
             format!("{} expression(s)", expressions.len()),
             Vec::new(),
         ),
-        Clause::Set { items } => ClauseNode::new(
+        Clause::Set { items, .. } => ClauseNode::new(
             "SetProperty",
             format!("{} item(s)", items.len()),
             Vec::new(),
         ),
-        Clause::Remove { items } => ClauseNode::new(
+        Clause::Remove { items, .. } => ClauseNode::new(
             "RemoveProperty",
             format!("{} item(s)", items.len()),
             Vec::new(),
@@ -345,6 +389,30 @@ pub(super) fn clause_node(
             Vec::new(),
         ),
     }
+}
+
+/// The filter-first eligibility marker's one predicate (ADR-0894): a
+/// single-source `VECTOR INDEX` search whose static gate the store
+/// confirms (single-label node index, at least one property filter, no
+/// identity filter, the engine switch on) — the executor's
+/// [`relate_executor::filter_first_plan_eligible`] reads the catalog facts
+/// through [`PlanStats`], so the marker and the runtime gate share every
+/// eligibility fact. A `COMBINE` spec carries no clause-level marker
+/// (each of its sources does, [`search_source_text`]); a fulltext index
+/// never carries one.
+fn filter_first_eligible(search: &relate_ir::SearchClause, stats: &dyn PlanStats) -> bool {
+    let relate_ir::SearchSpec::Index(spec) = &search.spec else {
+        return false;
+    };
+    filter_first_eligible_index(spec, stats)
+}
+
+/// The one eligibility predicate over one index source — the plain
+/// `SEARCH` clause's marker and each `COMBINE` source's marker both read
+/// it (ADR-0897 §9). A fulltext source never qualifies: the parser rejects
+/// a property filter on it, and the gate is the vector scan's.
+fn filter_first_eligible_index(spec: &relate_ir::SearchIndexSpec, stats: &dyn PlanStats) -> bool {
+    spec.kind == relate_ir::SearchKind::Vector && stats.vector_filter_first_eligible(spec)
 }
 
 /// The `IN TRANSACTIONS` facts of a batched `CALL { … }`'s details

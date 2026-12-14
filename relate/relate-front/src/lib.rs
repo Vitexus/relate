@@ -47,11 +47,11 @@ pub struct LoweredStatement {
     /// the entry that lowered the statement. Zero on every field only when
     /// nothing ran there — there is no second spelling of the windows.
     pub stages: ParseStages,
-    /// Whether a variable-length hop bound was read from a bound parameter
-    /// (`*1..$n`, ADR-0869): the plan then depends on parameter values, so
-    /// the plan cache must not keep it. Always `false` from an entry that
-    /// takes no parameters.
-    pub hop_params_used: bool,
+    /// Variable-length hop bounds resolved from bound parameters during parse
+    /// (`*1..$n`, ADR-0869, REL8-3435), sorted and deduplicated by parameter
+    /// name so the plan cache can key variants on them. Always empty from an
+    /// entry that takes no parameters.
+    pub hop_param_bounds: Vec<relate_parser::parser::ResolvedHopParam>,
 }
 
 /// The PARSE stage's always-on fine sub-split (LABS-1120): three sub-windows
@@ -100,14 +100,16 @@ impl ParseStages {
 /// *semantic* error. Every other parse failure stays a syntax error,
 /// prepending the TCK error-detail tag when one is present.
 fn map_parse_error(e: relate_parser::ParseError) -> Error {
-    if e.detail == Some(relate_parser::parser::UNSUPPORTED_ADMINISTRATION_DETAIL) {
-        return relate_core::ce_messages::unsupported_administration_command(&e.message);
-    }
-    if let Some(detail) = e.detail {
-        Error::syntax(format!("{detail}: {e}"))
-    } else {
-        Error::syntax(e.to_string())
-    }
+    let error = match e.detail {
+        Some(relate_parser::parser::UNSUPPORTED_ADMINISTRATION_DETAIL) => {
+            return relate_core::ce_messages::unsupported_administration_command(&e.message);
+        }
+        Some(detail) => Error::syntax(format!("{detail}: {e}")),
+        None => Error::syntax(e.to_string()),
+    };
+    // ADR-0800 / ADR-0824: the token's byte range, so `span()` and the
+    // resolved `position()` fill for a parse error like any other located one.
+    error.at_option(e.span)
 }
 
 /// Parse with `relate-parser`, resolve CIP-231 local callables away
@@ -154,7 +156,7 @@ fn resolve_and_lower(
     let TimedParse {
         mut stmt,
         lex_parse,
-        hop_params_used,
+        hop_param_bounds,
     } = parsed;
     let rewrite_started = Instant::now();
     crate::validate::validate_nesting_depth(&stmt).map_err(ast::tree::walker_error)?;
@@ -165,9 +167,8 @@ fn resolve_and_lower(
     // an injected definition never trips the `local-callables` gate.
     compat_callables::inject(&mut stmt, store_has_procedure)?;
     local_callables::resolve(&mut stmt)?;
-    // The expansions grow the tree (an inlined call nests one `head([…])` per
-    // bound argument), so the depth guard runs again on what lowering sees.
-    crate::validate::validate_nesting_depth(&stmt).map_err(ast::tree::walker_error)?;
+    // `lower_statement_with_options_and_policy`'s validation battery runs
+    // `validate_nesting_depth(stmt)` at its head, guarding any expanded tree.
     let rewrite = rewrite_started.elapsed();
     let lower_started = Instant::now();
     let query = lower::lower_statement_with_options_and_policy(&stmt, options, policy, params)?;
@@ -180,7 +181,7 @@ fn resolve_and_lower(
             rewrite,
             lower,
         },
-        hop_params_used,
+        hop_param_bounds,
     })
 }
 
@@ -305,7 +306,7 @@ pub fn parse_and_lower_statement_with_policy_and_params(
 struct TimedParse {
     stmt: relate_parser::Statement,
     lex_parse: Duration,
-    hop_params_used: bool,
+    hop_param_bounds: Vec<relate_parser::parser::ResolvedHopParam>,
 }
 
 /// The shared size-capped, timed parse every statement entry stamps:
@@ -327,7 +328,7 @@ fn parse_timed(
     let parsed = match params {
         None => relate_parser::parser::ParsedStatement {
             statement: parse_sized_with_options(src, options)?,
-            hop_params_used: false,
+            hop_param_bounds: Vec::new(),
         },
         Some(params) => {
             check_query_size(src)?;
@@ -347,7 +348,7 @@ fn parse_timed(
     Ok(TimedParse {
         stmt: parsed.statement,
         lex_parse: parse_started.elapsed(),
-        hop_params_used: parsed.hop_params_used,
+        hop_param_bounds: parsed.hop_param_bounds,
     })
 }
 
@@ -359,10 +360,10 @@ fn parse_timed(
 /// participation is decided where it must be, in the cache's own lookup
 /// before any stage runs; a statement *referencing* an `__AUTO_*` name
 /// still bails inside the normalizer, for the same reserved-name reason.
-pub fn normalize_statement(
-    src: &str,
+pub fn normalize_statement<'a>(
+    src: &'a str,
     preview: relate_core::PreviewFeatures,
-) -> relate_parser::NormalizeOutcome {
+) -> relate_parser::NormalizeOutcome<'a> {
     relate_parser::normalize_statement(src, parse_options(preview))
 }
 

@@ -168,15 +168,26 @@ when admission produced a receipt the same args also carry `PeakLogicalBytes`
 also carries `KernelRung` — `chain` (with `KernelHops`), `hub-star`,
 `frontier-nfa`, `shortest-route`, or `walker` — the ADR-0538 traversal-rung fact; and on an
 operator that ran a vector similarity scan, `VectorScanValue` +
-`VectorScanCompanion` together — the scans the exact `Value` sweep and the
-binary companion's prune-and-rerank each served, ADR-0424 (approximate ids,
-exact scores, recall set by the expansion factor, ADR-0801); the packed
-matrix was deleted, ADR-0786),
+`VectorScanCompanion` + `VectorScanFilterFirst` together — the scans the
+exact `Value` sweep and the binary companion's prune-and-rerank each served,
+ADR-0424 (approximate ids, exact scores, recall set by the expansion factor,
+ADR-0801), and the sweeps the filter-first pre-filter engaged (ADR-0894);
+the packed matrix was deleted, ADR-0786), on an operator that ran a
+fulltext scan `FulltextScanPostingsRead` + `FulltextScanDocsScored` +
+`FulltextScanCorpusWarm` + `FulltextScanCorpusBuilt` together, and on a
+`COMBINE` operator `CombineFusedEntries` + `CombineFusedBytes` + a
+`CombineSources` list together (ADR-0897) — one map per source in first-seen
+order with `Source` (dot-joined 0-based path, `"1.0"` inside a nested
+`COMBINE`), `Kind` (`vector`, `fulltext` or `combine`), `Index` (absent on a
+nested combine), `Candidates`, and the `VectorScan*` or `FulltextScan*` keys
+of its kind (none on a nested combine); EXPLAIN's `COMBINE (…)` details text
+marks each filter-first-eligible vector source `(filter-first: eligible)`,
 `identifiers` (list of strings, possibly empty), `children` (list of child
 dicts, absent when the operator has none), and `warnings` (list of warning
-names — `EstimationMiss`, `CartesianProduct`, `AllNodesScan`,
-`LabelDisjunctionScan` — on warned
-nodes, absent otherwise).
+maps — `{"name": …, "severity": …}` plus `index` when the warning has one;
+the names are `EstimationMiss`, `CartesianProduct`, `AllNodesScan`,
+`LabelDisjunctionScan`, and `severity` is the matching notification's
+severity, ADR-0916 — on warned nodes, absent otherwise).
 
 The plan root's `args` additionally carry the Neo4j-facing args
 (ADR-0357): `string-representation` — the plan text rendered at this
@@ -186,7 +197,7 @@ tree only, never rendered text), headed by the
 named honestly as `relate`, never Neo4j's `COST`/`SLOTTED`) and
 showing the same boxed operator table (`+---+` grid) the CLI's table mode
 prints — plus
-`version` (the Cypher language version, `5`), `planner`/`planner-impl`/
+`version` (the Cypher language version the statement ran under, `25` — the one language the engine runs; `CYPHER 5` is refused, ADR-0882), `planner`/`planner-impl`/
 `planner-version`, `runtime`/`runtime-impl`/`runtime-version`, and `Memory`
 (the root's row-materialization bytes, mirrored under Neo4j's arg name).
 The engine's own wire form stays underneath; the one decoration
@@ -208,7 +219,7 @@ seeks reading `RANGE INDEX <var>:<Label>(<prop>) WHERE <prop> <op> <bound>` and
 (`<`/`<=`/`>`/`>=`) or `point.withinBBox` window narrates the same
 `NodeIndexSeekByRange` with the details reading `POINT INDEX
 <var>:<Label>(<prop>) WHERE <predicate>` and the window's candidate count as
-`EstimatedRows` (ADR-0838). A plain run (no
+`EstimatedRows` (ADR-0838). A `STARTS WITH` on a range- or TEXT-indexed property narrates `NodeIndexSeekByRange` too (details `RANGE INDEX` or `TEXT INDEX <var>:<Label>(<prop>) WHERE <predicate>`; a TEXT-only pair serves the prefix from its trigrams); a `CONTAINS` or `ENDS WITH` on a TEXT-indexed property narrates `NodeIndexContainsScan` or `NodeIndexEndsWithScan` (details `TEXT INDEX <var>:<Label>(<prop>) WHERE <predicate>`), each with the index's candidate count as the estimate and the scan's strategy and batch facts kept (ADR-0902). A plain run (no
 `EXPLAIN`/`PROFILE` preamble) carries neither key. A statement whose plan
 tree nests past
 packstream's container depth limit (128) cannot pack: the summary then
@@ -498,7 +509,7 @@ engine's own text, verbatim. An engine error maps by its typed
 | `ArgumentValue` (a run-time function-argument value rejection — `range()`'s zero step, the `substring()`/`left()`/`right()` range checks, list-slice bounds, `point()`'s in-map values, `bar()`'s width, the percentile aggregates' argument, the vector similarity/distance and `vector()` dimension faults, `round()`'s precision/mode checks, `replace()`'s limit, the `trim()` single-character rule and a `CALL … IN TRANSACTIONS` batch-size parameter that is not a positive INTEGER (a FLOAT, whole or not, or an integer outside the range; live's 22N03, ADR-0565 — the float *literal* is the plan-time `InvalidArgumentType` syntax rejection, never this variant); ADR-0559, ADR-0565; `point()` rejections carry the site's GQLSTATUS: 22N20, 22N21, 22N23, 22N24, 22G03) | `Neo.ClientError.Statement.ArgumentError` |
 | `Arithmetic` (`/ by zero`, `% by zero`, `ArithmeticError: rounding necessary`) | `Neo.ClientError.Statement.ArithmeticError` |
 | `DatabaseNotFound` (unknown `db` extra or `USE` target) | `Neo.ClientError.Database.DatabaseNotFound` |
-| `UniquenessViolation` | `Neo.ClientError.Schema.ConstraintValidationFailed` |
+| `UniquenessViolation` (the message names the constraint, its label and its property keys, ADR-0913; never a value) | `Neo.ClientError.Schema.ConstraintValidationFailed` |
 | `WrongIndexType` (a `SEARCH` names an index of another kind, e.g. a uniqueness constraint's backing range index; carries the index name, both kinds and the owning constraint, ADR-0878) | `Neo.ClientError.Statement.SemanticError` |
 | `TimedOut` (the statement's deadline passed, ADR-0692) | `Neo.ClientError.Transaction.TransactionTimedOut` (the server default or ceiling set the budget) or `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration` (the request's `tx_timeout` did) |
 | `Semantic` carrying the `AccessMode:` token (a write, read-write or schema statement under a READ access mode, ADR-0742) | `Neo.ClientError.Statement.AccessMode` |
@@ -601,7 +612,7 @@ retain their own error messages.
 | `--max-connections <N>` | unlimited (`0`; `RELATE_MAX_CONNECTIONS`) | Maximum concurrent connections in this process (ADR-0110, ADR-0333). Each accepted connection holds one permit for its lifetime; an over-cap connection is accepted then immediately closed (accept-then-close) and never queued. `0`, omit, or an unset env is unlimited. On `relate serve`, Bolt, HTTP, and MCP share this one cap. |
 | `--ws-max-connections <N>` | unlimited (`0`; `RELATE_WS_MAX_CONNECTIONS`) | Opt-in cap on concurrent **WebSocket** sessions (ADR-0459), applied on top of `--max-connections`: the permit is taken before the upgrade read and held for the session, and an over-cap upgrade is accepted then immediately closed with no HTTP response. `0`, omit, or an unset env is unlimited — the default, because bulk data-transfer workloads legitimately run many parallel sessions. Available on `relate serve` as the same flag. |
 | `--max-traversal-depth <N>` | unset (`RELATE_MAX_TRAVERSAL_DEPTH`, else 500) | Largest explicit traversal hop bound a general enumeration statement may ask for (ADR-0466, ADR-0843). Values 1 through 10000. An `*1..N` / `{1,N}` bound above it returns FAILURE `TraversalDepthExceeded` under `Neo.ClientError.Statement.SyntaxError` at RUN, before the statement plans or walks; trail-or-stricter shortest-path queries are exempt. A safety limit protecting against excessive traversal work, not a database limit. |
-| `--safe` / `--no-safe` | off (`RELATE_SAFE_MODE=1/0`) | Opt-in safe mode for the served store (LABS-680, ADR-0477), passed to the open: a refused statement shape (a new named node without a label, or an unbounded `MATCH` read) returns FAILURE `SafeModeViolation` under `Neo.ClientError.Statement.SyntaxError` at RUN. The standalone `relate-bolt` crate's `Args` carries no flag; an embedding host opts in through `OpenOptions::safe_mode`. |
+| `--safe` / `--no-safe` | off (`RELATE_SAFE_MODE=1/0`) | Opt-in safe mode for the served store (LABS-680, ADR-0477), passed to the open: a refused statement shape (a new named node without a label, an unbounded `MATCH` read, or an unfiltered whole-store `MATCH (n)` feeding a `DELETE`, `SET` or `REMOVE`, ADR-0849) returns FAILURE `SafeModeViolation` under `Neo.ClientError.Statement.SemanticError` at RUN. The standalone `relate-bolt` crate's `Args` carries no flag; an embedding host opts in through `OpenOptions::safe_mode`. A statement that writes, on a session that may not write (a read-only store, or the READ access mode), is refused with the access-mode error instead, whatever its shape; a read shape safe mode refuses stays the `SafeModeViolation`. |
 | `--concurrent-logical-workspace-limit <SIZE>` | unset (`RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT`; omit leaves admission off) | Pool capacity in logical bytes (ADR-0452). A positive value turns admission on; the engine does not default a pool. `SIZE` uses the `--logical-graph-size-limit` grammar. `0` is rejected. Off, overlap is not refused and responses carry no workspace receipt fields. On, charges round up to 4096-byte quanta (`CHARGE_QUANTUM_BYTES`); a new admission reserves at least 4096 logical bytes. A new reservation must leave one eighth of the pool free (`reserved + cost + tail <= capacity`, `tail = capacity / 8`). The next reservation that does not fit returns retryable `resource limit exceeded: concurrent-logical-workspace-limit limit=<N>`. A running query may grow into that tail. A set `RELATE_TOKEN_ADMISSION` fails open. |
 | `--handshake-timeout-secs <N>` | `5` | Seconds for the whole connection negotiation: one wall-clock deadline computed at accept, spanning the first-byte read, TLS handshake, post-TLS first-byte peek, WebSocket upgrade read, and Bolt magic/version exchange (ADR-0110, ADR-0141); every read in those loops re-arms the remaining budget, so a client trickling a byte per read window still dies at the deadline. After the version exchange it discharges into the idle timeout. `0` disables the bound. |
 | `--idle-timeout-secs <N>` | `300` | Seconds a connection may stall waiting for the next chunk of a Bolt message before it is closed (ADR-0110). The same budget also bounds the whole window one message may take: the deadline is armed when the message read starts and re-armed per chunk, so a byte-at-a-time trickle cannot hold a message open indefinitely. `0` disables the idle timeout. |
@@ -879,6 +890,14 @@ and the seed plan. Engine env vars (`RELATE_LOGICAL_GRAPH_SIZE_LIMIT`,
 `RELATE_DURABILITY_MODE`, `RELATE_CHECKPOINT_INTERVAL_SECS`,
 `RELATE_LOAD_CSV_DIR`, `RELATE_LOAD_CSV_MAX_BYTES`) and `RELATE_AUTH` pass
 through untouched.
+
+A folder store whose `relate.yaml` names its codec (`folder.codec`,
+ADR-0834) serves with the installed `kind: codec` package of that format:
+`relate serve` registers the installed codec extensions as its codec
+provider at start, so the codec resolves exactly as the CLI's query
+session resolves it (an uninstalled codec is exit 2, one outside the
+store's pin exit 1). The image ships no codec package; install one under
+the container's config dir (`$XDG_CONFIG_HOME/relate/extensions/`).
 
 ### TLS and plaintext policy
 
@@ -1500,7 +1519,9 @@ and `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` (`0` or absent means unlimited) are the ot
 database-open fallbacks. With the root configured, relative paths and local
 `file:///` paths must resolve to regular files within it; traversal, symlink
 escapes, other schemes and unavailable files return a generic Bolt FAILURE
-`LOAD CSV file unavailable`, and a file over the per-file cap returns
+`LOAD CSV file unavailable`; with no root configured a local source returns
+`LOAD CSV file unavailable: local files are not enabled; set a directory with
+--load-csv-dir DIR or RELATE_LOAD_CSV_DIR`, and a file over the per-file cap returns
 `LOAD CSV file exceeds byte limit: the per-file cap is <cap>; split the
 file, raise it with --load-csv-max-bytes or RELATE_LOAD_CSV_MAX_BYTES (up
 to 64 MiB), or build a new store with relate import` — the configured cap

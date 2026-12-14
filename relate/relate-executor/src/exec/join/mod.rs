@@ -15,6 +15,7 @@ pub(crate) mod intersect;
 pub(crate) mod semi_mask;
 pub(crate) mod varlen;
 pub(crate) mod wcoj_entry;
+mod wcoj_grouped;
 
 #[cfg(test)]
 mod cross_tests;
@@ -189,6 +190,13 @@ fn hash_join_applies<'p>(
         .filter_map(|r| r.variable.as_ref())
         .collect();
     if a_rels.intersection(&b_rels).next().is_some() {
+        return None;
+    }
+    // Hash join evaluates each side independently, so decline when either
+    // pattern's inline predicates reference an unbound variable introduced
+    // only by the peer pattern.
+    let bound_view = |name: &str| row.get(name).is_some();
+    if relate_planner::patterns_have_cross_inline_refs(&patterns[0], &patterns[1], &bound_view) {
         return None;
     }
 

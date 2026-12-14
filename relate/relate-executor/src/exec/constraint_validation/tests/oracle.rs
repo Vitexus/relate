@@ -6,9 +6,12 @@
 use std::str::FromStr;
 
 use relate_core::{Error, Result, Value};
-use relate_model::ConstraintType;
+use relate_model::{ConstraintType, EntityKind};
 
-use super::super::{parse_constraint_type, validate_constraints};
+use super::super::{
+    endpoint_label_error, parse_constraint_type, property_type_error, validate_constraints,
+    Endpoint,
+};
 use super::harness::*;
 use crate::exec::redo_slice::ValidationSlice;
 use crate::exec::test_support::{
@@ -576,10 +579,7 @@ fn full_scan_oracle(graph: &ExecGraph<'_>) -> Result<()> {
             .as_deref()
             .map(|ty| {
                 parse_constraint_type(ty).ok_or_else(|| {
-                    Error::semantic(format!(
-                        "ConstraintValidationFailed: `{}` property type",
-                        constraint.name
-                    ))
+                    super::super::unparseable_property_type_error(&constraint.name).into_error()
                 })
             })
             .transpose()?;
@@ -589,32 +589,41 @@ fn full_scan_oracle(graph: &ExecGraph<'_>) -> Result<()> {
                 let Some(entity) = graph.rel(id) else {
                     continue;
                 };
-                if entity.rel_type != constraint.label {
+                if entity.rel_type() != constraint.label {
                     continue;
                 }
                 if let Some(label) = &enforced_label {
-                    let endpoint = match kind {
+                    let (end, node) = match kind {
                         Some(
                             ConstraintType::SourceLabel | ConstraintType::SourceLabelExistence,
-                        ) => graph.node_labels(entity.start),
+                        ) => (Some(Endpoint::Start), entity.start),
                         Some(
                             ConstraintType::TargetLabel | ConstraintType::TargetLabelExistence,
-                        ) => graph.node_labels(entity.end),
-                        _ => None,
+                        ) => (Some(Endpoint::End), entity.end),
+                        _ => (None, entity.start),
                     };
-                    if endpoint.is_some_and(|labels| !labels.contains(label)) {
-                        return Err(Error::execution(format!(
-                            "ConstraintValidationFailed: endpoint label presence verification failed: expected {label}"
-                        )));
+                    let found = graph.node_labels(node);
+                    if let (Some(end), Some(found)) = (end, found) {
+                        if !found.contains(label) {
+                            return Err(endpoint_label_error(
+                                &constraint.label,
+                                end,
+                                label,
+                                id,
+                                &found,
+                            )
+                            .into_error());
+                        }
                     }
                 }
                 let values: Vec<_> = constraint
                     .properties
                     .iter()
-                    .map(|key| entity.properties.get(key).cloned().unwrap_or(Value::Null))
+                    .map(|key| entity.properties().get(key).cloned().unwrap_or(Value::Null))
                     .collect();
                 oracle_values(
                     &constraint,
+                    (EntityKind::Relationship, id),
                     &values,
                     required,
                     unique,
@@ -627,7 +636,11 @@ fn full_scan_oracle(graph: &ExecGraph<'_>) -> Result<()> {
                 let Some(entity) = graph.node(id) else {
                     continue;
                 };
-                if !entity.labels.iter().any(|label| label == &constraint.label) {
+                if !entity
+                    .labels()
+                    .iter()
+                    .any(|label| label == &constraint.label)
+                {
                     continue;
                 }
                 if matches!(
@@ -635,7 +648,7 @@ fn full_scan_oracle(graph: &ExecGraph<'_>) -> Result<()> {
                     Some(ConstraintType::LabelExistence | ConstraintType::NodeLabelExistence)
                 ) && enforced_label
                     .as_ref()
-                    .is_some_and(|label| !entity.labels.contains(label))
+                    .is_some_and(|label| !entity.labels().contains(label))
                 {
                     return Err(Error::execution(format!(
                         "ConstraintValidationFailed: node with label {} must also have label {}",
@@ -646,10 +659,11 @@ fn full_scan_oracle(graph: &ExecGraph<'_>) -> Result<()> {
                 let values: Vec<_> = constraint
                     .properties
                     .iter()
-                    .map(|key| entity.properties.get(key).cloned().unwrap_or(Value::Null))
+                    .map(|key| entity.properties().get(key).cloned().unwrap_or(Value::Null))
                     .collect();
                 oracle_values(
                     &constraint,
+                    (EntityKind::Node, id),
                     &values,
                     required,
                     unique,
@@ -664,6 +678,7 @@ fn full_scan_oracle(graph: &ExecGraph<'_>) -> Result<()> {
 
 fn oracle_values(
     constraint: &relate_catalog::ConstraintDef,
+    (entity, id): (EntityKind, i64),
     values: &[Value],
     required: bool,
     unique: bool,
@@ -677,14 +692,11 @@ fn oracle_values(
         )));
     }
     if let Some(ty) = property_type {
-        if values
+        if let Some(value) = values
             .first()
-            .is_some_and(|value| !crate::eval::value_matches_type(value, ty))
+            .filter(|value| !crate::eval::value_matches_type(value, ty))
         {
-            return Err(Error::semantic(format!(
-                "ConstraintValidationFailed: `{}` property type",
-                constraint.name
-            )));
+            return Err(property_type_error(constraint, entity, id, value).into_error());
         }
     }
     if unique && values.iter().all(|value| !value.is_null()) {
@@ -695,9 +707,10 @@ fn oracle_values(
                     .zip(values)
                     .all(|(left, right)| left.eq_non_null(right))
         }) {
-            return Err(Error::semantic(format!(
-                "ConstraintValidationFailed: `{}` uniqueness",
-                constraint.name
+            return Err(Error::semantic(relate_core::uniqueness_violation_detail(
+                &constraint.name,
+                &constraint.label,
+                &constraint.properties,
             )));
         }
         seen.push(values.to_vec());
@@ -709,7 +722,9 @@ fn oracle_values(
 /// is not part of the rule) — the validator's own rendering policy, so the
 /// oracle cannot drift from the validator it is compared against.
 fn rule_text(error: &Error) -> String {
-    super::super::rule_failure_detail(error).expect("the full scan raises rule failures only")
+    super::super::RuleFailure::of(error)
+        .expect("the full scan raises rule failures only")
+        .detail()
 }
 
 /// The incremental validator names a failure of a constraint the statement

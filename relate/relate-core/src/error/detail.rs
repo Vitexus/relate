@@ -97,6 +97,19 @@ pub(super) fn type_error_display(detail: &str) -> String {
     format!("{TYPE_ERROR_PREFIX}: {detail}")
 }
 
+/// [`Error::VectorDimensionMismatch`](super::Error::VectorDimensionMismatch)'s
+/// Display: the type-class prefix over the reference engine's sentence.
+pub(super) fn vector_dimension_mismatch_display(
+    index: &str,
+    configured: usize,
+    query: usize,
+) -> String {
+    type_error_display(&format!(
+        "Vector index '{index}' has a configured dimensionality of {configured}, \
+         but the provided vector has dimension {query}."
+    ))
+}
+
 /// The one composition of the Type-class prefix and a pinned detail token
 /// — `type error: <Token>: <detail>` — the shape every token-carrying
 /// Type variant's Display spells through, so the prefix and each token
@@ -141,11 +154,18 @@ pub(super) fn arithmetic_detail(failure: &ArithmeticFailure) -> String {
     }
 }
 
-/// The pinned `` `<name>` uniqueness `` detail of a uniqueness violation,
-/// shared by the Display composition and
-/// [`Error::typed_detail`](super::Error::typed_detail).
-pub(super) fn uniqueness_detail(name: &str) -> String {
-    format!("`{name}` uniqueness")
+/// The `` `<name>` uniqueness (label `<L>`, properties `<p1>`, `<p2>`) ``
+/// detail of a uniqueness violation (ADR-0913): the pinned prefix, then the
+/// constraint's label and property keys. Shared by the Display composition
+/// and [`Error::typed_detail`](super::Error::typed_detail); no property
+/// value is ever rendered.
+pub(super) fn uniqueness_detail(name: &str, label: &str, properties: &[String]) -> String {
+    let properties = properties
+        .iter()
+        .map(|property| format!("`{property}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("`{name}` uniqueness (label `{label}`, properties {properties})")
 }
 
 /// The one `"<token>: <detail>"` join — the composition every pinned
@@ -162,8 +182,11 @@ pub(super) fn token_prefixed(token: &str, detail: impl Into<String>) -> String {
 /// [`Error::UniquenessViolation`](super::Error::UniquenessViolation)'s
 /// Display without the `semantic error: ` prefix, for error composition
 /// that embeds the violation's message.
-pub fn uniqueness_violation_detail(name: &str) -> String {
-    token_prefixed(CONSTRAINT_VALIDATION_FAILED, uniqueness_detail(name))
+pub fn uniqueness_violation_detail(name: &str, label: &str, properties: &[String]) -> String {
+    token_prefixed(
+        CONSTRAINT_VALIDATION_FAILED,
+        uniqueness_detail(name, label, properties),
+    )
 }
 
 /// The CE text of an unknown graph, `Graph not found: <name>` — the one
@@ -200,18 +223,35 @@ pub(super) fn requires_boolean_detail(ctx: &str) -> String {
     format!("{ctx} requires a boolean")
 }
 
+/// A refusal body with its optional `: <detail>` suffix — the one join
+/// the two create-mode bodies below share, through
+/// [`token_prefixed`].
+fn body_with_detail(body: &str, detail: Option<&str>) -> String {
+    match detail {
+        Some(detail) => token_prefixed(body, detail),
+        None => body.to_string(),
+    }
+}
+
 /// The one rendering of the
 /// [`Error::DestinationExists`](super::Error::DestinationExists) body —
+/// an optional publish verb (`clone`, `snapshot`, `restore`), then
 /// `destination already exists`, plus `: <detail>` where the existing
-/// destination is addressable — shared by the variant's `Display` (the
-/// historical `Storage` rendering) and the publish layers' verb
-/// framing, so the text cannot drift between its producer and its
-/// framers.
-pub fn destination_exists_text(detail: Option<&str>) -> String {
-    let mut text = String::from("destination already exists");
-    if let Some(detail) = detail {
-        text.push_str(": ");
-        text.push_str(detail);
-    }
-    text
+/// destination is addressable. The variant's `Display` is its one
+/// caller; the publish layers build the typed variant itself, so the
+/// text cannot drift from its producer.
+pub(super) fn destination_exists_text(verb: Option<&str>, detail: Option<&str>) -> String {
+    let body = match verb {
+        Some(verb) => format!("{verb} destination already exists"),
+        None => String::from("destination already exists"),
+    };
+    body_with_detail(&body, detail)
+}
+
+/// The one rendering of the [`Error::StoreNotFound`](super::Error::StoreNotFound)
+/// body — `store not found`, plus `: <detail>` (the path) where the missing
+/// store is addressable — mirroring [`destination_exists_text`] so the two
+/// create-mode refusals of ADR-0890 share one body shape.
+pub(super) fn store_not_found_text(detail: Option<&str>) -> String {
+    body_with_detail("store not found", detail)
 }

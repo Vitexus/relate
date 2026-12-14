@@ -37,19 +37,22 @@ pub use junction::{
     can_reverse_varlen_leg, detect_junction_split, junction_legs_have_cross_inline_refs,
     reverse_varlen_leg, split_junction_legs, JunctionSplitPoint,
 };
-pub use reverse::{can_reverse_path, reverse_path};
-use reverse::{compact_hops, element_hops, path_endpoints, reversal_safe};
+pub use reverse::{can_reverse_path, patterns_have_cross_inline_refs, reverse_path};
+use reverse::{
+    compact_hops, element_hops, has_reversible_quantified_elements, inline_refs_need_peer,
+    path_endpoints, pattern_inline_refs, pattern_own_vars, reversal_safe,
+};
 pub use selectivity::SelectivityBucket;
-pub(crate) use strategy::plan_match_strategies;
 pub use strategy::{
     evaluate_cross_clause_cost, CrossClauseCost, CrossClauseSearchEnd, MatchStrategy,
     HASH_JOIN_MIN_SIDE_ROWS,
 };
+pub(crate) use strategy::{plan_clause_strategies, plan_match_strategies, ClausePlan};
 pub use walk_cost::{apply_degree, apply_hop_bound, apply_path_degree, seed_rows, walk_cost, Hop};
 use walk_cost::{scale_rate, score_multi_hop_work, score_output_walk, RelTypes, WalkCost};
 pub use wcoj::{
-    collect_fused_wcoj_run, plan_wcoj, plan_wcoj_fused, FusedWcojRun, WcojBackEdge, WcojEdgeRef,
-    WcojPlan, WcojVertexPlan,
+    collect_fused_wcoj_run, plan_wcoj, plan_wcoj_fused, CachedWcojPlan, FusedWcojRun, WcojBackEdge,
+    WcojEdgeRef, WcojPlan, WcojVertexPlan,
 };
 
 /// Total-ordered `f64` wrapper using `f64::total_cmp` for deterministic,
@@ -305,7 +308,10 @@ fn direction_cost(
     stats: &dyn PatternStats,
 ) -> DirectionCost {
     if path.nodes.is_empty() {
-        let Some(hop) = element_hops(path, reversed) else {
+        let Some((first, last)) = has_reversible_quantified_elements(path)
+            .then(|| path_endpoints(path))
+            .flatten()
+        else {
             return DirectionCost {
                 work: RANK_BARE,
                 walked: RANK_BARE,
@@ -314,8 +320,22 @@ fn direction_cost(
                 uncertainty: OrderedF64(1.0),
             };
         };
-        let estimate = endpoint_estimate(hop.node, bound, where_conjuncts.iter().copied(), stats);
-        let cost = score_output_walk(estimate, || std::iter::once(hop), stats);
+        let (seed, dest) = if reversed {
+            (last, first)
+        } else {
+            (first, last)
+        };
+        let estimate = endpoint_estimate(seed, bound, where_conjuncts.iter().copied(), stats);
+        let cost = if path.elements.len() / 2 >= 2 {
+            score_multi_hop_work(
+                estimate,
+                || element_hops(path, reversed),
+                endpoint_bound(dest, bound),
+                stats,
+            )
+        } else {
+            score_output_walk(estimate, || element_hops(path, reversed), stats)
+        };
         return direction_cost_from_walk(estimate, cost);
     }
     let (first, last) = path_endpoints(path).expect("nodes is non-empty");
@@ -398,8 +418,30 @@ fn choose_orientation(
             direction_cost(path, reversed, bound, where_conjuncts, stats).walked,
         );
     }
+    /// Minimum peak hop-degree uncertainty (`max_degree / avg_degree`) that
+    /// triggers opt-in budgeted walk sampling (`RELATE_PLAN_SAMPLE_BUDGET`).
+    const UNCERTAINTY_SAMPLE_THRESHOLD: f64 = 10.0;
+
     let written = direction_cost(path, false, bound, where_conjuncts, stats);
     let flipped = direction_cost(path, true, bound, where_conjuncts, stats);
+    let budget = relate_core::resolve_plan_sample_budget();
+    if budget > 0
+        && (written.uncertainty.0 >= UNCERTAINTY_SAMPLE_THRESHOLD
+            || flipped.uncertainty.0 >= UNCERTAINTY_SAMPLE_THRESHOLD)
+    {
+        if let (Some(w_sample), Some(f_sample)) = (
+            stats.sample_walk_work(path, false, where_conjuncts, budget),
+            stats.sample_walk_work(path, true, where_conjuncts, budget),
+        ) {
+            if f_sample != w_sample {
+                return if f_sample < w_sample {
+                    (true, flipped.walked)
+                } else {
+                    (false, written.walked)
+                };
+            }
+        }
+    }
     // A strictly cheaper cost wins, then the smaller seed; a tie on both
     // goes to the seed whose estimate is the more trustworthy (a
     // statistic over a default table); a tie on basis prefers the less
@@ -425,61 +467,113 @@ fn choose_orientation(
     }
 }
 
-fn pattern_touches(path: &PathPattern, bound: Bound<'_>) -> bool {
-    relate_ir::path_pattern_vars(path).any(|var| var.with_str(|text| bound(text)))
+struct PendingPattern {
+    written: usize,
+    path: PathPattern,
+    inline_refs: HashSet<String>,
+    own_vars: HashSet<String>,
 }
 
-/// Greedy seed plus connected expansion: the cheapest pattern seeds, then
-/// each next pattern that shares a variable already bound (LABS-157), or
-/// the cheapest remaining one when none is connected. Orientation and the
-/// bound set advance with every chosen pattern; the grown set stays
-/// internal (connectivity/orientation state — the caller's binding set is
-/// `rewrite.rs`'s `advance_bound` fold, the one spelling of what a clause
-/// binds). Equal costs keep written order.
+impl PendingPattern {
+    fn touches(&self, bound: Bound<'_>) -> bool {
+        relate_ir::path_pattern_vars(&self.path).any(|var| var.with_str(|text| bound(text)))
+            || self.inline_refs.iter().any(|var| bound(var.as_str()))
+    }
+}
+
+/// Indices in `pending` whose inline predicates do not depend on an unbound
+/// variable introduced by another pending pattern. Falls back to every pending
+/// index only on a cyclic cross-pattern inline reference (invalid Cypher; the
+/// executor reports `UndefinedVariable`).
+fn ready_pending_indices(pending: &[PendingPattern], bound: Bound<'_>) -> Vec<usize> {
+    let ready: Vec<usize> = (0..pending.len())
+        .filter(|&i| {
+            let item = &pending[i];
+            !pending.iter().enumerate().any(|(j, peer)| {
+                j != i
+                    && inline_refs_need_peer(
+                        &item.inline_refs,
+                        &item.own_vars,
+                        &peer.own_vars,
+                        bound,
+                    )
+            })
+        })
+        .collect();
+    if ready.is_empty() {
+        (0..pending.len()).collect()
+    } else {
+        ready
+    }
+}
+
+/// Greedy seed plus connected expansion: the cheapest ready pattern seeds, then
+/// each next ready pattern that shares a variable already bound (LABS-157), or
+/// the cheapest remaining ready one when none is connected. Orientation and the
+/// bound set advance with every chosen pattern; equal costs keep written order.
 pub(crate) fn order_patterns(
     patterns: &mut Vec<PathPattern>,
     prebound: &HashSet<String>,
     where_clause: Option<&Expr>,
     stats: &dyn PatternStats,
 ) {
-    let mut bound = prebound.clone();
-    // The MATCH's conjunct view, derived once for every orientation this
-    // MATCH prices: the where clause is loop-invariant, so each
-    // candidate's `choose_orientation` reads this slice instead of
-    // re-flattening the `AND` tree per call.
     let where_conjuncts = where_conjuncts_of(where_clause);
-    let mut pending: Vec<(usize, PathPattern)> =
-        std::mem::take(patterns).into_iter().enumerate().collect();
+    if patterns.len() <= 1 {
+        if let Some(path) = patterns.first_mut() {
+            let bound_view = |name: &str| prebound.contains(name);
+            let (reversed, _) = choose_orientation(path, &bound_view, &where_conjuncts, stats);
+            if reversed {
+                reverse_path(path);
+            }
+        }
+        return;
+    }
+
+    let mut bound = prebound.clone();
+    let mut pending: Vec<PendingPattern> = std::mem::take(patterns)
+        .into_iter()
+        .enumerate()
+        .map(|(written, path)| {
+            let inline_refs = pattern_inline_refs(&path);
+            let own_vars = pattern_own_vars(&path);
+            PendingPattern {
+                written,
+                path,
+                inline_refs,
+                own_vars,
+            }
+        })
+        .collect();
     let mut chosen = Vec::with_capacity(pending.len());
     while !pending.is_empty() {
-        // The bound set stays the loop's mutable state; the ladder reads
-        // it through the membership predicate (one view per iteration,
-        // re-created after each chosen pattern extends the set).
         let bound_view = |name: &str| bound.contains(name);
-        // The greedy candidate rule without the collected index `Vec`s
-        // this used to build per iteration: when a pattern is already
-        // chosen and some pending pattern connects to the bound set, the
-        // connected patterns are the candidates, otherwise every pending
-        // pattern is (the first choice is unmade or nothing connects).
-        let connected_exists = !chosen.is_empty()
-            && pending
+        let ready = ready_pending_indices(&pending, &bound_view);
+        let connected: Vec<usize> = if chosen.is_empty() {
+            Vec::new()
+        } else {
+            ready
                 .iter()
-                .any(|(_, path)| pattern_touches(path, &bound_view));
-        // The first (cost, written) minimum wins — `min_by_key` settles
-        // it over the filtered candidates without collecting them.
-        let (index, (reversed, _)) = pending
+                .copied()
+                .filter(|&idx| pending[idx].touches(&bound_view))
+                .collect()
+        };
+        let candidates = if connected.is_empty() {
+            &ready
+        } else {
+            &connected
+        };
+        let (index, (reversed, _)) = candidates
             .iter()
-            .enumerate()
-            .filter(|(_, (_, path))| !connected_exists || pattern_touches(path, &bound_view))
-            .map(|(index, (_, path))| {
+            .copied()
+            .map(|index| {
                 (
                     index,
-                    choose_orientation(path, &bound_view, &where_conjuncts, stats),
+                    choose_orientation(&pending[index].path, &bound_view, &where_conjuncts, stats),
                 )
             })
-            .min_by_key(|&(index, (_, cost))| (cost, pending[index].0))
+            .min_by_key(|&(index, (_, cost))| (cost, pending[index].written))
             .expect("candidate set is non-empty");
-        let (_, mut path) = pending.remove(index);
+        let mut path = pending.remove(index).path;
         if reversed {
             reverse_path(&mut path);
         }

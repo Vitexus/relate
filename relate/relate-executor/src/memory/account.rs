@@ -18,8 +18,21 @@ use super::{
     SpanPlacement, OVERHEAD_MAP_ENTRY, OVERHEAD_POSTING, OVERHEAD_VERSION,
 };
 
-fn prop_vec_heap(count: usize) -> u64 {
+pub(crate) fn prop_vec_heap(count: usize) -> u64 {
     vec_heap(count, size_of::<u32>() as u64) + vec_heap(count, size_of::<Value>() as u64)
+}
+
+/// The heap a stored property's boxed payloads (ADR-0904) own — the
+/// sizing policy's one dispatch ([`super::boxed_payload_heap`]), so the
+/// store's account and the statement's charges cannot disagree. The
+/// record owns its values outright (no sharing gate), so the walk
+/// recurses into containers: a list of dates owns every element's box.
+fn boxed_prop_heap(v: &Value) -> u64 {
+    match v {
+        Value::List(items) => items.iter().map(boxed_prop_heap).sum(),
+        Value::Map(entries) => entries.values().map(boxed_prop_heap).sum(),
+        _ => super::boxed_payload_heap(v),
+    }
 }
 
 /// `(label, property)` pairs that currently have a TEXT, RANGE, or POINT
@@ -73,7 +86,10 @@ fn classify_prop<'a>(
     points: &mut Vec<(&'a str, u64)>,
 ) {
     let klen = key.len() as u64;
-    *record_props += 4 + v.logical_bytes();
+    // The logical figure plus the boxed payload's heap (ADR-0904): the
+    // `Temporal`/`Point` box is physical heap the stored record owns, like
+    // the property vectors' reservation.
+    *record_props += 4 + v.logical_bytes() + boxed_prop_heap(v);
     if let Some(gk) = GroupKey::for_property_index(v) {
         indexable.push((key, klen, gk.logical_bytes()));
     }
@@ -85,12 +101,16 @@ fn classify_prop<'a>(
     }
 }
 
+/// The admission estimators' node account: a materialized [`Node`] has no
+/// vector capacity, so its property vectors are priced by the reserved
+/// length ([`prop_vec_heap`]) — ADR-0908 decision 4. Records already in the
+/// store are priced by [`live_node_account_live`], from their real capacity.
 pub fn live_node_account(n: &Node, charge: &IndexCharge) -> u64 {
-    let labels: Vec<&str> = n.labels.iter().map(String::as_str).collect();
+    let labels: Vec<&str> = n.labels().iter().map(String::as_str).collect();
     account_parts(
         &labels,
-        n.properties.iter().map(|(k, v)| (k.as_str(), v)),
-        n.properties.len(),
+        n.properties().iter().map(|(k, v)| (k.as_str(), v)),
+        prop_vec_heap(n.properties().len()),
         charge,
     )
 }
@@ -101,7 +121,7 @@ pub fn live_node_account(n: &Node, charge: &IndexCharge) -> u64 {
 fn account_parts<'a>(
     labels: &[&str],
     props: impl Iterator<Item = (&'a str, &'a Value)>,
-    prop_count: usize,
+    prop_heap: u64,
     charge: &IndexCharge,
 ) -> u64 {
     let mut record_props = 0u64;
@@ -120,7 +140,7 @@ fn account_parts<'a>(
     }
     node_account(
         labels,
-        prop_count,
+        prop_heap,
         record_props,
         &indexable,
         &strings,
@@ -132,7 +152,8 @@ fn account_parts<'a>(
 /// The same account computed from the compact live record (ADR-0063): the
 /// bulk-create path charges straight from parts without materializing a
 /// `Node`. Kept numerically identical to [`live_node_account`] by
-/// construction — both end in [`account_parts`].
+/// construction — both end in [`account_parts`] — except for the property
+/// vectors, which this form prices by their real capacity (ADR-0908).
 pub fn live_node_account_live(live: &LiveNode, interner: &Interner, charge: &IndexCharge) -> u64 {
     // Hold the interned arcs so the `&str` slices below stay valid. Cloning
     // an `Arc<str>` bumps a refcount; it does not copy the bytes.
@@ -146,7 +167,7 @@ pub fn live_node_account_live(live: &LiveNode, interner: &Interner, charge: &Ind
     account_parts(
         &labels,
         prop_arcs.iter().map(|(k, v)| (k.as_ref(), *v)),
-        live.props.len(),
+        live.props.heap_bytes(),
         charge,
     )
 }
@@ -173,7 +194,7 @@ pub(crate) fn live_node_account_named(
     account_parts(
         &labels,
         live.props.iter().map(|(kid, v)| (names.name(kid), v)),
-        live.props.len(),
+        live.props.heap_bytes(),
         charge,
     )
 }
@@ -191,13 +212,18 @@ fn rel_record_account(props: u64, heaps: u64) -> u64 {
 /// estimate charge [`crate::adjacency::adjacency_bytes`] from the out/in
 /// maps.
 pub(crate) fn payload_form_account(form: &PayloadForm) -> u64 {
-    // Value::logical_bytes: String = 16 + len, Int/Float = 8.
+    // Value::logical_bytes: String = 16 + len, Int/Float = 8; the boxed
+    // payloads (ADR-0904) add their heap beside it, as on the node side.
     let (props, heaps) = match form {
-        PayloadForm::Triple { id, amount, .. } => {
-            (str_logical_bytes(id) + amount.logical_bytes() + 8, 0)
-        }
+        PayloadForm::Triple { id, amount, .. } => (
+            str_logical_bytes(id) + amount.logical_bytes() + boxed_prop_heap(amount) + 8,
+            0,
+        ),
         PayloadForm::Other(props) => (
-            props.values().map(Value::logical_bytes).sum(),
+            props
+                .values()
+                .map(|v| v.logical_bytes() + boxed_prop_heap(v))
+                .sum(),
             prop_vec_heap(props.len()),
         ),
     };
@@ -207,11 +233,14 @@ pub(crate) fn payload_form_account(form: &PayloadForm) -> u64 {
 /// [`payload_form_account`] from the compact live record.
 pub fn live_rel_account_live(r: &LiveRel) -> u64 {
     let (props, heaps) = match &r.payload {
-        RelPayload::Triple { id, amount, .. } => {
-            (str_logical_bytes(id) + amount.logical_bytes() + 8, 0)
-        }
+        RelPayload::Triple { id, amount, .. } => (
+            str_logical_bytes(id) + amount.logical_bytes() + boxed_prop_heap(amount) + 8,
+            0,
+        ),
         RelPayload::Other(p) => (
-            p.iter().map(|(_, v)| v.logical_bytes()).sum(),
+            p.iter()
+                .map(|(_, v)| v.logical_bytes() + boxed_prop_heap(v))
+                .sum(),
             prop_vec_heap(p.len()),
         ),
     };
@@ -228,7 +257,7 @@ pub fn live_rel_account_live(r: &LiveRel) -> u64 {
 /// or property.
 fn node_account(
     labels: &[&str],
-    prop_count: usize,
+    prop_heap: u64,
     record_props: u64,
     indexable: &[(&str, u64, u64)],
     strings: &[(&str, u64, u64, u64)],
@@ -264,9 +293,11 @@ fn node_account(
         }
     }
     // Label-id and property vectors. Their headers live inside the version
-    // stride; this is only the reserved heap.
+    // stride; this is only the heap: the labels' reservation, and the
+    // property vectors as the caller priced them (ADR-0908: a stored record
+    // by its real capacity, a materialized node by its reserved length).
     cost += vec_heap(labels.len(), size_of::<u32>() as u64);
-    cost += prop_vec_heap(prop_count);
+    cost += prop_heap;
     cost
 }
 
@@ -475,11 +506,7 @@ where
                 labels,
                 properties,
             } => {
-                let n = Node {
-                    id: *id,
-                    labels: labels.clone(),
-                    properties: properties.clone(),
-                };
+                let n = Node::new(*id, labels.clone(), properties.clone());
                 self.delta += live_node_account(&n, self.charge) as i64
                     + self.node_shapes.note_span(*id)
                     + self.node_shapes.step(*id, ChainShape::after_install);
@@ -509,10 +536,10 @@ where
                 }
             }
             RedoOp::SetNodeProp { id, key, value } => self.edit_node(*id, |n| {
-                Arc::make_mut(&mut n.properties).insert(key.clone(), value.clone());
+                Arc::make_mut(n.properties_arc_mut()).insert(key.clone(), value.clone());
             }),
             RedoOp::RemoveNodeProp { id, key } => self.edit_node(*id, |n| {
-                Arc::make_mut(&mut n.properties).remove(key);
+                Arc::make_mut(n.properties_arc_mut()).remove(key);
             }),
             RedoOp::SetRelProp { id, key, value } => {
                 let interner = self.interner;
@@ -524,13 +551,13 @@ where
             }
             RedoOp::AddLabels { id, labels } => self.edit_node(*id, |n| {
                 for l in labels {
-                    if !n.labels.iter().any(|x| x == l) {
-                        Arc::make_mut(&mut n.labels).push(l.clone());
+                    if !n.labels().iter().any(|x| x == l) {
+                        Arc::make_mut(n.labels_arc_mut()).push(l.clone());
                     }
                 }
             }),
             RedoOp::RemoveLabels { id, labels } => self.edit_node(*id, |n| {
-                Arc::make_mut(&mut n.labels).retain(|l| !labels.contains(l));
+                Arc::make_mut(n.labels_arc_mut()).retain(|l| !labels.contains(l));
             }),
             RedoOp::CreateIndex { .. }
             | RedoOp::DropIndex { .. }
@@ -652,12 +679,13 @@ mod tests {
 
     #[test]
     fn long_string_index_exceeds_payload() {
-        let mut n = Node {
-            id: 1,
-            labels: Arc::new(vec!["Person".into()]),
-            properties: relate_core::PropertyMap::share(BTreeMap::new()),
-        };
-        Arc::make_mut(&mut n.properties).insert("name".into(), Value::String("abcdefghij".into()));
+        let mut n = Node::new(
+            1,
+            Arc::new(vec!["Person".into()]),
+            relate_core::PropertyMap::share(BTreeMap::new()),
+        );
+        Arc::make_mut(n.properties_arc_mut())
+            .insert("name".into(), Value::String("abcdefghij".into()));
         let plain = live_node_account(&n, &IndexCharge::default());
         let mut indexed = IndexCharge::default();
         indexed
@@ -703,16 +731,16 @@ mod tests {
             (vec!["*"], vec![("s", Value::String("abc".into()))]),
         ];
         for (labels, props) in cases {
-            let n = Node {
-                id: 1,
-                labels: Arc::new(labels.iter().map(|l| l.to_string()).collect()),
-                properties: relate_core::PropertyMap::share(
+            let n = Node::new(
+                1,
+                Arc::new(labels.iter().map(|l| l.to_string()).collect()),
+                relate_core::PropertyMap::share(
                     props
                         .iter()
                         .map(|(k, v)| (k.to_string(), v.clone()))
                         .collect::<std::collections::BTreeMap<_, _>>(),
                 ),
-            };
+            );
             let live = LiveNode::from_parts(
                 &interner,
                 labels.iter().map(|l| l.to_string()).collect(),

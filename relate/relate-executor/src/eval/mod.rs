@@ -41,19 +41,23 @@ mod map_projection;
 mod map_source;
 mod membership_index;
 mod numeric;
+mod param_type;
 mod path_value;
 mod predicates;
 mod quantifier;
 mod regex_cache;
 mod regex_dialect;
+pub(crate) mod slot_pred;
 mod string;
 mod temporal;
 #[cfg(test)]
 mod tests;
+mod type_walks;
 mod typematch;
 mod value_scope;
 mod vector;
 
+pub(crate) use param_type::value_admits_param_type;
 pub(crate) use value_scope::ValueScope;
 
 pub(crate) use aggregate::{
@@ -408,14 +412,19 @@ pub fn eval(
             let v = eval(graph, row, expr, params)?;
             Ok(match v {
                 Value::Node(n) => Value::Bool(label_expr_matches(
-                    graph, row, params, label_expr, &n.labels, false,
+                    graph,
+                    row,
+                    params,
+                    label_expr,
+                    n.labels(),
+                    false,
                 )?),
                 Value::Relationship(r) => Value::Bool(label_expr_matches(
                     graph,
                     row,
                     params,
                     label_expr,
-                    std::slice::from_ref(&r.rel_type),
+                    &[r.rel_type()],
                     true,
                 )?),
                 Value::Null => Value::Null,
@@ -460,7 +469,7 @@ pub fn eval(
             name,
             distinct,
             args,
-        } => name.with_str(|text| function(graph, row, params, text, *distinct, args)),
+        } => function(graph, row, params, name, *distinct, args),
         // 42I24 (see `function.rs`): the scalar-eval backstop for a `count(*)`
         // that reached evaluation outside an aggregation context is a
         // compile-time-class `SyntaxError` in Neo4j.

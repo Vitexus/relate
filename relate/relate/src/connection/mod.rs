@@ -14,18 +14,25 @@ use crate::query_worker::Heartbeat;
 use crate::{CancelToken, PullKind, QueryResult, Result, Shared, Value};
 
 mod admission;
+mod attempt;
 mod cache;
+mod cancel_handle;
 mod columns;
 mod outcome;
 mod plan;
 mod render;
 mod reservation;
+#[cfg(not(target_arch = "wasm32"))]
+mod stack;
 mod staged;
 mod stats_pump;
 mod stream;
+#[cfg(test)]
+mod test_seams;
 mod txn;
 mod worker;
 
+pub use cancel_handle::CancelHandle;
 pub use outcome::{Executed, ExecutionFailure};
 pub use stream::StreamEvent;
 use txn::OpenTxn;
@@ -122,6 +129,13 @@ pub struct Connection {
     /// (ADR-0692); `None` (the default) is no bound. The surfaces set it
     /// per statement from their policy and the request.
     statement_timeout: Option<relate_core::deadline::Limit>,
+    /// The slot the running statement's token sits in, shared with every
+    /// [`CancelHandle`] this connection handed out (ADR-0906). Created lazily
+    /// when [`Self::cancel_handle`] is called.
+    cancel_slot: std::sync::OnceLock<cancel_handle::CancelSlot>,
+    /// Connection-owned cancel token reused when neither a cancel handle nor
+    /// a timeout is active, avoiding per-statement `CancelToken` allocations.
+    idle_cancel_token: CancelToken,
     /// The host's cancel flag, handed to every statement's token
     /// (ADR-0870). wasm32 only: a native caller holds the statement's
     /// `CancelToken` itself.
@@ -163,6 +177,8 @@ pub(crate) fn fresh(inner: Arc<Shared>, namespace: ListedNamespace) -> Connectio
         #[cfg(not(target_arch = "wasm32"))]
         caller_stack_asserted: false,
         statement_timeout: None,
+        cancel_slot: std::sync::OnceLock::new(),
+        idle_cancel_token: CancelToken::new(),
         #[cfg(target_arch = "wasm32")]
         cancel_signal: None,
         access_mode: AccessMode::Write,
@@ -339,32 +355,41 @@ impl Connection {
         self.cancel_signal = signal;
     }
 
-    /// Hand the connection's host flag (ADR-0870) to a statement's token:
-    /// the sibling of the statement deadline's arming, one unconditional
-    /// call per statement. A token that already carries a flag keeps it.
-    #[cfg(target_arch = "wasm32")]
-    fn arm_cancel_signal(&self, token: &CancelToken) {
-        if let Some(signal) = &self.cancel_signal {
-            // A token already carrying a flag keeps it (the same flag: the
-            // wasm bindings build a fresh token per statement), so the
-            // outcome needs no handling here.
-            token.install_signal(signal.clone());
+    /// Snapshot of every cancellation source active on this connection — the
+    /// one enumeration shared by [`Self::arm_polled_sources`] and
+    /// [`Self::query_with_params`]'s idle-token reuse, so a new source lands
+    /// in one place.
+    fn polled_sources(&self) -> cancel_handle::PolledSourceSpec<'_> {
+        cancel_handle::PolledSourceSpec {
+            timeout: self.statement_timeout.map(|l| l.budget),
+            cancel_slot: self.cancel_slot.get(),
+            #[cfg(target_arch = "wasm32")]
+            cancel_signal: self.cancel_signal.as_ref(),
         }
     }
 
     /// Arm everything that can end a statement from outside its poll: the
-    /// host's cancel flag (ADR-0870) and the statement deadline (ADR-0692).
+    /// host's cancel flag (ADR-0870), the statement deadline (ADR-0692) and the
+    /// cancel handle's slot (ADR-0906).
     /// The one spelling every statement path calls — a query and a
     /// commit's deferred re-check alike — so a new source lands in one place.
     /// Hold the guard for the statement.
-    pub(super) fn arm_polled_sources(&self, token: &CancelToken) -> relate_core::deadline::Armed {
-        self.arm_cancel_signal(token);
-        relate_core::deadline::arm(token, self.statement_timeout.map(|l| l.budget))
+    pub(super) fn arm_polled_sources(&self, token: &CancelToken) -> cancel_handle::PolledSources {
+        self.polled_sources().arm(token)
     }
 
-    /// No host flag on a native build.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn arm_cancel_signal(&self, _token: &CancelToken) {}
+    /// A handle that ends the statement running on this connection from
+    /// any thread (ADR-0906). It shares a slot with the connection, so
+    /// cancelling never takes the connection; clone it freely. See
+    /// [`CancelHandle::cancel`] for what a cancel does and when it does
+    /// nothing.
+    pub fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle::new(
+            self.cancel_slot
+                .get_or_init(cancel_handle::CancelSlot::default)
+                .clone(),
+        )
+    }
 
     /// The flag set by [`Self::set_cancel_signal`].
     #[cfg(target_arch = "wasm32")]
@@ -381,6 +406,30 @@ impl Connection {
             (true, Some(limit)) => Some(crate::Error::timed_out(limit.budget, limit.requested)),
             _ => None,
         }
+    }
+
+    /// Rewrite `error`, when it is a cancellation the statement deadline
+    /// caused, as the statement's own timeout ([`Self::deadline_cause`]).
+    fn rewrite_deadline(&self, token: &CancelToken, error: &mut crate::Error) {
+        if matches!(error, crate::Error::Cancelled) {
+            if let Some(cause) = self.deadline_cause(token) {
+                *error = cause;
+            }
+        }
+    }
+
+    /// Run `f` — a commit's own step, the statement deadline armed on
+    /// `token` by the caller — with its cancellation rewritten as the
+    /// statement's timeout, exactly as a query's is.
+    pub(super) fn rewriting_deadline<T>(
+        &self,
+        token: &CancelToken,
+        f: impl FnOnce() -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        f().map_err(|mut error| {
+            self.rewrite_deadline(token, &mut error);
+            error
+        })
     }
 
     /// [`Self::set_statement_timeout`] from a resolved
@@ -418,6 +467,43 @@ impl Connection {
     /// ```
     pub fn set_access_mode(&mut self, mode: AccessMode) {
         self.access_mode = mode;
+    }
+
+    /// The connection's access mode (ADR-0742) as armed by
+    /// [`Self::set_access_mode`] or a scoped arm — not including a
+    /// read-only transaction's narrowing ([`Self::begin_read_only`]).
+    pub fn access_mode(&self) -> AccessMode {
+        self.access_mode
+    }
+
+    /// Run `f` with this connection armed [`AccessMode::Read`] for the scope
+    /// alone (ADR-0887): every statement `f` runs is refused at admission,
+    /// before any work, with the AccessMode error if it would change the
+    /// graph or the catalog. The previous mode is put back on every exit,
+    /// an unwind included. It narrows and never widens — a connection already
+    /// armed read stays read inside and after the scope.
+    ///
+    /// ```
+    /// # use relate::{AccessMode, Database};
+    /// let db = Database::open(":memory:").unwrap();
+    /// let mut conn = db.connect().unwrap();
+    /// let refused = conn.with_read_only(|c| c.query("CREATE (:N)").unwrap_err());
+    /// assert!(refused.to_string().contains("read access mode"));
+    /// assert_eq!(conn.access_mode(), AccessMode::Write);
+    /// conn.query("CREATE (:N)").unwrap();
+    /// ```
+    pub fn with_read_only<T>(&mut self, f: impl FnOnce(&mut Connection) -> T) -> T {
+        self.with_access_mode(Some(AccessMode::Read), f)
+    }
+
+    /// The mode a statement's admission gate reads: the connection's own,
+    /// narrowed to read while a read-only transaction is open (ADR-0887).
+    pub(crate) fn effective_access_mode(&self) -> AccessMode {
+        if self.txn_is_read_only() {
+            AccessMode::Read
+        } else {
+            self.access_mode
+        }
     }
 
     /// Run `f` with `mode` armed (`None` arms nothing), then put the previous mode back whatever
@@ -579,7 +665,16 @@ impl Connection {
         cypher: &str,
         params: BTreeMap<String, Value>,
     ) -> Result<QueryResult> {
-        self.query_collecting(cypher, params, &CancelToken::new())
+        let token = if self.polled_sources().is_empty() {
+            self.idle_cancel_token.clone()
+        } else {
+            CancelToken::new()
+        };
+        let result = self.query_collecting(cypher, params, &token);
+        if self.idle_cancel_token.is_cancelled() {
+            self.idle_cancel_token = CancelToken::new();
+        }
+        result
     }
 
     /// Like [`Self::query_with_params`], but the query can be stopped by
@@ -643,18 +738,10 @@ impl Connection {
         // this shared epilogue stays mode-free.
         let _armed = self.arm_polled_sources(token);
         let mut outcome = self.dispatch_query(cypher, params, token, heartbeat, stream);
-        if let Some(cause) = self.deadline_cause(token) {
-            // The deadline's cause rewrites the cancellation, whether the
-            // statement failed outright or as a staged execution failure.
-            match &mut outcome.result {
-                Err(error @ crate::Error::Cancelled) => *error = cause,
-                Ok(Executed::Failed(failure))
-                    if matches!(failure.error, crate::Error::Cancelled) =>
-                {
-                    failure.error = cause;
-                }
-                _ => {}
-            }
+        // The deadline's cause rewrites the cancellation, whether the
+        // statement failed outright or as a staged execution failure.
+        if let Some(error) = outcome.error_mut() {
+            self.rewrite_deadline(token, error);
         }
         if matches!(outcome.result, Ok(Executed::Rows(_))) {
             log_logical_bytes(&self.inner);

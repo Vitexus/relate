@@ -136,7 +136,7 @@ pub(super) fn bi_labels(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Re
         Some(v @ Value::Node(x)) => {
             EntityAccess::read(graph, v, Value::List(Vec::new().into()), || {
                 Value::List(
-                    x.labels
+                    x.labels()
                         .iter()
                         .map(|l| Value::String(l.as_str().into()))
                         .collect::<Vec<_>>()
@@ -155,7 +155,7 @@ pub(super) fn bi_type(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Resu
         Some(v @ Value::Relationship(x)) => match EntityAccess::of(graph, v) {
             EntityAccess::CommittedDeleted => Value::Null,
             EntityAccess::Live | EntityAccess::DeletedInBatch(_) => {
-                Value::String(x.rel_type.as_str().into())
+                Value::String(x.rel_type().into())
             }
         },
         Some(Value::Null) | None => Value::Null,
@@ -276,6 +276,8 @@ fn generate_uuid_v7() -> u128 {
 
 #[cfg(test)]
 mod tests {
+    use relate_names::FunctionName;
+
     use super::super::function;
     use super::*;
     use crate::graph::Graph;
@@ -462,7 +464,7 @@ mod tests {
             ),
             (temporal("datetime", "2024-02-29T10:00:00"), "DateTime"),
             (temporal("duration", "P14DT16H12M"), "Duration"),
-            (Value::Point(PointValue::cartesian_2d(1.0, 2.0)), "Point"),
+            (Value::point(PointValue::cartesian_2d(1.0, 2.0)), "Point"),
             (Value::Uuid(1), "UUID"),
             (
                 Value::vector(VectorCoordKind::Float64, VectorCoords::from_f64(vec![1.0])),
@@ -527,11 +529,11 @@ mod tests {
             bi_labels(&graph, "labels", vec![stale]).unwrap(),
             Value::List(Vec::new().into())
         );
-        let unissued = Value::from_node(relate_core::Node {
-            id: id + 1,
-            labels: Arc::new(vec![]),
-            properties: relate_core::PropertyMap::share(BTreeMap::new()),
-        });
+        let unissued = Value::from_node(relate_core::Node::new(
+            id + 1,
+            Arc::new(vec![]),
+            relate_core::PropertyMap::share(BTreeMap::new()),
+        ));
         let err = bi_properties(&graph, "properties", vec![unissued]).unwrap_err();
         assert!(
             err.to_string()
@@ -549,21 +551,21 @@ mod tests {
         let mut row = Row::new();
         row.insert(
             "n".to_string(),
-            Value::from_node(Node {
-                id: 7,
-                labels: Arc::new(vec![]),
-                properties: relate_core::PropertyMap::share(BTreeMap::new()),
-            }),
+            Value::from_node(Node::new(
+                7,
+                Arc::new(vec![]),
+                relate_core::PropertyMap::share(BTreeMap::new()),
+            )),
         );
         row.insert(
             "r".to_string(),
-            Value::from_relationship(Relationship {
-                id: 9,
-                start: 1,
-                end: 2,
-                rel_type: "T".to_string(),
-                properties: relate_core::PropertyMap::share(BTreeMap::new()),
-            }),
+            Value::from_relationship(Relationship::new(
+                9,
+                1,
+                2,
+                "T".to_string(),
+                relate_core::PropertyMap::share(BTreeMap::new()),
+            )),
         );
         row
     }
@@ -577,7 +579,14 @@ mod tests {
         name: &str,
         arg: Expr,
     ) -> Result<Value> {
-        function(graph, row, params, name, false, &[arg])
+        function(
+            graph,
+            row,
+            params,
+            &FunctionName::from_name(name),
+            false,
+            &[arg],
+        )
     }
 
     #[test]

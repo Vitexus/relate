@@ -173,7 +173,7 @@ public final class Database: Sendable {
     /// A caller-made connection on the namespace named `name`: it keeps this
     /// database alive.
     func connect(namespaceNamed name: String) throws(RelateError) -> Connection {
-        Connection(handle: try core.openSession(namespaceNamed: name), core: core, database: self, keeping: self)
+        try Connection(handle: try core.openSession(namespaceNamed: name), core: core, database: self, keeping: self)
     }
 
     /// A connection for the managed pool, on the default namespace. It
@@ -181,7 +181,7 @@ public final class Database: Sendable {
     /// owns the pool, so a pool connection that owned the database would
     /// keep both alive for ever.
     func connectManaged() throws(RelateError) -> Connection {
-        Connection(
+        try Connection(
             handle: try core.openSession(namespaceNamed: DatabaseNamespace.neo4j.rawValue), core: core,
             database: self, keeping: nil)
     }
@@ -252,7 +252,19 @@ public final class Connection {
     /// total, `commit` and `rollback` end it.
     private var uncommittedStats = QueryStats.zero
 
-    fileprivate init(handle: OpaquePointer, core: DatabaseCore, database: Database, keeping owner: Database?) {
+    /// Ends the statement running on this connection from any thread
+    /// (ADR-0906). A ``Connection`` is not `Sendable`, so the canceller is
+    /// the one piece of it another thread may hold: hand it to the code
+    /// that decides to stop the statement.
+    public let canceller: ConnectionCanceller
+
+    fileprivate init(handle: OpaquePointer, core: DatabaseCore, database: Database, keeping owner: Database?) throws(RelateError) {
+        do {
+            self.canceller = try ConnectionCanceller(taking: handle)
+        } catch {
+            _ = relate_disconnect(handle)
+            throw error
+        }
         self.handle = handle
         self.core = core
         self.database = database
@@ -303,6 +315,45 @@ public final class Connection {
         var err: UnsafeMutablePointer<CChar>? = nil
         let status = relate_conn_set_statement_timeout(handle, ms, &err)
         try check(status, err, "setting the statement timeout")
+    }
+
+    /// Runs `body` with this connection armed read-only (ADR-0887) and then
+    /// restores the mode the connection had, whatever the outcome. Inside
+    /// `body` the engine's plan gate refuses every statement that would
+    /// change the graph or the catalog at admission: ``query(_:_:)`` throws
+    /// a `RelateError` whose engine code is
+    /// `Neo.ClientError.Statement.AccessMode` (GQLSTATUS 42N02), nothing is
+    /// written and the connection stays usable. Reads, `SHOW` and `EXPLAIN`
+    /// of a read run.
+    ///
+    /// The scope covers a transaction when `begin()` and `commit()` (or
+    /// `rollback()`) are both inside `body`. Arming only narrows: a
+    /// connection that is already read stays read, the mode restored is
+    /// exactly the one read on entry, and a read-only open keeps its own
+    /// refusal whatever the mode. The raw access-mode crossings are never
+    /// exposed.
+    public func withReadOnly<T>(_ body: () throws(RelateError) -> T) throws(RelateError) -> T {
+        let previous = relate_conn_access_mode(handle)
+        guard previous >= 0 else {
+            throw RelateError.misuse("the connection is unusable (access mode unavailable)")
+        }
+        try setAccessMode(Int32(RELATE_ACCESS_READ.rawValue))
+        let result: T
+        do {
+            result = try body()
+        } catch {
+            // Restoring must not mask the body's own error.
+            try? setAccessMode(previous)
+            throw error
+        }
+        try setAccessMode(previous)
+        return result
+    }
+
+    private func setAccessMode(_ mode: Int32) throws(RelateError) {
+        var err: UnsafeMutablePointer<CChar>? = nil
+        let status = relate_conn_set_access_mode(handle, mode, &err)
+        try check(status, err, "setting the access mode")
     }
 
     /// The one crossing that changes the session namespace; the engine

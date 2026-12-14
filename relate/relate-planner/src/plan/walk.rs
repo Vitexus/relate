@@ -105,39 +105,63 @@ pub(crate) fn walk_plan_value_defs<'a>(
     }
 }
 
-/// The parameter names `plan` references (`$name`), each once, in the
-/// order of first appearance in the full-descent walk ([`walk_plan_exprs`]'
-/// coverage: UNION arms, `NEXT` stages, subqueries, branches, `FOREACH`
-/// bodies and pattern payloads). The facade checks them against the
-/// supplied parameters before dispatch (ADR-0308).
+/// The parameter names `plan` references (`$name`), each once, in first
+/// appearance over the single [`walk_plan`] descent (clauses and
+/// expressions in IR visit order): the walk's own coverage (UNION arms,
+/// `NEXT` stages, subqueries, branches, `FOREACH` bodies and pattern
+/// payloads), plus the catalog/admin family's references read from the
+/// retained parser clause at its own visit site (REL8-1843: the IR walk
+/// reads it as a leaf; [`relate_parser::catalog_parameter_names`] is the
+/// answer). The facade checks them against the supplied parameters
+/// before dispatch (ADR-0308).
 pub fn plan_parameter_names(plan: &LogicalPlan) -> Vec<&str> {
-    let mut names: Vec<&str> = Vec::new();
-    walk_plan_exprs(plan, &mut |expr| {
-        if let Expr::Parameter(name) = expr {
-            if !names.contains(&name.as_str()) {
-                names.push(name);
+    // One descent: the IR walk's expressions plus the catalog/admin
+    // family's own references (REL8-1843: the retained parser clause is a
+    // leaf to the IR walk, so [`relate_parser::catalog_parameter_names`]
+    // reads it).
+    let names = std::cell::RefCell::new(Vec::new());
+    walk_plan(
+        plan,
+        &mut |clause| {
+            if let Clause::Catalog(inner) = clause {
+                let mut names = names.borrow_mut();
+                for name in relate_parser::catalog_parameter_names(inner) {
+                    relate_ir::push_unique(&mut names, name);
+                }
             }
-        }
-    });
-    names
+        },
+        &mut |expr| {
+            if let Expr::Parameter(name) = expr {
+                relate_ir::push_unique(&mut names.borrow_mut(), name);
+            }
+        },
+        &mut |_| {},
+    );
+    names.into_inner()
+}
+
+/// The parameters `plan` references that `is_declared` rejects — the
+/// ADR-0308 missing-parameter predicate in one place (used by admission
+/// gating, `01N60` notifications, and `db.ontology.set` tool linting).
+///
+/// The order is [`plan_parameter_names`]' — first appearance, each once.
+pub fn plan_missing_parameters_where(
+    plan: &LogicalPlan,
+    is_declared: impl Fn(&str) -> bool,
+) -> Vec<&str> {
+    plan_parameter_names(plan)
+        .into_iter()
+        .filter(|name| !is_declared(name))
+        .collect()
 }
 
 /// The parameters `plan` references but `params` does not supply — the
-/// ADR-0308 predicate, in one place. Two consumers read it: the facade's
-/// admission gate, which refuses the statement (`connection::dispatch::
-/// post_explain_gates`), and the `01N60` notice the notification derivation
-/// raises under `EXPLAIN` (ADR-0363), so the refusal and the notice can
-/// never disagree about which names are unbound.
-///
-/// The order is [`plan_parameter_names`]' — first appearance, each once.
+/// `BTreeMap` specialization of [`plan_missing_parameters_where`].
 pub fn plan_missing_parameters<'a>(
     plan: &'a LogicalPlan,
     params: &std::collections::BTreeMap<String, relate_core::Value>,
 ) -> Vec<&'a str> {
-    plan_parameter_names(plan)
-        .into_iter()
-        .filter(|name| !params.contains_key(*name))
-        .collect()
+    plan_missing_parameters_where(plan, |name| params.contains_key(name))
 }
 
 /// The canonical way to visit a [`LogicalPlan`] PART BY PART: each part's

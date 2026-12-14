@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use web_time::Instant;
 
-use super::admission::Admission;
+use super::admission::{Admission, AdmittedFacts};
 use super::outcome::{Executed, QueryOutcome};
 use super::Connection;
 use crate::explain;
@@ -71,16 +71,22 @@ impl<'a> RenderFacts<'a> {
     }
 }
 
+impl<'a> From<&'a AdmittedFacts> for RenderFacts<'a> {
+    fn from(facts: &'a AdmittedFacts) -> Self {
+        Self::new(
+            facts.plan.logical.as_ref(),
+            facts.admin,
+            &facts.stamp,
+            facts.started,
+            facts.timing,
+            facts.preamble,
+        )
+    }
+}
+
 impl<'a> From<&'a Admission> for RenderFacts<'a> {
     fn from(admission: &'a Admission) -> Self {
-        Self::new(
-            admission.logical.as_ref(),
-            admission.admin,
-            &admission.stamp,
-            admission.started,
-            admission.timing,
-            admission.preamble,
-        )
+        Self::from(&admission.facts)
     }
 }
 
@@ -118,10 +124,12 @@ impl Connection {
             // the true zero, and the fine parse sub-split and the
             // plan-cache outcome ride from the admission like every
             // other path's.
+            let tail = Instant::now();
             TimingStamp::stamped(
                 facts.started,
+                tail,
                 crate::phase_timing::DispatchWindows {
-                    execute: execute_started.elapsed(),
+                    execute: tail.duration_since(execute_started),
                     result_generation: Duration::ZERO,
                 },
                 facts.timing,

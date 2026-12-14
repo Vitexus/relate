@@ -118,16 +118,19 @@ Atomics.store(flag, 0, 0);
 make build-wasm
 bash scripts/build-wasm.sh --mode release  # same thing
 
-# fast iteration (dev, ~1.5× larger, wasm-opt -O2):
-bash scripts/build-wasm.sh --mode dev
+# size-bound hosts (playground, demos; ADR-0100 pipeline, wasm-opt -Oz):
+bash scripts/build-wasm.sh --mode size
+
+# `--mode dev` is an accepted spelling of `--mode release`
 ```
 
 Both entry points call `scripts/build-wasm.sh`. In `--mode release`
-(default) it runs `cargo build --profile release-wasm --target
-wasm32-unknown-unknown` on `surfaces/relate-wasm`, then
-`wasm-bindgen --target web`, then `wasm-opt -Oz`, and writes the bundle
-to `surfaces/relate-wasm/pkg/`. In `--mode dev` it uses the workspace
-`release` profile and `wasm-opt -O2`. A host that serves the bundle
+(default) it runs `cargo build --release --target wasm32-unknown-unknown`
+on `surfaces/relate-wasm`, then `wasm-bindgen --target web`, then
+`wasm-opt -O2`, and writes the bundle to `surfaces/relate-wasm/pkg/`
+(ADR-0888): about 15 MB raw, scans about twice as fast as the size build.
+In `--mode size` it uses `--profile release-wasm` and `wasm-opt -Oz`
+(about 9.5 MB raw), for hosts bound by transfer size. A host that serves the bundle
 itself copies `relate.js`, `relate.d.ts`, `relate_bg.wasm`,
 `relate_bg.wasm.d.ts`, every file in `js/` (`trap.js`, `trap.d.ts`,
 `envelope.js`, `envelope.d.ts`, `opfs.js`, `opfs.d.ts` — the `.d.ts` files
@@ -178,7 +181,7 @@ const result = JSON.parse(wireJson);
 `new RelateDb(readOnly?, preview?, options?)` — opens `:memory:` and takes one
 `Connection`. `readOnly` true loads once and refuses writes (ADR-0136);
 omitting it, or passing false, stays writable, so `new RelateDb()` is
-unchanged. `preview` is the typed preview opt-in (ADR-0719) — a
+unchanged. A read-only handle is a frozen snapshot: it loads once and does not see commits a writer makes afterwards, and this client has no live (follow) mode — only the Rust engine and the CLI do. A long-lived reader reopens for a fresh view, or queries a `relate serve --read-only=live` process, which tails the writer's WAL. `preview` is the typed preview opt-in (ADR-0719) — a
 comma-separated feature-name list, the same grammar as the CLI's
 `--preview`; wasm has no process environment, so this parameter and the
 store's own `relate.yaml` are the only preview sources a page has,
@@ -221,7 +224,12 @@ opens them through `Database::open_vfs`. Each acknowledged commit uses
 `Full` durability, so a reload replays the WAL even though terminating
 the worker skips Rust destructors. A second agent that still holds the
 catalog handle fails with `storage locked: opfs://<name>`. An exhausted
-slot pool throws a storage error. Any other `uri` throws.
+slot pool throws a storage error. Any other `uri` throws. The wasm surface
+has no folder codec provider: a store whose `relate.yaml` names a folder
+codec (`folder.codec`) other than the built-in `markdown`, or whose sidecar
+records one, throws at the open naming the codec and the surface —
+`folder codec 'lines' is not available: the wasm surface has no folder codec
+provider and resolves the built-in codecs only`.
 
 `RelateDb.openBundle(bytes: Uint8Array, preview?, options?)` — opens the
 store a `.rl` bundle's bytes carry, as an ephemeral read-only view

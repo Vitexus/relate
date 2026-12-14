@@ -71,7 +71,7 @@ use crate::lexer::{tokenize_with_options, ParseOptions};
 use crate::parser::{parse_int_literal, MAX_NESTING_DEPTH, MAX_QUERY_BYTES};
 
 use crate::token::{
-    is_field_terminator_word, line_starts_of, quote_identifier, token_start_byte, Token, TokenType,
+    identifier_needs_quotes, is_field_terminator_word, quote_identifier, Token, TokenType,
 };
 use relate_model::identifier::parameter_reference;
 
@@ -87,12 +87,21 @@ pub enum NormalizedValue {
     List(Vec<NormalizedValue>),
 }
 
+/// One replaced literal as [`Normalized::into_parts`] yields it: the
+/// extracted value and its authored spelling, which carries the
+/// placeholder name — the one source of that name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NormalizedLiteral {
+    pub value: NormalizedValue,
+    pub spelling: crate::auto_parameter::AuthoredSpelling,
+}
+
 /// What [`normalize_statement`] produced.
 #[derive(Debug, Clone, PartialEq)]
-pub enum NormalizeOutcome {
+pub enum NormalizeOutcome<'a> {
     /// The template key, the rewritten statement, and the values, all of
     /// one walk.
-    Normalized(Normalized),
+    Normalized(Normalized<'a>),
     /// The statement must not participate in the plan cache. Oversized
     /// input, a lexer error token, an unparseable literal, a `$__AUTO_*`
     /// name in the stream, or a list scan past its total step budget (an
@@ -102,26 +111,113 @@ pub enum NormalizeOutcome {
     NotCacheable,
 }
 
+/// One normalized literal replacement in source order: byte span into
+/// [`Normalized::src`], placeholder name, and extracted value. The original
+/// source spelling is `&src[start..end]`, derived directly from the span in
+/// [`Normalized::into_parts`].
+#[derive(Debug, Clone, PartialEq)]
+struct NormalizedReplacement {
+    start: usize,
+    end: usize,
+    name: String,
+    value: NormalizedValue,
+}
+
 /// The normalizer's outputs. See the [module documentation](self).
 #[derive(Debug, Clone, PartialEq)]
-pub struct Normalized {
+pub struct Normalized<'a> {
+    /// The original source slice whose byte offsets `replacements` index into.
+    /// Stored beside `replacements` so [`Self::splice_rewritten`] and
+    /// [`Self::into_parts`] can never index a different string.
+    src: &'a str,
     /// The canonical template: two statements share it only if they parse
     /// identically.
     pub template: String,
-    /// The statement with normalized literals as `$__AUTO_*__`
-    /// parameters.
-    pub rewritten: String,
-    /// The `(placeholder, value)` pairs, in token order.
-    pub values: Vec<(String, NormalizedValue)>,
-    /// The original source spelling of each [`Self::values`] entry, in the
-    /// same order: the text the result column keeps (`RETURN 1` stays `1`).
-    pub spellings: Vec<String>,
+    /// The normalized literal replacements in source order (private so
+    /// callers cannot mutate offsets out of sync with `src`).
+    replacements: Vec<NormalizedReplacement>,
+}
+
+impl<'a> Normalized<'a> {
+    /// Whether any literal was replaced by an auto-parameter placeholder.
+    pub fn has_replacements(&self) -> bool {
+        !self.replacements.is_empty()
+    }
+
+    /// Splice the rewritten statement: the source with every replacement
+    /// span replaced by its placeholder parameter name (`$__AUTO_...`).
+    /// Skipped completely on Stage 2 template cache hits and on statements
+    /// with no normalized literals.
+    pub fn splice_rewritten(&self) -> String {
+        let mut out = String::with_capacity(self.src.len());
+        let mut cursor = 0;
+        for r in &self.replacements {
+            if r.start > cursor {
+                out.push_str(&self.src[cursor..r.start]);
+            }
+            out.push_str(&parameter_reference(&r.name));
+            let glue = self.src[r.end..]
+                .chars()
+                .next()
+                .is_some_and(continues_parameter_name);
+            if glue {
+                out.push(' ');
+            }
+            cursor = r.end;
+        }
+        out.push_str(&self.src[cursor..]);
+        out
+    }
+
+    /// Consume `self` into `(template, literals)` in one pass without
+    /// cloning literal values: one `(value, authored spelling)` record per
+    /// replaced literal, in creation order. The spelling carries the
+    /// placeholder name, so the name has one source.
+    pub fn into_parts(self) -> (String, Vec<NormalizedLiteral>) {
+        let literals = self
+            .replacements
+            .into_iter()
+            .map(|r| {
+                let spelling = crate::auto_parameter::AuthoredSpelling {
+                    placeholder: r.name,
+                    authored: self.src[r.start..r.end].to_string(),
+                };
+                NormalizedLiteral {
+                    value: r.value,
+                    spelling,
+                }
+            })
+            .collect();
+        (self.template, literals)
+    }
+
+    /// The authored spellings of normalized literals, in creation order.
+    #[cfg(test)]
+    pub fn authored_spellings(&self) -> crate::auto_parameter::AuthoredSpellings {
+        self.clone()
+            .into_parts()
+            .1
+            .into_iter()
+            .map(|literal| literal.spelling)
+            .collect()
+    }
+
+    /// The extracted `(placeholder, value)` pairs, in token order.
+    #[cfg(test)]
+    pub fn values(&self) -> Vec<(String, NormalizedValue)> {
+        self.clone()
+            .into_parts()
+            .1
+            .into_iter()
+            .map(|literal| (literal.spelling.placeholder, literal.value))
+            .collect()
+    }
 }
 
 /// Normalize `src` under the same [`ParseOptions`] the real parse would
 /// use (the preview gates change what the lexer produces, so the template
 /// must be derived from the identical token stream).
-pub fn normalize_statement(src: &str, options: ParseOptions) -> NormalizeOutcome {
+pub fn normalize_statement<'a>(src: &'a str, options: ParseOptions) -> NormalizeOutcome<'a> {
     // The same cap the parse enforces (ADR-0257), checked for the same
     // reason: no adversarial amplification into unbounded token
     // allocation. An oversized statement fails the parse anyway.
@@ -129,23 +225,22 @@ pub fn normalize_statement(src: &str, options: ParseOptions) -> NormalizeOutcome
         return NormalizeOutcome::NotCacheable;
     }
     let tokens = tokenize_with_options(src, options);
-    let line_starts = line_starts_of(src);
     let scan_budget = tokens.len() as u64 * 2 + SCAN_STEP_HEADROOM;
     let mut pass = Pass {
         src,
         tokens: &tokens,
-        line_starts: &line_starts,
-        template: String::new(),
-        spans: Vec::new(),
-        values: Vec::new(),
-        spellings: Vec::new(),
+        template: String::with_capacity(src.len() + 32),
+        replacements: Vec::new(),
         next_index: 0,
-        call_argument: call_argument_context(&tokens),
         scan_steps: Cell::new(0),
         scan_budget,
     };
     match pass.run() {
-        Some(normalized) => NormalizeOutcome::Normalized(normalized),
+        Some((template, replacements)) => NormalizeOutcome::Normalized(Normalized {
+            src,
+            template,
+            replacements,
+        }),
         None => NormalizeOutcome::NotCacheable,
     }
 }
@@ -162,29 +257,13 @@ const SCAN_STEP_HEADROOM: u64 = 64;
 struct Pass<'a, 't> {
     src: &'a str,
     tokens: &'t [Token<'a>],
-    line_starts: &'a [usize],
     /// The template under construction: the rendered tokens joined with
     /// single spaces.
     template: String,
-    /// The rewritten text's replacements, in source order:
-    /// `(byte start, byte end, placeholder)` — the span runs from the
-    /// normalized token's (or group's) first byte to the next token's
-    /// first byte, so the inter-token whitespace rides out with the
-    /// literal.
-    spans: Vec<(usize, usize, String)>,
-    /// The extracted values in placeholder order.
-    values: Vec<(String, NormalizedValue)>,
-    /// Original source spellings, parallel to `values`.
-    spellings: Vec<String>,
+    /// The normalized literal replacements in source order.
+    replacements: Vec<NormalizedReplacement>,
     /// The one counter every placeholder name derives from.
     next_index: usize,
-    /// Whether each token sits inside a function call's argument list —
-    /// the innermost unmatched opener enclosing it is a `(` whose callee
-    /// identifier stands before it (a map or list nested in the argument
-    /// list is still argument territory). One linear precompute pass
-    /// (before the run loop), so the literal guards are a lookup, never a
-    /// per-literal rescan of the token prefix.
-    call_argument: Vec<bool>,
     /// The list scan's consumed steps against `scan_budget` (see the
     /// scan's doc) — a `Cell` so the scan stays `&self`, matching the
     /// run loop's borrows.
@@ -206,14 +285,25 @@ impl<'a, 't> Pass<'a, 't> {
         self.scan_steps.get() > self.scan_budget
     }
 
-    fn run(&mut self) -> Option<Normalized> {
+    fn run(&mut self) -> Option<(String, Vec<NormalizedReplacement>)> {
+        let mut parens: Vec<bool> = Vec::new();
         let mut i = 0;
         while i < self.tokens.len() {
             if self.scan_exhausted() {
                 return None;
             }
             let tok = &self.tokens[i];
+            let in_call = matches!(parens.last(), Some(&true));
             match tok.ty {
+                TokenType::LeftParen => {
+                    let is_call = i > 0 && self.tokens[i - 1].ty == TokenType::Identifier;
+                    parens.push(is_call);
+                    self.push_rendered(&tok.literal);
+                }
+                TokenType::RightParen => {
+                    parens.pop();
+                    self.push_rendered(&tok.literal);
+                }
                 // A lexer error token fails the real parse; there is
                 // nothing to cache.
                 TokenType::Error => return None,
@@ -233,7 +323,15 @@ impl<'a, 't> Pass<'a, 't> {
                         // re-tested as a raw literal here.
                         return None;
                     }
-                    self.push_rendered(&parameter_reference(&tok.literal));
+                    if !identifier_needs_quotes(&tok.literal) {
+                        if !self.template.is_empty() {
+                            self.template.push(' ');
+                        }
+                        self.template.push('$');
+                        self.template.push_str(&tok.literal);
+                    } else {
+                        self.push_rendered(&parameter_reference(&tok.literal));
+                    }
                 }
                 // A CIP-261 interpolated string embeds expressions, and an
                 // embedded parameter reference is invisible to the
@@ -245,18 +343,22 @@ impl<'a, 't> Pass<'a, 't> {
                 // interpolation itself.
                 TokenType::InterpString => return None,
                 TokenType::Identifier => {
-                    self.push_rendered(&quote_identifier(&tok.literal));
+                    if !identifier_needs_quotes(&tok.literal) {
+                        self.push_rendered(&tok.literal);
+                    } else {
+                        self.push_rendered(&quote_identifier(&tok.literal));
+                    }
                 }
                 TokenType::Integer | TokenType::Float
                     if !self.after_quantifier_bound(i)
                         && !self.signed_float_zero(i)
-                        && !self.call_argument[i] =>
+                        && !in_call =>
                 {
                     let value = literal_value(tok)?;
                     self.replace_token(i, value)?;
                 }
                 TokenType::String => {
-                    if self.is_map_key(i) || self.is_field_terminator(i) || self.call_argument[i] {
+                    if self.is_map_key(i) || self.is_field_terminator(i) || in_call {
                         // A guarded string (map key, LOAD CSV field
                         // terminator, or a function-call argument) stays
                         // in the template, quoted — the quotes keep it
@@ -267,7 +369,7 @@ impl<'a, 't> Pass<'a, 't> {
                         self.replace_token(i, literal_value(tok)?)?;
                     }
                 }
-                TokenType::LeftBracket if self.collapses_as_list_group(i) => {
+                TokenType::LeftBracket if self.collapses_as_list_group(i, in_call) => {
                     if let Some((close, elements)) = self.scan_literal_group(i + 1) {
                         // The whole bracket group is one parameter whose
                         // value is the list (lists-as-one-param, the
@@ -297,12 +399,10 @@ impl<'a, 't> Pass<'a, 't> {
             }
             i += 1;
         }
-        Some(Normalized {
-            template: std::mem::take(&mut self.template),
-            rewritten: self.splice(),
-            values: std::mem::take(&mut self.values),
-            spellings: std::mem::take(&mut self.spellings),
-        })
+        Some((
+            std::mem::take(&mut self.template),
+            std::mem::take(&mut self.replacements),
+        ))
     }
 
     /// Append one rendered token to the template, space-separated.
@@ -315,7 +415,7 @@ impl<'a, 't> Pass<'a, 't> {
 
     /// The byte offset of token `i`'s first byte.
     fn start_byte(&self, i: usize) -> Option<usize> {
-        token_start_byte(&self.tokens[i], self.line_starts, self.src.len())
+        self.tokens[i].source_start(self.src.len())
     }
 
     /// The byte offset the token after `i` starts at — the end of token
@@ -323,7 +423,7 @@ impl<'a, 't> Pass<'a, 't> {
     /// the literal); the source end for the final token.
     fn end_byte(&self, i: usize) -> Option<usize> {
         match self.tokens.get(i + 1) {
-            Some(next) => token_start_byte(next, self.line_starts, self.src.len()),
+            Some(next) => next.source_start(self.src.len()),
             None => Some(self.src.len()),
         }
     }
@@ -363,9 +463,9 @@ impl<'a, 't> Pass<'a, 't> {
     ///   the brackets those positions need; both render as written
     ///   instead, their interior literals taking their own arms
     ///   (`labels(n)[$__AUTO_INT_0__]`).
-    fn collapses_as_list_group(&self, i: usize) -> bool {
+    fn collapses_as_list_group(&self, i: usize, in_call: bool) -> bool {
         debug_assert!(self.tokens[i].ty == TokenType::LeftBracket);
-        !self.call_argument[i] && bracket_opens_list_group(&self.tokens[..i])
+        !in_call && bracket_opens_list_group(&self.tokens[..i])
     }
 
     /// Whether token `i` is a `String` followed by `:` — a map-literal
@@ -415,10 +515,12 @@ impl<'a, 't> Pass<'a, 't> {
         // spelling below is the span as stored, no trim.
         let raw_end = self.end_byte(close)?;
         let literal_end = start + self.src[start..raw_end].trim_end().len();
-        self.spans.push((start, literal_end, placeholder));
-        self.values.push((name, value));
-        self.spellings
-            .push(self.src[start..literal_end].to_string());
+        self.replacements.push(NormalizedReplacement {
+            start,
+            end: literal_end,
+            name,
+            value,
+        });
         Some(())
     }
 
@@ -494,100 +596,19 @@ impl<'a, 't> Pass<'a, 't> {
             }
         }
     }
-
-    /// Whether `ch` continues a parameter name after a replaced literal —
-    /// the glue rule's one predicate, the crate's own identifier-part
-    /// test (ADR-0182's Unicode 13 tables) plus the two sigils, so the
-    /// splice's separator decision cannot drift from the lexer's name
-    /// grammar: a non-ASCII identifier-part byte directly after a
-    /// placeholder must get the separator as any ASCII one does, or the
-    /// rewritten text would lex the two as one longer name (the
-    /// parameter then is not carried, and the plan's column keeps the
-    /// wrong text).
-    fn continues_parameter_name(ch: char) -> bool {
-        ch == '$' || ch == '_' || crate::unicode_identifier::is_identifier_part(ch)
-    }
-
-    /// Build the rewritten statement: the source with every replacement
-    /// span spliced out for its placeholder. The span swallows the
-    /// inter-token whitespace with the literal, so a separator is put back
-    /// only when the next character would glue onto the placeholder
-    /// (`$__AUTO_INT_0__LIMIT` would lex as one name). An operator stays
-    /// where the source put it (`1+2`), which is what a projection's
-    /// column name round-trips from. The spans are in source order by
-    /// construction (the walk appends them in token order and
-    /// `replace_group` covers its whole interior).
-    fn splice(&self) -> String {
-        let mut out = String::with_capacity(self.src.len());
-        let mut cursor = 0;
-        for (start, end, placeholder) in &self.spans {
-            if *start > cursor {
-                out.push_str(&self.src[cursor..*start]);
-            }
-            out.push_str(placeholder);
-            // The span ends at the literal's own last byte (the separator
-            // whitespace stays outside it), so the gap copies above and
-            // below reproduce the source's spacing verbatim — the
-            // rewritten text is what the cached plan's column source
-            // derives from, and the authored name comes back by
-            // substituting the placeholder with the stored spelling
-            // (ADR-0718: `1 + 2` stays `1 + 2`, `1  +  2` stays
-            // `1  +  2`). Only the adjacency the span end cannot leave
-            // outside — a literal directly followed by a name-continuing
-            // byte, where `$__AUTO_…` and that byte would lex as ONE
-            // parameter name — gets a separator the source never had: the
-            // one lexing-forced divergence. `1+2` keeps its `+` with
-            // nothing added.
-            let glue = self.src[*end..]
-                .chars()
-                .next()
-                .is_some_and(Self::continues_parameter_name);
-            if glue {
-                out.push(' ');
-            }
-            cursor = *end;
-        }
-        out.push_str(&self.src[cursor..]);
-        out
-    }
 }
 
-/// The per-token function-call-argument context, in one linear pass: a
-/// token is argument territory when the innermost unmatched **paren**
-/// enclosing it is a call's (its callee identifier standing before it).
-/// A paren-only stack answers that in O(1) per token — brackets and
-/// braces are transparent (a map or list nested in an argument list is
-/// still argument territory, its literals feeding the same constant
-/// fold; one outside any call sees an empty or non-call paren stack) —
-/// and closers of a different kind never pop a paren, so the stack stays
-/// exact for parseable input. The precompute replaces a per-literal
-/// rescan of the token prefix (quadratic on the pre-parse lookup path,
-/// found in review) and itself never rescans the stack.
-fn call_argument_context(tokens: &[Token<'_>]) -> Vec<bool> {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Paren {
-        Call,
-        Other,
-    }
-    let mut parens: Vec<Paren> = Vec::new();
-    let mut context = Vec::with_capacity(tokens.len());
-    for (i, tok) in tokens.iter().enumerate() {
-        context.push(parens.last() == Some(&Paren::Call));
-        match tok.ty {
-            TokenType::LeftParen => {
-                let is_call = i > 0 && tokens[i - 1].ty == TokenType::Identifier;
-                parens.push(if is_call { Paren::Call } else { Paren::Other });
-            }
-            TokenType::RightParen => {
-                parens.pop();
-            }
-            // Brackets and braces: transparent — no push, no pop, so a
-            // paren opened inside them still matches its own closer and
-            // the territory answer passes through unchanged.
-            _ => {}
-        }
-    }
-    context
+/// Whether `ch` continues a parameter name after a replaced literal —
+/// the glue rule's one predicate, the crate's own identifier-part
+/// test (ADR-0182's Unicode 13 tables) plus the two sigils, so the
+/// splice's separator decision cannot drift from the lexer's name
+/// grammar: a non-ASCII identifier-part byte directly after a
+/// placeholder must get the separator as any ASCII one does, or the
+/// rewritten text would lex the two as one longer name (the
+/// parameter then is not carried, and the plan's column keeps the
+/// wrong text).
+fn continues_parameter_name(ch: char) -> bool {
+    ch == '$' || ch == '_' || crate::unicode_identifier::is_identifier_part(ch)
 }
 
 /// The literal value one literal token carries — the one token-to-value

@@ -5,7 +5,7 @@
 //! concern per file; [`super`] re-exports every item, so the public path
 //! is unchanged.
 
-use super::{Expr, SingleQuery};
+use super::{Expr, SingleQuery, TypeExpr};
 use relate_names::SmallName;
 
 /// Where a `CALL { … }` clause came from (lowered from the parser's
@@ -20,6 +20,42 @@ pub enum CallOrigin {
         name: SmallName,
         output: ProcedureOutput,
     },
+    /// The parameter-importing scope call of a local-callable rewrite
+    /// ([`CallScope::Vars`] importing the argument temps): one import
+    /// per parameter that declares a type — the imported temp, the
+    /// parameter's written name, and its declared type — the contract
+    /// the executor's import binding type-checks per row against each
+    /// row's value (an untyped parameter rides no import). Never
+    /// user-authored, never `OPTIONAL`.
+    LocalCallableImport {
+        imports: Vec<ScopeImport>,
+    },
+}
+
+impl CallOrigin {
+    /// The parameter-import contract this origin carries, or the empty
+    /// slice for every other origin — the one projection the executor's
+    /// import binding reads, so no consumer re-matches the variant. The
+    /// arms are exhaustive (never a wildcard): a future origin variant
+    /// fails this match at compile time and decides its own answer here,
+    /// instead of silently carrying no imports.
+    pub fn local_callable_imports(&self) -> &[ScopeImport] {
+        match self {
+            Self::LocalCallableImport { imports } => imports,
+            Self::Written | Self::Synthesized | Self::LocalProcedure { .. } => &[],
+        }
+    }
+}
+
+/// One import of a local-callable rewrite's parameter-importing scope
+/// call: the fresh internal name the argument is bound to, the written
+/// name of the parameter it materializes (the name a rejection reports),
+/// and the parameter's declared type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopeImport {
+    pub name: SmallName,
+    pub param: SmallName,
+    pub type_expr: TypeExpr,
 }
 
 /// What a local procedure's body outputs: no columns (void) or a column
@@ -99,16 +135,18 @@ impl CallScope {
     /// from, given the enclosing scope's visible names: the arms'
     /// leading importing `WITH` imports for a naked body (a bare body
     /// with none of them starts with no outer variables in scope), the
-    /// whole visible list for `CALL (*)`, and nothing for
-    /// `CALL (a, b)` — its seed is the declared variables themselves.
-    /// The one home of the per-scope mapping, read by the planner's
-    /// export-fold checker and the executor's export-column derivation
-    /// alike.
+    /// whole visible list for `CALL (*)`, and the declared variables
+    /// themselves for `CALL (a, b)` — total over the three scope forms,
+    /// so a consumer never special-cases one. The one home of the
+    /// per-scope mapping, read by the planner's export-fold checker and
+    /// the executor's export-column derivation alike.
     pub fn body_incoming_names(&self, parts: &[SingleQuery], visible: &[String]) -> Vec<String> {
         match self {
             Self::None => super::naked_leading_import_names(parts, visible),
             Self::Wildcard => visible.to_vec(),
-            Self::Vars(_) => Vec::new(),
+            // Output names are the String rendering domain; the scope vars
+            // ride the IR's name representation and render once, here.
+            Self::Vars(vars) => vars.iter().map(|name| name.to_string()).collect(),
         }
     }
 }

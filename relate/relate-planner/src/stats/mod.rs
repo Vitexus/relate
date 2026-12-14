@@ -408,6 +408,21 @@ pub trait PatternStats {
         let _ = (shape, mid_label, first_type, second_type);
         None
     }
+
+    /// Opt-in fixed-seed budgeted walk-work sample for one orientation of
+    /// `path` (`reverse == false` for written, `true` for flipped), spending
+    /// at most `budget` index/adjacency lookups. Returns `None` when sampling
+    /// is unavailable, unsupported for `path`, or inconclusive.
+    fn sample_walk_work(
+        &self,
+        path: &relate_ir::PathPattern,
+        reverse: bool,
+        where_conjuncts: &[&Expr],
+        budget: usize,
+    ) -> Option<u128> {
+        let _ = (path, reverse, where_conjuncts, budget);
+        None
+    }
 }
 
 /// No counts. Ordering uses the bound / equality / label / bare ranks.
@@ -440,6 +455,24 @@ impl PatternStats for NoPatternStats {
     fn rel_type_rows(&self, _rel_type: &NamedToken) -> Option<u64> {
         None
     }
+}
+
+/// Whether `stats` carries at least one measured label or relationship-type
+/// count for `patterns` (distinguishing live `GraphStats` from `NoPatternStats`,
+/// where the planner cannot know if `HashJoinTwoPattern` or
+/// `HashJoinCrossClause` will pay at runtime).
+pub(crate) fn has_measured_stats(
+    patterns: &[relate_ir::PathPattern],
+    stats: &dyn PatternStats,
+) -> bool {
+    patterns.iter().any(|p| {
+        p.nodes
+            .iter()
+            .any(|n| n.labels.iter().any(|l| stats.label_rows(l).is_some()))
+            || p.rels
+                .iter()
+                .any(|r| r.types.iter().any(|t| stats.rel_type_rows(t).is_some()))
+    })
 }
 
 /// ADR-0508's per-statement memo over the value-keyed consults — one

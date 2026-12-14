@@ -21,8 +21,9 @@ mod seek;
 mod text;
 
 pub(super) use order::RangeIndex;
+pub use order::StringIndex;
 pub(in crate::graph) use order::{order_key, OrderKey};
-pub(crate) use order::{Extremum, SpatialSeek};
+pub(crate) use order::{Extremum, SpatialSeek, StringSeek};
 pub(crate) use ordered_walk::{OrderedPostedWalk, WalkStep};
 pub(crate) use point::spatial_holds;
 pub(super) use point::PointIndex;
@@ -494,7 +495,7 @@ mod tests {
                 .filter(|id| {
                     g.node_at(*id, ts).is_some_and(|n| {
                         Graph::node_carries_labels(&n, &labels)
-                            && n.properties
+                            && n.properties()
                                 .get("x")
                                 .is_some_and(|v| super::range_seek::cmp_holds(v, op, &bound))
                     })

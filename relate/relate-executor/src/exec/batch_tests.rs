@@ -234,8 +234,6 @@ fn the_gate_declines_every_unsupported_shape() {
         "MATCH (c:Comment)-[:T]->(:Root) WHERE c.length > 1000 RETURN count(c.id)",
         // OPTIONAL keeps the per-row null-binding arm.
         "OPTIONAL MATCH (c:Comment) WHERE c.length > 1000 RETURN count(c.id)",
-        // A pattern property map stays with node_ok's map check.
-        "MATCH (c:Comment {length: 2000}) RETURN count(c.id)",
         // A function over the row.
         "MATCH (c:Comment) WHERE size(c.id) > 3 RETURN count(c.id)",
         // Bindings carried into the clause: not the unbound seed row.
@@ -250,6 +248,13 @@ fn the_gate_declines_every_unsupported_shape() {
     ] {
         differential(&g, cypher, false).unwrap();
     }
+    // Inline scope-invariant property maps are admitted by ZeroHopBatchPlan.
+    differential(
+        &g,
+        "MATCH (c:Comment {length: 2000}) RETURN count(c.id)",
+        true,
+    )
+    .unwrap();
 }
 
 /// A named `DISTINCT` feeds the clause's first-seen pass (ADR-0555 §3,

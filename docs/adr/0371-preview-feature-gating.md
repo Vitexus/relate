@@ -19,6 +19,8 @@ REFERENCES:
   - "[[adr/0719-store-committed-config-file]]"
   - "[[adr/0756-hidden-preview-rows]]"
   - "[[adr/0873-graduate-gql-stddev-spellings]]"
+  - "[[adr/0881-graduate-collection-functions]]"
+  - "[[adr/0922-graduate-chronological-comparisons]]"
 ---
 
 # ADR-0371: Preview Cypher feature gating via CYPHERLITE_PREVIEW
@@ -175,3 +177,10 @@ removes; the presence of a committed ontology file implies nothing.
   hidden `gql-stddev-aliases` name-gate row: `stddev_samp`/`stddev_pop`
   are default dialect, and the name-gate class is down to the `coll-zip`
   and `coll-has` rows.
+- [ADR-0881](./0881-graduate-collection-functions.md) graduates the
+  remaining name-gate rows, `coll-zip` and `coll-has`: the collection
+  functions are default dialect, and the name-gate class holds no row.
+- [ADR-0922](./0922-graduate-chronological-comparisons.md) graduates the
+  `chronological-comparisons` row: Cypher 25's four temporal comparison
+  operators are default dialect, and the row and its AST detector are
+  deleted.

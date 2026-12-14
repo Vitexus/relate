@@ -108,9 +108,19 @@ pub fn floats(values: &[f64]) -> relate::Value {
 }
 
 /// The error text of a `unique` or `key` violation of constraint `name`
-/// (ADR-0172).
-pub fn uniqueness(name: &str) -> String {
-    format!("semantic error: ConstraintValidationFailed: `{name}` uniqueness")
+/// over `label` and `properties` (ADR-0172, ADR-0913). The layout is spelled
+/// here as a literal on purpose: the tests pin the public text independently
+/// of the engine's own rendering.
+pub fn uniqueness(name: &str, label: &str, properties: &[&str]) -> String {
+    let properties = properties
+        .iter()
+        .map(|property| format!("`{property}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "semantic error: ConstraintValidationFailed: `{name}` uniqueness \
+         (label `{label}`, properties {properties})"
+    )
 }
 
 /// The error text of a missing `key` or `exists` property of constraint
@@ -120,9 +130,20 @@ pub fn requires(name: &str) -> String {
 }
 
 /// The error text of a `propertyType` violation of constraint `name`
-/// (ADR-0172).
-pub fn property_type(name: &str) -> String {
-    format!("semantic error: ConstraintValidationFailed: `{name}` property type")
+/// (ADR-0172): `entity` is the rendered offender (`Node(0) with label \`P\``),
+/// then the property, the declared type and the offending value's type.
+pub fn property_type(
+    name: &str,
+    entity: &str,
+    property: &str,
+    required: &str,
+    actual: &str,
+) -> String {
+    format!(
+        "semantic error: ConstraintValidationFailed: {entity} required the property \
+         `{property}` to be of type `{required}`, but was of type `{actual}` \
+         (constraint `{name}`)"
+    )
 }
 
 /// The error text of a constraint *creation* failure over violating data

@@ -163,6 +163,9 @@ _KIND_TO_EXCEPTION = {
     # refusals.
     "WrongThread": ProgrammingError,
     "ConnectionClosed": ProgrammingError,
+    # ADR-0890: a bad `create=` keyword value at the open boundary — a
+    # caller misuse the native layer refuses before the engine opens.
+    "ProgrammingError": ProgrammingError,
     "NotSupported": NotSupportedError,
     # ProcedureError class -> calling an unknown/misused procedure is a
     # programming error.
@@ -170,6 +173,17 @@ _KIND_TO_EXCEPTION = {
     "ProcedureNotFound": ProgrammingError,
     # The statement deadline (ADR-0692): the query ran past its budget.
     "StatementTimeout": OperationalError,
+    # REL8-93: a store held by another opener (the single-writer lease,
+    # ADR-0136) is operational, never a programming error — the kind-level
+    # row pins what the class fallback already answered.
+    "StorageError": OperationalError,
+    # ADR-0890: the two create-mode refusals — a ``create="must_exist"``
+    # open of a store that is not there, and a ``create="must_not_exist"``
+    # open (or a clone/snapshot/restore) onto one that is. Operational,
+    # the same DB-API exception ``StorageError`` raises: a missing or
+    # occupied store is a runtime condition, not a programming error.
+    "StoreNotFound": OperationalError,
+    "StoreAlreadyExists": OperationalError,
     # EntityNotFound class -> a runtime/operational condition.
     "EntityNotFound": OperationalError,
     "DeletedEntityAccess": OperationalError,

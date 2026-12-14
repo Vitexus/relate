@@ -120,11 +120,11 @@ pub(crate) fn streams_mapping_with(
     folded: bool,
     stream: &RowStream<'_>,
     fields: &ProjectionFields<'_>,
+    downstream_limit: bool,
 ) -> bool {
-    matches!(rows_from, RowSource::Bindings)
-        && !folded
-        && !stream.is_held()
-        && maps_each_row(fields)
+    let source_ok = matches!(rows_from, RowSource::Bindings)
+        || (downstream_limit && matches!(rows_from, RowSource::SinkProjected));
+    source_ok && !folded && (!stream.is_held() || downstream_limit) && maps_each_row(fields)
 }
 
 /// A row-mapping `WITH` over a produced stream, as a stream (ADR-0555,
@@ -145,16 +145,29 @@ pub(crate) fn stream_with<'a>(
     fields: &ProjectionFields<'a>,
     scope: Scope<'_>,
     record: Option<ParkedRecord<'a>>,
+    rows_from: RowSource,
+    adaptive: bool,
 ) -> Result<RowStream<'a>> {
     let class = classed(ctx.graph, fields, scope)?;
     // The stream owns its scope: a mapped stream outlives the clause that
     // built it (its consumer may be clauses away), so a borrow would pin
     // the clause loop's working scope against the WITH-boundary advance.
     let scope = scope.to_owned_scope();
-    Ok(stream.map_batches(
-        move |batch| project_scoped_batch(ctx, &class, Scope::from(scope.as_ref()), batch),
-        record,
-    ))
+    let sink_projected = matches!(rows_from, RowSource::SinkProjected);
+    let map = move |batch| {
+        project_scoped_batch(
+            ctx,
+            &class,
+            Scope::from(scope.as_ref()),
+            batch,
+            sink_projected,
+        )
+    };
+    Ok(if adaptive {
+        stream.map_batches_adaptive(map, record)
+    } else {
+        stream.map_batches(map, record)
+    })
 }
 
 /// The terminal `RETURN`'s own projection facts as one borrowed bundle —
@@ -707,15 +720,15 @@ pub(super) fn project_scoped_batch(
     class: &ProjectionClass<'_>,
     scope: Scope<'_>,
     batch: Vec<Row>,
+    sink_projected: bool,
 ) -> Result<Vec<Row>> {
     let _guard = scope.publish(ctx.graph);
-    let mut rows = project_classed(
-        ctx,
-        class,
-        ProjectionInput::Feed(RowFeed::Held(RowStream::held(batch))),
-        false,
-        scope.import_row(),
-    )?;
+    let input = if sink_projected {
+        ProjectionInput::SinkProjected(batch)
+    } else {
+        ProjectionInput::Feed(RowFeed::Held(RowStream::held(batch)))
+    };
+    let mut rows = project_classed(ctx, class, input, false, scope.import_row())?;
     scope.carry_into(&mut rows);
     Ok(rows)
 }
@@ -755,7 +768,7 @@ fn star_output_row(
         }
     }
     carry_position_keys(&r, &mut n);
-    for (name, slot) in &class.value_items {
+    for (name, slot) in class.value_items() {
         let value = slot.eval(graph, &r, params)?;
         n.insert(name.clone(), refresh.apply(graph, value));
     }
@@ -904,16 +917,18 @@ fn plain_output_row(
     // Reserved to the item count: `collect::<Result<Vec<_>>>()` reports a
     // size hint of 0, and the first push would allocate spare slots the
     // ledger does not charge.
-    let mut projected: Vec<(String, Value)> = Vec::with_capacity(class.value_items.len());
-    for (name, slot) in &class.value_items {
+    let mut projected: Vec<(String, Value)> = Vec::with_capacity(class.out_names.len());
+    for (name, slot) in class.value_items() {
         let val = slot.eval(graph, &row, params)?;
         projected.push((name.clone(), refresh.apply(graph, val)));
     }
     let mut row2 = Row::new();
     carry_position_keys(&row, &mut row2);
-    for (name, value) in row.iter_mut() {
-        if keep.contains(name.as_str()) {
-            row2.insert(name.clone(), std::mem::replace(value, Value::Null));
+    if !keep.is_empty() {
+        for (name, value) in row.iter_mut() {
+            if keep.contains(name.as_str()) {
+                row2.insert(name.clone(), std::mem::replace(value, Value::Null));
+            }
         }
     }
     for (name, value) in projected {

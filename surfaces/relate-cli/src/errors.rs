@@ -252,6 +252,7 @@ fn classify(e: &relate::Error) -> Classified {
         | E::InvalidArgumentType(_)
         | E::TypeError(_)
         | E::TruncationUnit { .. }
+        | E::VectorDimensionMismatch { .. }
         | E::Arithmetic(ArithmeticFailure::DivisionByZero | ArithmeticFailure::ModuloByZero) => {
             (Validation, ErrorFamily::Type)
         }
@@ -269,7 +270,19 @@ fn classify(e: &relate::Error) -> Classified {
         // family: fatal, exit 1, kind `capacity`.
         E::Capacity { .. } => (Fatal, ErrorFamily::Capacity),
         E::ResourceLimit { .. } => (Fatal, ErrorFamily::Resource),
-        E::Storage(_) | E::DestinationExists { .. } => (Fatal, ErrorFamily::Storage),
+        E::Storage(_)
+        | E::DestinationExists { .. }
+        | E::StoreNotFound { .. }
+        | E::CodecUnresolved(_) => (Fatal, ErrorFamily::Storage),
+        // A folder codec's refusal by its kind (ADR-0837): a graph state
+        // the codec cannot express is the statement's validation failure,
+        // a folder file it cannot read the store's.
+        E::CodecRefused { error, .. } => match error.kind {
+            relate::folder_codec::CodecErrorKind::Unsupported => {
+                (Validation, ErrorFamily::Semantic)
+            }
+            relate::folder_codec::CodecErrorKind::Malformed => (Fatal, ErrorFamily::Storage),
+        },
         E::Locked(_) => (Conflict, ErrorFamily::Locked),
         E::Io(_) => (Fatal, ErrorFamily::Io),
         E::Internal(_) => (Fatal, ErrorFamily::Internal),
@@ -417,22 +430,24 @@ fn report_envelope(
 fn add_syntax_position(error: &mut serde_json::Map<String, serde_json::Value>, e: &relate::Error) {
     // ADR-0824: a located error's resolved position, as data. It is the
     // only position source for a located error, so the two never overwrite.
-    if let Some(p) = e.position() {
+    let located = e.position();
+    if let Some(p) = located {
         error.insert("line".into(), p.line.into());
         error.insert("column".into(), p.column.into());
         error.insert("offset".into(), p.offset.into());
-        return;
     }
     match SyntaxPosition::from_error(e) {
+        // `column` indexes the sanitized echoed `source` (ADR-0290), so the
+        // echo's column wins over the raw position's.
         Some(SyntaxPosition::Excerpt { source, column }) => {
             error.insert("column".into(), column.into());
             error.insert("source".into(), source.into());
         }
-        Some(SyntaxPosition::Line { line, column }) => {
+        Some(SyntaxPosition::Line { line, column }) if located.is_none() => {
             error.insert("line".into(), line.into());
             error.insert("column".into(), column.into());
         }
-        None => {}
+        _ => {}
     }
 }
 
@@ -444,9 +459,21 @@ fn print_human(prefix: &str, e: &relate::Error, diagnostics: &mut dyn Write) {
     // ADR-0824: a located error shows the Neo4j suffix on its line and the
     // sanitized source line with the caret under the position.
     if let Some(p) = e.position() {
+        // A syntax error's text already echoes its source line and caret
+        // (ADR-0290); the position's own echo below replaces it, so only the
+        // headline is kept here and the excerpt is not printed twice.
+        let text = e.to_string();
+        let headline = match SyntaxPosition::from_error(e) {
+            Some(SyntaxPosition::Excerpt { .. }) => {
+                text.split_once('\n')
+                    .expect("an echoed error spans lines")
+                    .0
+            }
+            _ => &text,
+        };
         write_error(
             diagnostics,
-            format_args!("{prefix}{e} {}", relate::position_suffix(p)),
+            format_args!("{prefix}{headline} {}", relate::position_suffix(p)),
         );
         for line in relate::position_echo(p).lines() {
             write_report(diagnostics, line);
@@ -707,7 +734,7 @@ mod tests {
         // kind, so every member gets the override — not just `Semantic`.
         let family = [
             E::semantic("invalid RELATE_PREVIEW value"),
-            E::uniqueness_violation("u"),
+            E::uniqueness_violation("u", "U", ["k"]),
             E::parameter_missing("x"),
             E::database_not_found("nope"),
         ];

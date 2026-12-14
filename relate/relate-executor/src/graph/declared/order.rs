@@ -297,6 +297,25 @@ impl RevKeys<OrderKey> {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum StringSeek {
+    Contains(String),
+    /// `ENDS WITH`: served by the same TEXT-index trigram intersection as
+    /// [`Contains`](Self::Contains) (every suffix is contained), kept apart
+    /// so the one recognizer's answer names the predicate.
+    EndsWith(String),
+    Prefix(String),
+}
+
+/// The index kind that serves a priced string start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringIndex {
+    /// The RANGE index's ordered postings.
+    Range,
+    /// The TEXT index's trigram postings.
+    Text,
+}
+
 /// Distance or bbox probe against one point property.
 #[derive(Clone, Debug)]
 pub(crate) enum SpatialSeek {
@@ -349,18 +368,26 @@ pub(in crate::graph) fn order_key(v: &Value) -> Option<OrderKey> {
             None => OrderKey::Float(ord_f64(*f)),
         }),
         Value::String(s) => Some(OrderKey::String(Arc::clone(s))),
-        Value::Temporal(Temporal::Date(d)) => Some(OrderKey::Date(d.num_days_from_ce())),
-        Value::Temporal(Temporal::LocalTime(t)) => Some(OrderKey::LocalTime(time_nanos(*t))),
-        Value::Temporal(Temporal::Time { time, offset }) => Some(OrderKey::Time(
-            time_nanos(*time) - i64::from(*offset) * 1_000_000_000,
-        )),
-        Value::Temporal(Temporal::LocalDateTime(dt)) => dt_nanos(*dt).map(OrderKey::LocalDateTime),
-        Value::Temporal(Temporal::DateTime { utc, .. }) => dt_nanos(*utc).map(OrderKey::DateTime),
-        Value::Temporal(Temporal::Duration {
-            months,
-            days,
-            nanos,
-        }) => Some(OrderKey::Duration(*months, *days, *nanos)),
+        Value::Temporal(t) => match &**t {
+            Temporal::Date(d) => Some(OrderKey::Date(d.num_days_from_ce())),
+            Temporal::LocalTime(t) => Some(OrderKey::LocalTime(time_nanos(*t))),
+            Temporal::Time { time, offset } => Some(OrderKey::Time(
+                time_nanos(*time) - i64::from(*offset) * 1_000_000_000,
+            )),
+            Temporal::LocalDateTime(dt) => dt_nanos(*dt).map(OrderKey::LocalDateTime),
+            Temporal::DateTime { utc, .. } => dt_nanos(*utc).map(OrderKey::DateTime),
+            Temporal::Duration {
+                months,
+                days,
+                nanos,
+            } => Some(OrderKey::Duration(*months, *days, *nanos)),
+            // The civil out-of-range forms carry no order key (the wide
+            // day arithmetic is out of the key window); named so a new
+            // `Temporal` variant is a compile error here.
+            Temporal::CivilDate { .. }
+            | Temporal::CivilDateTime { .. }
+            | Temporal::CivilZoned(_) => None,
+        },
         _ => None,
     }
 }
@@ -646,7 +673,7 @@ pub(super) fn equality_count(st: &RangeIndex, value: &Value) -> usize {
 /// it cannot answer an indexed seek or a uniqueness probe, and the value
 /// gets an `eq_only` entry keyed by the identity instead.
 fn order_key_finer_than_equality(value: &Value) -> bool {
-    matches!(value, Value::Temporal(Temporal::DateTime { .. }))
+    matches!(value, Value::Temporal(t) if matches!(&**t, Temporal::DateTime { .. }))
 }
 
 fn equality_postings<'a>(st: &'a RangeIndex, value: &Value) -> Option<&'a Postings> {
@@ -717,16 +744,36 @@ pub(super) fn range_count(
     count
 }
 
-pub(super) fn prefix_ids(order: &BTreeMap<OrderKey, Postings>, prefix: &str) -> HashSet<NodeId> {
-    let mut out = HashSet::new();
+/// The key window `prefix` spans in the ordered postings: from the prefix
+/// itself to its successor, or to the end of the String variant when no
+/// successor exists.
+fn prefix_window(prefix: &str) -> (Bound<OrderKey>, Bound<OrderKey>) {
     let start = OrderKey::String(Arc::from(prefix));
     let end = match prefix_successor(prefix) {
         Some(s) => Bound::Excluded(OrderKey::String(Arc::from(s))),
         // No successor prefix: scan to the end of the String variant.
         None => variant_upper(&start),
     };
-    collect_range(order, Bound::Included(start), end, &mut out);
+    (Bound::Included(start), end)
+}
+
+pub(super) fn prefix_ids(order: &BTreeMap<OrderKey, Postings>, prefix: &str) -> HashSet<NodeId> {
+    let mut out = HashSet::new();
+    let (start, end) = prefix_window(prefix);
+    collect_range(order, start, end, &mut out);
     out
+}
+
+/// The size of [`prefix_ids`]'s answer, summed from posting lengths — no
+/// id set is built (a node posted under more than one visited key counts
+/// once per key, the [`range_count`] upper bound).
+pub(super) fn prefix_count(order: &BTreeMap<OrderKey, Postings>, prefix: &str) -> usize {
+    let (start, end) = prefix_window(prefix);
+    let mut count = 0usize;
+    scan::visit_range(order, start, end, |ids| {
+        count = count.saturating_add(ids.len());
+    });
+    count
 }
 
 #[cfg(test)]

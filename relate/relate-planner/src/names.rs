@@ -89,31 +89,32 @@ pub fn query_with_persistent_imports(query: &Query, imported: &[String]) -> Quer
 /// recurses into each branch body's own stage (REL8-2028: `EXISTS { WHEN …
 /// THEN … NEXT RETURN <import> … }`).
 fn push_imports_through_stage(part: &mut SingleQuery, imported: &[String], exports: bool) {
-    for clause in &mut part.clauses {
-        if let Clause::With { items, .. } = clause {
-            push_missing_imports(items, imported);
+    let last_idx = part.clauses.len().saturating_sub(1);
+    for (idx, clause) in part.clauses.iter_mut().enumerate() {
+        match clause {
+            Clause::With { items, .. } => push_missing_imports(items, imported),
+            Clause::Conditional {
+                branches,
+                else_query,
+            } if idx < last_idx || exports => {
+                let bodies = branches
+                    .iter_mut()
+                    .map(|(_, body)| body)
+                    .chain(else_query.iter_mut().map(|body| &mut **body));
+                for body in bodies {
+                    for part in &mut body.parts {
+                        push_imports_through_stage(part, imported, true);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if !exports {
         return;
     }
-    match part.clauses.last_mut() {
-        Some(Clause::Return { items, .. }) => push_missing_imports(items, imported),
-        Some(Clause::Conditional {
-            branches,
-            else_query,
-        }) => {
-            let bodies = branches
-                .iter_mut()
-                .map(|(_, body)| body)
-                .chain(else_query.iter_mut().map(|body| &mut **body));
-            for body in bodies {
-                for part in &mut body.parts {
-                    push_imports_through_stage(part, imported, true);
-                }
-            }
-        }
-        _ => {}
+    if let Some(Clause::Return { items, .. }) = part.clauses.last_mut() {
+        push_missing_imports(items, imported);
     }
 }
 
@@ -224,7 +225,7 @@ pub(crate) fn part_output_names(
                 return Ok(out);
             }
             Clause::Conditional { branches, .. } => {
-                return conditional_output_names(branches, names, excluded_imports)
+                names = conditional_output_names(branches, names, excluded_imports)?;
             }
             Clause::Finish => return Ok(Vec::new()),
             other => {
@@ -247,7 +248,7 @@ pub(crate) fn part_output_names(
         Some(Clause::CallSubquery { query, .. }) if query.projects_columns() => {
             Ok(trailing_call_added)
         }
-        Some(Clause::Catalog(_)) => Ok(names),
+        Some(Clause::Catalog(_)) | Some(Clause::Conditional { .. }) => Ok(names),
         _ => Ok(Vec::new()),
     }
 }
@@ -361,8 +362,9 @@ pub fn scope_names_before_return(
 }
 
 /// Exported column names of a `CALL { … }` subquery body given the
-/// enclosing scope's visible names: the same derivation [`clause_bindings`]
-/// runs during validation ([`call_body_names`] +
+/// enclosing scope's visible names (the per-scope incoming derivation
+/// runs here, once, for every caller): the same derivation [`clause_bindings`]
+/// runs during validation ([`call_import_exclusions`] +
 /// [`query_output_names_with_seed`]), so `OPTIONAL CALL` null-padding,
 /// concluding-`CALL` result columns, and semantic validation agree on one
 /// rule across `RETURN *`, `NEXT` chains, `WHEN`/`ELSE`, nested `CALL`,
@@ -370,10 +372,13 @@ pub fn scope_names_before_return(
 pub fn call_subquery_export_columns(
     query: &Query,
     scope: &relate_ir::CallScope,
-    incoming: &[String],
+    visible: &[String],
 ) -> Result<Vec<String>> {
-    let (seed, excluded_imports) = call_body_names(scope, incoming);
-    query_output_names_with_seed(query, seed, &excluded_imports)
+    let incoming = scope.body_incoming_names(&query.parts, visible);
+    let excluded_imports: HashSet<String> = call_import_exclusions(scope, &incoming)
+        .into_iter()
+        .collect();
+    query_output_names_with_seed(query, incoming, &excluded_imports)
 }
 
 /// Apply a `WITH` projection to the running scope: a `*` item keeps the
@@ -393,40 +398,25 @@ pub(crate) fn projected_scope(items: &[Projection], names: Vec<String>) -> Vec<S
     next
 }
 
-/// The two name lists a `CALL { … }` body carries, derived once from its
-/// scope clause: `(seed, imports)`.
-///
-/// The seed/exclusion pair behind a `CALL { … }` body's name lists, and
-/// the one home of its invariant. The seed is what the body's own scope
-/// sees — the caller-derived incoming names
+/// The import exclusion of a `CALL { … }` body, the one home of its
+/// invariant. The body's seed is its caller-derived incoming names
 /// ([`relate_ir::CallScope::body_incoming_names`]: a naked body's
-/// leading-import names, `CALL (*)`'s whole row) or the declared
-/// variables for `CALL (a, b)` — so it is what a body-level `RETURN *`
-/// expands. The exclusion set is the scope clause's import exclusion: the
-/// same names as the seed under a scope clause (its imports round-trip
-/// without re-exporting), empty for a naked body — its leading-import
-/// pass-through is exactly what the post-CALL collision check rejects.
-/// The seed crosses as a `Vec` because the name fold takes it by value
-/// in order; every exclusion consumer takes a set.
-pub(crate) fn call_body_names(
+/// leading-import names, `CALL (*)`'s whole row, `CALL (a, b)`'s declared
+/// variables), so it is what a body-level `RETURN *` expands. The
+/// exclusion is the same names under a scope clause (its imports
+/// round-trip without re-exporting) and empty for a naked body — its
+/// leading-import pass-through is exactly what the post-CALL collision
+/// check rejects. The list keeps the seed's order; the set consumers
+/// collect it once.
+pub(crate) fn call_import_exclusions(
     scope: &relate_ir::CallScope,
     incoming: &[String],
-) -> (Vec<String>, HashSet<String>) {
-    let seed = match scope {
-        // Output names are the String rendering domain; the scope vars
-        // ride the IR's name representation and render once, here.
-        relate_ir::CallScope::Vars(vars) => vars.iter().map(|name| name.to_string()).collect(),
-        relate_ir::CallScope::None | relate_ir::CallScope::Wildcard => incoming.to_vec(),
-    };
-    // The exclusion set is consumed as a set everywhere it is passed on, so
-    // it crosses the boundary in that one shape; the seed stays a `Vec`
-    // because the name fold takes it by value in order.
-    let imports = if scope.has_scope_clause() {
-        seed.iter().cloned().collect()
+) -> Vec<String> {
+    if scope.has_scope_clause() {
+        incoming.to_vec()
     } else {
-        no_excluded_imports()
-    };
-    (seed, imports)
+        Vec::new()
+    }
 }
 
 /// Shallow non-projecting bindings introduced directly by one clause — the
@@ -450,7 +440,7 @@ fn shallow_clause_bindings(clause: &Clause, push: &mut impl FnMut(String)) {
                 push(score_var.to_string());
             }
         }
-        Clause::Create { patterns } => {
+        Clause::Create { patterns, .. } => {
             for path in patterns {
                 pattern_names(path, push);
             }

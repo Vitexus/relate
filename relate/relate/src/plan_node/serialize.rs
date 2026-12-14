@@ -59,7 +59,7 @@ impl PlanNode {
         // Neo4j's root carries `Memory`; this engine's root metric is the
         // row-materialization bytes — the same number the `Memory (Bytes)`
         // column renders, mirrored under Neo4j's arg name.
-        if let Some(metrics) = self.metrics {
+        if let Some(metrics) = &self.metrics {
             args.insert(
                 plan_keys::MEMORY.to_string(),
                 Value::Int(wire::metric_i64(u128::from(metrics.memory_bytes))),
@@ -229,8 +229,8 @@ impl PlanNode {
         // PROFILE metrics (ADR-0344 phase 2 + metric fields): present
         // only on PROFILE trees, emitted together — through the one
         // emission helper every metrics feature extends.
-        if let Some(metrics) = self.metrics {
-            put_metrics(&mut args, &metrics);
+        if let Some(metrics) = &self.metrics {
+            put_metrics(&mut args, metrics);
         }
         args
     }
@@ -293,15 +293,22 @@ impl PlanNode {
     }
 }
 
-/// One warning's wire map (ADR-0345): the shared vocabulary's `name` plus
+/// One warning's wire map (ADR-0345, ADR-0916): the shared vocabulary's `name`,
+/// its `severity`, plus
 /// the warning's payload — the `LabelDisjunctionScan` warning's index pairs —
 /// when the typed warning carries one. The one spelling of the warning
 /// wire shape, beside [`PlanNode::node_map`] which assembles it.
 fn warning_value(warning: &PlanWarning) -> Value {
-    let mut fields: BTreeMap<String, Value> = [(
-        plan_keys::WARNING_NAME.to_string(),
-        Value::String(warning.name().into()),
-    )]
+    let mut fields: BTreeMap<String, Value> = [
+        (
+            plan_keys::WARNING_NAME.to_string(),
+            Value::String(warning.name().into()),
+        ),
+        (
+            plan_keys::WARNING_SEVERITY.to_string(),
+            Value::String(warning.severity().as_str().into()),
+        ),
+    ]
     .into_iter()
     .collect();
     if let Some(index) = warning.suggested_index() {
@@ -397,7 +404,10 @@ mod tests {
         };
         let base = zeroed_metrics();
         let mut node = PlanNode::new("CallSubquery", String::new(), Vec::new(), Vec::new());
-        node.metrics = Some(ClauseMetrics { intx, ..base });
+        node.metrics = Some(ClauseMetrics {
+            intx,
+            ..base.clone()
+        });
         let wire_value = relate_core::value_to_cypher(&node.to_value());
         let parsed = wire::plan_node_wire(&wire_value);
         assert_eq!(

@@ -13,6 +13,7 @@ use crate::graph::{EntityId, LabelProbe, QueryStats};
 use crate::redo::RedoOp;
 use relate_core::tokens::WorkspaceCharge;
 use relate_core::{Node, NodeId, RelId, Relationship, Result};
+use relate_model::wire::Notification;
 
 use super::distinct_labels;
 use super::prop_ix::ScratchPropIndex;
@@ -87,7 +88,7 @@ impl PerBatchState {
             .nodes
             .remove(&id)
             .expect("a batched CREATE's node is live in the batch");
-        self.bump_live_labels(&node.labels, -1);
+        self.bump_live_labels(node.labels(), -1);
         self.created_nodes.remove(&id);
     }
 
@@ -180,12 +181,17 @@ pub(super) struct StatementState {
     /// The first uniqueness constraint a write of this statement violated
     /// when it landed (ADR-0765): raised at the write boundary whatever a
     /// later write did, and part of the rollback image, so a rolled-back
-    /// batch or statement takes its violation with it.
-    pub(super) unique_violation: Option<String>,
+    /// batch or statement takes its violation with it. Held as the typed
+    /// error itself (name, label and property keys), built once when the
+    /// violation is recorded.
+    pub(super) unique_violation: Option<relate_core::Error>,
     /// The entity whose grouped property change is open, if any
     /// ([`ExecGraph::with_grouped_writes`](super::ExecGraph::with_grouped_writes)):
     /// open only for the span of one SET's writes on that entity.
     pub(super) grouped_writes: Option<GroupedWrites>,
+    /// Execution-time query notifications emitted by this statement (e.g.
+    /// `db.ontology.set` tool lint warnings).
+    pub(super) notifications: Vec<Notification>,
 }
 
 /// Per-attempt write buffer. The shared `Graph` is not mutated until `apply_redo`.
@@ -590,6 +596,14 @@ impl WriteScratch {
         self.statement.applied_ops
     }
 
+    pub(crate) fn push_notification(&mut self, notification: Notification) {
+        self.statement.notifications.push(notification);
+    }
+
+    pub(crate) fn take_notifications(&mut self) -> Vec<Notification> {
+        std::mem::take(&mut self.statement.notifications)
+    }
+
     /// The statement-entry reset of the statement-spanning state: the
     /// ADR-0309 mutation counters and the ADR-0402 applied-change count
     /// restart together, as one unit, because both describe one statement
@@ -694,31 +708,31 @@ impl WriteScratch {
         match op {
             RedoOp::CreateNode { id, .. } => {
                 let n = Self::scratch_node(&self.batch.nodes, *id);
-                for (key, value) in &*n.properties {
-                    self.batch.prop_ix.post_value(*id, &n.labels, key, value);
+                for (key, value) in n.properties() {
+                    self.batch.prop_ix.post_value(*id, n.labels(), key, value);
                 }
             }
             RedoOp::CreateRel { id, .. } => {
                 let r = Self::scratch_rel(&self.batch.rels, *id);
-                for (key, value) in &*r.properties {
+                for (key, value) in r.properties() {
                     self.batch
                         .rel_prop_ix
-                        .post_value(*id, &r.rel_type, key, value);
+                        .post_value(*id, r.rel_type(), key, value);
                 }
             }
             RedoOp::SetNodeProp { id, key, value } => {
                 let n = Self::scratch_node(&self.batch.nodes, *id);
-                self.batch.prop_ix.post_value(*id, &n.labels, key, value);
+                self.batch.prop_ix.post_value(*id, n.labels(), key, value);
             }
             RedoOp::AddLabels { id, labels } => {
                 let n = Self::scratch_node(&self.batch.nodes, *id);
-                self.batch.prop_ix.post_labels(*id, labels, &n.properties);
+                self.batch.prop_ix.post_labels(*id, labels, n.properties());
             }
             RedoOp::SetRelProp { id, key, value } => {
                 let r = Self::scratch_rel(&self.batch.rels, *id);
                 self.batch
                     .rel_prop_ix
-                    .post_value(*id, &r.rel_type, key, value);
+                    .post_value(*id, r.rel_type(), key, value);
             }
             RedoOp::DeleteNode { .. }
             | RedoOp::DeleteRel { .. }

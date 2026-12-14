@@ -16,9 +16,11 @@ mod notifications;
 mod ontology;
 mod open;
 mod open_config;
+mod open_mode;
 mod phase_timing;
 mod plan_bytes;
 mod plan_cache;
+mod plan_coherence;
 mod plan_footprint;
 mod plan_grade;
 mod plan_node;
@@ -58,6 +60,20 @@ pub use relate_storage::{
     SnapshotCodecKind, WalRecord, MAX_PLAN_WIRE_DEPTH,
 };
 
+/// The folder codec seam (ADR-0834): the
+/// [`FolderCodec`](folder_codec::FolderCodec) trait an open's
+/// [`OpenOptions::folder_codec`] carries and the
+/// [`CodecInfo`](folder_codec::CodecInfo) it declares, the
+/// [`FolderCodecError`](folder_codec::FolderCodecError) its calls fail
+/// with, the exchange types a codec reads and answers with (its inputs,
+/// answers and recorded state among them, ADR-0877), the
+/// [`CodecProvider`](folder_codec::CodecProvider) a host resolves a
+/// store's named codec through and the process-wide
+/// [`set_codec_provider`](folder_codec::set_codec_provider) that installs
+/// it, and the value vocabulary their property maps are spelled in — so a
+/// codec is written against `relate` alone.
+pub mod folder_codec;
+
 pub use binding::{
     binding_error_metadata, classify_wire, execute_wire, params_from_json, params_from_map,
     params_from_map_with, params_from_value, plain_param_value, plan_wire_json,
@@ -65,8 +81,11 @@ pub use binding::{
     query_stats_to_wire, run_script_wire, timing_stamp_ms, INTERNAL_ERROR_KIND,
 };
 pub use clone::CloneOptions;
-pub use connection::{AccessMode, Connection, Executed, ExecutionFailure, StreamEvent};
+pub use connection::{
+    AccessMode, CancelHandle, Connection, Executed, ExecutionFailure, StreamEvent,
+};
 pub use execute_options::execute_wire_with_options;
+pub use open_mode::{CreateMode, FollowGapPolicy, OpenMode};
 pub use relate_core::deadline::{
     Limit as StatementLimit, TimeoutPolicy, DEFAULT_STATEMENT_TIMEOUT_SECS,
 };
@@ -118,11 +137,65 @@ pub use relate_error::{
     INTERNAL_ERROR_INFO, INTERNAL_MESSAGE,
 };
 pub use relate_executor::{
-    parse_load_csv_max_bytes, require_load_csv_max_bytes, BatchFlow, CsvRemote, ExpandIntoCounters,
-    FrontierCounters, FrontierDecline, FrontierDeclineReason, FrontierRunDecline, InTxBatches,
+    parse_load_csv_max_bytes, require_load_csv_max_bytes, BatchFlow, CombineProfile,
+    CombineSourceRecord, CombineSourceScan, CsvRemote, ExpandIntoCounters, FrontierCounters,
+    FrontierDecline, FrontierDeclineReason, FrontierRunDecline, FulltextScanCounters, InTxBatches,
     KernelRung, MemoCounters, PatternEngine, PhaseTimes, Procedure, PullKind, QueryStats,
     RemoteFailure, StartReason, StatementEffect, StoreReads, VectorScanCounters, WalkStart,
     DEFAULT_LOAD_CSV_MAX_BYTES, LOAD_CSV_MAX_BYTES_CEILING,
+};
+/// The splitter [`run_script_wire`] runs a script through, so an embedder
+/// that wants to know which statement failed can split the script the same
+/// way and run the statements itself. Comment-only pieces are skipped.
+///
+/// ```
+/// use relate::{execute_wire, split_executable_statements, Database};
+///
+/// let db = Database::open(":memory:")?;
+/// let mut conn = db.connect()?;
+/// let script = "CREATE (:A);\nMATCH (x) RETURN y;\nCREATE (:C)";
+/// let mut failed = None;
+/// for (number, statement) in split_executable_statements(script).iter().enumerate() {
+///     if !execute_wire(&mut conn, statement, None)["error"].is_null() {
+///         failed = Some((number + 1, statement.clone()));
+///         break;
+///     }
+/// }
+/// assert_eq!(failed, Some((2, "MATCH (x) RETURN y".to_string())));
+/// # Ok::<(), relate::Error>(())
+/// ```
+pub use relate_splitter::split_executable_statements;
+/// The cold metadata read behind `relate info` (ADR-0165): what a store
+/// holds — its layout, snapshot metadata, size and WAL segment count —
+/// answered without opening it, so no WAL replay, no shard load and no
+/// lock, and a fleet view can list stores beside their writers.
+/// [`store_info_uri`] takes a store URI (a `file://` prefix is stripped;
+/// `:memory:` and remote schemes are `Error::Storage`), [`store_info`] a
+/// path; both return a [`StoreInfo`] whose [`StoreSnapshot`] is the
+/// snapshot's [`Manifest`], the codec envelope, or none for a store that
+/// has not checkpointed yet. Not available on wasm32 (no filesystem).
+///
+/// ```
+/// use relate::{store_info_uri, Database, StoreLayout, StoreSnapshot};
+///
+/// let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("demo");
+/// let uri = path.to_str().unwrap();
+/// {
+///     let db = Database::open(uri)?;
+///     db.connect()?.execute("CREATE (:Person {name: 'Ada'})")?;
+///     db.checkpoint()?;
+/// }
+/// // The cold read: the store is not open.
+/// let info = store_info_uri(uri)?;
+/// assert_eq!(info.layout, StoreLayout::NativeDir);
+/// assert!(!matches!(info.snapshot, StoreSnapshot::None));
+/// assert!(store_info_uri(":memory:").is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[cfg(not(target_arch = "wasm32"))]
+pub use relate_storage::{
+    store_info, store_info_uri, Manifest, StoreInfo, StoreLayout, StoreSnapshot,
 };
 pub use typed_value::{typed_param_value, typed_response_value, TypedValueError};
 // Research-only (speed-of-light kernels), quarantined behind the
@@ -136,6 +209,9 @@ pub use relate_executor::sol;
 #[cfg(feature = "research")]
 #[doc(hidden)]
 pub use relate_executor::HeapCensus;
+// Pre-open preview resolution for CLI preflight gates (`serve --tools`).
+#[doc(hidden)]
+pub use open_config::preflight_preview_features;
 // The ADR-0463 default per-allocation expression cap, for the surfaces that
 // render or calibrate against it (`serve --help`, the budget fixtures).
 pub use open_config::{
@@ -159,6 +235,9 @@ pub use relate_executor::EXPRESSION_BUDGET_BYTES;
 // single-sourced denominator, never re-spelled by a consumer).
 #[doc(hidden)]
 pub use relate_executor::REARRIVAL_WORK_BUDGET;
+pub use relate_model::mcp_tools::{
+    is_reserved_product_mcp_tool_name, RESERVED_PRODUCT_MCP_TOOL_NAMES,
+};
 /// The query-notification record and vocabulary (ADR-0363), with the three
 /// wire serializers re-exported beside it so a consumer imports one crate:
 /// [`notification_to_wire_json`], [`notifications_to_wire_json`] and
@@ -170,6 +249,11 @@ pub use relate_model::wire::{
     notifications_to_wire_json, EstimateProvenance, Notification, NotificationCategory,
     NotificationKind, NotificationSeverity,
 };
+pub use relate_ontology::{
+    parse_tool_type, CatalogWarning, NameAdjustment, OntologyToolCatalog, ParseToolScopeError,
+    ParseToolTypeError, ReservedNameCollision, ReservedToolNameError, ResolvedTool, ToolArgError,
+    ToolParameter, ToolParameterType, ToolScope, ToolScopeKind, ToolSearchQuery, ToolType,
+};
 pub use relate_planner::QueryType;
 // LABS-1120: the plan-cache outcome rides the result header — the one
 // public path for the type (its home module is crate-private).
@@ -177,7 +261,9 @@ pub use plan_cache::PlanCacheOutcome;
 pub use result::{QueryResult, ResultHeader};
 #[cfg(test)]
 pub(crate) use shared::ReadPause;
-pub(crate) use shared::{check_loaded_graph, ensure_writable, report_trimmed_tail, Shared};
+pub(crate) use shared::{
+    check_loaded_folder, check_loaded_graph, ensure_writable, report_trimmed_tail, Shared,
+};
 pub use token_budget::TokenPoolSnapshot;
 
 use checkpoint::Trigger;
@@ -385,8 +471,9 @@ pub struct OpenOptions {
     /// dangerous statement shapes — a new named node without a label, and a
     /// `MATCH` read without `LIMIT` or a reducing aggregate (the exemption is
     /// per item: any `collect()` item refuses even beside a reducing
-    /// aggregate). Default `false`; never auto-detected. A policy, not a
-    /// database limit.
+    /// aggregate, and so does a grouping key such as `n.name` beside
+    /// `count(*)`, which returns one row per distinct key). Default `false`;
+    /// never auto-detected. A policy, not a database limit.
     pub safe_mode: bool,
     /// The experimental Vortex columnar property store (ADR-0665, the
     /// gate is ADR-0703): `true` attaches the store at this open — point
@@ -424,6 +511,15 @@ pub struct OpenOptions {
     /// single `body` property. A set configuration on a store whose
     /// codec is not markdown fails the open instead of being ignored.
     pub markdown_body_properties: Option<relate_storage::MarkdownBodyProperties>,
+    /// The folder codec a folder store reads and writes its files through
+    /// (ADR-0834): the folder's files decode into the graph at open and a
+    /// checkpoint writes the codec's patch back under the copy-on-write
+    /// journal. Setting it selects the folder snapshot codec, so
+    /// [`OpenOptions::snapshot_codec`] must be `None` or
+    /// [`SnapshotCodecKind::Folder`]. A store written by a folder codec
+    /// opens only with a codec of the name its sidecar records. `None` —
+    /// the default — opens no folder store.
+    pub folder_codec: Option<Arc<dyn folder_codec::FolderCodec>>,
     /// Existing directory allowed for local LOAD CSV (ADR-0081). `None` uses
     /// `RELATE_LOAD_CSV_DIR` or denies local files.
     pub load_csv_dir: Option<PathBuf>,
@@ -461,78 +557,30 @@ pub struct OpenOptions {
     /// [`OpenMode::Follow`] and [`OpenMode::Ephemeral`] are read-only.
     /// Follow is refused for `:memory:` and `.rl`.
     pub mode: OpenMode,
+    /// Whether the open may create the store, and whether it may adopt
+    /// one (ADR-0890). [`CreateMode::IfMissing`] — the default — is
+    /// today's behavior: a writable open adopts an existing store and
+    /// creates a missing one. [`CreateMode::MustExist`] never creates:
+    /// a missing store fails with the typed
+    /// [`Error::StoreNotFound`](relate_core::Error::StoreNotFound) —
+    /// never a fresh empty store minted by the refusal — and a
+    /// zero-length `.rl` file is refused as an invalid store file, not
+    /// initialized. [`CreateMode::MustNotExist`] creates only: an
+    /// existing store fails with the typed
+    /// [`Error::DestinationExists`](relate_core::Error::DestinationExists),
+    /// atomically on both physical forms, so of N concurrent opens
+    /// exactly one wins. Only the writable open consults the full
+    /// three-way choice; the read-only shapes never create, so they
+    /// treat `IfMissing` and `MustExist` as one behavior and refuse
+    /// `MustNotExist` as a contradiction. `:memory:` is never
+    /// preexisting: `MustExist` is refused as not found, and
+    /// `MustNotExist` succeeds.
+    pub create: CreateMode,
     /// What a follower does when a checkpoint or trim removes WAL records
     /// it has not applied (ADR-0441). [`FollowGapPolicy::Reload`] loads a
     /// replacement graph beside the live one. [`FollowGapPolicy::Yield`]
     /// latches [`Error::FOLLOW_GAP`] and leaves the new graph to the host.
     pub follow_gap: FollowGapPolicy,
-}
-
-/// How a WAL follower recovers when it cannot keep applying (ADR-0441).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum FollowGapPolicy {
-    /// Load the snapshot and surviving WAL beside the installed graph, then
-    /// swap (ADR-0137).
-    #[default]
-    Reload,
-    /// Latch a retryable `follow-gap` failure and stop the follow loop.
-    /// The loaded graph stays; [`Database::needs_reopen`] reports the latch.
-    Yield,
-}
-
-/// How [`Database::open_with`] attaches to a store.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum OpenMode {
-    /// The writable owner. Checkpoints, appends, and takes the writer lease.
-    #[default]
-    Writable,
-    /// Load once and refuse every mutation (ADR-0136). A native directory
-    /// can be open beside the writable owner. A `.rl` bundle can be open
-    /// only while no writer holds it. Does not create a missing store.
-    ReadOnly,
-    /// Read-only, then tail the native WAL. A gap reloads or yields according
-    /// to [`OpenOptions::follow_gap`] (ADR-0137, ADR-0441).
-    Follow,
-    /// **Turn the store into the in-memory store** (LABS-903, ADR-0500): a
-    /// read-only open that loads the snapshot and replays the WAL as usual,
-    /// then releases the source — nothing is held open or locked, the
-    /// source can be deleted or opened writable underneath, and the loaded
-    /// copy is frozen snapshot freshness. [`Database::open_ephemeral`] is
-    /// the convenience constructor. On `:memory:` the release is a no-op
-    /// (the store is already the in-memory store).
-    Ephemeral,
-}
-
-impl OpenMode {
-    /// Storage-layer open mode: every read-only shape (frozen, follow,
-    /// ephemeral) constructs and loads through
-    /// `relate_storage::OpenMode::ReadOnly`.
-    pub(crate) fn storage_mode(self) -> relate_storage::OpenMode {
-        match self {
-            Self::Writable => relate_storage::OpenMode::OpenOrCreate,
-            Self::ReadOnly | Self::Follow | Self::Ephemeral => relate_storage::OpenMode::ReadOnly,
-        }
-    }
-
-    /// Frozen reader, follower, or the ephemeral turn-into.
-    pub fn is_read_only(self) -> bool {
-        matches!(self.storage_mode(), relate_storage::OpenMode::ReadOnly)
-    }
-
-    /// WAL follower.
-    pub fn follows(self) -> bool {
-        matches!(self, Self::Follow)
-    }
-}
-
-impl OpenOptions {
-    /// Default options with `mode` set. [`OpenMode::Writable`] is [`Default`].
-    pub fn with_mode(mode: OpenMode) -> Self {
-        Self {
-            mode,
-            ..Default::default()
-        }
-    }
 }
 
 impl Database {
@@ -735,7 +783,7 @@ impl Database {
     /// no-op; after `demote` that same handle can `promote` again. A
     /// `ReadOnly` open can never become writable.
     pub fn is_follower(&self) -> bool {
-        self.inner.resolved.opened_as_follow
+        self.inner.resolved.mode.follows()
     }
 
     /// Whether this handle was opened in safe mode (LABS-680, ADR-0477):
@@ -745,6 +793,27 @@ impl Database {
     /// `--safe` / `RELATE_SAFE_MODE=1`) asked for it.
     pub fn is_safe_mode(&self) -> bool {
         self.inner.resolved.safe_mode
+    }
+
+    /// Preview features enabled on this database handle (resolved once at open
+    /// as the union of `RELATE_PREVIEW`, `relate.yaml`, and
+    /// `OpenOptions::preview`).
+    ///
+    /// ```
+    /// use relate::{Database, OpenOptions, PreviewFeature, PreviewFeatures};
+    ///
+    /// let db = Database::open_with(
+    ///     ":memory:",
+    ///     OpenOptions {
+    ///         preview: PreviewFeatures::none().with_feature(PreviewFeature::Ontology),
+    ///         ..Default::default()
+    ///     },
+    /// )
+    /// .unwrap();
+    /// assert!(db.preview_features().enabled(PreviewFeature::Ontology));
+    /// ```
+    pub fn preview_features(&self) -> PreviewFeatures {
+        self.inner.system.preview()
     }
 
     /// Whether a [`FollowGapPolicy::Yield`] follower has hit a gap or a torn
@@ -770,7 +839,10 @@ impl Database {
     /// source's own LSN is not part of what this path consumes, so it is not
     /// part of the call: a caller cannot state one, fabricated or not. Keeps
     /// the graph IDs. Created IDs and relationship endpoints outside
-    /// `0..i64::MAX` return `Error::Storage` without appending.
+    /// `0..i64::MAX` return `Error::Storage` without appending. On a
+    /// folder store whose codec checks commits (ADR-0837) the record
+    /// applies unchecked — its source admitted it — and the nodes it
+    /// writes join the writes the next local commit's check judges.
     pub fn apply_replicated(&self, commit_ts: u64, ops: Vec<RedoOp>) -> Result<u64> {
         commit::commit_replicated(&self.inner, commit_ts, ops)
     }

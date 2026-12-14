@@ -13,28 +13,40 @@ use relate_planner::WcojPlan;
 
 use crate::ctx::ExecCtx;
 use crate::eval::bytecode::{NodeBytecode, PreparedBytecode};
+use crate::eval::slot_pred::SlotPred;
 use crate::exec::kernels::program::InternedLabels;
 use crate::exec::pushdown::flatten_and_owned;
 use crate::graph::NodeReadGuard;
 
 use super::super::csr_intersect::TypeTable;
 
-/// Prepared per-vertex static label checks and compiled `NodeBytecode`.
+/// Immutable per-vertex static label checks and compiled `NodeBytecode`.
+/// Prepared per-worker bytecode scratch lives in [`WcojState::prepared_bytecodes`]
+/// so one [`CompiledWcoj`] is shared (`Sync`) across all parallel workers.
 pub(super) struct VertexFilter<'a> {
     labels: Vec<InternedLabels<'a>>,
-    bytecode: Option<PreparedBytecode<'static>>,
+    bytecode: Option<NodeBytecode>,
 }
 
 impl VertexFilter<'_> {
-    pub(super) fn admits(&mut self, ctx: ExecCtx<'_>, node: NodeId) -> Result<bool> {
+    pub(super) fn admits(
+        &self,
+        ctx: ExecCtx<'_>,
+        prepared: Option<&mut PreparedBytecode<'_>>,
+        node: NodeId,
+    ) -> Result<bool> {
         for lbl in &self.labels {
             if !lbl.admits(ctx.graph, node) {
                 return Ok(false);
             }
         }
-        if let Some(bc) = &mut self.bytecode {
+        if let Some(bc) = prepared {
             return bc.admits(ctx, node);
         }
+        debug_assert!(
+            self.bytecode.is_none(),
+            "prepared bytecode missing for level with compiled NodeBytecode"
+        );
         Ok(true)
     }
 
@@ -65,9 +77,22 @@ pub(in crate::exec::join) struct ResolvedSelfLoop {
     pub(super) type_slot: u16,
 }
 
+fn compile_cross_pred(expr: &Expr, plan: &WcojPlan) -> Option<(usize, SlotPred)> {
+    let pred = SlotPred::compile(expr, true, |var| {
+        plan.vertices
+            .iter()
+            .position(|v| v.variable.as_ref() == Some(var))
+    })?;
+    Some((pred.slot_b, pred))
+}
+
 pub(in crate::exec::join) struct LevelSpec<'a> {
     pub(super) variable: Option<SmallName>,
     pub(super) filter: VertexFilter<'a>,
+    /// Cross-vertex comparison predicates whose inner vertex is this level
+    /// (`slot_a < slot_b == level`), evaluated immediately on candidate
+    /// admission before descending or materializing rows.
+    pub(super) cross_preds: Vec<SlotPred>,
     pub(in crate::exec::join) back_edges: Vec<ResolvedBackEdge>,
     pub(super) self_loops: Vec<ResolvedSelfLoop>,
     /// Precomputed edge slots in `[back_edges..., self_loops...]` order.
@@ -88,14 +113,48 @@ pub(in crate::exec::join) struct CompiledWcoj<'a> {
 }
 
 impl<'a> CompiledWcoj<'a> {
-    /// Whether this WCOJ program evaluates only static label checks (no
-    /// `PreparedBytecode` property filters and no residual `WHERE` conjuncts),
-    /// allowing per-morsel `(AdjReadGuards, RelReadGuard, NodeReadGuard)`
-    /// batching in counting mode with zero risk of lock re-entry.
+    /// Prepare per-worker mutable bytecode scratch for levels that carry a
+    /// `NodeBytecode` filter. Returns an empty `Vec` (zero allocations) when
+    /// no level carries bytecode.
+    pub(in crate::exec::join) fn prepare_bytecodes(
+        &self,
+        ctx: ExecCtx<'_>,
+    ) -> Result<Vec<Option<PreparedBytecode<'_>>>> {
+        if self.levels.iter().all(|l| l.filter.bytecode.is_none()) {
+            return Ok(Vec::new());
+        }
+        self.levels
+            .iter()
+            .map(|l| {
+                l.filter
+                    .bytecode
+                    .as_ref()
+                    .map(|bc| bc.prepare(ctx))
+                    .transpose()
+            })
+            .collect()
+    }
+
+    /// Whether this WCOJ program evaluates only static label checks and
+    /// guard-ready cross-vertex comparisons (no `PreparedBytecode` property
+    /// filters and no residual `WHERE` conjuncts), allowing per-morsel
+    /// `(AdjReadGuards, RelReadGuard, NodeReadGuard)` batching in counting
+    /// mode with zero risk of lock re-entry.
     #[inline]
-    pub(super) fn is_label_only(&self) -> bool {
-        self.levels.iter().all(|l| l.filter.bytecode.is_none())
-            && self.residual_conjuncts.is_empty()
+    pub(super) fn can_use_morsel_guards(&self) -> bool {
+        self.levels.iter().all(|l| {
+            l.filter.bytecode.is_none() && l.cross_preds.iter().all(SlotPred::prop_guard_ready)
+        }) && self.residual_conjuncts.is_empty()
+    }
+
+    /// Whether any pushed cross-vertex predicate reads a node property (which
+    /// requires `Graph::serving_store(ts).is_none()` to read directly from
+    /// `NodeReadGuard`).
+    #[inline]
+    pub(super) fn has_cross_prop_preds(&self) -> bool {
+        self.levels
+            .iter()
+            .any(|l| l.cross_preds.iter().any(SlotPred::has_prop))
     }
 
     pub(in crate::exec::join) fn compile(
@@ -117,6 +176,8 @@ impl<'a> CompiledWcoj<'a> {
         // single-vertex, never a second hand-rolled `expr_vars` count
         // that would treat the constant as a pattern variable.
         let mut single_var_conjuncts: Vec<Vec<&Expr>> = vec![Vec::new(); plan.vertices.len()];
+        let mut level_cross_preds: Vec<Vec<SlotPred>> =
+            (0..plan.vertices.len()).map(|_| Vec::new()).collect();
         let mut residual_conjuncts: Vec<Expr> = Vec::new();
         let scope = ctx.value_scope();
 
@@ -127,6 +188,10 @@ impl<'a> CompiledWcoj<'a> {
                     .position(|v| v.variable.as_ref() == Some(&var))
             }) {
                 single_var_conjuncts[lvl].push(c);
+                continue;
+            }
+            if let Some((inner_lvl, pred)) = compile_cross_pred(c, plan) {
+                level_cross_preds[inner_lvl].push(pred);
                 continue;
             }
             residual_conjuncts.push(c.clone());
@@ -196,7 +261,7 @@ impl<'a> CompiledWcoj<'a> {
                 ) else {
                     return Ok(None);
                 };
-                Some(code.prepare_owned(ctx)?)
+                Some(code)
             } else {
                 None
             };
@@ -239,6 +304,7 @@ impl<'a> CompiledWcoj<'a> {
             levels.push(LevelSpec {
                 variable: vp.variable.clone(),
                 filter: VertexFilter { labels, bytecode },
+                cross_preds: std::mem::take(&mut level_cross_preds[lvl]),
                 back_edges,
                 self_loops,
                 edge_slots,

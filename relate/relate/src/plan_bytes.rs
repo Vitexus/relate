@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 
-use relate_core::{str_logical_bytes, Value};
+use relate_core::str_logical_bytes;
 use relate_ir::{
     walk_pattern_payloads, walk_query, Clause, Expr, MapProjectionItem, PathPattern,
     PatternPayload, Query,
@@ -15,51 +15,81 @@ use relate_ir::{
 use relate_names::{SmallName, Token, TokenId};
 use relate_planner::LogicalPlan;
 
+use crate::plan_cache::Extracted;
 use crate::plan_footprint::{PlanFootprint, SeekRecord};
 
 /// Heap overhead charged for one visited clause or expression node.
 const NODE_BYTES: u64 = 64;
 
-/// Logical bytes of one cache entry: template, lowered query, plan, raw
-/// text, extracted values, and the plan's token footprint.
+/// Logical bytes of one cache entry: template, resolved hop-bound parameters,
+/// lowered query, plan, optional physical plan (ADR-0914), raw text, extracted
+/// literals (values and authored spellings), and the plan's token footprint.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn entry_bytes(
     template: &str,
+    hop_bounds: &[relate_parser::parser::ResolvedHopParam],
     query: &Query,
     plan: &LogicalPlan,
+    physical: Option<&relate_executor::PhysicalPlan>,
     text: &str,
-    values: &[(String, Value)],
-    spellings: &[relate_parser::AuthoredSpelling],
+    extracted: &[Extracted],
     footprint: &PlanFootprint,
 ) -> u64 {
     str_logical_bytes(template)
+        .saturating_add(hop_bounds_bytes(hop_bounds))
         .saturating_add(query_bytes(query))
         .saturating_add(plan_bytes(plan))
+        .saturating_add(physical.map_or(0, |p| p.estimated_bytes() as u64))
         .saturating_add(str_logical_bytes(text))
-        .saturating_add(values_bytes(values))
-        .saturating_add(spellings_bytes(spellings))
+        .saturating_add(extracted_bytes(extracted))
         .saturating_add(footprint_bytes(footprint))
 }
 
-/// Logical bytes of the raw record's authored spellings (ADR-0718): each
-/// pair's two strings — the same charge `values_bytes` makes of the
-/// values they parallel, so the stored naming input is never free.
-fn spellings_bytes(spellings: &[relate_parser::AuthoredSpelling]) -> u64 {
-    pairs_bytes(spellings, |spelling| {
-        (
-            str_logical_bytes(&spelling.placeholder),
-            str_logical_bytes(&spelling.authored),
-        )
+/// Logical bytes of a cache entry's resolved variable-length hop bounds.
+fn hop_bounds_bytes(bounds: &[relate_parser::parser::ResolvedHopParam]) -> u64 {
+    bounds.iter().fold(0u64, |total, bound| {
+        total
+            .saturating_add(str_logical_bytes(&bound.name))
+            .saturating_add(std::mem::size_of::<u32>() as u64)
     })
 }
 
-/// The one pairs fold `values_bytes` and `spellings_bytes` share: each
-/// entry's name charge and its payload charge, saturated — the name
-/// charge has one home, never two folds.
-fn pairs_bytes<T>(items: &[T], charge: impl Fn(&T) -> (u64, u64)) -> u64 {
-    items.iter().fold(0u64, |total, item| {
-        let (name, payload) = charge(item);
-        total.saturating_add(name).saturating_add(payload)
+/// Logical bytes of the alias-rewrite record (the authored spellings the
+/// lowering preserved, one per call site): the record's own stride plus
+/// each name's text. Charged wherever a copy is retained — a cache
+/// entry's lowered query and its compiled plan each hold one.
+fn alias_calls_bytes(calls: &[relate_names::FunctionName]) -> u64 {
+    calls.iter().fold(0u64, |total, name| {
+        total
+            .saturating_add(std::mem::size_of::<relate_names::FunctionName>() as u64)
+            .saturating_add(name.with_str(str_logical_bytes))
     })
+}
+
+/// Logical bytes of the raw record's extracted literals (ADR-0718): the
+/// sum of each literal's own charge — the stored naming input is never
+/// free.
+fn extracted_bytes(extracted: &[Extracted]) -> u64 {
+    extracted.iter().fold(0u64, |total, literal| {
+        total.saturating_add(literal.logical_bytes())
+    })
+}
+
+impl Extracted {
+    /// What one literal charges: its value under the placeholder name (the
+    /// effective-parameter key), plus its authored spelling (the placeholder
+    /// again and the source text). The placeholder is charged on both sides
+    /// because the entry's cost has always counted the parameter key and
+    /// the spelling record separately; the charge is kept exactly so the
+    /// pool accounting does not move. A field added to the record is added
+    /// here, in the one place that prices it.
+    fn logical_bytes(&self) -> u64 {
+        let placeholder = str_logical_bytes(self.placeholder());
+        placeholder
+            .saturating_add(self.value.logical_bytes())
+            .saturating_add(placeholder)
+            .saturating_add(str_logical_bytes(&self.spelling.authored))
+    }
 }
 
 /// Logical bytes of a plan's token footprint (ADR-0687): the property-key
@@ -102,7 +132,11 @@ pub(crate) fn plan_bytes(plan: &LogicalPlan) -> u64 {
         &mut |expr| charge_expr(&bytes, expr),
         &mut |name| charge_binding(&bytes, name),
     );
-    bytes.get()
+    // The alias-rewrite record the plan carries beside its clauses: the
+    // clause walk never visits it, so it is priced here.
+    bytes
+        .get()
+        .saturating_add(alias_calls_bytes(&plan.authored_alias_calls))
 }
 
 /// Logical bytes of the lowered query an entry keeps — the same charge
@@ -117,7 +151,11 @@ fn query_bytes(query: &Query) -> u64 {
         &mut |expr| charge_expr(&bytes, expr),
         &mut |name| charge_binding(&bytes, name),
     );
-    bytes.get()
+    // The statement's own alias-rewrite record, beside the walked
+    // clauses: priced like the plan's lifted copy prices its own.
+    bytes
+        .get()
+        .saturating_add(alias_calls_bytes(&query.authored_alias_calls))
 }
 
 /// The one per-item charge both retained-size folds hand their walk:
@@ -139,12 +177,6 @@ fn charge_binding(bytes: &Cell<u64>, name: &SmallName) {
 
 fn add(bytes: &Cell<u64>, more: u64) {
     bytes.set(bytes.get().saturating_add(more));
-}
-
-fn values_bytes(values: &[(String, Value)]) -> u64 {
-    pairs_bytes(values, |(name, value)| {
-        (str_logical_bytes(name), value.logical_bytes())
-    })
 }
 
 fn name_bytes(name: &SmallName) -> u64 {
@@ -348,10 +380,11 @@ mod tests {
         let plan = relate_planner::plan(query.clone(), &mut |_| false).unwrap();
         let bare = entry_bytes(
             "t",
+            &[],
             &query,
             &plan,
+            None,
             "RETURN 1 AS one",
-            &[],
             &[],
             &PlanFootprint::default(),
         );
@@ -370,13 +403,54 @@ mod tests {
             buckets: Vec::new(),
             absent: false,
         };
-        let charged = entry_bytes("t", &query, &plan, "RETURN 1 AS one", &[], &[], &footprint);
+        let charged = entry_bytes(
+            "t",
+            &[],
+            &query,
+            &plan,
+            None,
+            "RETURN 1 AS one",
+            &[],
+            &footprint,
+        );
         assert_eq!(
             charged - bare,
             2 * std::mem::size_of::<(TokenId, Option<u64>)>() as u64
                 + std::mem::size_of::<TokenId>() as u64
                 + 2 * (std::mem::size_of::<SeekRecord>() as u64 + NODE_BYTES)
         );
+    }
+
+    /// ADR-0914: an entry is charged for its physical execution plan when present.
+    #[test]
+    fn entry_bytes_charges_the_physical_plan() {
+        let query = relate_front::parse_and_lower("RETURN 1 AS one").unwrap();
+        let plan = relate_planner::plan(query.clone(), &mut |_| false).unwrap();
+        let bare = entry_bytes(
+            "t",
+            &[],
+            &query,
+            &plan,
+            None,
+            "RETURN 1 AS one",
+            &[],
+            &PlanFootprint::default(),
+        );
+        let g = relate_executor::Graph::default();
+        let schema = g.schema_snapshot();
+        let physical =
+            relate_executor::try_compile_physical(&plan, &g, &schema).expect("lowers to physical");
+        let charged = entry_bytes(
+            "t",
+            &[],
+            &query,
+            &plan,
+            Some(&physical),
+            "RETURN 1 AS one",
+            &[],
+            &PlanFootprint::default(),
+        );
+        assert_eq!(charged - bare, physical.estimated_bytes() as u64);
     }
 
     #[test]

@@ -49,8 +49,10 @@ use crate::ident_hash::IdentHashSet;
 use relate_names::SmallName;
 
 use relate_core::{Error, Result};
+#[cfg(test)]
 use relate_error::EngineError;
 
+#[cfg(test)]
 use crate::ast::tree::walk_statement_tree;
 use crate::validate::CallSite;
 use relate_parser::{
@@ -79,6 +81,7 @@ pub(crate) fn resolve(stmt: &mut Statement) -> Result<()> {
 /// the ADR-0371 `local-callables` preview gate checks before the resolver
 /// rewrites anything. A walk error propagates: the gate never answers
 /// "no" over a tree it could not walk.
+#[cfg(test)]
 pub fn statement_uses_local_callables(stmt: &Statement) -> std::result::Result<bool, EngineError> {
     let mut uses = false;
     walk_statement_tree(
@@ -335,7 +338,14 @@ impl Resolver {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::parse_and_lower;
+
+    #[test]
+    fn statement_uses_local_callables_cleanly() {
+        let stmt = relate_parser::parse("MATCH (n) RETURN n").unwrap();
+        assert!(!statement_uses_local_callables(&stmt).unwrap());
+    }
 
     fn err(query: &str) -> String {
         parse_and_lower(query).unwrap_err().to_string()
@@ -631,5 +641,101 @@ mod tests {
         // wins inside the unit.
         parse_and_lower("DEFINE FUNCTION abs(x) = x * -1 UNWIND [1, 2] AS n RETURN abs(n) AS a")
             .unwrap();
+    }
+
+    /// The declared parameter type's compile-time half (ADR-0917): an
+    /// argument whose statically-known kind contradicts the written type
+    /// is refused at the call site — the literal rule subsumed into the
+    /// kind rule, so the pinned literal sentence stays and the computed
+    /// expressions the literal rule never judged join it.
+    #[test]
+    fn statically_decided_argument_kinds_are_refused_at_call_sites() {
+        for (query, sentence) in [
+            // The pinned literal sentence, unchanged.
+            (
+                "DEFINE FUNCTION f(x :: INTEGER) = x RETURN f(true)",
+                "Type mismatch: expected to be INTEGER but was BOOLEAN",
+            ),
+            // A declared-return call: `toString` is a String whatever its
+            // argument spells.
+            (
+                "DEFINE FUNCTION f(x :: INTEGER) = x RETURN f(toString(1))",
+                "Type mismatch: expected to be INTEGER but was STRING",
+            ),
+            // The temporal family's declared domain, wire-named.
+            (
+                "DEFINE FUNCTION f(x :: INTEGER) = x RETURN f(date())",
+                "Type mismatch: expected to be INTEGER but was DATE",
+            ),
+            // A constant expression over literals keeps its decided kind.
+            (
+                "DEFINE PROCEDURE p(in :: STRING) :: (r) { RETURN in AS r } \
+                  CALL p(1 + 1) YIELD r RETURN r",
+                "Type mismatch: expected to be STRING but was INTEGER",
+            ),
+            // A list's decided element kind refutes the declared element.
+            (
+                "DEFINE PROCEDURE p(in :: LIST<INTEGER>) :: (r) { RETURN in AS r } \
+                  CALL p(['a']) YIELD r RETURN r",
+                "Type mismatch: expected to be LIST<INTEGER> but was LIST<STRING>",
+            ),
+            // A map literal refutes every scalar declared type.
+            (
+                "DEFINE PROCEDURE p(in :: INTEGER) :: (r) { RETURN in AS r } \
+                  CALL p({a: 1}) YIELD r RETURN r",
+                "Type mismatch: expected to be INTEGER but was MAP",
+            ),
+            // A union names itself when every member refuses.
+            (
+                "DEFINE FUNCTION f(x :: INTEGER | FLOAT) = x RETURN f('a')",
+                "Type mismatch: expected to be INTEGER | FLOAT but was STRING",
+            ),
+            // A defaulted parameter's computed default is judged like a
+            // given argument.
+            (
+                "DEFINE FUNCTION f(x :: INTEGER = toString(1)) = x RETURN f()",
+                "Type mismatch: expected to be INTEGER but was STRING",
+            ),
+        ] {
+            let error = err(query);
+            assert!(error.contains(sentence), "{query}: {error}");
+        }
+    }
+
+    /// The admission table's pinned admissions stay admissions: the
+    /// numeric pair both directions, null against every declared type,
+    /// `ANY`, a union any member satisfies, a list's widening elements,
+    /// and every undecided argument (a variable, a parameter) deferring
+    /// to the runtime check.
+    #[test]
+    fn valid_typed_calls_still_lower() {
+        for query in [
+            // The numeric pair admits both directions (pinned).
+            "DEFINE FUNCTION f(x :: INTEGER) = x RETURN f(1.5)",
+            "DEFINE FUNCTION g(x :: FLOAT) = x RETURN g(1)",
+            // Null fits every declared type; ANY admits everything.
+            "DEFINE FUNCTION f(x :: INTEGER) = x RETURN f(null)",
+            "DEFINE FUNCTION f(x :: ANY) = x RETURN f(date())",
+            // A union admits through any member.
+            "DEFINE FUNCTION f(x :: INTEGER | FLOAT) = x RETURN f(1.5)",
+            "DEFINE FUNCTION f(x :: STRING | LIST<STRING>) = x RETURN f(trim(' a '))",
+            // A list of the declared element kind, elements widening.
+            "DEFINE PROCEDURE p(in :: LIST<INTEGER>) :: (r) { RETURN in AS r } \
+              CALL p([1]) YIELD r RETURN r",
+            "DEFINE PROCEDURE p(in :: LIST<FLOAT>) :: (r) { RETURN in AS r } \
+              CALL p([1]) YIELD r RETURN r",
+            // An undecided argument (a parameter, a variable) defers: the
+            // runtime check owns it.
+            "DEFINE PROCEDURE p(in :: LIST<INTEGER>) :: (r) { RETURN in AS r } \
+              CALL p($l) YIELD r RETURN r",
+            "DEFINE FUNCTION f(x :: INTEGER) = x UNWIND [1] AS a RETURN f(a)",
+            // A declared-return call whose kind the type admits.
+            "DEFINE FUNCTION f(x :: INTEGER) = x RETURN f(toInteger('1'))",
+            "DEFINE FUNCTION f(x :: DURATION) = x RETURN f(duration('P1D'))",
+            // A defaulted parameter's matching default.
+            "DEFINE FUNCTION f(x :: INTEGER = 2) = x RETURN f()",
+        ] {
+            parse_and_lower(query).unwrap_or_else(|error| panic!("{query}: {error}"));
+        }
     }
 }

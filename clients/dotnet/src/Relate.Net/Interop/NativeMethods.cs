@@ -59,6 +59,14 @@ internal static unsafe partial class NativeMethods
     [LibraryImport(LibraryName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial RelateStatus relate_database_open_read_only(string uri, out DatabaseHandle db, nint* errorJson);
 
+    // ADR-0890's create mode crosses as the header's `relate_create_mode`
+    // enum (an int): 0 = if-missing, 1 = must-exist, 2 = must-not-exist;
+    // any other value is a refused call. The public C# surface exposes it
+    // as each next client gains open options (the ADR tracks per-client
+    // parity); the import exists so the header/binding contract holds.
+    [LibraryImport(LibraryName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial RelateStatus relate_database_open_with_create(string uri, int mode, out DatabaseHandle db, nint* errorJson);
+
     [LibraryImport(LibraryName)]
     internal static partial RelateStatus relate_database_open_bytes(byte* ptr, nuint len, out DatabaseHandle db, nint* errorJson);
 
@@ -76,6 +84,23 @@ internal static unsafe partial class NativeMethods
 
     [LibraryImport(LibraryName)]
     internal static partial RelateStatus relate_conn_set_statement_timeout(ConnectionHandle conn, ulong timeoutMs, nint* errorJson);
+
+    [LibraryImport(LibraryName)]
+    internal static partial RelateStatus relate_conn_set_access_mode(ConnectionHandle conn, int mode, nint* errorJson);
+
+    [LibraryImport(LibraryName)]
+    internal static partial int relate_conn_access_mode(ConnectionHandle conn);
+
+    // Cancel handle (ADR-0906): wrapped by CancelHandle; the header-coverage contract test
+    // keeps these bindings equal to the header's declared functions.
+    [LibraryImport(LibraryName)]
+    internal static partial RelateStatus relate_conn_cancel_handle(ConnectionHandle conn, out nint handle, nint* errorJson);
+
+    [LibraryImport(LibraryName)]
+    internal static partial void relate_cancel_handle_cancel(nint handle);
+
+    [LibraryImport(LibraryName)]
+    internal static partial void relate_cancel_handle_free(nint handle);
 
     [LibraryImport(LibraryName)]
     internal static partial RelateStatus relate_disconnect(nint conn);

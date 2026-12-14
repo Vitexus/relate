@@ -5,7 +5,6 @@ use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 
-use relate_core::destination_exists_text;
 use relate_storage::{
     checkpoint_at, init_empty_wal, parse_uri_creating_with_config, SnapshotCodecKind,
 };
@@ -111,10 +110,11 @@ pub(crate) fn publish_into(
         Ok(store) => store,
         // The exclusive create made nothing, so there is nothing to remove:
         // the pre-existing destination must survive untouched. The typed
-        // refusal frames with the publish's verb; the detail — the
-        // existing destination — rides unchanged.
-        Err(Error::DestinationExists { detail }) => {
-            return Err(frame_destination_exists(verb, detail.as_deref()))
+        // refusal re-frames with the publish's verb — the message is the
+        // same `<verb> destination already exists` text it always was,
+        // and the variant (and so the bindings' kind) is the typed one.
+        Err(Error::DestinationExists { detail, .. }) => {
+            return Err(frame_destination_exists(verb, detail))
         }
         Err(err) => return Err(remove_created(dest_path, err)),
     };
@@ -160,9 +160,10 @@ pub(crate) fn publish_into_vfs(
         codec_config,
     )
     .map_err(|err| match err {
-        // The exclusive create's typed refusal frames with the publish's
-        // verb, exactly as the URI grammar frames its native refusal.
-        Error::DestinationExists { detail } => frame_destination_exists(verb, detail.as_deref()),
+        // The exclusive create's typed refusal re-frames with the
+        // publish's verb, exactly as the URI grammar frames its native
+        // refusal.
+        Error::DestinationExists { detail, .. } => frame_destination_exists(verb, detail),
         err => err,
     })?;
     if let Err(err) = publish_cut(source_db, &dest_store) {
@@ -194,10 +195,17 @@ pub(crate) fn empty_created(dest: &dyn relate_storage::Vfs, err: Error) -> Error
 }
 
 /// The one verb framing of the exclusive-create refusal (ADR-0161) —
-/// `<verb> destination already exists…` — over the typed variant's own
-/// body, for the URI and the VFS destination alike.
-fn frame_destination_exists(verb: &str, detail: Option<&str>) -> Error {
-    Error::storage(format!("{verb} {}", destination_exists_text(detail)))
+/// `<verb> destination already exists…` — over the typed variant, for
+/// the URI and the VFS destination alike. ADR-0890 decision 3 keeps the
+/// refusal typed where a publish re-frames it: the message text is the
+/// same `<verb> destination already exists` text the stringly framing
+/// rendered, and the bindings report the `StoreAlreadyExists` kind the
+/// bare exclusive create reports.
+fn frame_destination_exists(verb: &'static str, detail: Option<String>) -> Error {
+    Error::DestinationExists {
+        verb: Some(verb),
+        detail,
+    }
 }
 
 /// The shared epilogue of every post-create failure exit: drop the
@@ -224,10 +232,13 @@ pub(crate) fn publish_cut(source: &Database, dest: &relate_storage::StoreTarget)
     let _guard = source.inner.read_guard()?;
     let lsn = source.inner.wal.lock()?.lsn;
     let snapshot_ts = source.inner.graph.commit_ts();
+    // ADR-0719: the clone carries the source's committed files — the
+    // config file's exact bytes, read once here at the cut and validated
+    // (an invalid edit refuses the clone).
+    let carried = relate_storage::CarriedConfig::read(&source.inner.store)?;
     // ADR-0804: the destination's admission for this publish is the
     // CARRIED contract's exclusion list — the source's config's
-    // declared patterns, the exact bytes the carry below plants,
-    // re-read here the way the carry itself re-reads at the cut.
+    // declared patterns, from the very bytes the carry below plants.
     // Resolved before the carry lands (the fresh destination holds no
     // config yet), so the destination's write gate is armed with the
     // contract its next open will enforce — never an empty set that
@@ -236,9 +247,7 @@ pub(crate) fn publish_cut(source: &Database, dest: &relate_storage::StoreTarget)
     // codec's dump is its only reader, every other codec's dump
     // ignores it — the codec gate lives where its answer is
     // observable, the `SHOW SETTINGS` install.
-    let markdown_exclude = relate_storage::peek_vfs_config(&*source.inner.store.vfs())?
-        .markdown_exclude()
-        .to_vec();
+    let markdown_exclude = carried.config().exclude().to_vec();
     // ADR-0120 §7: the clone carries the source's current ontology
     // document; the destination checkpoint publishes it in `dest`'s codec.
     checkpoint_at(
@@ -250,16 +259,14 @@ pub(crate) fn publish_cut(source: &Database, dest: &relate_storage::StoreTarget)
         &markdown_exclude,
     )?;
     init_empty_wal(dest, lsn)?;
-    // ADR-0719: the clone carries the source's committed files — the
-    // config file's exact bytes, re-read and re-validated here so the
-    // artifact matches the cut (an invalid edit refuses the clone), and
-    // into a markdown destination the committed ontology file the
-    // source resolves, so a carried locator names a file the clone
-    // holds. The engine never edits the user's files: these copies land
-    // in a destination the engine itself is creating — a `.rl` bundle's
-    // in-band inode or a fresh root — the same trust shape as the
-    // checkpoint carrying the ontology document above.
-    relate_storage::carry_committed_files(&source.inner.store, dest)?;
+    // The carry plants the config read at the cut and, into a markdown
+    // destination, the committed ontology file the source resolves, so a
+    // carried locator names a file the clone holds. The engine never
+    // edits the user's files: these copies land in a destination the
+    // engine itself is creating — a `.rl` bundle's in-band inode or a
+    // fresh root — the same trust shape as the checkpoint carrying the
+    // ontology document above.
+    carried.carry(&source.inner.store, dest)?;
     Ok(())
 }
 
@@ -292,14 +299,14 @@ pub(crate) fn remove_created(path: &Path, err: Error) -> Error {
 /// stat: an existing entry (file, directory, or symlink — dangling included)
 /// is refused, a missing path only needs a final component, and any other
 /// stat error propagates instead of being mistaken for "missing".
-pub(crate) fn reject_destination(dest: &Path, verb: &str) -> Result<()> {
+pub(crate) fn reject_destination(dest: &Path, verb: &'static str) -> Result<()> {
     match std::fs::symlink_metadata(dest) {
         // The payload names the addressable destination exactly as the
         // create arm's typed refusal does — `None` stays reserved for
         // the pool spelling, where no path exists to name.
         Ok(_) => Err(frame_destination_exists(
             verb,
-            Some(&dest.display().to_string()),
+            Some(dest.display().to_string()),
         )),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if dest.file_name().is_none() {

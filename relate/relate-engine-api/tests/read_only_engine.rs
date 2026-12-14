@@ -39,8 +39,10 @@ fn read_at<E: QueryEngine>(engine: &E, snapshot_ts: u64) -> Result<E::Output> {
         parts: Vec::new(),
         union_all: Vec::new(),
         next: None,
+        authored_alias_calls: Vec::new(),
         use_target: None,
         match_strategies: BTreeMap::new(),
+        wcoj_plans: BTreeMap::new(),
     };
     let params = BTreeMap::new();
     engine.execute_read(ReadRequest {

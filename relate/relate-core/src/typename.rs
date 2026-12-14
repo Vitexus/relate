@@ -2,11 +2,12 @@
 //!
 //! The one `Value` → Cypher-type-name spelling and the one type-union order
 //! (CIP-100, mirroring the parser's `type_normalize::rank`; a pinning test in
-//! each crate fails when its table moves). Three renderings come from this
+//! each crate fails when its table moves). Four renderings come from this
 //! module: [`value_type_name`] for the executor's `valueType()` surface (its
 //! `exec`/`eval` call sites import `relate_core::value_type_name`),
 //! [`bare_type_name`] for the 22N27/22NB1 dynamic-operand detail text, which
-//! drops the nullability suffix, and [`camel_value_name`] for live's
+//! drops the nullability suffix, [`property_value_type_name`] for a property
+//! type constraint violation, which drops only the outermost suffix, and [`camel_value_name`] for live's
 //! `Type mismatch: … but was <Type>` sentences — a third spelling family
 //! (CamelCase sentence names), stated beside the UPPER wire names because
 //! the two are not derivable from one another (`ZONED DATETIME` wires,
@@ -17,6 +18,7 @@ use std::collections::HashSet;
 
 use crate::literal::LiteralValueKind;
 use crate::Value;
+use relate_model::wire::ColumnTypeKind;
 
 /// The nullability suffix the `valueType()` surface renders on every
 /// non-null type occurrence, nested occurrences included: a list of integers
@@ -40,11 +42,11 @@ pub fn value_type_name(value: &Value) -> String {
         Value::Float(_) => suffixed(LiteralValueKind::Float.name()),
         Value::String(_) => suffixed(LiteralValueKind::String.name()),
         Value::Map(_) => suffixed(LiteralValueKind::Map.name()),
-        Value::Node(_) => suffixed("NODE"),
-        Value::Relationship(_) => suffixed("RELATIONSHIP"),
-        Value::Path(_) => suffixed("PATH"),
-        Value::Point(_) => suffixed("POINT"),
-        Value::Uuid(_) => suffixed("UUID"),
+        Value::Node(_) => suffixed(NODE_WIRE_NAME),
+        Value::Relationship(_) => suffixed(RELATIONSHIP_WIRE_NAME),
+        Value::Path(_) => suffixed(PATH_WIRE_NAME),
+        Value::Point(_) => suffixed(POINT_WIRE_NAME),
+        Value::Uuid(_) => suffixed(UUID_WIRE_NAME),
         // Cypher has no byte-array type: Neo4j types a byte array as a
         // list of integers (ADR-0327), and an empty one as an empty list.
         Value::Bytes(b) if b.is_empty() => format!("LIST<NOTHING>{NOT_NULL_SUFFIX}"),
@@ -61,6 +63,14 @@ pub fn value_type_name(value: &Value) -> String {
         ),
         Value::List(values) => list_type_name(values),
     }
+}
+
+/// [`value_type_name`] without its outermost ` NOT NULL` only — the spelling
+/// a property type constraint violation reports for the offending value
+/// (`INTEGER`, `VECTOR<FLOAT32 NOT NULL>(3)`), the same shape the declared
+/// constraint type renders in. Inner occurrences keep their suffix.
+pub fn property_value_type_name(value: &Value) -> String {
+    strip_outer_not_null(&value_type_name(value)).to_string()
 }
 
 /// [`value_type_name`] without the nullability suffix — the type spelling the
@@ -84,6 +94,20 @@ pub(crate) const PATH_CAMEL_NAME: &str = "Path";
 pub(crate) const POINT_CAMEL_NAME: &str = "Point";
 pub(crate) const UUID_CAMEL_NAME: &str = "UUID";
 pub(crate) const VECTOR_CAMEL_NAME: &str = "Vector";
+
+/// The UPPER wire spellings for the same non-literal, non-temporal kinds —
+/// each derived from the canonical ADR-0224 spelling table
+/// ([`ColumnTypeKind::name`](relate_model::wire::ColumnTypeKind::name)),
+/// the same names [`value_type_name`](fn@value_type_name)'s arms render
+/// and `StaticArgKind::wire_name` reads, so the CamelCase and wire
+/// vocabularies of one kind live in this one module, beside each other,
+/// and neither re-spells the model's table.
+pub(crate) const NODE_WIRE_NAME: &str = ColumnTypeKind::Node.name();
+pub(crate) const RELATIONSHIP_WIRE_NAME: &str = ColumnTypeKind::Relationship.name();
+pub(crate) const PATH_WIRE_NAME: &str = ColumnTypeKind::Path.name();
+pub(crate) const POINT_WIRE_NAME: &str = ColumnTypeKind::Point.name();
+pub(crate) const UUID_WIRE_NAME: &str = ColumnTypeKind::Uuid.name();
+pub(crate) const VECTOR_WIRE_NAME: &str = ColumnTypeKind::Vector.name();
 
 /// The CamelCase type name live's `Type mismatch: … but was <Type>`
 /// sentences render for any value — [`LiteralValueKind::camel_name`]'s one
@@ -509,6 +533,18 @@ mod tests {
     use super::*;
     use crate::temporal::Temporal;
 
+    /// A property type violation names the value's type without the outermost
+    /// ` NOT NULL`; the nested suffixes stay.
+    #[test]
+    fn property_value_type_name_drops_only_the_outer_suffix() {
+        assert_eq!(property_value_type_name(&Value::Int(1)), "INTEGER");
+        assert_eq!(
+            property_value_type_name(&list(vec![Value::Int(1)])),
+            "LIST<INTEGER NOT NULL>"
+        );
+        assert_eq!(property_value_type_name(&Value::Null), "NULL");
+    }
+
     /// The one list-construction helper the union tests share.
     fn list(values: Vec<Value>) -> Value {
         Value::List(values.into())
@@ -560,7 +596,7 @@ mod tests {
         assert_eq!(value_type_name(&Value::Int(1)), "INTEGER NOT NULL");
         assert_eq!(bare_type_name(&Value::Bool(true)), "BOOLEAN");
 
-        let date = Value::Temporal(Temporal::CivilDate {
+        let date = Value::temporal(Temporal::CivilDate {
             year: 2020,
             month: 1,
             day: 1,
@@ -595,13 +631,7 @@ mod tests {
         use std::sync::Arc;
 
         let props = || PropertyMap::share(BTreeMap::new());
-        let node = || {
-            Value::from_node(Node {
-                id: -1,
-                labels: Arc::new(vec![]),
-                properties: props(),
-            })
-        };
+        let node = || Value::from_node(Node::new(-1, Arc::new(vec![]), props()));
         let temporal = |name: &str, text: &str| {
             crate::temporal::construct_named(name, &[Value::String(text.into())])
                 .expect("the fixture text parses")
@@ -616,13 +646,7 @@ mod tests {
             (Value::map(BTreeMap::new()), "Map"),
             (node(), "Node"),
             (
-                Value::from_relationship(Relationship {
-                    id: -2,
-                    start: -1,
-                    end: -1,
-                    rel_type: "T".to_string(),
-                    properties: props(),
-                }),
+                Value::from_relationship(Relationship::new(-2, -1, -1, "T".to_string(), props())),
                 "Relationship",
             ),
             (
@@ -641,7 +665,7 @@ mod tests {
             ),
             (temporal("datetime", "2024-02-29T10:00:00"), "DateTime"),
             (temporal("duration", "P14DT16H12M"), "Duration"),
-            (Value::Point(PointValue::cartesian_2d(1.0, 2.0)), "Point"),
+            (Value::point(PointValue::cartesian_2d(1.0, 2.0)), "Point"),
             (Value::Uuid(1), "UUID"),
             (
                 Value::vector(VectorCoordKind::Float64, VectorCoords::from_f64(vec![1.0])),

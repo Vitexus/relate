@@ -279,7 +279,7 @@ fn snapshot_is_wal_applied_state() {
     let loaded = load_with_wal::<relate_executor::Graph>(&store, &wal).unwrap();
     assert_eq!(loaded.live_node_count(), 1);
     assert_eq!(
-        loaded.node(0).unwrap().properties["name"],
+        loaded.node(0).unwrap().properties()["name"],
         relate_core::Value::String("Ada".into())
     );
 }
@@ -324,7 +324,7 @@ fn legacy_wal_label_constraint_replays_with_typed_marker_after_recycle() {
 
 #[test]
 fn direct_graph_incomplete_label_constraint_fails_before_checkpoint_writes() {
-    for codec in SnapshotCodecKind::compiled_with_root_layout() {
+    for codec in SnapshotCodecKind::compiled_snapshot_containers() {
         let store = memory_store_with_codec(codec).unwrap();
         let graph = Graph::default();
         checkpoint_with_lsn(&store, &graph, 0, None).unwrap();
@@ -746,7 +746,7 @@ fn json_codec_full_rewrite_roundtrip() {
     let loaded = load_with_wal::<relate_executor::Graph>(&store, &wal).unwrap();
     assert_eq!(loaded.live_node_count(), 1);
     assert_eq!(
-        loaded.node(0).unwrap().properties["name"],
+        loaded.node(0).unwrap().properties()["name"],
         relate_core::Value::String("Ada".into())
     );
     let raw = snapshot::get_object(&store, "graph.json").unwrap();
@@ -767,7 +767,7 @@ fn json_codec_mixed_types_match_relate_graphdata() {
             ("n".into(), relate_core::Value::Int(7)),
             (
                 "pt".into(),
-                relate_core::Value::Point(relate_core::PointValue {
+                relate_core::Value::point(relate_core::PointValue {
                     srid: 4326,
                     x: 1.5,
                     y: 2.5,
@@ -787,7 +787,7 @@ fn json_codec_mixed_types_match_relate_graphdata() {
     assert_eq!(props["pt"]["__type"], "point");
     let loaded = load::<relate_executor::Graph>(&store).unwrap();
     assert_eq!(
-        loaded.node(0).unwrap().properties["n"],
+        loaded.node(0).unwrap().properties()["n"],
         relate_core::Value::Int(7)
     );
 }
@@ -802,7 +802,7 @@ fn json_import_graphdata_without_manifest() {
     let (g, _wal) = open_store::<relate_executor::Graph>(&target).unwrap();
     assert_eq!(g.live_node_count(), 1);
     assert_eq!(
-        g.node(1).unwrap().properties["name"],
+        g.node(1).unwrap().properties()["name"],
         relate_core::Value::String("Ada".into())
     );
 }

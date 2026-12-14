@@ -8,7 +8,7 @@ use std::ops::ControlFlow;
 
 use relate_core::Result;
 use relate_ir::Clause;
-use relate_planner::{collect_fused_wcoj_run, MatchStrategy};
+use relate_planner::MatchStrategy;
 
 use crate::ctx::ExecCtx;
 use crate::eval::rows_logical_bytes;
@@ -18,7 +18,6 @@ use crate::row::Row;
 
 use super::agg_fold::FoldedResult;
 use super::aggregate::Aggregation;
-use super::graph_stats::GraphStats;
 use super::ladder_facts::{LadderFacts, MatchClauseInputs, MatchOperator};
 use super::match_chain::{open_match_consumer, ClassSlots, Landing, LandingKind, MatchConsumer};
 use super::match_clause::{charge_finished_container, run_match_operator_ladder, LadderRun};
@@ -93,6 +92,8 @@ pub(super) fn exec_match_arm<'a>(
     // validation entry point.
     if !rows.is_empty() {
         super::validate_match_patterns(patterns, params)?;
+        // ADR-0895: the filters that start when an outer row enters.
+        super::closed_conjuncts::check_entering_row_closed_conjuncts(ctx, &clauses[i], i)?;
     }
     let mut out = MatchArm {
         rows: Vec::new(),
@@ -185,7 +186,12 @@ pub(super) fn exec_match_arm<'a>(
         let wcoj_planned = planned_strategy == Some(MatchStrategy::WcojIntersect)
             && !super::join::intersect::wcoj_disabled();
         let wcoj_folded = if !optional && wcoj_planned {
-            super::join::wcoj_entry::try_fold_wcoj_count(ctx, &rows, &clauses[i..])?
+            super::join::wcoj_entry::try_fold_wcoj_count(
+                ctx.at_clause_offset(i),
+                &rows,
+                &clauses[i..],
+                scope,
+            )?
         } else {
             None
         };
@@ -207,6 +213,10 @@ pub(super) fn exec_match_arm<'a>(
         match folded {
             Some((folded, rung)) => {
                 rows = folded.rows;
+                let returned_row_count = match &folded.result {
+                    FoldedResult::Returned(result) => Some(result.rows.len() as u64),
+                    FoldedResult::IntermediateWith => None,
+                };
                 match folded.result {
                     FoldedResult::Returned(result) => {
                         out.last_result = Some(result);
@@ -224,7 +234,7 @@ pub(super) fn exec_match_arm<'a>(
                     });
                 }
                 if folded.consumed_after > 0 {
-                    let row_count = rows.len() as u64;
+                    let row_count = returned_row_count.unwrap_or(rows.len() as u64);
                     // The fold never materialized intermediate MATCH rows:
                     // only the terminal folded clause retains the output rows.
                     // The MATCH itself streamed what the fold counted, when
@@ -468,8 +478,8 @@ fn try_fused_wcoj_arm<'a>(
     };
     let ExecCtx { graph, params, .. } = ctx;
     let bound: HashSet<String> = entering.iter().map(|(k, _)| k.to_string()).collect();
-    let stats = GraphStats::new(graph.base(), params);
-    let Some((run, plan)) = collect_fused_wcoj_run(&clauses[i..], &bound, &stats) else {
+    let Some((run, plan)) = super::join::wcoj_entry::resolve_fused_wcoj(ctx, clauses, i, &bound)
+    else {
         return Ok(None);
     };
     let k = run.clause_count;

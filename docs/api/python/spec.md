@@ -13,11 +13,11 @@ conn.execute("RETURN 1 AS n")
 `relate::Database`. Pass `read_only=True` (`connect`, `Connection`, and
 `Database`) to load once and refuse writes and checkpoints (ADR-0136) — a
 missing store is an error; the default stays writable and creates a missing
-store at open. A native **directory** store admits one writer plus any
+store at open. A read-only open is a frozen snapshot: it loads once and does not see commits a writer makes afterwards, and this client has no live (follow) mode — only the Rust engine and the CLI do. A long-lived reader reopens for a fresh view, or queries a `relate serve --read-only=live` process, which tails the writer's WAL. A native **directory** store admits one writer plus any
 number of `read_only=True` readers in other processes; a single-file
 **`.rl`** bundle admits one process at a time (ADR-0136), so a read-only open
-beside a live writer raises the engine's storage error with the message
-`storage locked: <path>` (kind `StorageError`, not retryable) and succeeds
+beside a live writer raises `OperationalError` (kind `StorageError`, message
+`storage locked: <path>`, not retryable; REL8-93) and succeeds
 only once the writer closes — use a directory store when a reader must run
 beside a long-lived writer. Pass `preview="name[,name]"` (`connect`, `Connection`, and
 `Database`; keyword-only) for the typed preview opt-in (ADR-0719) — the
@@ -28,10 +28,48 @@ beside the bundle and renames it `relate.loaded.yaml`; `read_only=True`
 ignores it); a bad name fails the construction with the engine's
 fail-closed error, and the opt-in survives `reset()`. `SHOW SETTINGS` reports the resolved
 rows (`relate.preview.<name>`, enabled features only).
+
+Pass `create="if_missing" | "must_exist" | "must_not_exist"` (`connect`,
+`Connection`, and `Database`; keyword-only, default `"if_missing"`) for
+the create-mode choice (ADR-0890): `"must_exist"` never creates — a
+missing store raises `OperationalError` with `kind` `"StoreNotFound"`
+(never an empty store minted by the read), and a zero-length `.rl`
+file raises the invalid-store-file refusal (kind `StorageError`,
+message `not a Relate .rl bundle (missing magic MDBCLB01)`);
+`"must_not_exist"` creates only — an existing store raises
+`OperationalError` with `kind` `"StoreAlreadyExists"`, and of
+concurrent first opens exactly one wins. The read-only open treats
+`"must_exist"` like the default and refuses `"must_not_exist"` as a
+contradiction (`SemanticError`); `":memory:"` is never preexisting
+(`"must_exist"` raises `StoreNotFound`, `"must_not_exist"` succeeds).
+An unknown value is a `ProgrammingError`. The choice is the
+construction's alone: `reset()` reopens the store that now exists,
+with the default create mode. The `StoreAlreadyExists` kind is also what a
+`clone_from_bytes` onto an existing destination raises (ADR-0890
+decision 3: the kind token moves from `StorageError`, message text
+unchanged).
 `reset`, `flush`, and dropping a read-only handle skip checkpoint; `close()` takes the
 ADR-0646 close shape, so a writable open + close with nothing pending writes no byte.
 A write statement on a read-only connection raises `WriteOnReadOnlyAccessDatabase` at the
 statement, in auto-commit and inside an explicit transaction alike (the refusal fails that transaction: roll it back).
+
+A folder store that names its codec in `relate.yaml` (`folder.codec: lines`,
+or `{name: lines, version: '^1.2', sha256: '<64 hex digits>'}`; ADR-0834)
+opens with no codec argument: importing `relate` registers the folder codec
+extensions installed on the machine (`kind: codec` packages under
+`$XDG_CONFIG_HOME/relate/extensions/`, else `~/.config/relate/extensions/` —
+where `relate extension install` puts them; the directory is resolved once,
+at import, so a later change to the environment moves nothing) as the
+process's codec provider, and the open resolves the name the store declares, else the one
+its `.relate/` sidecar records. The store names a codec, it never supplies
+one: only an installed package runs. A codec no installed package declares
+raises `RelateNativeError` (`folder codec 'F' is not available`, kind
+`StorageError`); an installed package outside the store's pin — its version
+misses the requirement, or its executable's SHA-256 (checked before every
+spawn) is another — raises `folder codec 'F' does not match the store's pin:
+…`. Both refuse before the folder is touched. A broken installed extension
+of another kind never blocks an open. `markdown` is built in and needs no
+package.
 Empty directories honor `RELATE_SNAPSHOT_FORMAT`.
 See the user book [Python Library](../../reference/python-library.md).
 
@@ -267,6 +305,36 @@ used, limit = conn.memory_usage()
 assert used > before and limit is None
 ```
 
+## Cancel (ADR-0906)
+
+- `Connection.cancel()` — end the statement running on the connection at its
+  next poll. The one connection method callable from any thread: it takes no
+  connection lock and skips the thread-affinity check (every other method
+  still raises `ProgrammingError` off the opening thread). The cancelled
+  statement raises `OperationalError` with the message `query cancelled`; the
+  connection stays usable. A cancel with no statement running is dropped, not
+  queued, so a late cancel never aborts the next statement: a caller that must
+  be sure repeats it until the statement returns. A no-op after `close()`. In
+  an open transaction a cancelled statement fails the transaction
+  (`rollback()` ends it), as a timed-out one does. The engine releases the GIL
+  while a statement runs, so a second thread can call `cancel()` meanwhile.
+
+```python
+import threading, time
+done = threading.Event()
+def canceller():
+    while not done.is_set():
+        conn.cancel()
+        time.sleep(0.01)
+threading.Thread(target=canceller).start()
+try:
+    conn.cursor().execute("UNWIND range(1, 10000000000) AS x RETURN count(x)")
+except relate.OperationalError as e:
+    print(e)                       # query cancelled
+finally:
+    done.set()
+```
+
 ## Statement timeout (ADR-0692)
 
 - `Connection.statement_timeout` — the per-statement budget in seconds
@@ -292,6 +360,55 @@ conn.statement_timeout = None      # clear; the connection is still usable
 
 The parameter is named `namespace`, not `database`, because `database` already
 names the store path.
+
+## Read-only statements and transactions (ADR-0887)
+
+A host that runs stored, user-supplied Cypher on a writable connection arms
+the engine's read access mode ([ADR-0742](../../adr/0742-bolt-read-access-mode.md))
+for one statement or one transaction:
+
+- `Connection.execute(query, params=None, *, read_only=False)` and
+  `Cursor.execute(query, params=None, *, read_only=False)` — with
+  `read_only=True` the statement runs under the read access mode for this
+  call alone. The flag is keyword-only; the connection's own mode is
+  restored on every exit, so it cannot leak into the next statement.
+- `Connection.begin(*, read_only=False)` — opens a transaction now, in either
+  autocommit mode, until `commit()` / `rollback()` ends it. With
+  `read_only=True` every statement of the transaction runs under the read
+  access mode. A transaction already open raises `OperationalError`.
+- A statement that would change the graph or the catalog is refused at
+  admission, before any work is done, with `OperationalError` (message
+  `Writing in read access mode not allowed. Attempted write to <database>`;
+  the exception's `kind` is `AccessMode`; Neo4j code
+  `Neo.ClientError.Statement.AccessMode`, GQLSTATUS 42N02). Nothing is
+  written. The refusal inside a transaction fails it like any statement
+  error: `rollback()` ends it.
+- Coverage is the engine's plan gate, not a statement-text check: a writing
+  `CALL { … }` body, a schema statement, a writes-flagged built-in
+  (`db.createLabel`, the `db.ontology.*` writers) and `db.checkpoint` are
+  refused, and so is an `EXPLAIN` of a write; reads, a read-only
+  `CALL { … }`, `SHOW` and an `EXPLAIN` of a read run.
+- Arming narrows and never widens: on a handle opened `read_only=True` a
+  write is refused whether or not the statement is armed, and the flag has no
+  `False`-means-write form that could lift a mode.
+
+```python
+conn = relate.connect(":memory:")
+try:
+    conn.execute("CREATE (:Note {text: $t})", {"t": "x"}, read_only=True)
+except relate.OperationalError as e:
+    print(e.kind)                  # AccessMode — nothing was written
+conn.begin(read_only=True)
+assert conn.execute("MATCH (n:Note) RETURN count(n) AS n").fetchone()["n"] == 0
+conn.rollback()
+```
+
+Running untrusted stored queries is three knobs together: `read_only=True`
+(or a read-only transaction), a [statement timeout](#statement-timeout-adr-0692)
+(`Connection.statement_timeout`) and a row bound the host applies itself (a
+`LIMIT`, or how it consumes the cursor). The open-level `read_only=True`
+connection is a different guarantee: a separate snapshot handle that never
+writes.
 
 ## Safety limits
 
@@ -324,7 +441,7 @@ cross-surface table, the defaults and what each limit counts.
 import os
 os.environ["RELATE_EXPRESSION_MEMORY_LIMIT"] = "1gb"   # before connect()
 conn = relate.connect(":memory:")
-conn.execute("RETURN size(range(1, 6000000)) AS n")    # refused at the 256 MiB default
+conn.execute("RETURN size(range(1, 9000000)) AS n")    # refused at the 256 MiB default
 ```
 
 ### Durability mode
@@ -413,11 +530,20 @@ are stamped at the end of execution):
   peak_output_rows_bytes, peak_scratch_bytes, peak_wal_bytes}` — the batch
   counters and per-batch peaks), and the operator-specific counter groups,
   each only when its operator ran on the node: `vector_scan`
-  (`{value_scan, companion}`: the vector scans by the path that served each —
-  the binary companion of ADR-0424 (approximate ids, exact scores, recall set
-  by the expansion factor, ADR-0801), or the exact value sweep it declines to,
-  so `{value_scan: 1, companion: 0}` says the companion declined; the packed
-  matrix was deleted, ADR-0786), `expand_into`
+  (`{value_scan, companion, filter_first}`: the vector scans by the path that
+  served each — the binary companion of ADR-0424 (approximate ids, exact
+  scores, recall set by the expansion factor, ADR-0801), or the exact value
+  sweep it declines to, so `{value_scan: 1, companion: 0}` says the companion
+  declined; `filter_first` counts the sweeps the filter-first pre-filter
+  served — the exact sweep's fused arm or the companion's survivor-mask
+  arm, ADR-0892/ADR-0893/ADR-0894; the packed matrix was deleted, ADR-0786),
+  `fulltext_scan` (`{postings_read, docs_scored, corpus_warm, corpus_built}`,
+  ADR-0897), `combine` (on a `COMBINE` operator: `{fused_entries,
+  fused_bytes, sources}` where each `sources` entry is `{source, kind, index,
+  candidates}` plus `vector_scan` for a vector source or `fulltext_scan` for a
+  fulltext one — `source` is the dot-joined 0-based ordinal path, a nested
+  `COMBINE`'s sources read `"1.0"`, `"1.1"`, and a nested combine's own entry
+  carries no scan object; ADR-0897), `expand_into`
   (`{probes, reversed}`) and `hash_join`
   (`{build_rows, probe_rows, semi_mask_rejected}`)
   (`batched` says whether the operator ran the ADR-0468 batch
@@ -622,22 +748,38 @@ where the previous design leaked a pyo3 `PanicException` (GH #352 / LABS-700).
 The refusal is not fatal: the owning thread keeps the connection usable.
 
 Dropping the last reference on a foreign thread is safe. `close()` refuses on a
-foreign thread with the same typed error, and the deferred cleanup — the native
-`Drop`-time checkpoint, the ADR-0646 close shape (`checkpoint_if_pending`) —
-then runs from that thread; no unraisable exception is
-emitted.
+foreign thread with the same typed error, leaving both `Connection.closed` and
+the native `Database.closed` property `False` so the owning thread stays usable
+and can close to release the writer lease. Deferred cleanup on a foreign-thread
+drop — the native `Drop`-time checkpoint, the ADR-0646 close shape
+(`checkpoint_if_pending`) — then runs from that thread; no unraisable exception
+is emitted. The same holds at interpreter exit: a connection whose opening
+thread has ended, still referenced when the interpreter finalizes, is released
+silently — nothing is printed and the exit status is unchanged (GH #1803).
 
-The GIL is released around the engine calls that move a whole store (GH
-#1017): the query call (`execute` / `execute_arrow`), the store open behind
-`connect()` / `reset()`, the checkpoint behind `flush()` / `close()`, and
-the in-memory-graph teardown at `close()` — so other Python threads make
-progress while any of them runs. Transaction control and the introspection
-calls still hold it (`commit()` fsyncs the WAL under the GIL); the
-constraint elsewhere is affinity, not serialization. One connection per
-thread works for `:memory:`; a
+The GIL is released around queries (including introspection), transaction
+control (`begin()`, `commit()`, `rollback()`), memory-usage reads, and store
+open, clone, explicit checkpoints (`flush()` and `close()`), and teardown
+at `close()` (GH #1017). Other Python threads can make progress during this
+engine work, including the WAL sync in `commit()`. The connection itself
+remains thread-affine. One connection per thread works for `:memory:`; a
 second writable open of a file-backed store is refused by the writer lease
-(ADR-0136), so a shared file store means one owning connection per process (or
-a read-only handle beside a writer).
+(ADR-0136), so a shared file store means one owning connection per process
+(or a read-only handle beside a writer).
+
+## Using the driver from asyncio
+
+The driver has no async API; this is a recipe, not a surface. A connection is
+thread-affine, so `asyncio.to_thread` / the loop's default executor (any worker
+per call) fails with `WrongThread`. Own the connection on one dedicated thread
+instead: a `ThreadPoolExecutor(max_workers=1)`, open the connection on it with
+`loop.run_in_executor(executor, relate.connect, path)`, send every statement
+and the final `close()` through the same executor, and `await` the results.
+Tasks calling concurrently queue on the owner thread and run one statement at
+a time. Because the query call releases the GIL (above), the event loop keeps
+running while a statement executes. A second connection (for example a
+read-only handle beside the writer, or a `:memory:` store) is a second
+executor. See [`examples/asyncio_host.py`](examples/asyncio_host.py).
 
 ## Transactions and bookmarks (ADR-0502 §7)
 
@@ -646,6 +788,14 @@ first statement opens a transaction and `Connection.commit()` ends it,
 returning the transaction's bookmark — `relate:<n>`, the engine's commit
 sequence, monotonic per store — or `None` when nothing was committed
 (autocommit mode, no open transaction, or a transaction that wrote nothing).
+
+A connection holds one transaction. Once it is open (`begin()`, or the first
+statement with `autocommit = False`), every statement on that connection
+runs inside it and `begin()` raises `OperationalError`. A failed statement
+fails the transaction: every later statement and `commit()` is refused with
+`transaction failed; rollback required` until `rollback()`. For concurrent
+work open another connection on the same database (one per thread): it reads
+only committed data and runs its own transactions.
 The native `Database.commit_transaction()` returns the same value. An
 auto-commit write's bookmark is on its result (`QueryResult.bookmark`,
 `cursor.consume().bookmark`).

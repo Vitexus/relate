@@ -11,11 +11,11 @@ use crate::row::Row;
 /// A bare node value (label `V`, no properties): the one fixture the
 /// group-key, seed and footprint tests build node keys from.
 pub(crate) fn node_value(id: i64) -> Value {
-    Value::Node(std::sync::Arc::new(relate_core::Node {
+    Value::Node(std::sync::Arc::new(relate_core::Node::new(
         id,
-        labels: std::sync::Arc::new(vec!["V".into()]),
-        properties: std::sync::Arc::default(),
-    }))
+        std::sync::Arc::new(vec!["V".into()]),
+        std::sync::Arc::default(),
+    )))
 }
 
 /// A one-argument aggregate call over a caller-chosen operand — the
@@ -178,7 +178,7 @@ pub(crate) fn assert_charge_partition(label: &str, cap: u64, build: fn(&str) -> 
 /// A duration value for the aggregation test modules (one definition,
 /// three call sites: aggregate_tests, pushdown_tests, match_clause).
 pub(crate) fn duration(months: i64, days: i64, nanos: i128) -> Value {
-    Value::Temporal(relate_core::temporal::Temporal::Duration {
+    Value::temporal(relate_core::temporal::Temporal::Duration {
         months,
         days,
         nanos,

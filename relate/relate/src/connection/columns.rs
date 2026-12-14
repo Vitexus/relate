@@ -8,38 +8,31 @@
 
 use relate_planner::LogicalPlan;
 
+use crate::plan_cache::Extracted;
+
 /// Result columns of an auto-parameterized plan name the placeholder
 /// (`$__AUTO_INT_0__`). The authored spelling is the substitution's
 /// answer (ADR-0718): each placeholder in the column text becomes the
 /// source text the normalization extracted it from (`RETURN 1` stays
 /// `1`).
 ///
-/// The trigger, aligned with the cache-hit inline route's containment
-/// rule (ADR-0663) in the direction that matters: the plan's own
-/// auto-parameter conjunct (the same predicate the rule's third
-/// conjunct reads) plus a column that actually carries the placeholder.
-/// A plan this restore touches is therefore always a plan the route's
-/// conjunct declines (the column guard only narrows further); a plan
-/// declined for expression depth or a NEXT chain is never touched, and
-/// a user-authored column carrying the prefix in ordinary text is not
-/// either — the plan conjunct refuses it. `spellings` is empty on
-/// every original-text compile (such a plan never carries a
-/// placeholder), and an empty pair list substitutes nothing.
+/// The restore runs only when auto-parameters were extracted
+/// (`!extracted.is_empty()`) and the plan actually references an
+/// auto-parameter (`plan_references_auto_parameter`), preventing
+/// substitution on a user-authored column name that merely looks like a
+/// placeholder. Columns that do not carry a placeholder keep their
+/// spelling.
 pub(super) fn restore_authored_column_names(
     logical: &LogicalPlan,
     columns: &mut [String],
-    spellings: &[relate_parser::AuthoredSpelling],
+    extracted: &[Extracted],
 ) {
-    if !relate_planner::plan_references_auto_parameter(logical) {
+    let Some(names) = authored_names(logical, columns.iter().map(String::as_str), extracted) else {
         return;
-    }
-    for column in columns.iter_mut() {
-        // The one decline: a column that does not carry the placeholder
-        // keeps its spelling — the per-column guard is the policy's one
-        // spelling (no whole-slice pre-scan: it tested exactly this
-        // predicate again).
-        if relate_parser::column_carries_auto_parameter(column) {
-            *column = relate_parser::substitute_auto_parameters(column, spellings);
+    };
+    for (column, authored) in columns.iter_mut().zip(names) {
+        if let Some(authored) = authored {
+            *column = authored;
         }
     }
 }
@@ -52,22 +45,39 @@ pub(super) fn restore_authored_column_names(
 /// spell the same names.
 pub(super) fn authored_renames(
     logical: &LogicalPlan,
-    spellings: &[relate_parser::AuthoredSpelling],
+    extracted: &[Extracted],
 ) -> Option<Vec<Option<String>>> {
-    // The plan-wide conjunct runs ONCE (it is a full plan expression
-    // walk); the per-column policy — carries a placeholder, substitute —
-    // is then the only work per column. One pass, no clone-and-compare
-    // wrapper, no per-column re-walk of the plan.
-    if !relate_planner::plan_references_auto_parameter(logical) {
+    let planned = relate_planner::plan_output_names_expect(logical);
+    authored_names(logical, planned.iter().map(String::as_str), extracted)
+        .filter(|renames| renames.iter().any(Option::is_some))
+}
+
+/// The one authored-names policy both naming paths call: per name,
+/// `Some(authored)` where substituting the extracted literals' spellings
+/// changes it, `None` where it stays. The whole answer is `None` when the
+/// restore does not apply — no literal was extracted or the plan
+/// references no auto-parameter — so a user-authored column that merely
+/// looks like a placeholder is never rewritten.
+fn authored_names<'a>(
+    logical: &LogicalPlan,
+    names: impl Iterator<Item = &'a str>,
+    extracted: &[Extracted],
+) -> Option<Vec<Option<String>>> {
+    if extracted.is_empty() || !relate_planner::plan_references_auto_parameter(logical) {
         return None;
     }
-    let renames: Vec<Option<String>> = relate_planner::plan_output_names_expect(logical)
-        .into_iter()
-        .map(|original| {
-            relate_parser::column_carries_auto_parameter(&original)
-                .then(|| relate_parser::substitute_auto_parameters(&original, spellings))
-                .filter(|renamed| *renamed != original)
-        })
-        .collect();
-    renames.iter().any(Option::is_some).then_some(renames)
+    Some(
+        names
+            .map(|name| {
+                relate_parser::column_carries_auto_parameter(name)
+                    .then(|| {
+                        relate_parser::substitute_auto_parameters(
+                            name,
+                            extracted.iter().map(|literal| &literal.spelling),
+                        )
+                    })
+                    .filter(|authored| authored != name)
+            })
+            .collect(),
+    )
 }

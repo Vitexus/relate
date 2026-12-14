@@ -123,8 +123,10 @@ pub(crate) fn map_entries_bytes(len: usize) -> u64 {
     (len as u64).saturating_mul(OVERHEAD_MAP_ENTRY)
 }
 
-/// Heap this value owns. Inline values sit in their enum slot. A shared
-/// `Arc` is borrowed from the graph or from another row and adds nothing.
+/// Heap this value owns. Inline values sit in their enum slot; the boxed
+/// `Temporal`/`Point` payloads (ADR-0904) are one allocation the value
+/// owns outright. A shared `Arc` is borrowed from the graph or from
+/// another row and adds nothing.
 ///
 /// `#[inline]` here and on the helpers below is ADR-0499's fix, not
 /// decoration: the aggregate fold charges this walk per row, and when the
@@ -137,13 +139,11 @@ pub(crate) fn map_entries_bytes(len: usize) -> u64 {
 #[inline]
 pub(crate) fn owned_heap(value: &Value) -> u64 {
     match value {
-        Value::Null
-        | Value::Bool(_)
-        | Value::Int(_)
-        | Value::Float(_)
-        | Value::Temporal(_)
-        | Value::Point(_)
-        | Value::Uuid(_) => 0,
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Uuid(_) => 0,
+        // The boxed payloads (ADR-0904) read the one sizing-policy figure
+        // (`crate::memory::boxed_payload_heap`), shared with the store's
+        // record account.
+        Value::Temporal(_) | Value::Point(_) => crate::memory::boxed_payload_heap(value),
         Value::String(text) => {
             if Arc::strong_count(text) == 1 {
                 str_logical_bytes(text)
@@ -236,20 +236,20 @@ fn property_heap(entries: &relate_core::PropertyMap) -> u64 {
 #[inline]
 fn node_heap(node: &Node) -> u64 {
     let mut bytes = 0;
-    if Arc::strong_count(&node.labels) == 1 {
-        bytes += created_label_bytes(&node.labels);
+    if Arc::strong_count(node.labels_arc()) == 1 {
+        bytes += created_label_bytes(node.labels());
     }
-    if Arc::strong_count(&node.properties) == 1 {
-        bytes += property_heap(&node.properties);
+    if Arc::strong_count(node.properties_arc()) == 1 {
+        bytes += property_heap(node.properties());
     }
     bytes
 }
 
 #[inline]
 fn rel_heap(rel: &Relationship) -> u64 {
-    let mut bytes = str_logical_bytes(&rel.rel_type);
-    if Arc::strong_count(&rel.properties) == 1 {
-        bytes += property_heap(&rel.properties);
+    let mut bytes = str_logical_bytes(rel.rel_type());
+    if Arc::strong_count(rel.properties_arc()) == 1 {
+        bytes += property_heap(rel.properties());
     }
     bytes
 }
@@ -489,15 +489,15 @@ pub(crate) fn scratch_created_bytes(
 fn created_node_bytes(node: &Node) -> u64 {
     OVERHEAD_MAP_ENTRY
         + size_of::<Node>() as u64
-        + created_label_bytes(&node.labels)
-        + created_property_bytes(&node.properties)
+        + created_label_bytes(node.labels())
+        + created_property_bytes(node.properties())
 }
 
 fn created_rel_bytes(rel: &Relationship) -> u64 {
     OVERHEAD_MAP_ENTRY
         + size_of::<Relationship>() as u64
-        + str_logical_bytes(&rel.rel_type)
-        + created_property_bytes(&rel.properties)
+        + str_logical_bytes(rel.rel_type())
+        + created_property_bytes(rel.properties())
 }
 
 /// The slot buffer a property map reserves: nothing for an empty map, a

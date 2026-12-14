@@ -30,7 +30,7 @@ use crate::Result;
 use crate::{CancelToken, Value};
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::reservation::RetryHost;
+use super::attempt::RetryHost;
 #[cfg(not(target_arch = "wasm32"))]
 use super::QueryOutcome;
 
@@ -142,7 +142,7 @@ impl Connection {
         )?;
         // The asserted thread carries the worker's own stack, so
         // REL8-1120's retry runs in place.
-        Ok(if plan_is_bounded_work(&admission.logical) {
+        Ok(if plan_is_bounded_work(&admission.facts.plan.logical) {
             Route::Inline(admission, RetryHost::ThisThread)
         } else {
             Route::Escalate(admission)
@@ -163,6 +163,9 @@ impl Connection {
         cypher: &str,
         params: &BTreeMap<String, Value>,
     ) -> Result<Route> {
+        if !super::stack::caller_thread_has_inline_stack() {
+            return Ok(Route::WorkerCold);
+        }
         match self.admit_hit_only(cypher, params, web_time::Instant::now())? {
             // An unasserted thread: REL8-1120's retry — whose
             // re-admission parses the raw text — goes to the worker.
@@ -185,7 +188,16 @@ impl Connection {
         body: impl FnOnce() -> T + Send,
         heartbeat: Option<Heartbeat<'_>>,
     ) -> Result<T> {
-        slot.and_then(|slot| slot.run_with_heartbeat(body, heartbeat))
+        let budget_override = relate_core::plan_sample_budget_override();
+        slot.and_then(|slot| {
+            slot.run_with_heartbeat(
+                move || match budget_override {
+                    Some(budget) => relate_core::with_plan_sample_budget(budget, body),
+                    None => body(),
+                },
+                heartbeat,
+            )
+        })
     }
 
     #[cfg(not(target_arch = "wasm32"))]

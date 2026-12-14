@@ -89,7 +89,7 @@ from relate.types import (
 apilevel = "2.0"
 
 #: Threads may share the module, but not connections (a ``Database`` is
-#: single-threaded / GIL-bound). Level 1 per PEP 249.
+#: thread-affine). Level 1 per PEP 249.
 threadsafety = 1
 
 #: Parameter marker style. Relate/Cypher uses ``$name`` -- a named style
@@ -171,6 +171,7 @@ def connect(
     namespace: str = "neo4j",
     read_only: bool = False,
     preview: Optional[str] = None,
+    create: str = "if_missing",
 ) -> Connection:
     """Open a connection to a Relate database.
 
@@ -188,6 +189,15 @@ def connect(
             unioned once at the open with the variable and the store's
             ``relate.yaml`` ``preview:`` list. A bad name fails the open
             with the engine's fail-closed error.
+        create: Whether the open may create the store (ADR-0890) —
+            ``"if_missing"`` (the default) adopts an existing store and
+            creates a missing one, ``"must_exist"`` never creates (a
+            missing store raises with ``kind = "StoreNotFound"``, a
+            zero-length ``.rl`` file with the invalid-store-file
+            refusal), ``"must_not_exist"`` creates only (an existing
+            store raises with ``kind = "StoreAlreadyExists"``; of
+            concurrent opens exactly one wins). An unknown value is a
+            ``ProgrammingError``.
 
     Returns:
         A :class:`Connection`.
@@ -196,7 +206,8 @@ def connect(
         OperationalError: If the database cannot be opened, or ``namespace``
             names anything other than a fixed namespace
             (``Graph not found: <name>``, ADR-0146).
+        ProgrammingError: If ``create`` is not one of the three values.
     """
     return Connection(
-        database, namespace=namespace, read_only=read_only, preview=preview
+        database, namespace=namespace, read_only=read_only, preview=preview, create=create
     )

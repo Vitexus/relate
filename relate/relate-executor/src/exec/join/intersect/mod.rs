@@ -10,13 +10,14 @@
 //! allocation), and push-streaming row emission (`MatchTail`, `MatchCap`,
 //! `RowFold`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use relate_core::{NodeId, RelId, Result};
 use relate_ir::{Direction, PathPattern};
 
 use crate::ctx::ExecCtx;
+use crate::eval::bytecode::PreparedBytecode;
 use crate::exec::pattern_policies::MatchTail;
 use crate::exec::pushdown::{residual_ok, MatchCap, Residual};
 use crate::graph::{AdjReadGuards, MorselReadGuards, PeerHop, RelReadGuard};
@@ -70,6 +71,19 @@ pub(super) enum WcojSink<'a, 'c, 'cap> {
     Count {
         total: &'c mut u128,
     },
+    /// Zero-hash-table per-root counting when the grouping key belongs to
+    /// level 0: each root candidate accumulates into `current`, then emits
+    /// `(cand, current)` once after its subtree finishes.
+    PerRootCount {
+        counts: &'c mut Vec<(NodeId, u128)>,
+        current: u128,
+    },
+    /// Zero-`Row` per-node counting when the grouping key belongs to a deeper
+    /// WCOJ level (`group_level > 0`).
+    GroupedByLevel {
+        group_level: usize,
+        counts: &'c mut HashMap<NodeId, u128>,
+    },
     Rows {
         entering: &'a Row,
         tail: MatchTail<'a>,
@@ -78,9 +92,20 @@ pub(super) enum WcojSink<'a, 'c, 'cap> {
     },
 }
 
-pub(super) struct WcojState<'a, 'c, 'cap> {
+impl WcojSink<'_, '_, '_> {
+    #[inline]
+    fn is_counting(&self) -> bool {
+        matches!(
+            self,
+            Self::Count { .. } | Self::PerRootCount { .. } | Self::GroupedByLevel { .. }
+        )
+    }
+}
+
+pub(super) struct WcojState<'a, 'p, 'c, 'cap> {
     pub(super) ctx: ExecCtx<'a>,
-    pub(super) program: CompiledWcoj<'a>,
+    pub(super) program: &'p CompiledWcoj<'a>,
+    pub(super) prepared_bytecodes: Vec<Option<PreparedBytecode<'p>>>,
     pub(super) cache: CsrCache,
     pub(super) seen_scratch: UsedSet,
     pub(super) bound_nodes: Vec<NodeId>,
@@ -105,7 +130,11 @@ impl<'g> WcojReadAccess<'g> {
         graph: &'g crate::overlay::ExecGraph<'_>,
         program: &CompiledWcoj<'_>,
     ) -> Self {
-        if program.is_label_only() && graph.has_no_pending_writes() {
+        if program.can_use_morsel_guards()
+            && graph.has_no_pending_writes()
+            && (!program.has_cross_prop_preds()
+                || graph.base().serving_store(graph.snapshot_ts()).is_none())
+        {
             Self::Guarded(graph.base().morsel_read_guards())
         } else {
             Self::Owned
@@ -113,7 +142,7 @@ impl<'g> WcojReadAccess<'g> {
     }
 }
 
-impl WcojState<'_, '_, '_> {
+impl WcojState<'_, '_, '_, '_> {
     pub(super) fn run(&mut self, patterns: &[&PathPattern]) -> Result<()> {
         let (pi, ni) = self.program.start_occ;
         let seed = self.ctx.scope_seed();
@@ -140,21 +169,54 @@ impl WcojState<'_, '_, '_> {
     }
 }
 
-struct WcojWalk<'s, 'a, 'c, 'cap, 'g> {
-    state: &'s mut WcojState<'a, 'c, 'cap>,
+struct WcojWalk<'s, 'a, 'p, 'c, 'cap, 'g> {
+    state: &'s mut WcojState<'a, 'p, 'c, 'cap>,
     access: WcojReadAccess<'g>,
 }
 
-impl WcojWalk<'_, '_, '_, '_, '_> {
+impl WcojWalk<'_, '_, '_, '_, '_, '_> {
     #[inline]
     fn admit(&mut self, level: usize, cand: NodeId, ts: u64) -> Result<bool> {
         match &self.access {
-            WcojReadAccess::Guarded(g) => Ok(self.state.program.levels[level]
-                .filter
-                .admits_labels_with_guard(&g.nodes, ts, cand)),
-            WcojReadAccess::Owned => self.state.program.levels[level]
-                .filter
-                .admits(self.state.ctx, cand),
+            WcojReadAccess::Guarded(g) => {
+                let spec = &self.state.program.levels[level];
+                if !spec.filter.admits_labels_with_guard(&g.nodes, ts, cand) {
+                    return Ok(false);
+                }
+                if !spec.cross_preds.is_empty() {
+                    let cancel = self.state.ctx.graph.cancel_token();
+                    for pred in &spec.cross_preds {
+                        let outer_id = self.state.bound_nodes[pred.slot_a];
+                        if !pred.admits_guarded(cancel, &g.nodes, ts, outer_id, cand)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            WcojReadAccess::Owned => {
+                let prepared = self
+                    .state
+                    .prepared_bytecodes
+                    .get_mut(level)
+                    .and_then(Option::as_mut);
+                if !self.state.program.levels[level].filter.admits(
+                    self.state.ctx,
+                    prepared,
+                    cand,
+                )? {
+                    return Ok(false);
+                }
+                let n_preds = self.state.program.levels[level].cross_preds.len();
+                for pi in 0..n_preds {
+                    let pred = &self.state.program.levels[level].cross_preds[pi];
+                    let outer_id = self.state.bound_nodes[pred.slot_a];
+                    if !pred.admits_owned(self.state.ctx.graph, outer_id, cand)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
         }
     }
 
@@ -163,7 +225,10 @@ impl WcojWalk<'_, '_, '_, '_, '_> {
     /// guards on clean read snapshots, else fall back to overlay reads (`None`).
     fn with_adj_rel_guards<R>(
         &mut self,
-        f: impl FnOnce(&mut WcojState<'_, '_, '_>, Option<(&AdjReadGuards<'_>, &RelReadGuard<'_>)>) -> R,
+        f: impl FnOnce(
+            &mut WcojState<'_, '_, '_, '_>,
+            Option<(&AdjReadGuards<'_>, &RelReadGuard<'_>)>,
+        ) -> R,
     ) -> R {
         match &self.access {
             WcojReadAccess::Guarded(g) => f(self.state, Some((&g.adj, &g.rels))),
@@ -188,7 +253,16 @@ impl WcojWalk<'_, '_, '_, '_, '_> {
                 continue;
             }
             self.state.bound_nodes[0] = cand;
-            if self.enter_with_self_loops(0, cand, &[])?.is_break() {
+            if let WcojSink::PerRootCount { current, .. } = &mut self.state.sink {
+                *current = 0;
+            }
+            let flow = self.enter_with_self_loops(0, cand, &[])?;
+            if let WcojSink::PerRootCount { counts, current } = &mut self.state.sink {
+                if *current > 0 {
+                    counts.push((cand, *current));
+                }
+            }
+            if flow.is_break() {
                 break;
             }
         }
@@ -315,23 +389,50 @@ impl WcojWalk<'_, '_, '_, '_, '_> {
         let last_level = self.state.program.levels.len() - 1;
         if level == last_level
             && self.state.program.residual_conjuncts.is_empty()
-            && matches!(self.state.sink, WcojSink::Count { .. })
+            && self.state.sink.is_counting()
         {
-            let mut all_runs: Vec<&[PeerHop]> =
-                Vec::with_capacity(back_runs.len() + self_runs.len());
-            all_runs.extend_from_slice(back_runs);
-            all_runs.extend_from_slice(self_runs);
-            let mult = count_valid_rel_tuples(
-                &all_runs,
-                &self.state.program.levels[level].run_groups,
-                &self.state.used_rels,
-            );
-            if let WcojSink::Count { total } = &mut self.state.sink {
-                **total = total.saturating_add(mult);
+            let mult = if self_runs.is_empty() {
+                count_valid_rel_tuples(
+                    back_runs,
+                    &self.state.program.levels[level].run_groups,
+                    &self.state.used_rels,
+                )
+            } else {
+                let mut all_runs: Vec<&[PeerHop]> =
+                    Vec::with_capacity(back_runs.len() + self_runs.len());
+                all_runs.extend_from_slice(back_runs);
+                all_runs.extend_from_slice(self_runs);
+                count_valid_rel_tuples(
+                    &all_runs,
+                    &self.state.program.levels[level].run_groups,
+                    &self.state.used_rels,
+                )
+            };
+            if mult > 0 {
+                match &mut self.state.sink {
+                    WcojSink::Count { total } => {
+                        **total = total.saturating_add(mult);
+                    }
+                    WcojSink::PerRootCount { current, .. } => {
+                        *current = current.saturating_add(mult);
+                    }
+                    WcojSink::GroupedByLevel {
+                        group_level,
+                        counts,
+                    } => {
+                        let key_node = self.state.bound_nodes[*group_level];
+                        let entry = counts.entry(key_node).or_insert(0);
+                        *entry = entry.saturating_add(mult);
+                    }
+                    WcojSink::Rows { .. } => unreachable!("guarded by is_counting"),
+                }
             }
             return Ok(ControlFlow::Continue(()));
         }
 
+        if self_runs.is_empty() {
+            return self.assign_edge_rec(level, 0, back_runs);
+        }
         let mut all_runs: Vec<&[PeerHop]> = Vec::with_capacity(back_runs.len() + self_runs.len());
         all_runs.extend_from_slice(back_runs);
         all_runs.extend_from_slice(self_runs);
@@ -438,7 +539,7 @@ impl WcojWalk<'_, '_, '_, '_, '_> {
     }
 }
 
-impl WcojState<'_, '_, '_> {
+impl WcojState<'_, '_, '_, '_> {
     fn build_bound_row(&self, base: Option<&Row>) -> Row {
         let mut row = base.cloned().unwrap_or_default();
         for (lvl, spec) in self.program.levels.iter().enumerate() {
@@ -463,7 +564,9 @@ impl WcojState<'_, '_, '_> {
     fn emit_leaf(&mut self) -> Result<ControlFlow<()>> {
         let has_residual = !self.program.residual_conjuncts.is_empty();
         let row_opt = match &self.sink {
-            WcojSink::Count { .. } => has_residual.then(|| self.build_bound_row(None)),
+            WcojSink::Count { .. }
+            | WcojSink::PerRootCount { .. }
+            | WcojSink::GroupedByLevel { .. } => has_residual.then(|| self.build_bound_row(None)),
             WcojSink::Rows { entering, .. } => Some(self.build_bound_row(Some(entering))),
         };
         if has_residual {
@@ -479,6 +582,19 @@ impl WcojState<'_, '_, '_> {
         match &mut self.sink {
             WcojSink::Count { total } => {
                 **total = total.saturating_add(1);
+                Ok(ControlFlow::Continue(()))
+            }
+            WcojSink::PerRootCount { current, .. } => {
+                *current = current.saturating_add(1);
+                Ok(ControlFlow::Continue(()))
+            }
+            WcojSink::GroupedByLevel {
+                group_level,
+                counts,
+            } => {
+                let key_node = self.bound_nodes[*group_level];
+                let entry = counts.entry(key_node).or_insert(0);
+                *entry = entry.saturating_add(1);
                 Ok(ControlFlow::Continue(()))
             }
             WcojSink::Rows {

@@ -90,7 +90,7 @@ fn bundle_bytes_open_queries_and_refuses_writes() {
     with_py(|py| {
         let mut db = try_open_bytes(py, &bytes).unwrap();
         assert_eq!(db.node_count(py).unwrap(), 1, "the snapshot's rows load");
-        let err = db.execute(py, "CREATE (:Nope)", None).unwrap_err();
+        let err = db.execute(py, "CREATE (:Nope)", None, false).unwrap_err();
         assert_eq!(
             err_attr(&err, py, "kind"),
             "WriteOnReadOnlyAccessDatabase",
@@ -276,7 +276,9 @@ fn bundle_bytes_clone_refuses_memory_and_existing_destinations() {
     fs::write(&existing, b"taken").unwrap();
     with_py(|py| {
         let err = try_clone_from_bytes(py, &bytes, existing.to_str().unwrap(), None).unwrap_err();
-        assert_eq!(err_attr(&err, py, "kind"), "StorageError");
+        // ADR-0890 decision 3: the clone refusal keeps its message text
+        // and gains the typed kind the bare exclusive create reports.
+        assert_eq!(err_attr(&err, py, "kind"), "StoreAlreadyExists");
         assert!(
             err.to_string().contains("destination already exists"),
             "{err}"

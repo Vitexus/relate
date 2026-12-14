@@ -176,6 +176,17 @@ pub(super) fn stream_estimated_len(stream: &CandidateStream, graph: &ExecGraph<'
     match stream {
         CandidateStream::Ids(ids) => ids.len(),
         CandidateStream::AllNodes => graph.base().node_scan_span(),
+        CandidateStream::IdRange(bounds) => {
+            let range = bounds.to_scan_range(graph.base().node_scan_span());
+            range.end.saturating_sub(range.start)
+        }
+        CandidateStream::LabelIdRange { lid, bounds, .. } => {
+            let range = bounds.to_scan_range(graph.base().node_scan_span());
+            let label_cnt = lid
+                .map(|id| usize::try_from(graph.base().label_count_by_id(id)).unwrap_or(usize::MAX))
+                .unwrap_or(0);
+            range.end.saturating_sub(range.start).min(label_cnt)
+        }
         CandidateStream::LabelUnion(labels) => labels
             .iter()
             .map(|l| usize::try_from(graph.base().label_count(l)).unwrap_or(usize::MAX))

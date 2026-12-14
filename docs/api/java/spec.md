@@ -20,7 +20,7 @@ try (Database db = Database.open(":memory:");        // AutoCloseable
 
 `Database.openReadOnly(uri)` loads once and refuses writes and checkpoints
 (ADR-0136) — a missing store is an error. `Database.open(uri)` stays
-writable and creates a missing store at open. A `.rl` bundle's bytes open
+writable and creates a missing store at open. A read-only open is a frozen snapshot: it loads once and does not see commits a writer makes afterwards, and this client has no live (follow) mode — only the Rust engine and the CLI do. A long-lived reader reopens for a fresh view, or queries a `relate serve --read-only=live` process, which tails the writer's WAL. A `.rl` bundle's bytes open
 or clone with no host file at all — `Database.openBytes(byte[])` /
 `Database.cloneFromBytes(byte[], String)` (ADR-0835), see
 [Bundle bytes](#bundle-bytes-adr-0835).
@@ -204,6 +204,14 @@ catches `TransientException` in both places. A failed commit ends the
 transaction (a later `rollback()` reports `no transaction`). After a
 `Stage.INTERNAL` failure the handle may be poisoned: close it and open a
 new one; `close()` still works on a poisoned handle.
+
+A `Connection` holds one transaction. A second `begin()` throws `already in a
+transaction`, and while one is open every statement on that connection runs
+inside it — there is no autocommit beside it. A failed statement fails the
+transaction: every later statement and `commit()` throws `transaction failed;
+rollback required` until `rollback()`. For concurrent work, or a read that
+must not join the transaction, use another `Connection` from the same
+`Database`: it reads only committed data and runs its own transactions.
 
 ## Bookmarks (ADR-0502 §7)
 
@@ -578,6 +586,9 @@ conn.setNamespace("NEO4J");             // names match case-insensitively
   `Connection.setNamespace(String)` → `relate_conn_set_namespace`.
 - An unknown name throws `RelateException` with a message ending
   `Graph not found: <name>` (ADR-0146).
+- `Connection.readOnly(Supplier<T>)` → `relate_conn_set_access_mode` / `relate_conn_access_mode`
+  (ADR-0887): runs the body read-only and restores the previous mode; a write throws
+  `RelateException` with code `Neo.ClientError.Statement.AccessMode` (`42N02`). Inside the scope the engine's plan gate refuses every statement that would change the graph or the catalog at admission (code `Neo.ClientError.Statement.AccessMode`, GQLSTATUS `42N02`, never retryable); nothing is written and the connection stays usable. Reads, `SHOW` and `EXPLAIN` of a read run. A transaction whose begin and commit/rollback are both inside the scope is read-only. Arming only narrows: an already-read connection stays read, the mode restored is exactly the one read on entry, and a read-only open keeps its own refusal (`42N18`) whatever the mode. The raw `relate_conn_set_access_mode` is never exposed by the client.
 - `Connection.setStatementTimeout(Duration)` → `relate_conn_set_statement_timeout`
   (ADR-0692): bounds each following statement; a statement past it is
   cancelled and `query` throws `RelateException` with the message
@@ -585,5 +596,15 @@ conn.setNamespace("NEO4J");             // names match case-insensitively
   `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration`); the
   connection stays usable. `Duration.ZERO` clears the bound (the default:
   none); a negative duration throws `IllegalArgumentException`.
+- `Connection.cancel()` → `relate_conn_cancel_handle` / `relate_cancel_handle_cancel`
+  (ADR-0906): ends the statement running on the connection from another
+  thread; the running `query` throws `RelateException` with the message
+  `query cancelled` (never a timeout) and the connection stays usable.
+  `cancel()` is not synchronized on the connection, so it is never queued
+  behind the statement it stops, and it does nothing between statements
+  (a cancel is neither queued nor sticky) and after `close()`. A cancelled
+  statement fails like a timed-out one: inside an explicit transaction it
+  fails the transaction (`rollback()`). See
+  [`examples/Cancel.java`](examples/Cancel.java).
 - `setNamespace` is refused while an explicit transaction is open, with a
   message ending `Cannot change the namespace while a transaction is open.`

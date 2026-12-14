@@ -9,22 +9,34 @@ const TEST_SUPPORT_DIR: &str = "testing/relate-test-support";
 /// CLI host's own dep); the importer children are spawn-only, never
 /// linkable into a product binary (ADR-0431 §11).
 const WIRE_KIT_DIR: &str = "extensions/relate-wire";
-/// The engine leaf crates an `extensions/*` child may link (ADR-0434: "the
-/// engine's leaf crates only — a first-party child carries no `Database`").
-/// Every other `relate/*` member — the `Database` crate itself above
-/// all — is an R7 refusal: a child linking it is exactly the direction the
-/// group exists to prevent. `relate-core` is the one engine reach today
-/// (the temporal parser the git child uses).
 /// Write-engine crates own durability. They talk to a query engine only
 /// through `relate-engine-api` (GraphExport / GraphImport), so a normal or
 /// build edge onto a query-engine crate is an R8 refusal.
 const WRITE_ENGINE_DIRS: &[&str] = &["relate/relate-storage", "relate/relate-write-local"];
 /// Query-engine crates own execution and the live graph layout.
 const QUERY_ENGINE_DIRS: &[&str] = &["relate/relate-executor"];
+/// Built-in folder codec crates (ADR-0877): each reaches only the leaf
+/// crates its trait and values live in and the vault grammar
+/// (`CODEC_DEP_DIRS`), so the same implementation runs in the host's
+/// process or behind `relate-codec/1`.
+const CODEC_DIRS: &[&str] = &["relate/relate-codec-markdown"];
+const CODEC_DEP_DIRS: &[&str] = &[
+    "relate/relate-core",
+    "relate/relate-model",
+    "relate/relate-markdown",
+];
 
+/// The engine leaf crates an `extensions/*` child may link (ADR-0434: "the
+/// engine's leaf crates only — a first-party child carries no `Database`").
+/// Every other `relate/*` member — the `Database` crate itself above
+/// all — is an R7 refusal: a child linking it is exactly the direction the
+/// group exists to prevent. `relate-markdown` is the vault grammar and the
+/// YAML core-schema scalar toolkit (ADR-0896): it links only `relate-core`
+/// and `relate-model`.
 const LEAF_ENGINE_DIRS: &[&str] = &[
     "relate/relate-core",
     "relate/relate-model",
+    "relate/relate-markdown",
     "relate/relate-error",
     "relate/relate-parser",
     "relate/relate-splitter",
@@ -62,6 +74,9 @@ pub enum Rule {
     /// `relate-engine-api`. A dev dependency is allowed so the toolkit's
     /// tests can build the in-memory graph.
     R8,
+    /// A built-in folder codec crate takes normal and build dependencies
+    /// on `CODEC_DEP_DIRS` only.
+    R9,
 }
 
 impl fmt::Display for Rule {
@@ -73,6 +88,7 @@ impl fmt::Display for Rule {
             Rule::R7 => "R7",
             Rule::R5 => "R5",
             Rule::R8 => "R8",
+            Rule::R9 => "R9",
         })
     }
 }
@@ -249,6 +265,17 @@ pub fn check(packages: &[Package]) -> Report {
                         to: target.name.clone(),
                         kind: dep.kind,
                         rule: Rule::R8,
+                    });
+                }
+                if CODEC_DIRS.contains(&package.dir.as_str())
+                    && !CODEC_DEP_DIRS.contains(&target.dir.as_str())
+                    && matches!(dep.kind, DepKind::Normal | DepKind::Build)
+                {
+                    violations.push(Violation::Edge {
+                        from: package.name.clone(),
+                        to: target.name.clone(),
+                        kind: dep.kind,
+                        rule: Rule::R9,
                     });
                 }
             }
@@ -450,6 +477,38 @@ mod tests {
         assert_eq!(report.violations.len(), 1);
     }
 
+    #[test]
+    fn a_codec_crate_reaches_core_model_and_the_vault_grammar() {
+        let v = violations(pkg(
+            "relate/relate-codec-markdown",
+            &[
+                ("relate/relate-core", DepKind::Normal),
+                ("relate/relate-model", DepKind::Normal),
+                ("relate/relate-markdown", DepKind::Build),
+                ("relate/relate-executor", DepKind::Dev),
+                ("testing/relate-test-support", DepKind::Dev),
+            ],
+        ));
+        assert!(v.is_empty(), "{v:?}");
+    }
+
+    #[test]
+    fn a_codec_crate_linking_any_other_engine_crate_is_rejected() {
+        for kind in [DepKind::Normal, DepKind::Build] {
+            let v = violations(pkg(
+                "relate/relate-codec-markdown",
+                &[("relate/relate-executor", kind)],
+            ));
+            assert_eq!(
+                v,
+                [format!(
+                    "relate-codec-markdown -> relate-executor ({kind}): R9"
+                )],
+                "{kind}"
+            );
+        }
+    }
+
     // --- the extensions group's placement rules (ADR-0431 §11) ---
 
     /// A first-party child reaches the engine's leaf crates and its own
@@ -465,6 +524,18 @@ mod tests {
                 ("extensions/relate-git-to-graph", DepKind::Normal),
                 ("testing/relate-test-support", DepKind::Dev),
             ],
+        ));
+        assert!(v.is_empty(), "{v:?}");
+    }
+
+    /// The vault grammar is a leaf an extension child links: the YAML span
+    /// kit reads scalars through its core-schema toolkit, and a markdown
+    /// codec child would link it whole (ADR-0896).
+    #[test]
+    fn extension_children_reach_the_vault_grammar() {
+        let v = violations(pkg(
+            "extensions/relate-codec-yaml",
+            &[("relate/relate-markdown", DepKind::Normal)],
         ));
         assert!(v.is_empty(), "{v:?}");
     }

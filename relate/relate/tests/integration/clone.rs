@@ -158,7 +158,7 @@ fn clone_rejects_memory_and_existing_destinations() {
     std::fs::create_dir(&out).unwrap();
     let err = Database::clone(uri(&src), uri(&out), CloneOptions::default()).unwrap_err();
     assert!(
-        matches!(err, Error::Storage(ref msg) if msg.contains("already exists")),
+        matches!(err, Error::DestinationExists { .. } if err.to_string().contains("already exists")),
         "{err}"
     );
 
@@ -392,7 +392,7 @@ fn existing_destination_is_refused_for_both_dest_kinds() {
     // Existing .rl destination.
     let err = Database::clone(uri(&src), uri(&bundle), CloneOptions::default()).unwrap_err();
     assert!(
-        matches!(err, Error::Storage(ref msg) if msg.contains("clone destination already exists")),
+        matches!(err, Error::DestinationExists { .. } if err.to_string().contains("clone destination already exists")),
         "{err}"
     );
 
@@ -401,14 +401,14 @@ fn existing_destination_is_refused_for_both_dest_kinds() {
     fs::create_dir(&out).unwrap();
     let err = Database::clone(uri(&bundle), uri(&out), CloneOptions::default()).unwrap_err();
     assert!(
-        matches!(err, Error::Storage(ref msg) if msg.contains("clone destination already exists")),
+        matches!(err, Error::DestinationExists { .. } if err.to_string().contains("clone destination already exists")),
         "{err}"
     );
 
     // A bundle cloned onto its own path is an existing destination.
     let err = Database::clone(uri(&bundle), uri(&bundle), CloneOptions::default()).unwrap_err();
     assert!(
-        matches!(err, Error::Storage(ref msg) if msg.contains("clone destination already exists")),
+        matches!(err, Error::DestinationExists { .. } if err.to_string().contains("clone destination already exists")),
         "{err}"
     );
 }
@@ -817,8 +817,53 @@ fn a_markdown_clone_carries_the_committed_ontology_file() {
         .expect_err("the locator names nothing")
         .to_string();
     assert!(
-        refused.contains("the markdown.ontology locator names 'missing.yaml'"),
+        refused.contains("the ontology locator names 'missing.yaml'"),
         "{refused}"
     );
     assert!(!dst.exists(), "the refused clone leaves nothing behind");
+}
+
+/// REL8-1745: a Neo4j dump as the clone source is a typed refusal naming
+/// the recognized input and the import path (pull / LOAD CSV), never the
+/// bare `io error: Not a directory`; any other regular file gets the
+/// format rule. Both accepted URI spellings (bare path and `file://…`,
+/// classified through the one canonical resolver) get the same refusal.
+#[test]
+fn a_neo4j_dump_source_is_a_named_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let dump = dir.path().join("neo4j.dump");
+    std::fs::write(&dump, b"not really a dump").unwrap();
+    let out = dir.path().join("out");
+    for spelling in [
+        uri(&dump).to_string(),
+        common::fixtures::local_file_url(&dump),
+    ] {
+        let err = Database::clone(&spelling, uri(&out), CloneOptions::default()).unwrap_err();
+        assert!(
+            matches!(err, Error::Storage(ref msg) if msg.contains("is a Neo4j dump") && msg.contains("relate pull")),
+            "{spelling}: {err}"
+        );
+        // The refusal runs before the destination is created.
+        assert!(
+            !out.exists(),
+            "{spelling}: the refusal created a destination"
+        );
+    }
+}
+
+#[test]
+fn a_plain_file_source_is_the_format_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("data.bin");
+    std::fs::write(&plain, b"x").unwrap();
+    let err = Database::clone(
+        uri(&plain),
+        uri(&dir.path().join("out")),
+        CloneOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Storage(ref msg) if msg.contains("not a store directory or .rl bundle")),
+        "{err}"
+    );
 }

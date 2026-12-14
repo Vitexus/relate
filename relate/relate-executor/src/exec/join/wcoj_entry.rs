@@ -2,6 +2,7 @@
 //! multi-way CSR `Intersect` (ADR-0749) and per-clause-group multi-`MATCH`
 //! WCOJ fusion.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
@@ -23,6 +24,7 @@ use crate::exec::parallel_budget::{avg_hop_degree, wcoj_budget};
 use crate::exec::pattern_policies::{MatchReduce, MatchTail};
 use crate::exec::profiling::count_neighbor_walks;
 use crate::exec::pushdown::{match_scope_refs, MatchCap};
+use crate::exec::scope::Scope;
 use crate::pattern_walk::node_candidates;
 use crate::row::Row;
 use crate::UsedSet;
@@ -70,24 +72,56 @@ fn wcoj_counted_return<'c>(
     }
 }
 
+/// Resolve the fused WCOJ run and vertex elimination plan for `clauses[clause_idx..]`,
+/// reusing the planner-cached [`relate_planner::CachedWcojPlan`] on `ctx` when
+/// available and its vertices are disjoint from `bound`, falling back to
+/// [`collect_fused_wcoj_run`] for unplanned contexts (nested subqueries, unit tests).
+pub(crate) fn resolve_fused_wcoj<'a>(
+    ctx: ExecCtx<'a>,
+    clauses: &'a [Clause],
+    clause_idx: usize,
+    bound: &HashSet<String>,
+) -> Option<(FusedWcojRun<'a>, Cow<'a, WcojPlan>)> {
+    if let Some(cached) = ctx.wcoj_plan(clause_idx) {
+        let disjoint = bound.is_empty()
+            || cached.plan.vertices.iter().all(|v| {
+                v.variable
+                    .as_ref()
+                    .is_none_or(|name| name.with_str(|s| !bound.contains(s)))
+            });
+        if disjoint {
+            if let Some(run) =
+                FusedWcojRun::from_clauses(&clauses[clause_idx..], cached.clause_count)
+            {
+                return Some((run, Cow::Borrowed(&cached.plan)));
+            }
+        }
+    }
+    let stats = GraphStats::new(ctx.graph.base(), ctx.params);
+    collect_fused_wcoj_run(&clauses[clause_idx..], bound, &stats)
+        .map(|(run, plan)| (run, Cow::Owned(plan)))
+}
+
 /// Execute a WCOJ count over a stream of candidate chunks, constructing one
 /// [`WcojState`] and acquiring per-chunk [`WcojReadAccess`] via
 /// [`WcojReadAccess::for_chunk`] (shared by both parallel workers and the
 /// serial fallback).
 fn run_counted_chunks<'a>(
     ctx: ExecCtx<'a>,
-    program: CompiledWcoj<'a>,
+    program: &CompiledWcoj<'a>,
     residual_scope: HashSet<String>,
     for_each_chunk: impl FnOnce(&mut dyn FnMut(&[NodeId]) -> Result<()>) -> Result<()>,
 ) -> Result<u128> {
     let n_verts = program.levels.len();
     let n_edges = program.edge_vars.len();
+    let prepared_bytecodes = program.prepare_bytecodes(ctx)?;
     let cache = CsrCache::new(ctx.graph)?;
     let mut total = 0u128;
     let store_reads = {
         let mut state = WcojState {
             ctx,
             program,
+            prepared_bytecodes,
             cache,
             seen_scratch: UsedSet::default(),
             bound_nodes: vec![0; n_verts],
@@ -97,7 +131,7 @@ fn run_counted_chunks<'a>(
             sink: WcojSink::Count { total: &mut total },
         };
         for_each_chunk(&mut |chunk| {
-            let access = WcojReadAccess::for_chunk(ctx.graph, &state.program);
+            let access = WcojReadAccess::for_chunk(ctx.graph, state.program);
             state.run_chunk(chunk, access)
         })?;
         state.cache.store_reads
@@ -106,39 +140,28 @@ fn run_counted_chunks<'a>(
     Ok(total)
 }
 
-/// Counting-mode WCOJ entry point for one or more consecutive plain `MATCH`
-/// clauses followed by `RETURN count(*)` / `RETURN count(v)`.
-pub(crate) fn try_fold_wcoj_count(
+/// Shared chunked-parallel WCOJ fold driver used by ungrouped counting
+/// (`try_fold_wcoj_count`) and grouped counting (`wcoj_grouped`).
+///
+/// Computes root candidates, first-hop degree, parallel budget, and residual
+/// scope once, then dispatches chunks through [`run_chunks_parallel`] (with
+/// per-worker `WorkspaceCharge` for `CsrCache`) or serial 128-node chunks.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_wcoj_parallel_fold<T: Send>(
     ctx: ExecCtx<'_>,
-    rows: &[Row],
-    clauses: &[Clause],
-) -> Result<Option<FoldedReturn>> {
-    if wcoj_disabled() {
-        return Ok(None);
-    }
-    let [entering] = rows else {
-        return Ok(None);
-    };
-    if entering.iter().next().is_some() {
-        return Ok(None);
-    }
-
-    let empty_bound = HashSet::new();
-    let stats = GraphStats::new(ctx.graph.base(), ctx.params);
-    let Some((run, plan)) = collect_fused_wcoj_run(clauses, &empty_bound, &stats) else {
-        return Ok(None);
-    };
-    let k = run.clause_count;
-    let Some(item) = wcoj_counted_return(clauses.get(k), &run.patterns) else {
-        return Ok(None);
-    };
-    let Some(program) = CompiledWcoj::compile(ctx, &run.patterns, &run.where_clauses, &plan)?
-    else {
-        return Ok(None);
-    };
-
-    note_wcoj_engaged();
-
+    entering: &Row,
+    run: &FusedWcojRun<'_>,
+    program: &CompiledWcoj<'_>,
+    init: T,
+    run_worker: impl Fn(
+            ExecCtx<'_>,
+            &CompiledWcoj<'_>,
+            HashSet<String>,
+            &mut dyn FnMut(&mut dyn FnMut(&[NodeId]) -> Result<()>) -> Result<()>,
+        ) -> Result<T>
+        + Sync,
+    merge: impl FnMut(&mut T, T) -> Result<()>,
+) -> Result<T> {
     let (pi, ni) = program.start_occ;
     let empty = Row::new();
     let candidates = node_candidates(
@@ -165,39 +188,82 @@ pub(crate) fn try_fold_wcoj_count(
         });
     let budget = wcoj_budget(candidates.len(), first_hop_deg, program.levels.len());
     let per_worker_bytes = super::csr_intersect::max_csr_cache_retained_bytes();
-    if let Some(total) = run_chunks_parallel(
+    if let Some(merged) = run_chunks_parallel(
         ctx,
         &candidates,
         budget,
         per_worker_bytes,
-        0u128,
+        init,
         |worker_ctx, source| {
             let _worker_charge = relate_core::tokens::WorkspaceCharge::retain(per_worker_bytes)?;
-            let worker_program =
-                CompiledWcoj::compile(worker_ctx, &run.patterns, &run.where_clauses, &plan)?
-                    .expect("WCOJ program already compiled on coordinator");
-            run_counted_chunks(
-                worker_ctx,
-                worker_program,
-                residual_scope.clone(),
-                |on_chunk| source.for_each_chunk(worker_ctx.graph, on_chunk),
-            )
+            let mut feed = |on_chunk: &mut dyn FnMut(&[NodeId]) -> Result<()>| {
+                source.for_each_chunk(worker_ctx.graph, on_chunk)
+            };
+            run_worker(worker_ctx, program, residual_scope.clone(), &mut feed)
         },
-        |acc, part| {
-            *acc = acc.saturating_add(part);
-            Ok(())
-        },
+        merge,
     )? {
-        return Ok(count_fold_tail_consuming(ctx.graph, total, item, k));
+        return Ok(merged);
     }
 
     const SERIAL_CHUNK_SIZE: usize = 128;
-    let total = run_counted_chunks(ctx, program, residual_scope, |on_chunk| {
+    let mut feed = |on_chunk: &mut dyn FnMut(&[NodeId]) -> Result<()>| {
         for chunk in candidates.chunks(SERIAL_CHUNK_SIZE) {
             on_chunk(chunk)?;
         }
         Ok(())
-    })?;
+    };
+    run_worker(ctx, program, residual_scope, &mut feed)
+}
+
+/// Counting-mode WCOJ entry point for one or more consecutive plain `MATCH`
+/// clauses followed by ungrouped `RETURN count(*)` / `RETURN count(v)` or
+/// grouped `RETURN <keys>, count(*) [ORDER BY ...] [SKIP ...] [LIMIT ...]`.
+pub(crate) fn try_fold_wcoj_count(
+    ctx: ExecCtx<'_>,
+    rows: &[Row],
+    clauses: &[Clause],
+    scope: Scope<'_>,
+) -> Result<Option<FoldedReturn>> {
+    if wcoj_disabled() {
+        return Ok(None);
+    }
+    let [entering] = rows else {
+        return Ok(None);
+    };
+    if entering.iter().next().is_some() {
+        return Ok(None);
+    }
+
+    let empty_bound = HashSet::new();
+    let Some((run, plan)) = resolve_fused_wcoj(ctx, clauses, 0, &empty_bound) else {
+        return Ok(None);
+    };
+    let k = run.clause_count;
+    let Some(item) = wcoj_counted_return(clauses.get(k), &run.patterns) else {
+        return super::wcoj_grouped::try_fold_wcoj_grouped(
+            ctx, entering, clauses, &run, &plan, scope,
+        );
+    };
+    let Some(program) = CompiledWcoj::compile(ctx, &run.patterns, &run.where_clauses, &plan)?
+    else {
+        return Ok(None);
+    };
+
+    note_wcoj_engaged();
+
+    let total = run_wcoj_parallel_fold(
+        ctx,
+        entering,
+        &run,
+        &program,
+        0u128,
+        |worker_ctx, prog, scope, feed| run_counted_chunks(worker_ctx, prog, scope, feed),
+        |acc, part| {
+            *acc = acc.saturating_add(part);
+            Ok(())
+        },
+    )?;
 
     Ok(count_fold_tail_consuming(ctx.graph, total, item, k))
 }
@@ -224,11 +290,13 @@ fn run_wcoj_rows<'a>(
 
     let n_verts = program.levels.len();
     let n_edges = program.edge_vars.len();
+    let prepared_bytecodes = program.prepare_bytecodes(ctx)?;
     let residual_scope = match_scope_refs(ctx.graph, entering, patterns.iter().copied());
     let cache = CsrCache::new(ctx.graph)?;
     let mut state = WcojState {
         ctx,
-        program,
+        program: &program,
+        prepared_bytecodes,
         cache,
         seen_scratch: UsedSet::default(),
         bound_nodes: vec![0; n_verts],
@@ -303,18 +371,33 @@ pub(crate) fn try_wcoj_intersect<'a>(
     };
 
     let bound: HashSet<String> = entering.iter().map(|(k, _)| k.to_string()).collect();
-    let stats = GraphStats::new(ctx.graph.base(), ctx.params);
     let pat_refs: Vec<&PathPattern> = clause.patterns.iter().collect();
-    let total_edges: usize = clause.patterns.iter().map(|p| p.rels.len()).sum();
-    let group = match clause.match_mode {
-        MatchMode::RepeatableElements => None,
-        MatchMode::DifferentRelationships if total_edges <= 1 => None,
-        MatchMode::DifferentRelationships => Some(0u16),
-    };
-    let groups = vec![group; pat_refs.len()];
     let wheres: Vec<&Expr> = clause.where_clause.into_iter().collect();
-    let Some(plan) = plan_wcoj_fused(&pat_refs, &groups, &wheres, &bound, &stats) else {
-        return Ok(false);
+
+    let cached_single = ctx.wcoj_plan(0).filter(|cached| {
+        cached.clause_count == 1
+            && (bound.is_empty()
+                || cached.plan.vertices.iter().all(|v| {
+                    v.variable
+                        .as_ref()
+                        .is_none_or(|name| name.with_str(|s| !bound.contains(s)))
+                }))
+    });
+    let plan: Cow<'_, WcojPlan> = if let Some(cached) = cached_single {
+        Cow::Borrowed(&cached.plan)
+    } else {
+        let stats = GraphStats::new(ctx.graph.base(), ctx.params);
+        let total_edges: usize = clause.patterns.iter().map(|p| p.rels.len()).sum();
+        let group = match clause.match_mode {
+            MatchMode::RepeatableElements => None,
+            MatchMode::DifferentRelationships if total_edges <= 1 => None,
+            MatchMode::DifferentRelationships => Some(0u16),
+        };
+        let groups = vec![group; pat_refs.len()];
+        let Some(plan) = plan_wcoj_fused(&pat_refs, &groups, &wheres, &bound, &stats) else {
+            return Ok(false);
+        };
+        Cow::Owned(plan)
     };
 
     run_wcoj_rows(

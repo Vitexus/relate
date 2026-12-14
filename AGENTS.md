@@ -227,7 +227,11 @@ relate/                          the engine
                                  mapping not shipped, ADR-0229)
   relate-storage                 VFS, log format, and snapshot codecs the write engines use
   relate-markdown                markdown vault grammar (ADR-0406): frontmatter
-                                 parse/emit, wikilinks, sanitization
+                                 parse/emit, wikilinks, sanitization, the YAML
+                                 core-schema scalar toolkit; an R7 leaf
+                                 (core/model only)
+  relate-codec-markdown          the markdown vault folder codec (ADR-0406, ADR-0877),
+                                 the built-in relate-storage links; core/model/markdown only (R9)
   relate-splitter                shared statement splitting / input completeness
 
 surfaces/                        adapters of `relate::Database` to users, hosts, integrations
@@ -244,6 +248,9 @@ surfaces/                        adapters of `relate::Database` to users, hosts,
   relate-load                    Neo4j/Aura Query API v2 → CREATE into Database (ADR-0080)
   relate-arrow                   CypherValue ↔ Arrow RecordBatch conversion
   relate-eggs                    hidden REPL dot-command seam + sprite kit for the CLI's `eggs` feature (ADR-0543)
+  relate-codec-host              the native hosts' folder codec provider: installed codec
+                                 extensions (bridge, child, codec-only registry walk, pins),
+                                 the config-dir rule (ADR-0834)
   relate-feedback                the Mixpanel `/track` client, layered telemetry opt-out and
                                  consent record shared by the CLI's usage metrics and
                                  person-consented agent feedback (ADR-0588)
@@ -262,6 +269,10 @@ extensions/                      first-party extension crates — the child proc
                                  (ADR-0447) — the one extensions-group package a surface links
   relate-fs-to-graph             the fs-to-graph importer child, MCP stdio (ADR-0431 §11)
   relate-git-to-graph            the git-to-graph importer child, MCP stdio (ADR-0431 §11)
+  relate-codec-yaml              YAML/JSON span kit for folder codec children: spans,
+                                 styled rendering, byte-range edits (ADR-0837)
+  relate-storage-codec-structured  the `structured` folder codec child: CSV, line, JSON
+                                 and YAML folders via data source mappings (ADR-0863)
 ```
 
 Crates sit at depth two (`<group>/<crate>/`); package names don't encode
@@ -284,12 +295,19 @@ Dependency rules (ADR-0103), on resolved workspace graph by dep kind:
 - **R6** — new heavy external dep (large transitive tree, native/C++
   build, networking or async runtime, …) in any `relate/*` crate → own ADR
 - **R7** — normal and build deps of `extensions/*` target `relate/*` (the
-  engine's leaf crates only — a first-party child carries no `Database`,
+  engine's leaf crates only — `relate-core`, `relate-model`,
+  `relate-markdown`, `relate-error`, `relate-parser`, `relate-splitter`,
+  `relate-catalog`; a first-party child carries no `Database`,
   ADR-0430 §6) or `extensions/*`; their dev deps may also target
   `testing/relate-test-support`. A first-party child never links a surface:
   the host is not linkable into a child
 
-R1–R5 and R7 enforced by `cargo xtask check-boundaries` (CI); R6 = review
+- **R9** — normal and build deps of a built-in folder codec crate
+  (`relate/relate-codec-markdown`) target `relate/relate-core`,
+  `relate/relate-model` and `relate/relate-markdown` only: the codec
+  runs in the host's process or behind `relate-codec/1` unchanged
+
+R1–R5, R7 and R9 enforced by `cargo xtask check-boundaries` (CI); R6 = review
 rule. Engine never depends on surfaces, extensions, or testing; engine code
 needing formatter, loader, binding, or harness moves to a surface or
 `relate-test-support`.
@@ -397,6 +415,17 @@ Process, not code shape:
   or a watcher on `gh pr checks`) before ending the turn, so the work
   resumes without a human prompt. Check conflicts early with
   `scripts/premerge-check.sh --pr <PR>`, not after the matrix finishes
+- **A CI lane that compiles Rust joins the shared build caches.** Any
+  workflow job that builds the engine, directly or through a script
+  (`cargo build`, `maturin`, a benchmark harness's `run.sh env`), runs
+  `./.github/actions/setup-rust-ci` first (pinned toolchain, mold, sccache;
+  [`docs/testing/build-caches.md`](docs/testing/build-caches.md)). A
+  cold from-source build in a lane that runs per PR is a finding, not a
+  cost of doing business: the SQLite gate spent 12-19 minutes building
+  for a 30 s measurement. Before adding a per-PR lane, state in the PR
+  what it measures, why per-PR, and its wall-clock budget — and time the
+  first run against that budget
+
 - **Every long-running command runs in a timebox.** A gate, test suite,
   bench run, or watcher loop gets an explicit abort budget sized before
   launch — `timeout <N>` around the command, or a deadline check inside
@@ -619,7 +648,12 @@ Process, not code shape:
 - **Use gbuild for larger features** — a feature decomposing into
   multiple nodes or spanning multiple PRs goes through the gbuild plugin,
   not one hand-rolled branch; small changes go on a single branch
-  straight. Loop: `plan` → `run` → `review` → `pr`
+  straight. Loop: `plan` → `run` → `review` → `pr`. gbuild is an external
+  Claude Code plugin, not shipped in this repository; install it with
+  `claude plugin marketplace add oskarhane/oskars.ai` then
+  `claude plugin install gbuild@oskars.ai`. Without it, plan the same way by
+  hand: list the pieces and their order in the first PR's description, and
+  stack one small PR per piece (`gh stack`, above)
   - `/gbuild:plan <feature>` — chart the plan as a dependency graph in
     the Relate store: nodes with typed `INPUT`/`OUTPUT` fields +
     **mandatory concrete acceptance** (checkable by a fresh context),

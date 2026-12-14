@@ -12,17 +12,17 @@ use std::sync::Arc;
 
 use relate_core::{Error, Result, TransactionClock};
 use relate_executor::{
-    ExecRequest, QueryResult as ExecResult, RedoOp, SchemaSnapshot, StatementMark, TxMetadata,
-    WriteScratch,
+    DetachedPin, QueryResult as ExecResult, SchemaSnapshot, StatementMark, TxMetadata, WriteScratch,
 };
 use relate_planner::LogicalPlan;
 use relate_storage::PayloadTally;
 
-use super::is_retryable_refusal;
-use crate::commit::try_wal_commit;
-use crate::commit_timing::CommitTiming;
 use crate::gate::MixClass;
 use crate::{CancelToken, Connection, Value};
+
+mod commit;
+#[cfg(test)]
+mod tests;
 
 /// Why an open transaction exists (ADR-0642). The explicit `begin()`
 /// transaction is the user's: it commits at COMMIT and fails for good on a
@@ -55,34 +55,14 @@ impl TxnMode {
     }
 }
 
-/// The outcome of the commit-time existence re-check (ADR-0797) and the one
-/// home of how each outcome treats the transaction. A retryable resource
-/// refusal ([`is_retryable_refusal`], ADR-0333) — of the reservation ahead
-/// of the scan or of the workspace mid-scan; the scan only reads the overlay
-/// — is `Refused`: the transaction is untouched and the commit retryable.
-/// Every other outcome is `Ran`: a violation, a cancellation, a timeout or
-/// success, and any error besides success ends the transaction.
-enum Recheck {
-    Refused(Error),
-    Ran(Result<()>),
-}
-
-impl Recheck {
-    /// Sort a failure of the check's setup or scan: a retryable refusal
-    /// keeps the transaction, anything else ends it.
-    fn failed(error: Error) -> Self {
-        if is_retryable_refusal(&error) {
-            Self::Refused(error)
-        } else {
-            Self::Ran(Err(error))
-        }
-    }
-}
-
 /// A connection-scoped explicit transaction (ADR-0028), or the pipelined
 /// write batch ([`TxnMode::Batch`], ADR-0642) that runs on the same state.
 pub(crate) struct OpenTxn {
     mode: TxnMode,
+    /// The transaction was opened read-only (ADR-0887): its statements run
+    /// under the read access mode until it ends, whatever the connection's
+    /// own mode is — a narrowing only, the connection's mode is untouched.
+    read_only: bool,
     txn_id: u64,
     /// The transaction's write overlay; `pull_local_alive` and `dispatch`
     /// in the parent module read it too.
@@ -96,8 +76,9 @@ pub(crate) struct OpenTxn {
     /// refusal names the cause, never the explicit mode's rollback demand.
     /// `None` while the transaction is still committable.
     failure: RefCell<Option<Error>>,
-    /// The snapshot pin `Drop` releases after joining the worker.
-    pub(super) pin: relate_executor::DetachedPin,
+    /// The transaction's snapshot pin: the connection's `Drop` releases
+    /// it after joining the worker, a rollback or a commit on its way out.
+    pub(super) pin: DetachedPin,
     /// The store's ontology document captured at `BEGIN` (ADR-0121 §3):
     /// the document is store-level state, not graph-snapshot state, so the
     /// transaction's consistent read of it is pinned here — the committed
@@ -325,19 +306,6 @@ struct BatchPreState {
     tally: PayloadTally,
 }
 
-/// The drained redo of a prepared commit — the `Some` payload of
-/// [`Connection::prepare_commit`]'s `Option`: `None` is the no-op commit
-/// (nothing to flush, nothing that needs a wait shape); `Some` carries
-/// the work whose flush may be large enough to need the worker wait
-/// (ADR-0504). The routing keys on the option once — the standard
-/// vocabulary, no bespoke variant to re-match at the flush boundary, so
-/// flushing nothing is not expressible.
-pub(super) struct PreparedRedo {
-    snapshot_ts: u64,
-    txn_id: u64,
-    ops: Vec<RedoOp>,
-}
-
 /// The open transaction plus the dispatch decisions already made from it,
 /// bundled so `Connection::query_in_txn` stays under
 /// `clippy::too_many_arguments` (same trick as `ResultStamp` in `dispatch`):
@@ -365,13 +333,40 @@ impl Connection {
     /// committed before the user's transaction starts.
     pub fn begin(&mut self) -> Result<()> {
         self.commit_write_batch()?;
-        self.begin_mode(TxnMode::Explicit)
+        self.begin_mode(TxnMode::Explicit, false)
+    }
+
+    /// Start an explicit transaction whose statements all run under the read
+    /// access mode (ADR-0887, ADR-0742): a write is refused at admission with
+    /// the AccessMode error, which fails the transaction like any statement
+    /// error (ADR-0028), so the caller rolls back. The mode holds until the
+    /// transaction ends and narrows only — a connection already armed read
+    /// stays read afterwards, and a writable one is writable again.
+    ///
+    /// ```
+    /// # use relate::Database;
+    /// let db = Database::open(":memory:").unwrap();
+    /// let mut conn = db.connect().unwrap();
+    /// conn.begin_read_only().unwrap();
+    /// assert!(conn.query("CREATE (:N)").unwrap_err().to_string().contains("read access mode"));
+    /// conn.rollback().unwrap();
+    /// conn.query("CREATE (:N)").unwrap(); // the mode ended with the transaction
+    /// ```
+    pub fn begin_read_only(&mut self) -> Result<()> {
+        self.commit_write_batch()?;
+        self.begin_mode(TxnMode::Explicit, true)
+    }
+
+    /// Whether the open transaction was started read-only
+    /// ([`Self::begin_read_only`]).
+    pub(crate) fn txn_is_read_only(&self) -> bool {
+        self.txn.as_ref().is_some_and(|txn| txn.read_only)
     }
 
     /// Open the connection's one transaction state in `mode`: the
     /// explicit-transaction `begin` and the pipelined batch's lazy open
     /// (ADR-0642) share every step but the mode.
-    fn begin_mode(&mut self, mode: TxnMode) -> Result<()> {
+    fn begin_mode(&mut self, mode: TxnMode, read_only: bool) -> Result<()> {
         let _read = self.inner.read_guard()?;
         if self.txn.is_some() {
             return Err(Error::semantic("already in a transaction"));
@@ -392,6 +387,7 @@ impl Connection {
         }
         self.txn = Some(OpenTxn {
             mode,
+            read_only,
             txn_id,
             scratch: RefCell::new(scratch),
             failure: RefCell::new(None),
@@ -489,12 +485,14 @@ impl Connection {
     /// inside an open transaction of any mode it is a no-op, since that
     /// transaction already commits once — and a batch opens only when one
     /// was armed. The whole open precondition lives here; the caller does
-    /// not re-derive either half.
+    /// not re-derive either half. A store whose commit gate admits no
+    /// batch ([`crate::commit::CommitGate::checks`],
+    /// a folder store) never opens one: each statement commits on its own.
     pub(super) fn open_write_batch(&mut self) -> Result<()> {
-        if self.txn.is_some() || !self.write_batch_armed {
+        if self.txn.is_some() || !self.write_batch_armed || self.inner.commit_gate.checks() {
             return Ok(());
         }
-        self.begin_mode(TxnMode::Batch)
+        self.begin_mode(TxnMode::Batch, false)
     }
 
     /// Whether this statement runs as an auto-commit write — the routing
@@ -503,180 +501,6 @@ impl Connection {
     /// neither re-derives the conjunction as control flow.
     pub(super) fn auto_commit_write(&self, write_route: bool) -> bool {
         write_route && self.txn.is_none()
-    }
-
-    /// Publish the transaction's redo as one WAL commit and return its
-    /// commit bookmark (ADR-0502 §7): the ADR-0310 string form
-    /// `relate:<n>` of the commit timestamp the WAL boundary assigned,
-    /// `n` being the store's commit sequence — monotonically increasing
-    /// across every connection and surface, so a later commit carries a
-    /// greater `n` (compare the parsed `n`, not the strings — `relate:10`
-    /// sorts before `relate:9` lexicographically). A transaction that
-    /// committed nothing (empty redo — no write ran, or every write was a
-    /// no-op) returns `Ok(None)`: no bookmark is fabricated for a commit
-    /// that crossed no WAL boundary. The prepared half
-    /// ([`Self::prepare_commit`]) then the flush ([`Self::flush_commit`]).
-    ///
-    /// ```
-    /// use relate::Database;
-    ///
-    /// let db = Database::open(":memory:")?;
-    /// let mut conn = db.connect()?;
-    ///
-    /// // A write transaction commits: its bookmark is the commit position.
-    /// conn.begin()?;
-    /// conn.query("CREATE (:Kept)")?;
-    /// let bookmark = conn.commit()?.expect("the transaction wrote");
-    /// assert!(bookmark.starts_with("relate:"));
-    ///
-    /// // An empty transaction commits nothing: no bookmark.
-    /// conn.begin()?;
-    /// assert!(conn.commit()?.is_none());
-    /// # Ok::<(), relate::Error>(())
-    /// ```
-    pub fn commit(&mut self) -> Result<Option<String>> {
-        self.commit_mode(TxnMode::Explicit, &CancelToken::new())
-    }
-
-    /// [`Self::commit`] that a clone of `token` can stop from another
-    /// thread (ADR-0111, ADR-0797): the commit-time property-existence
-    /// re-check — the one commit step that scales with the data, run only
-    /// by a transaction that wrote a violation it later may have repaired —
-    /// polls the token per entity and answers [`Error::Cancelled`]. A
-    /// cancelled commit has decided nothing durable: the transaction
-    /// rolls back, exactly as a failed re-check does, and the connection
-    /// is usable again. Cancellation reaches only that scan: once the
-    /// redo is drained, the WAL flush is the commit's point of no return
-    /// and is not interruptible. [`Self::set_statement_timeout`] bounds the
-    /// scan the same way for [`Self::commit`], answering
-    /// [`Error::TimedOut`].
-    ///
-    /// ```
-    /// use relate::{CancelToken, Database};
-    ///
-    /// let db = Database::open(":memory:")?;
-    /// let mut conn = db.connect()?;
-    /// conn.begin()?;
-    /// conn.query("CREATE (:Kept)")?;
-    /// let token = CancelToken::new();
-    /// assert!(conn.commit_cancellable(&token)?.is_some());
-    /// # Ok::<(), relate::Error>(())
-    /// ```
-    pub fn commit_cancellable(&mut self, token: &CancelToken) -> Result<Option<String>> {
-        self.commit_mode(TxnMode::Explicit, token)
-    }
-
-    /// The prepare-then-flush tail [`Self::commit`] and
-    /// [`Self::commit_write_batch`] share: prepare `mode`'s transaction, then
-    /// flush the redo it drained, fabricating no bookmark for a no-op drain.
-    /// Each caller states its own precondition and delegates here.
-    fn commit_mode(&mut self, mode: TxnMode, token: &CancelToken) -> Result<Option<String>> {
-        match self.prepare_commit(mode, token)? {
-            Some(redo) => self.flush_commit(redo).map(Some),
-            None => Ok(None),
-        }
-    }
-
-    /// The commit's precondition-and-drain half: the health gate, the
-    /// open and unfailed transaction (a failed one is restored for the
-    /// rollback, ADR-0028), the redo drained and the snapshot pin
-    /// released. Split from the flush so the heartbeat form
-    /// ([`Self::commit_with_heartbeat`], ADR-0504) routes on the commit's
-    /// own prepared work — `None` for the no-op drain, the drained redo
-    /// otherwise — instead of a second derivation of the fact, with the
-    /// preconditions running before any worker is spawned for a doomed
-    /// flush.
-    pub(super) fn prepare_commit(
-        &mut self,
-        mode: TxnMode,
-        token: &CancelToken,
-    ) -> Result<Option<PreparedRedo>> {
-        self.inner.check_healthy()?;
-        // The caller commits its own state only: `commit` never consumes the
-        // pipelined write batch, and the batch's commit never consumes the
-        // user's transaction (ADR-0642). Both refusals run before the take,
-        // so the transaction stays in place for its owner.
-        let txn = self
-            .txn
-            .as_ref()
-            .ok_or_else(|| Error::semantic("no transaction"))?;
-        if !txn.mode.commits_as(mode) {
-            return Err(Error::semantic("no transaction"));
-        }
-        txn.refuse_if_failed()?;
-        // ADR-0797: the deferred property-existence check runs over the
-        // transaction's own overlay before anything is drained; a failed
-        // check rolls the transaction back, as a failed commit does,
-        // unless it was a retryable refusal ([`Recheck`] is the one home of
-        // the table).
-        let scan = match self.recheck_deferred_existence(txn, token) {
-            Recheck::Refused(error) => return Err(error),
-            Recheck::Ran(scan) => scan,
-        };
-        let txn = self.txn.take().expect("checked present above");
-        let snapshot_ts = txn.scratch.borrow().snapshot_ts();
-        let txn_id = txn.txn_id;
-        let pin = txn.pin;
-        let ops = txn.scratch.into_inner().take_redo();
-        self.inner.graph.release_pin(pin);
-        scan?;
-        Ok((!ops.is_empty()).then_some(PreparedRedo {
-            snapshot_ts,
-            txn_id,
-            ops,
-        }))
-    }
-
-    /// The commit-time property-existence re-check (ADR-0797) under the
-    /// commit's cancellation token, the connection's statement deadline
-    /// (ADR-0692) and a workspace reservation (ADR-0463). A transaction
-    /// that owes no check returns before any of them is set up. The
-    /// deadline's cause rewrites the cancellation as the statement's own
-    /// timeout error ([`Self::deadline_cause`]), exactly as a query's does.
-    /// What each outcome does to the transaction is [`Recheck`]'s.
-    fn recheck_deferred_existence(&self, txn: &OpenTxn, token: &CancelToken) -> Recheck {
-        let graph =
-            Self::statement_view(&self.inner.graph, Some(&txn.scratch)).with_cancel(Some(token));
-        if !relate_executor::deferred_existence_owed(&graph) {
-            return Recheck::Ran(Ok(()));
-        }
-        let _armed = self.arm_polled_sources(token);
-        let mut ledger = match self.inner.resolved.budget.reserve_floor().transpose() {
-            Ok(ledger) => ledger,
-            Err(error) => return Recheck::failed(error),
-        };
-        let _installed = ledger
-            .as_mut()
-            .map(relate_core::tokens::LedgerGuard::install);
-        match relate_executor::validate_deferred_existence(&graph) {
-            Ok(()) => Recheck::Ran(Ok(())),
-            Err(Error::Cancelled) => {
-                Recheck::Ran(Err(self.deadline_cause(token).unwrap_or(Error::Cancelled)))
-            }
-            Err(error) => Recheck::failed(error),
-        }
-    }
-
-    /// The commit's flush half: the single WAL commit of the drained
-    /// redo — `Result<String>`, the bookmark, because a `None` prepare
-    /// never reaches here: flushing nothing is not expressible in this
-    /// signature, `None` exists only in the prepare/commit contract. `&mut self` for the same reason every
-    /// worker-job closure takes it: `Connection` is `!Sync`, so a shared
-    /// borrow cannot cross to the worker (`&mut` can — the type is
-    /// `Send`).
-    pub(super) fn flush_commit(&mut self, redo: PreparedRedo) -> Result<String> {
-        // The assigned commit timestamp is the commit's bookmark (ADR-0502
-        // §7), threaded out instead of dropped. `CommitTiming::default()`
-        // attributes no PROFILE phases and `None` advances no pin.
-        let commit_ts = try_wal_commit(
-            &self.inner,
-            redo.snapshot_ts,
-            redo.txn_id,
-            redo.ops,
-            CommitTiming::default(),
-            None,
-        )?;
-        Ok(crate::commit::bookmark_string(commit_ts))
     }
 
     /// Discard uncommitted writes. Connection drop is implicit rollback.
@@ -744,19 +568,8 @@ impl Connection {
                 .with_ontology_document(txn.ontology_document.as_deref())
                 .with_transaction_clock(txn.clock)
                 .with_transaction_metadata(&txn.metadata);
-            run.target.execute(
-                &view,
-                &ExecRequest {
-                    plan: logical,
-                    params,
-                    query_text: cypher,
-                    principal: self.principal.as_deref(),
-                    batch_commit: None,
-                    // ADR-0344 phase 2: the PROFILE sink, threaded by
-                    // the caller (the dispatch's ctx, already coerced).
-                    plan_metrics: run.profile_metrics,
-                },
-            )
+            let request = self.exec_request(logical, params, cypher, run.profile_metrics);
+            run.target.execute(&view, &request)
         };
         // The statement's redo is the transaction's, and the transaction
         // commits as one WAL record: a transaction already over the cap can
@@ -771,61 +584,5 @@ impl Connection {
                 .map(|()| r)
         });
         txn.settle_statement(checked, run.mix_class)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    /// ADR-0642, ADR-0650: a failed batched statement rewinds the commit-cap
-    /// tally to its pre-statement value, so the tally stays in step with the
-    /// rolled-back redo log and the next statement measures only its own ops.
-    /// A tally reset to zero instead re-encodes the whole batch prefix on
-    /// every later statement — the re-measurement the incremental tally
-    /// exists to avoid. Asserted on the tally's own position, because the
-    /// byte total it produces is the same either way: no behaviour-only test
-    /// can see the difference.
-    #[test]
-    fn a_failed_batched_statement_leaves_the_cap_tally_in_step_with_the_log() {
-        let db = crate::Database::open_with(
-            ":memory:",
-            crate::OpenOptions {
-                wal_payload_limit: Some(1 << 20),
-                ..crate::OpenOptions::default()
-            },
-        )
-        .expect("the store opens");
-        let mut conn = db.connect().expect("the connection opens");
-        let big = "x".repeat(400 << 10);
-        let create = |conn: &mut crate::Connection, id: i64| {
-            conn.query(&format!("CREATE (:N {{id: {id}, p: '{big}'}})"))
-        };
-        conn.begin_write_batch();
-        create(&mut conn, 1).expect("the first statement fits the cap");
-        create(&mut conn, 2).expect("the second statement fits the cap");
-        let error = create(&mut conn, 3).expect_err("the third crosses the 1 MiB cap");
-        match error {
-            crate::Error::Capacity {
-                used,
-                limit,
-                kind: crate::CapacityKind::WalPayload,
-            } => assert!(
-                used > limit,
-                "the refusal carries the bytes it counted against the cap: {used} vs {limit}"
-            ),
-            other => panic!("the third statement must be refused by the WAL payload cap: {other}"),
-        }
-
-        let txn = conn.txn.as_ref().expect("the batch stays open");
-        let measured = txn.cap_tally.borrow().ops_count();
-        let in_log = txn
-            .scratch
-            .borrow()
-            .redo_since(0)
-            .map_or(0, |ops| ops.len());
-        assert!(in_log > 0, "the two accepted statements are the prefix");
-        assert_eq!(
-            measured, in_log,
-            "the refused statement's ops are rolled back, and the tally must sit at the same position"
-        );
     }
 }

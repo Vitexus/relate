@@ -8,7 +8,7 @@ use std::collections::hash_map::Entry;
 use std::mem::size_of;
 use std::sync::Arc;
 
-use relate_core::{Node, PropertyMap, Relationship, Value};
+use relate_core::{Node, PointValue, PropertyMap, Relationship, Temporal, Value};
 
 use crate::hash_seed::IdMap;
 
@@ -153,13 +153,25 @@ impl<'a> RowWalk<'a> {
     /// and register the container kinds for ownership-gated expansion.
     fn note_value(&mut self, value: &'a Value) {
         match value {
-            Value::Null
-            | Value::Bool(_)
-            | Value::Int(_)
-            | Value::Float(_)
-            | Value::Temporal(_)
-            | Value::Point(_)
-            | Value::Uuid(_) => {}
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Uuid(_) => {}
+            // The boxed payloads (ADR-0904) are one allocation each,
+            // uniquely owned by the value — noted by address like every
+            // other allocation, at the sizing policy's one figure
+            // ([`crate::memory::boxed_payload_heap`]).
+            Value::Temporal(t) => {
+                self.note_by(
+                    &**t as *const Temporal as *const u8,
+                    1,
+                    crate::memory::boxed_payload_heap(value),
+                );
+            }
+            Value::Point(p) => {
+                self.note_by(
+                    &**p as *const PointValue as *const u8,
+                    1,
+                    crate::memory::boxed_payload_heap(value),
+                );
+            }
             Value::String(text) => {
                 self.note(text, str_logical_bytes(text));
             }
@@ -203,7 +215,7 @@ impl<'a> RowWalk<'a> {
             Value::Relationship(rel) => {
                 let (id, first) = self.note(
                     rel,
-                    size_of::<Relationship>() as u64 + str_logical_bytes(&rel.rel_type),
+                    size_of::<Relationship>() as u64 + str_logical_bytes(rel.rel_type()),
                 );
                 if first {
                     self.expandable.insert(id, Expandable::Rel(rel));
@@ -263,14 +275,16 @@ impl<'a> RowWalk<'a> {
                         self.note_value(value);
                     }
                 }
-                Expandable::Node(node) => self.note_innards(&node.labels, &node.properties),
-                Expandable::Rel(rel) => self.note_properties(&rel.properties),
+                Expandable::Node(node) => {
+                    self.note_innards(node.labels_arc(), node.properties_arc())
+                }
+                Expandable::Rel(rel) => self.note_properties(rel.properties_arc()),
                 Expandable::Path(path) => {
                     for node in &path.nodes {
-                        self.note_innards(&node.labels, &node.properties);
+                        self.note_innards(node.labels_arc(), node.properties_arc());
                     }
                     for rel in &path.rels {
-                        self.note_properties(&rel.properties);
+                        self.note_properties(rel.properties_arc());
                     }
                 }
             }
@@ -341,7 +355,7 @@ fn path_rel_type_figure(path: &relate_core::Path) -> u64 {
     NOTE_OPS.with(|ops| ops.set(ops.get() + 1));
     path.rels
         .iter()
-        .map(|rel| str_logical_bytes(&rel.rel_type))
+        .map(|rel| str_logical_bytes(rel.rel_type()))
         .sum()
 }
 

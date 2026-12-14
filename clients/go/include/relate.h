@@ -70,6 +70,11 @@
  *   connections may be used from distinct threads. Because every failure
  *   travels with the call that produced it, the error channel is
  *   async-safe: a call run on a worker thread reports its own error.
+ *   The one exception is the cancel handle: relate_cancel_handle_cancel
+ *   may be called from any thread, concurrently with a call running on
+ *   the handle's connection (that is its purpose). Taking the handle with
+ *   relate_conn_cancel_handle follows the connection rule above, so take
+ *   it before the connection is shared with the canceller's thread.
  *
  * Panic safety:
  *   Every entry point catches Rust panics at the FFI boundary (an unwind
@@ -110,12 +115,12 @@ void relate_free_string(char *s);
  * RELATE_OK = 0, RELATE_ERROR = 1.
  *
  * Handle ownership: close the database with relate_database_close(),
- * disconnect the connection with relate_disconnect(), and destroy
- * every query result with relate_destroy_result(). Only
- * relate_destroy_result() accepts NULL as a no-op; passing NULL to
- * relate_database_close() or relate_disconnect() returns
- * RELATE_ERROR (no detail — the error_json channel belongs to the
- * fallible calls below).
+ * disconnect the connection with relate_disconnect(), free every
+ * cancel handle with relate_cancel_handle_free(), and destroy every
+ * query result with relate_destroy_result(). relate_cancel_handle_free()
+ * and relate_destroy_result() accept NULL as a no-op; passing NULL to relate_database_close() or
+ * relate_disconnect() returns RELATE_ERROR (no detail — the
+ * error_json channel belongs to the fallible calls below).
  *
  * Values: result cells are read through the typed value walker below
  * (ADR-0502 §1) — relate_value_at() and the relate_value_*
@@ -131,6 +136,7 @@ void relate_free_string(char *s);
  */
 typedef struct relate_database_s *relate_database;
 typedef struct relate_connection_s *relate_connection;
+typedef struct relate_cancel_handle_s *relate_cancel_handle;
 typedef struct relate_query_result_s *relate_query_result;
 typedef struct relate_params_s *relate_params;
 typedef enum relate_status {
@@ -145,6 +151,34 @@ typedef enum relate_status {
  * relate_free_string().
  */
 relate_status relate_database_open(const char *uri, relate_database *out, char **error_json);
+
+/*
+ * The writable open carrying a create mode (ADR-0890), the ABI spelling of
+ * the Rust OpenOptions::create field. Explicit values: the ABI never
+ * depends on declaration order. relate_database_open stays the
+ * RELATE_CREATE_IF_MISSING spelling and is unchanged.
+ *
+ *   RELATE_CREATE_IF_MISSING    adopt an existing store, create a missing
+ *                               one (today's behavior)
+ *   RELATE_CREATE_MUST_EXIST    never create: a missing store fails with
+ *                               kind "StoreNotFound", a zero-length .rl
+ *                               file with the invalid-store-file refusal —
+ *                               never initialized as a fresh store
+ *   RELATE_CREATE_MUST_NOT_EXIST create only: an existing store fails with
+ *                               kind "StoreAlreadyExists"; of N concurrent
+ *                               opens exactly one wins
+ *
+ * An unknown enum value is a refused call (the error channel carries the
+ * boundary refusal). Same out-param and error channel rules as
+ * relate_database_open.
+ */
+typedef enum relate_create_mode {
+    RELATE_CREATE_IF_MISSING = 0,
+    RELATE_CREATE_MUST_EXIST = 1,
+    RELATE_CREATE_MUST_NOT_EXIST = 2
+} relate_create_mode;
+relate_status relate_database_open_with_create(const char *uri, relate_create_mode mode,
+                                               relate_database *out, char **error_json);
 
 /*
  * Open an existing database without writing, checkpointing, or creating a
@@ -240,6 +274,60 @@ relate_status relate_conn_set_namespace(relate_connection conn, const char *name
  * (Bolt, HTTP, MCP) default to 30 s.
  */
 relate_status relate_conn_set_statement_timeout(relate_connection conn, uint64_t timeout_ms, char **error_json);
+
+/*
+ * The connection's access mode (ADR-0742, ADR-0887). Under
+ * RELATE_ACCESS_READ the plan gate refuses, at admission and before any
+ * work, every statement that would change the graph or the catalog (a
+ * CREATE/SET/DELETE/MERGE, a writing CALL { ... }, schema statements,
+ * db.createLabel, db.checkpoint, EXPLAIN of a write): the statement's
+ * relate_query_result is an error result with the code
+ *   Neo.ClientError.Statement.AccessMode   (GQLSTATUS 42N02)
+ * and the connection stays usable. Reads, SHOW and EXPLAIN of a read run.
+ * This is a different class from a read-only open's refusal
+ * (WriteOnReadOnlyAccessDatabase, 42N18), which the setter never lifts:
+ * RELATE_ACCESS_WRITE on a read-only handle still refuses writes.
+ *
+ * The setter is sticky, beside the statement timeout: it holds until set
+ * again, and a caller that arms it for one statement or transaction
+ * restores the mode it read with relate_conn_access_mode (the language
+ * clients wrap this in a scoped helper). An unknown mode fails with
+ * RELATE_ERROR.
+ */
+typedef enum relate_access_mode {
+    RELATE_ACCESS_WRITE = 0,
+    RELATE_ACCESS_READ = 1
+} relate_access_mode;
+
+relate_status relate_conn_set_access_mode(relate_connection conn, int32_t mode, char **error_json);
+
+/*
+ * The mode armed by relate_conn_set_access_mode: RELATE_ACCESS_WRITE (0,
+ * the default) or RELATE_ACCESS_READ (1); -1 for a NULL or poisoned
+ * connection.
+ */
+int relate_conn_access_mode(relate_connection conn);
+
+/*
+ * Cancel handle (ADR-0906): ends the statement running on a connection from
+ * another thread. Each relate_conn_cancel_handle call (serialized with the
+ * connection's other calls, like any call on it) returns a fresh handle onto
+ * the same connection, which the caller frees with relate_cancel_handle_free
+ * (NULL is a no-op). relate_cancel_handle_cancel is safe from any thread,
+ * concurrently with a running statement, and takes no connection lock: the running statement ends at its next poll with
+ * an ordinary cancellation (the same error result a cancelled statement
+ * always carries, never a timeout), and the connection stays usable. A
+ * cancel while no statement is running is dropped, not remembered, so a
+ * late cancel never aborts the next statement; the caller learns the
+ * outcome from the statement's own result. A cancelled statement inside an
+ * explicit transaction fails it like any failed statement (roll it back).
+ * A handle may outlive relate_disconnect of its connection, where cancelling
+ * it does nothing. Freeing a handle twice, or using it after freeing it, is
+ * undefined behaviour.
+ */
+relate_status relate_conn_cancel_handle(relate_connection conn, relate_cancel_handle *out, char **error_json);
+void relate_cancel_handle_cancel(relate_cancel_handle handle);
+void relate_cancel_handle_free(relate_cancel_handle handle);
 
 relate_status relate_disconnect(relate_connection conn);
 

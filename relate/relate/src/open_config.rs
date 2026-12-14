@@ -3,6 +3,7 @@
 //! (ADR-0470), and the ADR-0209 bulk-write batch knobs. Checkpoint
 //! execution stays in [`crate::checkpoint`].
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use relate_core::{
@@ -28,20 +29,52 @@ fn env_setting(key: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn resolve_snapshot_codec(opts: &OpenOptions) -> Result<Option<SnapshotCodecKind>> {
-    if let Some(kind) = opts.snapshot_codec {
-        return Ok(Some(kind));
-    }
-    match env_setting("RELATE_SNAPSHOT_FORMAT") {
-        Some(s) => Ok(Some(s.parse()?)),
-        None => Ok(None),
-    }
+/// The snapshot codec this open requests and the codec-specific
+/// open-time configuration it carries (ADR-0460, ADR-0834), resolved in
+/// one pass: the configuration (the markdown vault's body properties, or
+/// the folder codec), then the requested codec (the option, else
+/// `RELATE_SNAPSHOT_FORMAT`) — judged against the configuration through
+/// the configuration's own codec match, or, with none requested, the
+/// codec the configuration selects (a folder codec opens only a folder
+/// store).
+pub(crate) fn resolve_codec_and_config(
+    opts: &OpenOptions,
+) -> Result<(Option<SnapshotCodecKind>, Option<CodecOpenConfig>)> {
+    let config = resolve_codec_config(opts)?;
+    let requested = match opts.snapshot_codec {
+        Some(kind) => Some(kind),
+        None => env_setting("RELATE_SNAPSHOT_FORMAT")
+            .map(|s| s.parse())
+            .transpose()?,
+    };
+    let codec = match (&config, requested) {
+        (Some(config), Some(requested)) => {
+            config.ensure_matches(requested)?;
+            Some(requested)
+        }
+        (Some(config), None) => config.selected_codec(),
+        (None, requested) => requested,
+    };
+    Ok((codec, config))
 }
 
-/// The codec-specific open-time configuration this open carries
-/// (ADR-0460): the markdown vault's body properties.
-pub(crate) fn resolve_codec_config(opts: &OpenOptions) -> Result<Option<CodecOpenConfig>> {
-    Ok(resolve_markdown_bodies(opts)?.map(CodecOpenConfig::MarkdownBodies))
+/// The codec-specific open-time configuration this open carries: the
+/// markdown vault's body properties (ADR-0460), or the folder codec
+/// (ADR-0834). Both at once is the body configuration set on the
+/// folder store the folder codec selects — refused with the
+/// configuration's own set-but-ignored error.
+fn resolve_codec_config(opts: &OpenOptions) -> Result<Option<CodecOpenConfig>> {
+    if let Some(codec) = &opts.folder_codec {
+        crate::folder_codec::check_name(codec.info())?;
+    }
+    let bodies = resolve_markdown_bodies(opts)?.map(CodecOpenConfig::MarkdownBodies);
+    match (&opts.folder_codec, bodies) {
+        (Some(_), Some(bodies)) => Err(bodies.mismatch_error(SnapshotCodecKind::Folder)),
+        (Some(codec), None) => Ok(Some(CodecOpenConfig::Folder(
+            relate_storage::FolderOpen::new(Arc::clone(codec)),
+        ))),
+        (None, bodies) => Ok(bodies),
+    }
 }
 
 /// The markdown vault's body-property configuration (ADR-0460): the
@@ -548,6 +581,25 @@ pub(crate) fn resolve_preflight_preview(opts: &OpenOptions) -> Result<PreflightP
         env: preview_features_from_setting(std::env::var(relate_core::PREVIEW_ENV_VAR))?,
         option: opts.preview,
     })
+}
+
+/// Pre-open preview features known before opening `uri` (ADR-0371, ADR-0719):
+/// resolves `RELATE_PREVIEW` (failing loud on unknown names or non-UTF-8
+/// values), joins `opts.preview`, and peeks any directory-store `relate.yaml`
+/// through [`relate_storage::peek_preflight_config`]. Returns `Ok(None)` when
+/// `uri` names a `.rl` bundle or a remote scheme (both may carry store config
+/// that only open reads), and `Ok(Some(features))` for existing directory
+/// stores, memory URIs, or nonexistent local paths.
+#[doc(hidden)]
+pub fn preflight_preview_features(
+    uri: &str,
+    opts: &OpenOptions,
+) -> Result<Option<PreviewFeatures>> {
+    let preflight = resolve_preflight_preview(opts)?;
+    let Some(declared) = relate_storage::peek_preflight_config(uri)? else {
+        return Ok(None);
+    };
+    Ok(Some(preflight.complete(declared.preview()).union()))
 }
 
 /// The diagnostic pattern-engine switch (ADR-0519) from an already-read

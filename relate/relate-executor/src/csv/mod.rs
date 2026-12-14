@@ -21,7 +21,7 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use relate_core::{strip_leading_bom, Result};
 
@@ -87,40 +87,31 @@ pub(crate) struct CsvReader<'a> {
     reads: Cell<usize>,
 }
 
+fn canned_fixture() -> &'static (String, Arc<str>) {
+    static FIXTURE: OnceLock<(String, Arc<str>)> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let key = remote::RemoteUrl::parse(CIP202_ARTISTS_URL)
+            .expect("the fixture URL is an http(s) URL")
+            .canonical();
+        (key, Arc::from(CIP202_ARTISTS_CSV))
+    })
+}
+
 impl<'a> CsvReader<'a> {
     pub(crate) fn new(policy: &'a CsvPolicy) -> Self {
-        let reader = Self {
+        Self {
             policy,
             source_memo: RefCell::new(HashMap::new()),
             canonical_memo: RefCell::new(HashMap::new()),
             #[cfg(test)]
             reads: Cell::new(0),
-        };
-        reader.seed_canned_sources();
-        reader
+        }
     }
 
-    /// Start a top-level statement on this view. Internal seeded execution
-    /// keeps both memos intact for the duration of that statement.
+    /// Start a top-level statement on this view.
     pub(crate) fn begin_statement(&self) {
         self.source_memo.borrow_mut().clear();
         self.canonical_memo.borrow_mut().clear();
-        self.seed_canned_sources();
-    }
-
-    /// Seed the canned dialect fixtures into the source memo, so `load`
-    /// keeps one uniform flow — memo hit, then the confinement policy —
-    /// with no fixture check bolted onto the read path. The canned data is
-    /// immutable and never a physical read.
-    fn seed_canned_sources(&self) {
-        // Under the same canonical rule `load` keys by, so the two producers
-        // of a memo key cannot drift.
-        let key = remote::RemoteUrl::parse(CIP202_ARTISTS_URL)
-            .expect("the fixture URL is an http(s) URL")
-            .canonical();
-        self.source_memo
-            .borrow_mut()
-            .insert(key, Arc::from(CIP202_ARTISTS_CSV));
     }
 
     pub(crate) fn load(&self, source: &str) -> Result<Arc<str>> {
@@ -136,6 +127,10 @@ impl<'a> CsvReader<'a> {
         };
         if let Some(text) = self.source_memo.borrow().get(key.as_ref()) {
             return Ok(text.clone());
+        }
+        let (canned_key, canned_text) = canned_fixture();
+        if key.as_ref() == canned_key.as_str() {
+            return Ok(Arc::clone(canned_text));
         }
         let text = match &remote {
             Some(url) => self.load_remote(url, &key)?,
@@ -201,7 +196,10 @@ pub(crate) fn local_file_url(path: &std::path::Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::errors::{byte_limit_exceeded, credentials_refused, malformed_url, not_enabled};
+    use super::errors::{
+        byte_limit_exceeded, credentials_refused, local_files_not_enabled, malformed_url,
+        not_enabled,
+    };
     use super::policy::unavailable;
     use super::*;
     use std::fs;
@@ -474,13 +472,16 @@ mod tests {
         let remote = StubRemote::serving(b"remote\n");
         let policy = CsvPolicy::default().with_remote(remote.clone());
         let reader = CsvReader::new(&policy);
-        // No root: every local spelling stays denied, and none is sent out.
-        for source in [
-            "rows.csv",
-            "dir/rows.csv",
-            "file:///tmp/rows.csv",
-            "ftp://example.org/rows.csv",
-        ] {
+        // No root: every local spelling stays denied with the enable hint,
+        // any other scheme keeps the generic denial, and none is sent out.
+        for source in ["rows.csv", "dir/rows.csv", "file:///tmp/rows.csv"] {
+            assert_eq!(
+                reader.load(source).unwrap_err(),
+                local_files_not_enabled(),
+                "{source}"
+            );
+        }
+        for source in ["ftp://example.org/rows.csv", "rows.csv?x=1", "rows.csv#top"] {
             assert_eq!(reader.load(source).unwrap_err(), unavailable(), "{source}");
         }
         assert!(remote.calls().is_empty());

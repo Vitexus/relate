@@ -43,7 +43,7 @@ fn unbootstrapped_native_vault_opens_readonly_with_zero_disk_mutations() {
 #[test]
 fn unbootstrapped_vault_evidence_admits_ontology_files_and_store_config() {
     type VaultSetup = fn(&Path);
-    let cases: [(&str, VaultSetup); 3] = [
+    let cases: [(&str, VaultSetup); 4] = [
         ("ontology.yaml", |root| {
             write_file(
                 &root.join("ontology.yaml"),
@@ -54,6 +54,16 @@ fn unbootstrapped_vault_evidence_admits_ontology_files_and_store_config() {
             write_file(
                 &root.join("ontology.json"),
                 br#"{"version":"1","nodes":[],"relationships":[]}"#,
+            );
+        }),
+        ("relate.yaml folder.ontology", |root| {
+            write_file(
+                &root.join("relate.yaml"),
+                b"version: 1\nfolder:\n  ontology: schema/custom.yaml\n",
+            );
+            write_file(
+                &root.join("schema/custom.yaml"),
+                b"version: \"1\"\nnodes: []\nrelationships: []\n",
             );
         }),
         ("relate.yaml markdown.ontology", |root| {
@@ -277,16 +287,16 @@ fn caller_supplied_vfs_opens_unbootstrapped_markdown_readonly_without_mutations(
 }
 
 #[test]
-fn caller_supplied_vfs_bootstrapped_markdown_without_wal_fails_closed() {
-    // A caller VFS holding a published markdown sidecar manifest without a WAL
-    // is a bootstrapped store with a missing WAL — never an unbootstrapped
-    // vault — so it must fail closed per ADR-0136 rather than attaching an
-    // empty virtual WAL.
+fn caller_supplied_vfs_bootstrapped_markdown_without_wal_opens_as_an_empty_log() {
+    // A caller VFS holding a published markdown sidecar manifest and nothing
+    // under its WAL prefix (`wal`; the sidecar's native `.relate/wal` is not
+    // what a caller-supplied VFS reads) is a bootstrapped store with no WAL
+    // segment — never an unbootstrapped vault — so it opens as an empty log at
+    // the checkpoint (ADR-0884) rather than attaching an empty virtual WAL.
+    // A VFS lists a missing directory as empty, so the two are one case here.
     let dir = tempfile::tempdir().unwrap();
     let vault = seed_markdown_wikilink_vault(dir.path());
     drop(open_markdown(&vault).unwrap());
-    std::fs::remove_dir_all(vault.join(super::WAL_DIR)).unwrap();
-
     let durable_vfs: Arc<dyn Vfs> = Arc::new(crate::NativeVfs::new(vault));
     let target = StoreTarget::from_vfs_with_codec_opening(
         Arc::clone(&durable_vfs),
@@ -296,20 +306,21 @@ fn caller_supplied_vfs_bootstrapped_markdown_without_wal_fails_closed() {
     )
     .unwrap();
     assert!(!target.wal_is_memory());
-    let err = open_store_readonly::<relate_executor::Graph>(&target)
-        .err()
-        .expect("bootstrapped durable markdown VFS without WAL must fail closed");
-    assert!(
-        err.to_string()
-            .contains("read-only open requires an existing WAL"),
-        "{err}"
-    );
+    // A bootstrapped vault has a published manifest, so a missing WAL is an
+    // empty log at the checkpoint (ADR-0884), not an unbootstrapped store.
+    open_store_readonly::<relate_executor::Graph>(&target)
+        .expect("bootstrapped durable markdown VFS without WAL opens as an empty log");
 
     // Likewise, a VFS holding WAL segments under `.relate/wal` (native layout)
     // is not unbootstrapped and must not silently attach an empty virtual WAL.
     let native_wal_vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
     crate::vfs::atomic_write(&*native_wal_vfs, "Person/Ada.md", b"---\nname: Ada\n---\n").unwrap();
-    crate::Wal::open(Arc::clone(&native_wal_vfs), super::WAL_DIR, 0).unwrap();
+    crate::Wal::open(
+        Arc::clone(&native_wal_vfs),
+        crate::codec::sidecar::WAL_DIR,
+        0,
+    )
+    .unwrap();
     let target = StoreTarget::from_vfs_with_codec_opening(
         Arc::clone(&native_wal_vfs),
         SnapshotCodecKind::Markdown,

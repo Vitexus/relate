@@ -11,16 +11,15 @@ pub use capacity::CapacityKind;
 
 mod detail;
 use detail::{
-    arithmetic_detail, database_not_found_detail, graph_not_found_text,
-    invalid_argument_type_display, kind_prefixed, requires_boolean_detail, token_prefixed,
-    truncation_unit_display, type_error_display, type_error_variant_display, uniqueness_detail,
-    CONSTRAINT_VALIDATION_FAILED,
+    arithmetic_detail, database_not_found_detail, destination_exists_text, graph_not_found_text,
+    invalid_argument_type_display, kind_prefixed, requires_boolean_detail, store_not_found_text,
+    token_prefixed, truncation_unit_display, type_error_display, type_error_variant_display,
+    uniqueness_detail, vector_dimension_mismatch_display, CONSTRAINT_VALIDATION_FAILED,
 };
 pub use detail::{
-    destination_exists_text, expected_type_detail, invalid_argument_text,
-    map_entity_mismatch_detail, negate_mismatch_detail, negative_page_bound_text,
-    number_out_of_range_text, uniqueness_violation_detail, NEGATIVE_PAGE_BOUND_DETAIL,
-    SUBSCRIPT_LIST_OR_MAP_DETAIL,
+    expected_type_detail, invalid_argument_text, map_entity_mismatch_detail,
+    negate_mismatch_detail, negative_page_bound_text, number_out_of_range_text,
+    uniqueness_violation_detail, NEGATIVE_PAGE_BOUND_DETAIL, SUBSCRIPT_LIST_OR_MAP_DETAIL,
 };
 
 mod faults;
@@ -66,14 +65,22 @@ pub enum Error {
         detail: String,
     },
     /// A uniqueness-constraint violation raised by constraint validation,
-    /// carrying the violated constraint's name typed, so consumers match the
-    /// class and read the name without parsing the rendered message. The
-    /// Display text is byte-identical to the historical
-    /// `Semantic("ConstraintValidationFailed: `<name>` uniqueness")`
-    /// rendering — stored text, bindings classification and pinned messages
-    /// do not move.
-    #[error("semantic error: {}", uniqueness_violation_detail(name))]
-    UniquenessViolation { name: String },
+    /// carrying the violated constraint's name, label (the relationship type
+    /// for a relationship constraint) and property keys typed, so consumers
+    /// match the class and read them without parsing the rendered message.
+    /// The Display text keeps the pinned
+    /// `ConstraintValidationFailed: `<name>` uniqueness` prefix and appends
+    /// `(label `L`, properties `p`, …)` (ADR-0913). It never carries a
+    /// property value.
+    #[error(
+        "semantic error: {}",
+        uniqueness_violation_detail(name, label, properties)
+    )]
+    UniquenessViolation {
+        name: String,
+        label: String,
+        properties: Vec<String>,
+    },
     /// A constraint the statement created (or re-derived) failed its data
     /// check, carrying the wrapped rule failure's bare detail. The creation
     /// condition is a documented GQLSTATUS (`50N11`) of its own and outranks
@@ -145,6 +152,18 @@ pub enum Error {
     DatabaseNotFound { name: String },
     #[error("{}", type_error_display(.0))]
     Type(String),
+    /// A vector search whose query vector has a different dimension from
+    /// the index's configured one, carrying the index name and both
+    /// dimensions typed. Display is live's
+    /// `Vector index '<name>' has a configured dimensionality of <n>, but
+    /// the provided vector has dimension <m>.` under the type family's
+    /// prefix; the class, code and stage stay the type family's.
+    #[error("{}", vector_dimension_mismatch_display(index, *configured, *query))]
+    VectorDimensionMismatch {
+        index: String,
+        configured: usize,
+        query: usize,
+    },
     /// An arithmetic failure raised while evaluating an expression
     /// (ADR-0307). The Display text is the historical rendering of each
     /// [`ArithmeticFailure`], composed here from the shared Type-class
@@ -215,16 +234,51 @@ pub enum Error {
     /// The exclusive-create refusal (ADR-0161, ADR-0836): the destination
     /// a publish was about to create already exists. The class travels
     /// as data so the publish layers frame it with their verb without
-    /// scanning the rendered text for a prefix; Display keeps the
-    /// historical [`Self::Storage`] rendering of the same refusal, so
-    /// stored text and pinned messages do not move. The payload names
-    /// the existing destination where one is addressable — a host path —
-    /// and is `None` for a caller-supplied pool.
-    #[error("storage error: {}", destination_exists_text(detail.as_deref()))]
+    /// scanning the rendered text for a prefix; the verb itself is data
+    /// too (ADR-0890 decision 3: the refusal stays typed where a
+    /// publish re-frames it, so its kind is the one
+    /// [`Self::StoreNotFound`]-tier token the bindings report).
+    /// Display keeps the historical [`Self::Storage`] rendering of the
+    /// same refusal — verb or no verb — so stored text and pinned
+    /// messages do not move. The payload names the existing
+    /// destination where one is addressable — a host path — and is
+    /// `None` for a caller-supplied pool.
+    #[error("storage error: {}", destination_exists_text(*verb, detail.as_deref()))]
     DestinationExists {
+        /// The publish verb that framed this refusal — `clone`,
+        /// `snapshot`, `restore` — where one did; `None` for the bare
+        /// exclusive create.
+        verb: Option<&'static str>,
         /// The existing destination, where addressable.
         detail: Option<String>,
     },
+    /// The store-not-found refusal (ADR-0890): a `MustExist` open of a
+    /// store that is not there — never created by the refusal, unlike
+    /// the adopt-or-create open. The payload names the missing store
+    /// where one is addressable — a host path — and is `None` for a
+    /// caller-supplied pool. Display mirrors the
+    /// [`Self::DestinationExists`] shape: the historical `Storage`
+    /// rendering with the one body spelling
+    /// ([`store_not_found_text`]).
+    #[error("storage error: {}", store_not_found_text(detail.as_deref()))]
+    StoreNotFound {
+        /// The missing store's path, where addressable.
+        detail: Option<String>,
+    },
+    /// A folder codec's refusal (ADR-0834, ADR-0837): the codec cannot read
+    /// the folder, or cannot express the graph state a commit would leave
+    /// in its files. The codec's kind travels typed.
+    #[error("folder codec '{codec}': {error}")]
+    CodecRefused {
+        codec: String,
+        error: relate_model::folder_codec::CodecError,
+    },
+    /// The folder codec a store names could not be resolved for the open
+    /// (ADR-0834): no provider, an unknown name, a codec the open supplies
+    /// or the sidecar records under another name, or a codec outside the
+    /// store's pin. The reason travels typed and names the codec.
+    #[error("{0}")]
+    CodecUnresolved(relate_model::folder_codec::CodecResolveError),
     /// A persistent database is already owned by another independent opener.
     #[error("storage locked: {0}")]
     Locked(String),
@@ -272,6 +326,24 @@ impl Error {
                 span,
                 position: None,
             },
+        }
+    }
+
+    /// Attaches `span` to this error when present, leaving it unlocated on
+    /// `None` (ADR-0800).
+    ///
+    /// ```
+    /// use relate_core::Error;
+    /// use relate_model::Span;
+    ///
+    /// let span = Span::new(7, 8);
+    /// assert_eq!(Error::semantic("bad").at_option(Some(span)).span(), Some(span));
+    /// assert_eq!(Error::semantic("bad").at_option(None).span(), None);
+    /// ```
+    pub fn at_option(self, span: Option<relate_model::Span>) -> Self {
+        match span {
+            Some(span) => self.at(span),
+            None => self,
         }
     }
 
@@ -366,6 +438,17 @@ impl Error {
         Self::Syntax(msg.into())
     }
 
+    /// The rejection of a non-map `point()` argument — one spelling for the
+    /// planner's compile-time shape rule and the executor's runtime backstop
+    /// (`spatial::point_construct`), which report the same SyntaxError class
+    /// with the same text, so the two layers cannot drift.
+    pub fn point_requires_a_map() -> Self {
+        Self::syntax(kind_prefixed(
+            ErrorKind::InvalidArgumentType,
+            "point() requires a map, node, or relationship",
+        ))
+    }
+
     pub fn semantic(msg: impl Into<String>) -> Self {
         Self::Semantic(msg.into())
     }
@@ -414,10 +497,19 @@ impl Error {
         Self::argument_value_fault(ArgumentFault::Overflow, detail)
     }
 
-    /// A uniqueness violation naming the violated constraint — the typed
-    /// counterpart of the pinned `ConstraintValidationFailed` message text.
-    pub fn uniqueness_violation(name: impl Into<String>) -> Self {
-        Self::UniquenessViolation { name: name.into() }
+    /// A uniqueness violation naming the violated constraint, its label and
+    /// its property keys — the typed counterpart of the pinned
+    /// `ConstraintValidationFailed` message text (ADR-0913).
+    pub fn uniqueness_violation(
+        name: impl Into<String>,
+        label: impl Into<String>,
+        properties: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self::UniquenessViolation {
+            name: name.into(),
+            label: label.into(),
+            properties: properties.into_iter().map(Into::into).collect(),
+        }
     }
 
     /// A constraint a statement created failed its data check, carrying the
@@ -642,6 +734,20 @@ impl Error {
         Self::Type(msg.into())
     }
 
+    /// The one constructor of the vector-search dimension rejection: the
+    /// index name, its configured dimension and the query vector's.
+    pub fn vector_dimension_mismatch(
+        index: impl Into<String>,
+        configured: usize,
+        query: usize,
+    ) -> Self {
+        Self::VectorDimensionMismatch {
+            index: index.into(),
+            configured,
+            query,
+        }
+    }
+
     /// A temporal truncation unit finer than the truncated kind carries
     /// ([`Self::TruncationUnit`] under [`TruncationCondition::TooSmall`]):
     /// the detail is the reference too-small message (live's `Unit too
@@ -693,88 +799,6 @@ impl Error {
         Self::Conflict
     }
 
-    /// The live graph + index refusal: the batch's refusable share,
-    /// `requested` bytes (GC-reclaimed spill excluded), on top of `used`
-    /// would cross `limit` (ADR-0817).
-    pub fn capacity(used: u64, limit: u64, requested: u64) -> Self {
-        Self::Capacity {
-            used,
-            limit,
-            kind: CapacityKind::Graph { requested },
-        }
-    }
-
-    /// The ADR-0463 expression refusal: one allocation of `bytes` exceeds
-    /// `limit`. The Display is the plain-language line the user sees — what
-    /// was built, in MB/GB, and the one action — never the internal
-    /// bytes/slots vocabulary.
-    pub fn capacity_expression(bytes: u64, limit: u64) -> Self {
-        Self::Capacity {
-            used: bytes,
-            limit,
-            kind: CapacityKind::Expression,
-        }
-    }
-
-    /// The ADR-0494 per-record WAL payload cap refusal: the bounded
-    /// serializer stopped at `counted` bytes — a lower bound of the record
-    /// the statement tried to commit — against the `limit` the check
-    /// consulted (the store's resolved `wal_payload_limit`, defaulting to
-    /// [`Self::WAL_PAYLOAD_CAP_BYTES`], ADR-0650).
-    pub fn capacity_wal_payload(counted: u64, limit: u64) -> Self {
-        Self::Capacity {
-            used: counted,
-            limit,
-            kind: CapacityKind::WalPayload,
-        }
-    }
-
-    /// The shortest-path endpoint refusal: the bounded candidate scan
-    /// stopped at `counted` matches (a lower bound) against the `limit` it
-    /// consulted.
-    pub fn capacity_seek_candidates(counted: u64, limit: u64) -> Self {
-        Self::Capacity {
-            used: counted,
-            limit,
-            kind: CapacityKind::SeekCandidates,
-        }
-    }
-
-    /// The ADR-0599 per-node type refusal: one node would reach `counted`
-    /// distinct relationship types in a single direction, over the span
-    /// length's structural `limit`.
-    pub fn capacity_adjacency_types(counted: u64, limit: u64) -> Self {
-        Self::Capacity {
-            used: counted,
-            limit,
-            kind: CapacityKind::AdjacencyTypes,
-        }
-    }
-
-    /// The ADR-0599 sealed-arena refusal: one direction's arena streams
-    /// plus the batch's growth stand at `counted`, over the entry offset's
-    /// structural `limit`.
-    pub fn capacity_sealed_arena(counted: u64, limit: u64) -> Self {
-        Self::Capacity {
-            used: counted,
-            limit,
-            kind: CapacityKind::SealedArena,
-        }
-    }
-
-    /// The ADR-0628 plan-wire budget refusal: a plan tree nesting past
-    /// [`MAX_PLAN_WIRE_DEPTH`](crate::convert::MAX_PLAN_WIRE_DEPTH)
-    /// container levels, refused at the plan-wire crossing. `used` is the
-    /// level the crossing stopped at (a lower bound of the plan's true
-    /// depth), `limit` the budget.
-    pub fn capacity_plan_wire(used: u64, limit: u64) -> Self {
-        Self::Capacity {
-            used,
-            limit,
-            kind: CapacityKind::PlanWire,
-        }
-    }
-
     /// A processing control refused work. The display text names the
     /// control and the configured limit.
     pub fn resource_limit(name: &'static str, limit: u64, retryable: bool) -> Self {
@@ -814,6 +838,17 @@ impl Error {
         Self::Storage(msg.into())
     }
 
+    /// A folder codec's refusal, naming the codec's format.
+    pub fn codec_refused(
+        codec: impl Into<String>,
+        error: relate_model::folder_codec::CodecError,
+    ) -> Self {
+        Self::CodecRefused {
+            codec: codec.into(),
+            error,
+        }
+    }
+
     pub fn io(msg: impl Into<String>) -> Self {
         Self::Io(msg.into())
     }
@@ -832,7 +867,7 @@ impl Error {
     /// classify and re-render the legacy bare text without re-spelling
     /// them. The detail borrows where the variant stores it verbatim and is
     /// owned where Display composes it (the uniqueness violation's
-    /// `` `<name>` uniqueness ``, the CE `Graph not found: <name>`).
+    /// `` `<name>` uniqueness (label …, properties …) ``, the CE `Graph not found: <name>`).
     /// [`Error::ArgumentValue`] and [`Error::TruncationUnit`] are the two
     /// exceptions to the first element being a class: their token is the
     /// *kind* the variant's typed condition carries (the argument
@@ -842,9 +877,13 @@ impl Error {
     /// `None` for every other class.
     pub fn typed_detail(&self) -> Option<(&'static str, Cow<'_, str>)> {
         match self.unlocated() {
-            Error::UniquenessViolation { name } => Some((
+            Error::UniquenessViolation {
+                name,
+                label,
+                properties,
+            } => Some((
                 CONSTRAINT_VALIDATION_FAILED,
-                Cow::Owned(uniqueness_detail(name)),
+                Cow::Owned(uniqueness_detail(name, label, properties)),
             )),
             Error::ArgumentValue { fault, detail } => {
                 Some((fault.kind().as_str(), Cow::Borrowed(detail.as_str())))

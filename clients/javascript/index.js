@@ -12,6 +12,11 @@ const {
   connect_namespace,
   conn_set_namespace,
   conn_set_statement_timeout,
+  conn_cancel_handle,
+  cancel_handle_cancel,
+  cancel_handle_free,
+  conn_set_access_mode,
+  conn_access_mode,
   disconnect,
   query_params,
   classify_params,
@@ -48,6 +53,8 @@ const {
   errorFromJson,
 } = require("./errors");
 const { decodeQueryType, decodeNamespace } = require("./metadata");
+// RELATE_ACCESS_READ of the C ABI's relate_access_mode (ADR-0887).
+const ACCESS_READ = 1;
 // The two directions of the typed value channel (values.js): the walker
 // decode for cells, the builder for parameters, one class vocabulary.
 const {
@@ -432,7 +439,14 @@ class Database {
       err
     );
     if (rc !== 0) throw takeError("connect_namespace", err);
-    return new Connection(out[0]);
+    const conn = out[0];
+    // The connection's cancel handle (ADR-0906), taken once at connect.
+    const cancelOut = [null];
+    if (conn_cancel_handle(conn, cancelOut, err) !== 0) {
+      disconnect(conn);
+      throw takeError("conn_cancel_handle", err);
+    }
+    return new Connection(conn, cancelOut[0]);
   }
   checkpoint() {
     refuseIfClosed(this.handle, "database");
@@ -561,8 +575,17 @@ class SerialExecutor {
 }
 
 class Connection {
-  constructor(handle) {
+  constructor(handle, cancelHandle) {
     this.handle = handle;
+    // The cancel handle (ADR-0906) outlives no close(): cancel() reaches
+    // the native handle only while it is non-null, and close() frees it
+    // before the disconnect. JS is single-threaded and close() refuses
+    // while an async query is in flight, so no lock is needed.
+    this.cancelHandle = cancelHandle;
+    // The readOnly scopes open on this connection (ADR-0887): the mode is
+    // connection-wide, so overlapping scopes share one arm.
+    this._readDepth = 0;
+    this._readPrevious = 0;
     // The one async-state owner: the serial executor. Its queue serializes
     // async calls against each other, and its busy() covers the one
     // overlap the queue cannot see — a synchronous call running on the
@@ -582,6 +605,7 @@ class Connection {
       this,
       () => {
         void serial; // the retention itself — see the comment above
+        cancel_handle_free(cancelHandle);
         disconnect(handle);
       },
       this
@@ -784,6 +808,92 @@ class Connection {
     }
   }
 
+  // readOnly(fn) — run fn with the connection armed read-only (ADR-0887),
+  // then restore the mode the connection had, whatever fn's outcome. fn may
+  // be synchronous or async; readOnly resolves with its result. Inside it
+  // the engine's plan gate refuses every statement that would change the
+  // graph or the catalog at admission: query() throws a RelateError whose
+  // code is Neo.ClientError.Statement.AccessMode (GQLSTATUS 42N02), nothing
+  // is written and the connection stays usable. Reads, SHOW and EXPLAIN of
+  // a read run. A transaction whose begin() and commit()/rollback() are
+  // inside fn is read-only. Arming only narrows: a connection already read
+  // stays read, the mode restored is exactly the one read on entry, and a
+  // read-only open keeps its own refusal whatever the mode. The raw ABI
+  // setter is never exposed. A failure to restore never replaces fn's own
+  // error; it throws only when fn succeeded. The mode is connection-wide:
+  // overlapping scopes keep it armed until the last one ends.
+  async readOnly(fn) {
+    if (typeof fn !== "function") {
+      throw clientRefusalError("readOnly takes a function");
+    }
+    this._enterReadOnly();
+    let result;
+    try {
+      result = await fn();
+    } catch (e) {
+      // Restoring must not mask fn's own failure.
+      try {
+        this._exitReadOnly();
+      } catch (_restoreFailure) {
+        // fn's error wins
+      }
+      throw e;
+    }
+    this._exitReadOnly();
+    return result;
+  }
+
+  // The first scope in arms read and remembers the mode it found; the last
+  // scope out restores it, so a scope that ends while another is still
+  // running never lifts the other's refusal.
+  _enterReadOnly() {
+    if (this._readDepth === 0) {
+      this._refuseSync("readOnly");
+      const previous = conn_access_mode(this.handle);
+      if (previous < 0) {
+        throw clientRefusalError("readOnly: the connection is unusable");
+      }
+      this._setAccessMode(ACCESS_READ);
+      this._readPrevious = previous;
+    }
+    this._readDepth += 1;
+  }
+
+  _exitReadOnly() {
+    // Refuse before the counter moves: a refusal (an unawaited async query
+    // still in flight) leaves the scope open and the count true.
+    if (this._readDepth === 1) {
+      this._refuseSync("readOnly");
+      this._setAccessMode(this._readPrevious);
+    }
+    this._readDepth -= 1;
+  }
+
+  // The one crossing of the raw setter; never exported. The callers hold
+  // the guard prologue.
+  _setAccessMode(mode) {
+    const err = [null];
+    if (conn_set_access_mode(this.handle, mode, err) !== 0) {
+      throw takeError("conn_set_access_mode", err);
+    }
+  }
+
+  // cancel() — end the statement running on this connection at its next
+  // poll (ADR-0906). The running call is a queryAsync on koffi's worker
+  // thread, and cancel() is the one method that is safe beside it: it takes
+  // no connection lock and no sync guard. The statement's promise rejects
+  // with a RelateError whose code is
+  // Neo.ClientError.Transaction.TransactionTimedOut and message "query
+  // cancelled"; the connection stays usable. A cancel with no statement
+  // running is dropped, never queued, so a late cancel cannot abort the
+  // next statement — a caller that must be sure keeps calling until its
+  // promise settles. A no-op after close(). Inside an explicit
+  // transaction the cancelled statement fails the transaction, as a
+  // timed-out one does.
+  cancel() {
+    if (this.cancelHandle !== null) cancel_handle_cancel(this.cancelHandle);
+  }
+
   // close() disconnects the session: an open transaction is rolled back
   // first (the engine's behavior on disconnect). Idempotent; every
   // method but close() itself on a closed connection refuses with
@@ -793,6 +903,11 @@ class Connection {
   // — so await the query, then close.
   close() {
     this._refuseWhileAsyncInFlight("close");
+    const cancelHandle = this.cancelHandle;
+    if (cancelHandle !== null) {
+      this.cancelHandle = null;
+      cancel_handle_free(cancelHandle);
+    }
     releaseHandle(this, disconnect);
   }
 }

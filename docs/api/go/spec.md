@@ -11,6 +11,9 @@ conn, err := db.Connect()
 conn, err := db.ConnectNamespace("system") // ADR-0117; Connect is ConnectNamespace("neo4j")
 err = conn.SetNamespace("neo4j")           // case-insensitive; only between transactions
 err = conn.SetStatementTimeout(5 * time.Second) // ADR-0692; 0 clears; a statement past it returns an *Error (TransactionTimedOutClientConfiguration)
+conn.Cancel()                                    // ADR-0906; from another goroutine: ends the running statement (an *Error "query cancelled"); a no-op between statements and after Close
+res, err = conn.QueryContext(ctx, stmt)          // ADR-0906; ctx ending cancels the statement; the error wraps ctx.Err() and the engine's *Error
+err = conn.ReadOnly(func() error { _, err := conn.Query(stored); return err }) // ADR-0887; read-only scope, restores the previous mode; a write returns an *Error (Statement.AccessMode)
 err = db.Checkpoint()
 err = conn.Begin()
 bookmark, err := conn.Commit()  // "relate:<n>", or "" when nothing committed (ADR-0502 §7)
@@ -30,7 +33,7 @@ result, err := conn.QueryParams("RETURN $n AS n", map[string]any{"n": 1})
 `OpenReadOnly` loads once and refuses writes, checkpoints, and creation
 (ADR-0136) — a missing store is an error. `Open` stays writable: it creates
 a missing store at open, in both target forms (a Native directory and a
-`.rl` bundle).
+`.rl` bundle). A read-only open is a frozen snapshot: it loads once and does not see commits a writer makes afterwards, and this client has no live (follow) mode — only the Rust engine and the CLI do. A long-lived reader reopens for a fresh view, or queries a `relate serve --read-only=live` process, which tails the writer's WAL.
 
 ## Bundle bytes (ADR-0835)
 
@@ -339,6 +342,14 @@ explicit transaction (ADR-0028); `Close` is implicit rollback. A write-write
 conflict is a `*Error` with `Retryable == true` (`Neo.TransientError.Transaction.Outdated`);
 retry the unit of work in the caller (ADR-0017).
 
+A `Connection` holds one transaction. A second `Begin` fails with `already in
+a transaction`, and while one is open every `Query` on that connection runs
+inside it — there is no autocommit beside it. A failed statement fails the
+transaction: every later `Query` and `Commit` returns `transaction failed;
+rollback required` until `Rollback`. For concurrent work, or a read that must
+not join the transaction, use another `Connection` from the same `Database`:
+it reads only committed data and runs its own transactions.
+
 **Lifecycle.** `Database.Close` and `Connection.Close` are idempotent: a second
 call is a no-op. After `Close`, every other method on that handle
 (`Connect`, `ConnectNamespace`, `Checkpoint`, `Query`, `QueryParams`,
@@ -394,3 +405,20 @@ build tree. `clients/go/include/relate.h` is a copy of
 Fraud and identity load-test binaries (`cmd/fraud-loadtest`,
 `cmd/identity-loadtest`) wrap this client. Flags, mix, and report JSON are
 documented in [`docs/datasets.md`](../../datasets.md).
+
+## Cancellation (ADR-0906)
+
+`QueryContext(ctx, cypher)` and `QueryParamsContext(ctx, cypher, params)` run
+a statement bound to `ctx`. A `ctx` that has already ended returns
+`ctx.Err()` without running the statement. When `ctx` ends while the
+statement runs, the statement is cancelled and the returned error wraps both
+`ctx.Err()` and the engine's `*Error` (message `query cancelled`), so
+`errors.Is(err, context.DeadlineExceeded)` and `errors.As(err, &*relate.Error)`
+both hold. `Cancel()` ends the running statement from another goroutine with
+the same `*Error`; it never takes the connection's call guard, so it is not
+queued behind the statement it stops. With no statement running, and after
+`Close`, `Cancel` does nothing: a cancel is neither queued nor sticky, so a
+late one never aborts the next statement. A cancelled statement fails like a
+timed-out one — inside an explicit transaction it fails the transaction
+(`Rollback`). The connection stays usable. See
+[`examples/cancel.go`](examples/cancel.go).

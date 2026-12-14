@@ -28,13 +28,14 @@ use zero_row::ZeroRowSkipPlan;
 use super::aggregate::Aggregation;
 use super::batch_tail::generator_seeded_tail;
 use super::call::{
-    call_subquery_feed_over, exec_call_in_transactions, exec_call_subquery, exec_conditional,
-    SubquerySpec,
+    call_subquery_feed_over, eval_conditional_grouped_into, eval_conditional_into,
+    exec_call_in_transactions, exec_call_subquery, SubquerySpec,
 };
 use super::catalog::{catalog_result, execute_catalog};
 use super::catalog_show::show_indexes_result;
 use super::classification::ProjectionFields;
 use super::clause_arms::{create_from_stream, exec_delete, exec_merge, exec_remove, exec_set};
+use super::closed_conjuncts::check_part_closed_conjuncts;
 use super::conditional_branches::ConditionalBranches;
 use super::ddl::{exec_create_index, exec_drop_index};
 use super::feed::RowStream;
@@ -163,6 +164,11 @@ fn run_clauses_mode(
         .with_principal(qctx.principal)
         .with_strategies(strategies)
         .with_scope_consts(&value_consts);
+    // ADR-0895: a closed `WHERE` conjunct that must fail fails the statement
+    // when its filter starts, before any row is read, and whichever route
+    // runs the part; a filter a closed `false` conjunct kills runs as
+    // `WHERE false`. Judged once per part, ahead of every dispatch branch.
+    let clauses = &*check_part_closed_conjuncts(ctx, clauses)?;
     if profile.is_none() {
         if let Some(result) = stats_short_circuit(ctx, clauses, &rows, scope)? {
             return Ok((Vec::new(), Some(result)));
@@ -294,7 +300,7 @@ pub(super) fn run_clause_loop(
     let _value_guard = scope.publish(ctx.graph);
     // `slots` outlives `state.folded`, which borrows the projection class
     // cached inside it.
-    let slots = ClassSlots::for_part(clauses.len());
+    let slots = ClassSlots::for_clauses(clauses);
     let mut state = ClauseLoop {
         ctx,
         clauses,
@@ -411,7 +417,7 @@ impl<'a> ClauseLoop<'a, '_, '_> {
                 }
                 RowStream::held(rows)
             }
-            Clause::Create { patterns } => {
+            Clause::Create { patterns, .. } => {
                 // The input policy (whole-input hold vs the barrier) lives
                 // in the create arm, beside the hoisting that needs it; the
                 // arm's own stream reports the clause's rows.
@@ -495,12 +501,22 @@ impl<'a> ClauseLoop<'a, '_, '_> {
                 optional,
                 scope,
                 in_transactions,
+                origin,
                 ..
             } => {
+                let typed_imports = origin.local_callable_imports();
+                // The typed-import contract rides only a `(vars)` scope
+                // clause — the form whose import binding checks it; the
+                // rewrite guarantees the pairing, stated once here.
+                debug_assert!(
+                    typed_imports.is_empty() || matches!(scope, relate_ir::CallScope::Vars(_)),
+                    "a typed parameter import rides only the (vars) scope clause"
+                );
                 let spec = SubquerySpec {
                     query,
                     optional: *optional,
                     scope,
+                    typed_imports,
                 };
                 if let Some(tx) = in_transactions.as_ref() {
                     let out =
@@ -522,21 +538,58 @@ impl<'a> ClauseLoop<'a, '_, '_> {
                 branches,
                 else_query,
             } => {
-                let (new_rows, result) = exec_conditional(
-                    graph,
-                    stream.drain()?,
-                    &ConditionalBranches::new(branches, else_query.as_deref()),
-                    params,
-                    qctx,
-                    current_scope(&self.working, self.base_scope),
-                )?;
-                self.last_result = Some(result);
-                RowStream::held(new_rows)
+                let cond_branches = ConditionalBranches::new(branches, else_query.as_deref());
+                let part_scope = current_scope(&self.working, self.base_scope);
+                let carry_scope = i + 1 < clauses.len();
+                let single_branch = branches.len() == 1 && else_query.is_none();
+                let streams = !crate::exec::evidence::clause_evidence(clause).writes
+                    && (single_branch
+                        || conditional_follower_order_insensitive(clauses.get(i + 1)));
+                if !streams {
+                    let input = stream.drain()?;
+                    let mut out = Vec::new();
+                    eval_conditional_grouped_into(
+                        graph,
+                        input,
+                        &cond_branches,
+                        params,
+                        qctx,
+                        part_scope,
+                        &mut out,
+                    )?;
+                    if carry_scope {
+                        part_scope.carry_into(&mut out);
+                    }
+                    RowStream::held(out)
+                } else {
+                    let outer_scope = part_scope.to_owned_scope();
+                    let mapped = stream.map_batches(
+                        move |batch| {
+                            let mut out = Vec::new();
+                            eval_conditional_into(
+                                graph,
+                                batch,
+                                &cond_branches,
+                                params,
+                                qctx,
+                                Scope::from(outer_scope.as_ref()),
+                                &mut out,
+                            )?;
+                            if carry_scope {
+                                Scope::from(outer_scope.as_ref()).carry_into(&mut out);
+                            }
+                            Ok(out)
+                        },
+                        record,
+                    );
+                    defer_produced(mapped, metrics_tick)
+                }
             }
             Clause::Foreach {
                 variable,
                 list,
                 clauses,
+                ..
             } => {
                 let foreach_scope = current_scope(&self.working, self.base_scope).to_owned_scope();
                 write_and_defer(
@@ -594,6 +647,7 @@ impl<'a> ClauseLoop<'a, '_, '_> {
                 pattern,
                 on_create,
                 on_match,
+                ..
             } => write_and_defer(
                 stream,
                 record,
@@ -603,6 +657,7 @@ impl<'a> ClauseLoop<'a, '_, '_> {
             Clause::Delete {
                 detach,
                 expressions,
+                ..
             } => {
                 // DELETE's rels-before-nodes is a whole-clause invariant: a
                 // row's relationship delete may be the one detaching a node
@@ -620,13 +675,13 @@ impl<'a> ClauseLoop<'a, '_, '_> {
                     params,
                 )?)
             }
-            Clause::Set { items } => write_and_defer(
+            Clause::Set { items, .. } => write_and_defer(
                 stream,
                 record,
                 |rows| exec_set(graph, rows, items, params),
                 metrics_tick,
             )?,
-            Clause::Remove { items } => write_and_defer(
+            Clause::Remove { items, .. } => write_and_defer(
                 stream,
                 record,
                 |rows| exec_remove(graph, rows, items, params),
@@ -653,6 +708,7 @@ impl<'a> ClauseLoop<'a, '_, '_> {
                 yield_items,
                 optional,
                 where_clause,
+                ..
             } => {
                 // The CALL arm's body — the call's one resolution, the
                 // parking, the materializing run and the pad's completion —
@@ -694,7 +750,14 @@ impl<'a> ClauseLoop<'a, '_, '_> {
             }
             Clause::With { .. } => {
                 let spec = ProjectionFields::of_projection(clause)?;
-                if streams_mapping_with(rows_from, self.folded.is_some(), &stream, &spec) {
+                let downstream_limit = downstream_has_limit(&clauses[i + 1..]);
+                if streams_mapping_with(
+                    rows_from,
+                    self.folded.is_some(),
+                    &stream,
+                    &spec,
+                    downstream_limit,
+                ) {
                     defer_produced(
                         stream_with(
                             ctx,
@@ -702,6 +765,8 @@ impl<'a> ClauseLoop<'a, '_, '_> {
                             &spec,
                             current_scope(&self.working, self.base_scope),
                             record,
+                            rows_from,
+                            downstream_limit,
                         )?,
                         metrics_tick,
                     )
@@ -811,4 +876,68 @@ fn project_clause<'a>(
     let rows = project_rows(ctx, input, spec, inflate, scope)?;
     finish_parked_feed(facts, tick.as_mut());
     Ok(rows)
+}
+
+/// Whether the clause immediately following a multi-branch read-only
+/// `Clause::Conditional` is insensitive to incoming row order, so streaming in
+/// input-row order produces the same answer as branch-grouped order (ADR-0883):
+/// a projection without `WHERE` or order-sensitive aggregates (`collect`) that
+/// either sorts its output (`ORDER BY`) or performs an ungrouped aggregation
+/// (emitting at most one row, so group landing order is not observable).
+fn conditional_follower_order_insensitive(next: Option<&Clause>) -> bool {
+    let Some(fields) = next.and_then(ProjectionFields::from_clause) else {
+        return false;
+    };
+    if fields.where_clause.is_some() {
+        return false;
+    }
+    if fields
+        .items
+        .iter()
+        .any(|item| expr_has_order_sensitive_aggregate(&item.expr))
+    {
+        return false;
+    }
+    let ungrouped_aggregate = fields.group_by.is_none_or(<[relate_ir::Expr]>::is_empty)
+        && !fields.items.is_empty()
+        && fields
+            .items
+            .iter()
+            .all(|item| crate::eval::is_agg_expr(&item.expr));
+    !fields.order.is_empty() || ungrouped_aggregate
+}
+
+fn expr_has_order_sensitive_aggregate(expr: &relate_ir::Expr) -> bool {
+    expr.any(&mut |node| {
+        matches!(
+            node,
+            relate_ir::Expr::Function { name, .. }
+                if name.with_str(relate_ir::classify_aggregate)
+                    == Some(relate_ir::AggregateKind::Collect)
+        )
+    })
+}
+
+/// Whether `tail` reaches a non-sorting, non-aggregating `WITH`/`RETURN` with
+/// `LIMIT` through zero or more row-mapping `WITH` clauses, so an upstream
+/// streaming `WITH`/`FILTER` can stop early once that page is full (REL8-2878).
+fn downstream_has_limit(tail: &[Clause]) -> bool {
+    for clause in tail {
+        let Some(fields) = ProjectionFields::from_clause(clause) else {
+            return false;
+        };
+        if fields.order.is_empty()
+            && fields.group_by.is_none()
+            && !fields.items_aggregate()
+            && !fields.subclause_aggregates()
+            && fields.limit.is_some()
+        {
+            return true;
+        }
+        if matches!(clause, Clause::With { .. }) && crate::exec::project::maps_each_row(&fields) {
+            continue;
+        }
+        return false;
+    }
+    false
 }

@@ -16,12 +16,13 @@
 //! [`ErrorInfo`] cannot change what that surface sends today.
 
 use crate::nested_class::{
-    nested_error_class, nested_own_code, stringly_gql_status, GQLSTATUS_CONSTRAINT_CREATION_FAILED,
-    GQLSTATUS_DATABASE_NOT_FOUND, GQLSTATUS_GENERAL, GQLSTATUS_INTERNAL,
-    GQLSTATUS_PARAMETER_MISSING, GQLSTATUS_PROCEDURE_CALL, GQLSTATUS_SYNTAX,
+    nested_error_class, nested_own_code, stringly_gql_status, NestedErrorClass,
+    GQLSTATUS_CONSTRAINT_CREATION_FAILED, GQLSTATUS_DATABASE_NOT_FOUND, GQLSTATUS_GENERAL,
+    GQLSTATUS_INTERNAL, GQLSTATUS_PARAMETER_MISSING, GQLSTATUS_PROCEDURE_CALL, GQLSTATUS_SYNTAX,
     GQLSTATUS_TRUNCATION_UNIT_TOO_LARGE, GQLSTATUS_TRUNCATION_UNIT_TOO_SMALL, GQLSTATUS_TYPE,
 };
 use relate_core::{ArgumentFault, ArithmeticFailure, Error, TruncationCondition};
+use relate_model::folder_codec::CodecErrorKind;
 
 /// The `code` of a statement the parser rejects (engine `Syntax`).
 pub const SYNTAX_ERROR_CODE: &str = "Neo.ClientError.Statement.SyntaxError";
@@ -207,10 +208,18 @@ pub struct ErrorInfo {
 pub fn client_message(e: &Error) -> std::borrow::Cow<'_, str> {
     match error_info(e).stage {
         ErrorStage::Compile | ErrorStage::Runtime => match e.position() {
-            Some(position) => std::borrow::Cow::Owned(format!(
-                "{e} {}",
-                crate::position::position_suffix(position)
-            )),
+            Some(position) => {
+                let text = e.to_string();
+                let suffix = crate::position::position_suffix(position);
+                // A syntax error's text echoes its source line and caret, so
+                // its suffix rides the headline, not the caret line.
+                std::borrow::Cow::Owned(match (e.unlocated(), text.split_once('\n')) {
+                    (Error::Syntax(_), Some((headline, echo))) => {
+                        format!("{headline} {suffix}\n{echo}")
+                    }
+                    _ => format!("{text} {suffix}"),
+                })
+            }
             None => std::borrow::Cow::Owned(e.to_string()),
         },
         ErrorStage::Internal => std::borrow::Cow::Borrowed(INTERNAL_MESSAGE),
@@ -323,6 +332,21 @@ pub const INTERNAL_ERROR_INFO: ErrorInfo = ErrorInfo {
     retryable: false,
 };
 
+/// The storage family's classification: the internal code with the
+/// general GQLSTATUS — the store refused, not the statement.
+const STORAGE_ERROR_INFO: ErrorInfo = ErrorInfo {
+    gql_status: GQLSTATUS_GENERAL,
+    ..INTERNAL_ERROR_INFO
+};
+
+/// A constraint the write broke: the schema's validation-failed code.
+const CONSTRAINT_VALIDATION_FAILED_INFO: ErrorInfo = ErrorInfo {
+    neo4j_code: CONSTRAINT_VALIDATION_FAILED_CODE,
+    gql_status: GQLSTATUS_GENERAL,
+    stage: ErrorStage::Runtime,
+    retryable: false,
+};
+
 /// Classify a query-engine error (ADR-0307, single-sourced by ADR-0502 §2).
 /// Exhaustive on purpose: a new engine variant does not compile until it
 /// has a code, a GQLSTATUS, a stage and a retryable verdict — the match
@@ -403,7 +427,10 @@ pub fn error_info(e: &Error) -> ErrorInfo {
             stage: Runtime,
             retryable: false,
         },
-        Error::Type(_) | Error::TypeError(_) | Error::InvalidArgumentType(_) => ErrorInfo {
+        Error::Type(_)
+        | Error::TypeError(_)
+        | Error::InvalidArgumentType(_)
+        | Error::VectorDimensionMismatch { .. } => ErrorInfo {
             neo4j_code: TYPE_ERROR_CODE,
             gql_status: GQLSTATUS_TYPE,
             stage: Runtime,
@@ -439,12 +466,16 @@ pub fn error_info(e: &Error) -> ErrorInfo {
             stage: Runtime,
             retryable: false,
         },
-        Error::UniquenessViolation { .. } => ErrorInfo {
-            neo4j_code: CONSTRAINT_VALIDATION_FAILED_CODE,
-            gql_status: GQLSTATUS_GENERAL,
-            stage: Runtime,
-            retryable: false,
+        Error::UniquenessViolation { .. } => CONSTRAINT_VALIDATION_FAILED_INFO,
+        // A folder codec's refusal (ADR-0837) by its kind: a graph state
+        // the codec cannot express is the write's constraint failure; a
+        // folder file the codec cannot read is the store's, like any
+        // storage refusal.
+        Error::CodecRefused { error, .. } => match error.kind {
+            CodecErrorKind::Unsupported => CONSTRAINT_VALIDATION_FAILED_INFO,
+            CodecErrorKind::Malformed => STORAGE_ERROR_INFO,
         },
+        Error::CodecUnresolved(_) => STORAGE_ERROR_INFO,
         Error::Cancelled => ErrorInfo {
             neo4j_code: TRANSACTION_TIMED_OUT_CODE,
             gql_status: GQLSTATUS_GENERAL,
@@ -511,7 +542,14 @@ pub fn error_info(e: &Error) -> ErrorInfo {
                     .and_then(nested_own_code)
                     .unwrap_or(SEMANTIC_ERROR_CODE),
                 gql_status: stringly_gql_status(nested, GQLSTATUS_GENERAL),
-                stage: Runtime,
+                // A refusal raised before the statement plans (a safe-mode
+                // rejection) is a compile-stage failure whatever its
+                // payload's family, so a Bolt RUN still fails on it.
+                stage: if nested.is_some_and(NestedErrorClass::fails_at_compile) {
+                    Compile
+                } else {
+                    Runtime
+                },
                 retryable: false,
             }
         }
@@ -532,12 +570,11 @@ pub fn error_info(e: &Error) -> ErrorInfo {
         // GQLSTATUS; the storage/IO/locked family has always ridden the GQL
         // general code on the HTTP wire, so it does here. ---
         Error::Internal(_) => INTERNAL_ERROR_INFO,
-        Error::Storage(_) | Error::Io(_) | Error::Locked(_) | Error::DestinationExists { .. } => {
-            ErrorInfo {
-                gql_status: GQLSTATUS_GENERAL,
-                ..INTERNAL_ERROR_INFO
-            }
-        }
+        Error::Storage(_)
+        | Error::Io(_)
+        | Error::Locked(_)
+        | Error::DestinationExists { .. }
+        | Error::StoreNotFound { .. } => STORAGE_ERROR_INFO,
     }
 }
 
