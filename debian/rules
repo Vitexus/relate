@@ -8,17 +8,19 @@ export CARGO_HOME = $(CURDIR)/debian/.cargo
 export PATH := $(CARGO_HOME)/bin:$(PATH)
 
 %:
-	dh $@
+	dh $@ --with python3
 
 override_dh_auto_build:
 	curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
 	rustup toolchain install $$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml) --profile minimal
 	cargo build --release --locked -p relate-cli --bin relate
+	maturin build --release --locked --interpreter python3 --manifest-path surfaces/relate-python/Cargo.toml --out target/wheels
 
 override_dh_auto_test:
 
 override_dh_auto_install:
 	install -D -m 0755 target/release/relate debian/relate/usr/bin/relate
+	python3 -m installer --destdir debian/python3-relate-db --prefix /usr target/wheels/relate_db-*.whl
 	install -D -m 0755 debian/mcp-server-relate.sh debian/mcp-server-relate/usr/bin/mcp-server-relate
 	install -D -m 0644 debian/server.json debian/mcp-server-relate/usr/share/mcp-server-relate/server.json
 	install -D -m 0644 debian/metainfo.xml debian/mcp-server-relate/usr/share/metainfo/ai.relatedb.mcp-server-relate.metainfo.xml

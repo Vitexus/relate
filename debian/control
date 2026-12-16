@@ -11,6 +11,10 @@ Build-Depends:
  cmake,
  libssl-dev,
  zlib1g-dev,
+ dh-python,
+ python3-maturin,
+ python3-all,
+ python3-installer,
 Standards-Version: 4.7.0
 Rules-Requires-Root: no
 Homepage: https://relatedb.ai/
@@ -47,3 +51,15 @@ Description: Registers Relate MCP server into mcprack catalog
  Companion package for mcp-server-relate. Installing it registers
  the mcp-server-relate binary as an available MCP server in the local
  mcprack instance; removing it unregisters it again.
+
+Package: python3-relate-db
+Architecture: any
+Section: python
+Depends: ${misc:Depends}, ${python3:Depends}, ${shlibs:Depends}
+Description: Relate embedded graph database, Python 3 binding (import relate)
+ Python binding of the Relate embedded graph database with Cypher 25
+ queries, used by the Graphiti Relate driver. The module is imported as
+ "relate" and the upstream PyPI distribution is named relate-db.
+ .
+ Relate is an embedded engine: one process opens a store at a time, so the
+ application using it must be a single long-running process.
