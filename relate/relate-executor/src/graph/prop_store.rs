@@ -17,19 +17,141 @@ use std::sync::{Arc, OnceLock};
 
 use relate_core::{NodeId, Value};
 use relate_ir::BinaryOp;
+use relate_names::{LabelId, PropKeyId};
+
+use crate::store::{gather, Fixed, Gathered, PropsView, Slot, StrBlock, STR_BLOCK};
 
 use super::*;
+
+/// The slot of `kid` on node `id` visible at `ts`, [`Slot::ABSENT`] when
+/// the node, version or key is missing. `hint` carries the key's position
+/// from the previous record.
+pub(super) fn slot_of<'g>(
+    nodes: &'g id_vec::IdReadGuard<'_, Chain<LiveNode>>,
+    id: NodeId,
+    ts: u64,
+    kid: PropKeyId,
+    hint: &mut usize,
+) -> Slot<'g> {
+    live_at(nodes, id, ts)
+        .and_then(|live| live.props.view().slot_hinted(kid, hint))
+        .unwrap_or(Slot::ABSENT)
+}
+
+/// The live record of node `id` visible at `ts`: the one resolution every
+/// record read below starts from.
+#[inline]
+fn live_at<'g>(
+    nodes: &'g id_vec::IdReadGuard<'_, Chain<LiveNode>>,
+    id: NodeId,
+    ts: u64,
+) -> Option<&'g LiveNode> {
+    nodes
+        .get(&id)
+        .and_then(|vers| visible_version(vers, ts))
+        .map(|v| v.live)
+}
+
+/// Whether the compact records, not the attached store, serve `kid`: the
+/// one decline check of the record-only reads.
+fn record_serves(store: Option<&dyn PropStore>, kid: PropKeyId) -> bool {
+    !store.is_some_and(|s| s.carries(kid))
+}
+
+/// One [`slot_of`] per row of `ids`, the key-position hint carried from
+/// row to row; the single scan the gather and the visit both run.
+fn slots_of<'g>(
+    nodes: &'g id_vec::IdReadGuard<'_, Chain<LiveNode>>,
+    ids: &'g [NodeId],
+    ts: u64,
+    kid: PropKeyId,
+) -> impl ExactSizeIterator<Item = Slot<'g>> {
+    let mut hint = 0;
+    ids.iter()
+        .map(move |&id| slot_of(nodes, id, ts, kid, &mut hint))
+}
 
 #[inline]
 fn prop_row_of(
     nodes: &id_vec::IdReadGuard<'_, Chain<LiveNode>>,
     id: NodeId,
     ts: u64,
-    kid: u32,
+    kid: PropKeyId,
 ) -> Option<Value> {
-    nodes
-        .get(&id)
-        .and_then(|vers| visible_version(vers, ts).and_then(|v| v.live.prop_by_id(kid)))
+    live_at(nodes, id, ts).and_then(|live| live.prop_by_id(kid))
+}
+
+/// [`prop_row_of`] with the key's record position carried from the
+/// previous row in `hint`: records of one label mostly lay their keys out
+/// alike, so a batch searches once and then confirms the position per row.
+#[inline]
+fn prop_row_hinted(
+    nodes: &id_vec::IdReadGuard<'_, Chain<LiveNode>>,
+    id: NodeId,
+    ts: u64,
+    kid: PropKeyId,
+    hint: &mut usize,
+) -> Option<Value> {
+    live_at(nodes, id, ts).and_then(|live| live.props.view().get_owned_hinted(kid, hint))
+}
+
+/// Reusable storage for one batch's record views, held by the stage that
+/// reads the batch and handed to [`BatchViews::open`]; empty between
+/// batches, so a batch allocates nothing once the first has grown it.
+#[derive(Default)]
+pub(crate) struct ViewScratch(Vec<Option<PropsView<'static>>>);
+
+impl ViewScratch {
+    /// The views the scratch can hold without growing.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
+/// The record views of one batch of node ids, each decoded once (header
+/// widths, count, section offsets) and read by any number of keys. A view
+/// borrows the node read guard it was opened under and dies with the
+/// batch, handing its storage back to the [`ViewScratch`]; nothing is
+/// cached by node id across batches.
+struct BatchViews<'g, 's> {
+    views: Vec<Option<PropsView<'g>>>,
+    home: &'s mut ViewScratch,
+}
+
+impl<'g, 's> BatchViews<'g, 's> {
+    fn open(
+        home: &'s mut ViewScratch,
+        nodes: &'g id_vec::IdReadGuard<'_, Chain<LiveNode>>,
+        ids: &[NodeId],
+        ts: u64,
+    ) -> Self {
+        // `Vec` is covariant: the scratch's `'static` views narrow to `'g`.
+        let mut views: Vec<Option<PropsView<'g>>> = std::mem::take(&mut home.0);
+        views.extend(ids.iter().map(|id| {
+            nodes
+                .get(id)
+                .and_then(|vers| visible_version(vers, ts))
+                .map(|v| v.live.props.view())
+        }));
+        Self { views, home }
+    }
+
+    /// The value of `kid` on row `row`, its record position carried in `hint`.
+    #[inline]
+    fn get_owned(&self, row: usize, kid: PropKeyId, hint: &mut usize) -> Option<Value> {
+        self.views[row].and_then(|view| view.get_owned_hinted(kid, hint))
+    }
+}
+
+impl Drop for BatchViews<'_, '_> {
+    fn drop(&mut self) {
+        let mut views = std::mem::take(&mut self.views);
+        views.clear();
+        // The vector is empty, so the in-place collect keeps the allocation
+        // and only the (erased) lifetime changes.
+        self.home.0 = views.into_iter().map(|_| None).collect();
+    }
 }
 
 /// One aggregate a fold read asks of one column — the aggregate ladder's
@@ -43,20 +165,38 @@ pub enum PropFold {
     Max,
 }
 
+impl PropFold {
+    /// The extremum direction for `Min`/`Max`, or `None` for `Count`.
+    pub(crate) fn extremum(self) -> Option<super::Extremum> {
+        match self {
+            PropFold::Min => Some(super::Extremum::Min),
+            PropFold::Max => Some(super::Extremum::Max),
+            PropFold::Count => None,
+        }
+    }
+}
+
 /// The property-read contract the executor's read boundary dispatches to.
 pub trait PropStore: Send + Sync + std::fmt::Debug {
     /// Point read: the value of `kid` on `id`, visible at `ts`. `None` is
     /// a miss, not a final answer: the compact records answer every
     /// store miss (the store is additive — its worst case is the default
     /// engine's every case).
-    fn point(&self, ts: u64, id: NodeId, kid: u32) -> Option<Value>;
+    fn point(&self, ts: u64, id: NodeId, kid: PropKeyId) -> Option<Value>;
+
+    /// Borrowed read: runs `read` over the property view of `id` visible
+    /// at `ts`, `None` when the node is not visible. The view borrows the
+    /// record for the call, so nothing is cloned. The default declines.
+    fn with_props(&self, _ts: u64, _id: NodeId, read: &mut dyn FnMut(Option<PropsView<'_>>)) {
+        read(None);
+    }
 
     /// Batched point read: the values of `kid` on `ids`, visible at `ts`,
     /// written position-wise into `out`.
     ///
     /// The default implementation loops [`Self::point`] into `out`.
-    fn point_batch(&self, ts: u64, ids: &[NodeId], kid: u32, out: &mut [Option<Value>]) {
-        assert_eq!(
+    fn point_batch(&self, ts: u64, ids: &[NodeId], kid: PropKeyId, out: &mut [Option<Value>]) {
+        relate_core::invariant_eq!(
             ids.len(),
             out.len(),
             "ids and out lengths must match for point_batch"
@@ -81,7 +221,7 @@ pub trait PropStore: Send + Sync + std::fmt::Debug {
         &self,
         _ts: u64,
         _ids: &[NodeId],
-        _kid: u32,
+        _kid: PropKeyId,
         _op: BinaryOp,
         _lit: &Value,
         _mask: &mut [u64],
@@ -99,7 +239,7 @@ pub trait PropStore: Send + Sync + std::fmt::Debug {
         _ts: u64,
         _ids: &[NodeId],
         _mask: &[u64],
-        _kid: u32,
+        _kid: PropKeyId,
         _wants: &[PropFold],
     ) -> Option<Vec<Value>> {
         None
@@ -114,7 +254,7 @@ pub trait PropStore: Send + Sync + std::fmt::Debug {
         _ts: u64,
         _ids: &[NodeId],
         _mask: &[u64],
-        _kid: u32,
+        _kid: PropKeyId,
     ) -> Option<Vec<(Value, u64)>> {
         None
     }
@@ -124,7 +264,7 @@ pub trait PropStore: Send + Sync + std::fmt::Debug {
     /// with no permissive default: a store that forgot to declare it would
     /// answer `point` for a key it has no column for, reporting null where
     /// the compact records hold the value.
-    fn carries(&self, kid: u32) -> bool;
+    fn carries(&self, kid: PropKeyId) -> bool;
 
     /// Whether the store answers reads at `ts`; a store built from one
     /// snapshot declines every other timestamp, and the compact records
@@ -140,8 +280,8 @@ pub trait PropStore: Send + Sync + std::fmt::Debug {
     /// route.
     fn equality(
         &self,
-        _labels: &[u32],
-        _kid: u32,
+        _labels: &[LabelId],
+        _kid: PropKeyId,
         _values: &[Value],
         _cap: Option<usize>,
     ) -> Option<Vec<NodeId>> {
@@ -153,7 +293,12 @@ pub trait PropStore: Send + Sync + std::fmt::Debug {
     /// `wants`, one entry per ask; `None` for the whole call — a fold
     /// that cannot be answered included — leaves the shape to the
     /// postings path and the scan.
-    fn folds(&self, _labels: &[u32], _kid: u32, _wants: &[PropFold]) -> Option<Vec<Value>> {
+    fn folds(
+        &self,
+        _labels: &[LabelId],
+        _kid: PropKeyId,
+        _wants: &[PropFold],
+    ) -> Option<Vec<Value>> {
         None
     }
 
@@ -163,7 +308,7 @@ pub trait PropStore: Send + Sync + std::fmt::Debug {
     /// engine's own (`null_group` reads the label's live count in the
     /// exactness window) — the store never carries it. `None` leaves the
     /// shape to the postings path and the scan.
-    fn grouped_counts(&self, _labels: &[u32], _kid: u32) -> Option<Vec<(Value, u64)>> {
+    fn grouped_counts(&self, _labels: &[LabelId], _kid: PropKeyId) -> Option<Vec<(Value, u64)>> {
         None
     }
 
@@ -185,16 +330,28 @@ pub trait PropStore: Send + Sync + std::fmt::Debug {
 
 /// One changed row a publication hands the attached store — the
 /// delta-overlay feed (ADR-0665's versioning step 1): the row's committed
-/// state at the publication's `ts`. `props` is the row's FULL property
-/// state by interned key (a key the store carries that is absent here is
-/// absent at `ts` — the row state, not a patch); `labels` are the interned
-/// label ids it carries; `deleted` is the tombstone for a row the commit
-/// removed.
-pub struct PublishedRow {
-    pub id: NodeId,
-    pub labels: Vec<u32>,
-    pub props: Vec<(u32, Value)>,
-    pub deleted: bool,
+/// state at the publication's `ts`. `Live` carries the row's full property
+/// state by interned key and its interned label ids; `Deleted` is the
+/// tombstone for a row the commit removed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PublishedRow {
+    Live {
+        id: NodeId,
+        labels: Vec<LabelId>,
+        props: Vec<(PropKeyId, Value)>,
+    },
+    Deleted {
+        id: NodeId,
+    },
+}
+
+impl PublishedRow {
+    /// The node id this published row describes.
+    pub fn id(&self) -> NodeId {
+        match self {
+            Self::Live { id, .. } | Self::Deleted { id } => *id,
+        }
+    }
 }
 
 /// The seam's one point-read resolution, stated once beside the trait it
@@ -213,7 +370,7 @@ impl Graph {
         store: Option<&dyn PropStore>,
         ts: u64,
         id: NodeId,
-        kid: u32,
+        kid: PropKeyId,
     ) -> Option<Value> {
         store
             .filter(|store| store.carries(kid))
@@ -226,15 +383,15 @@ impl Graph {
         store: Option<&dyn PropStore>,
         ts: u64,
         ids: &[NodeId],
-        kid: u32,
+        kid: PropKeyId,
         out: &mut [Option<Value>],
     ) {
-        assert_eq!(
+        relate_core::invariant_eq!(
             ids.len(),
             out.len(),
             "ids and out lengths must match for point_batch_through"
         );
-        if let Some(store) = store.filter(|store| store.carries(kid)) {
+        if let Some(store) = store.filter(|_| !record_serves(store, kid)) {
             store.point_batch(ts, ids, kid, out);
             if out.iter().any(Option::is_none) {
                 let nodes = self.nodes.read_guard();
@@ -246,10 +403,133 @@ impl Graph {
             }
         } else {
             let nodes = self.nodes.read_guard();
+            let mut hint = 0;
             for (i, &id) in ids.iter().enumerate() {
-                out[i] = prop_row_of(&nodes, id, ts, kid);
+                out[i] = prop_row_hinted(&nodes, id, ts, kid, &mut hint);
             }
         }
+    }
+
+    /// [`Self::point_batch_through`] for several keys of one batch: the
+    /// records of `ids` that the compact records answer are opened as views
+    /// once and read by every such key, so the record header is decoded
+    /// once per node and not once per key. `kids[i]` is `None` for a key
+    /// no record holds; `outs[i]` receives key `i`'s values.
+    pub(crate) fn point_batches_through(
+        &self,
+        store: Option<&dyn PropStore>,
+        ts: u64,
+        ids: &[NodeId],
+        kids: &[Option<PropKeyId>],
+        outs: &mut [Vec<Option<Value>>],
+        home: &mut ViewScratch,
+    ) {
+        relate_core::invariant_eq!(kids.len(), outs.len(), "one out buffer per key");
+        relate_core::invariant!(
+            outs.iter().all(|out| out.len() == ids.len()),
+            "every out buffer holds one slot per id"
+        );
+        let record_read =
+            |kid: &Option<PropKeyId>| kid.is_some_and(|kid| record_serves(store, kid));
+        if kids.iter().filter(|kid| record_read(kid)).count() < 2 {
+            for (kid, out) in kids.iter().zip(outs.iter_mut()) {
+                match kid {
+                    Some(kid) => self.point_batch_through(store, ts, ids, *kid, out),
+                    None => out.fill(None),
+                }
+            }
+            return;
+        }
+        let nodes = self.nodes.read_guard();
+        let views = BatchViews::open(home, &nodes, ids, ts);
+        for (kid, out) in kids.iter().zip(outs.iter_mut()) {
+            match kid {
+                Some(kid) if record_serves(store, *kid) => {
+                    let mut hint = 0;
+                    for (row, slot) in out.iter_mut().enumerate() {
+                        *slot = views.get_owned(row, *kid, &mut hint);
+                    }
+                }
+                // The store carries this key: its answer first, the records
+                // (already open as views) for the rows it misses. Never a
+                // second `nodes` guard — the lock is not re-entrant.
+                Some(kid) => {
+                    if let Some(store) = store {
+                        store.point_batch(ts, ids, *kid, out);
+                    }
+                    let mut hint = 0;
+                    for (row, slot) in out.iter_mut().enumerate() {
+                        if slot.is_none() {
+                            *slot = views.get_owned(row, *kid, &mut hint);
+                        }
+                    }
+                }
+                None => out.fill(None),
+            }
+        }
+    }
+
+    /// The values of `kid` on `ids` at `ts` as one typed column, read
+    /// straight from the compact records. `None` when the attached store
+    /// carries `kid` (its values are not in the records).
+    pub(crate) fn gather_through<T: Fixed>(
+        &self,
+        store: Option<&dyn PropStore>,
+        ts: u64,
+        ids: &[NodeId],
+        kid: PropKeyId,
+    ) -> Option<Gathered<T>> {
+        if !record_serves(store, kid) {
+            return None;
+        }
+        let nodes = self.nodes.read_guard();
+        Some(gather(slots_of(&nodes, ids, ts, kid)))
+    }
+
+    /// The values of `kid` on `ids` at `ts` as string blocks of
+    /// [`STR_BLOCK`] rows borrowed from the compact records: `read(base,
+    /// block)` runs for each, `base` the index of the block's first row,
+    /// while the read guard is held. `None` when the attached store carries
+    /// `kid`.
+    pub(crate) fn visit_str_blocks_through(
+        &self,
+        store: Option<&dyn PropStore>,
+        ts: u64,
+        ids: &[NodeId],
+        kid: PropKeyId,
+        mut read: impl FnMut(usize, &StrBlock<'_>),
+    ) -> Option<()> {
+        if !record_serves(store, kid) {
+            return None;
+        }
+        let nodes = self.nodes.read_guard();
+        let mut block = StrBlock::new();
+        for (n, chunk) in ids.chunks(STR_BLOCK).enumerate() {
+            block.fill(slots_of(&nodes, chunk, ts, kid));
+            read(n * STR_BLOCK, &block);
+        }
+        Some(())
+    }
+
+    /// Call `visit(row, slot)` for every row of `ids` with the undecoded
+    /// value of `kid` at `ts`, allocating nothing per row. `None` when the
+    /// attached store carries `kid`.
+    pub(crate) fn visit_slots_through(
+        &self,
+        store: Option<&dyn PropStore>,
+        ts: u64,
+        ids: &[NodeId],
+        kid: PropKeyId,
+        mut visit: impl FnMut(usize, Slot<'_>),
+    ) -> Option<()> {
+        if !record_serves(store, kid) {
+            return None;
+        }
+        let nodes = self.nodes.read_guard();
+        for (row, slot) in slots_of(&nodes, ids, ts, kid).enumerate() {
+            visit(row, slot);
+        }
+        Some(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -258,7 +538,7 @@ impl Graph {
         store: Option<&dyn PropStore>,
         ts: u64,
         ids: &[NodeId],
-        kid: u32,
+        kid: PropKeyId,
         op: BinaryOp,
         lit: &Value,
         mask: &mut [u64],
@@ -274,7 +554,7 @@ impl Graph {
         ts: u64,
         ids: &[NodeId],
         mask: &[u64],
-        kid: u32,
+        kid: PropKeyId,
         wants: &[PropFold],
     ) -> Option<Vec<Value>> {
         let store = store.filter(|s| s.carries(kid))?;
@@ -291,7 +571,7 @@ impl Graph {
         ts: u64,
         ids: &[NodeId],
         mask: &crate::eval::bytecode::SelectionMask,
-        kid: u32,
+        kid: PropKeyId,
     ) -> bool {
         let active = mask.count_ones(ids.len());
         if active == 0 {
@@ -317,7 +597,7 @@ impl Graph {
         ts: u64,
         ids: &[NodeId],
         mask: &[u64],
-        kid: u32,
+        kid: PropKeyId,
     ) -> Option<Vec<(Value, u64)>> {
         let store = store.filter(|s| s.carries(kid))?;
         store.grouped_counts_masked(ts, ids, mask, kid)
@@ -326,7 +606,7 @@ impl Graph {
 
 /// The default store: the compact live records in the MVCC version chains.
 impl PropStore for Graph {
-    fn point(&self, ts: u64, id: NodeId, kid: u32) -> Option<Value> {
+    fn point(&self, ts: u64, id: NodeId, kid: PropKeyId) -> Option<Value> {
         self.point_through(
             self.serving_store(ts).map(|store| store.as_ref()),
             ts,
@@ -335,7 +615,16 @@ impl PropStore for Graph {
         )
     }
 
-    fn point_batch(&self, ts: u64, ids: &[NodeId], kid: u32, out: &mut [Option<Value>]) {
+    fn with_props(&self, ts: u64, id: NodeId, read: &mut dyn FnMut(Option<PropsView<'_>>)) {
+        let nodes = self.nodes.read_guard();
+        let view = nodes
+            .get(&id)
+            .and_then(|vers| visible_version(vers, ts))
+            .map(|v| v.live.props.view());
+        read(view);
+    }
+
+    fn point_batch(&self, ts: u64, ids: &[NodeId], kid: PropKeyId, out: &mut [Option<Value>]) {
         self.point_batch_through(
             self.serving_store(ts).map(|store| store.as_ref()),
             ts,
@@ -349,7 +638,7 @@ impl PropStore for Graph {
         &self,
         ts: u64,
         ids: &[NodeId],
-        kid: u32,
+        kid: PropKeyId,
         op: BinaryOp,
         lit: &Value,
         mask: &mut [u64],
@@ -370,7 +659,7 @@ impl PropStore for Graph {
         ts: u64,
         ids: &[NodeId],
         mask: &[u64],
-        kid: u32,
+        kid: PropKeyId,
         wants: &[PropFold],
     ) -> Option<Vec<Value>> {
         self.folds_masked_through(
@@ -388,7 +677,7 @@ impl PropStore for Graph {
         ts: u64,
         ids: &[NodeId],
         mask: &[u64],
-        kid: u32,
+        kid: PropKeyId,
     ) -> Option<Vec<(Value, u64)>> {
         self.grouped_counts_masked_through(
             self.serving_store(ts).map(|store| store.as_ref()),
@@ -401,7 +690,7 @@ impl PropStore for Graph {
 
     // The compact records carry every interned key and answer every
     // timestamp (visibility is resolved in `point`).
-    fn carries(&self, _kid: u32) -> bool {
+    fn carries(&self, _kid: PropKeyId) -> bool {
         true
     }
 
@@ -467,6 +756,26 @@ impl AttachedStore {
     }
 }
 
+/// Whether a candidate resolution consults the attached store: the
+/// ordinary path consults ([`StoreConsult::Consult`]); the equality
+/// serve's per-value fallback rides [`StoreConsult::Bypass`] because its
+/// one whole-list consult already asked and was declined — a typed
+/// policy, not a caller's bare bool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::graph) enum StoreConsult {
+    Consult,
+    Bypass,
+}
+
+/// The store answer's acceptance protocol: the engine's candidate
+/// merge is a two-pointer union over ascending, deduplicated sides,
+/// so an out-of-crate answer that is unsorted or repeats ids would
+/// silently corrupt the merge — decline to the index route.
+fn store_answer(ids: Vec<NodeId>) -> Option<Vec<NodeId>> {
+    let ascending_dedup = ids.windows(2).all(|pair| pair[0] < pair[1]);
+    ascending_dedup.then_some(ids)
+}
+
 impl Graph {
     /// Install an experimental property store (ADR-0665 A/B): point reads
     /// and the equality/aggregate lookups then route to it.
@@ -479,8 +788,8 @@ impl Graph {
     /// been interned. The A/B harnesses map their name-keyed lookups through
     /// this boundary.
     #[doc(hidden)]
-    pub fn interned_id(&self, name: &str) -> Option<u32> {
-        self.interner.get_id(name)
+    pub fn interned_id(&self, name: &str) -> Option<PropKeyId> {
+        self.interner.key_id(name)
     }
 
     /// Whether a store is attached — the CLI's experimental store-info note
@@ -502,6 +811,20 @@ impl Graph {
             .filter(|store| store.serves_at(ts))
     }
 
+    /// Whether the attached property store preempts a cold lazy pair: when
+    /// store consultation is permitted, the pair has not been built yet, and
+    /// an attached store is actively serving at `ts`.
+    pub(in crate::graph) fn store_preempts_cold_pair(
+        &self,
+        consult: StoreConsult,
+        pair: (LabelId, PropKeyId),
+        ts: u64,
+    ) -> bool {
+        consult == StoreConsult::Consult
+            && !self.prop_pair_built(pair)
+            && self.serving_store(ts).is_some()
+    }
+
     /// [`Self::serving_store`] as an owned handle — the per-statement
     /// resolution's one-time call (ADR-0665 A/B): a statement's read guard
     /// pins the publication epoch, so this answer cannot move while the
@@ -515,9 +838,30 @@ impl Graph {
     /// The compact records' own point read — the default arm of
     /// [`PropStore::point`] and the per-statement resolution's fallback
     /// when the resolved store declines a key.
-    pub(crate) fn node_prop_row(&self, id: NodeId, ts: u64, kid: u32) -> Option<Value> {
+    pub(crate) fn node_prop_row(&self, id: NodeId, ts: u64, kid: PropKeyId) -> Option<Value> {
         let nodes = self.nodes.read_guard();
         prop_row_of(&nodes, id, ts, kid)
+    }
+
+    /// [`Value::eq_non_null`] of the value of `kid` on `id` at `ts` against
+    /// `want`, read in place from the compact record: a missing node or key
+    /// is `false`. `None` when the attached store carries `kid` (its values
+    /// are not in the records), so the caller reads through the store.
+    pub(crate) fn node_prop_eq_row(
+        &self,
+        store: Option<&dyn PropStore>,
+        id: NodeId,
+        ts: u64,
+        kid: PropKeyId,
+        want: &Value,
+    ) -> Option<bool> {
+        if !record_serves(store, kid) {
+            return None;
+        }
+        let nodes = self.nodes.read_guard();
+        let mut hint = 0;
+        let slot = slot_of(&nodes, id, ts, kid, &mut hint);
+        Some(!slot.is_null() && slot.value().eq_non_null(want))
     }
 
     /// The store's `=` / `IN` arm for the executor's equality serves. `cap`
@@ -525,7 +869,7 @@ impl Graph {
     /// leaves the lookup to the index route.
     pub(crate) fn prop_store_equality(
         &self,
-        labels: &[String],
+        labels: &[impl AsRef<str>],
         key: &str,
         values: &[Value],
         ts: u64,
@@ -534,14 +878,7 @@ impl Graph {
         let store = self.serving_store(ts)?;
         let (kid, lids) = self.resolved_serving(store, labels, key)?;
         let ids = store.equality(&lids, kid, values, cap)?;
-        // The store answer's acceptance protocol (the folds alignment
-        // and `null_group`'s checked subtraction are the siblings): the
-        // engine's candidate merge is a two-pointer union over ascending,
-        // deduplicated sides, so an out-of-crate answer that is unsorted
-        // or repeats ids would silently corrupt the merge — decline to
-        // the index route, the one answer to a broken store.
-        let ascending_dedup = ids.windows(2).all(|pair| pair[0] < pair[1]);
-        ascending_dedup.then_some(ids)
+        store_answer(ids)
     }
 
     /// The store's aggregate arm for ADR-0611's ladder — the folds rung.
@@ -605,23 +942,17 @@ impl Graph {
         for id in ids {
             let vers = self.nodes.get(&id);
             match vers.as_ref().and_then(|vers| visible_version(vers, ts)) {
-                Some(v) => rows.push(PublishedRow {
+                Some(v) => rows.push(PublishedRow::Live {
                     id,
-                    labels: v.live.labels.clone(),
+                    labels: v.live.label_ids(&self.interner).to_vec(),
                     props: v
                         .live
                         .props
                         .iter()
-                        .map(|(kid, value)| (kid, value.clone()))
+                        .map(|(kid, value)| (kid, value.to_owned()))
                         .collect(),
-                    deleted: false,
                 }),
-                None => rows.push(PublishedRow {
-                    id,
-                    labels: Vec::new(),
-                    props: Vec::new(),
-                    deleted: true,
-                }),
+                None => rows.push(PublishedRow::Deleted { id }),
             }
         }
         store.on_publication(ts, &rows);
@@ -635,22 +966,16 @@ impl Graph {
     fn resolved_serving(
         &self,
         store: &Arc<dyn PropStore>,
-        labels: &[String],
+        labels: &[impl AsRef<str>],
         key: &str,
-    ) -> Option<(u32, Vec<u32>)> {
+    ) -> Option<(PropKeyId, Vec<LabelId>)> {
         // A key no node carries, or one whose values the store does not
         // promote, falls through: a promoted column answers every value.
         let kid = self.interned_id(key)?;
         if !store.carries(kid) {
             return None;
         }
-        let lids = self.interned_labels(labels)?;
+        let lids = self.intern_labels(labels)?;
         Some((kid, lids))
-    }
-
-    /// The interned ids of every label, or `None` when one was never
-    /// interned (no node carries it, so the answer is empty).
-    fn interned_labels(&self, labels: &[String]) -> Option<Vec<u32>> {
-        labels.iter().map(|label| self.interned_id(label)).collect()
     }
 }

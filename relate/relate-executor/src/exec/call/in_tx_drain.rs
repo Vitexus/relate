@@ -9,8 +9,8 @@ use relate_core::Result;
 
 use super::in_tx_batch::{land_batch, BatchOutcome, ChargedRows};
 use super::{pad_null_columns, SubquerySpec};
-use crate::exec::feed::RowStream;
 use crate::exec::scope::visible_keys;
+use crate::exec::stream::RowStream;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
@@ -47,16 +47,9 @@ impl ResidualDrain {
         input: &mut RowStream<'_>,
         status_name: Option<&str>,
     ) -> Result<Option<ChargedRows>> {
-        // The canonical fill: every row is billed as it lands (push
-        // re-measures), the same spelling pull_batch uses for a
-        // statement-sized batch.
-        let mut batch = ChargedRows::new();
-        while batch.rows().len() < DRAIN_BATCH {
-            let Some(row) = input.next_row()? else {
-                break;
-            };
-            batch.push(self.null_pad_residual(graph, spec, row)?)?;
-        }
+        let mut batch = ChargedRows::fill(input, None, DRAIN_BATCH, |row| {
+            self.null_pad_residual(graph, spec, row)
+        })?;
         if batch.rows().is_empty() {
             return Ok(None);
         }
@@ -82,8 +75,12 @@ impl ResidualDrain {
             None => true,
         };
         if stale {
-            let columns =
-                relate_planner::call_subquery_export_columns(spec.query, spec.scope, &pre_call)?;
+            let columns = relate_planner::call_subquery_export_columns(
+                spec.query,
+                spec.scope,
+                spec.origin,
+                &pre_call,
+            )?;
             self.shape = Some(ResidualShape { columns, pre_call });
         }
         let shape = self

@@ -25,7 +25,10 @@
 //!
 //! A NULL handle or a NULL out-param is refused the same way.
 
-#![allow(non_camel_case_types)]
+#![expect(
+    non_camel_case_types,
+    reason = "the C ABI types keep their relate_* names from relate.h"
+)]
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -66,6 +69,7 @@ pub enum relate_value_kind {
     RELATE_V_DURATION = 16,
     RELATE_V_VECTOR = 17,
     RELATE_V_UUID = 18,
+    RELATE_V_BYTES = 19,
 }
 
 /// The kind of an engine value — the one exhaustive match from
@@ -99,6 +103,7 @@ pub(crate) fn kind_of(v: &CypherValue) -> Option<relate_value_kind> {
         CypherValue::Point(_) => RELATE_V_POINT,
         CypherValue::Vector { .. } => RELATE_V_VECTOR,
         CypherValue::Uuid(_) => RELATE_V_UUID,
+        CypherValue::Bytes(_) => RELATE_V_BYTES,
         CypherValue::Geometry(_) => return None,
     })
 }
@@ -380,6 +385,7 @@ unsafe fn text_ptr(bytes: &[u8], len: *mut usize) -> *const c_char {
 /// # Safety
 /// `v` must be null or a handle minted from a live result.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_kind(v: *const relate_value) -> i32 {
     unsafe { with_value(v, |h| h.kind().map(|k| k as i32)).unwrap_or(-1) }
 }
@@ -387,6 +393,7 @@ pub unsafe extern "C" fn relate_value_kind(v: *const relate_value) -> i32 {
 /// # Safety
 /// `v` must be null or a live handle; `out` null or writable.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_bool(v: *const relate_value, out: *mut u8) -> relate_status {
     unsafe {
         read_scalar(v, out, |cv| match cv {
@@ -399,6 +406,7 @@ pub unsafe extern "C" fn relate_value_bool(v: *const relate_value, out: *mut u8)
 /// # Safety
 /// `v` must be null or a live handle; `out` null or writable.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_int(v: *const relate_value, out: *mut i64) -> relate_status {
     unsafe {
         read_scalar(v, out, |cv| match cv {
@@ -419,6 +427,7 @@ fn float_of(cv: &CypherValue) -> Option<f64> {
 /// # Safety
 /// `v` must be null or a live handle; `out` null or writable.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_float(
     v: *const relate_value,
     out: *mut f64,
@@ -429,6 +438,7 @@ pub unsafe extern "C" fn relate_value_float(
 /// # Safety
 /// `v` must be null or a live handle; `out` null or writable.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_is_nan(
     v: *const relate_value,
     out: *mut u8,
@@ -439,6 +449,7 @@ pub unsafe extern "C" fn relate_value_is_nan(
 /// # Safety
 /// `v` must be null or a live handle; `out` null or writable.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_is_inf(
     v: *const relate_value,
     out: *mut u8,
@@ -452,6 +463,8 @@ pub unsafe extern "C" fn relate_value_is_inf(
 /// # Safety
 /// `v` must be null or a live handle; `len` null or writable.
 #[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_string(
     v: *const relate_value,
     len: *mut usize,
@@ -468,11 +481,48 @@ pub unsafe extern "C" fn relate_value_string(
     }
 }
 
+/// A BYTES value's payload: `*data` receives a result-owned pointer to the
+/// bytes (valid, and non-NULL, for an empty array too) and `*len` their
+/// count. Any other kind, a NULL handle or a NULL out-param is the defined
+/// refusal, `RELATE_ERROR` with both untouched (ADR-0915).
+///
+/// # Safety
+/// `v` must be null or a live handle; `data` and `len` null or writable.
+#[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+pub unsafe extern "C" fn relate_value_bytes(
+    v: *const relate_value,
+    data: *mut *const u8,
+    len: *mut usize,
+) -> relate_status {
+    if data.is_null() || len.is_null() {
+        return relate_status::RELATE_ERROR;
+    }
+    // SAFETY: forwarded contract.
+    match unsafe {
+        with_value(v, |h| match h.value() {
+            CypherValue::Bytes(b) => Some((b.as_ptr(), b.len())),
+            _ => None,
+        })
+    } {
+        Some((p, n)) => {
+            // SAFETY: both out-params are non-null (checked above) and writable.
+            unsafe {
+                *data = p;
+                *len = n;
+            }
+            relate_status::RELATE_OK
+        }
+        None => relate_status::RELATE_ERROR,
+    }
+}
+
 /// The element id spelled exactly as Cypher `elementId()` (ADR-0502 §6).
 ///
 /// # Safety
 /// `v` must be null or a live handle.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_element_id(v: *const relate_value) -> *const c_char {
     unsafe {
         with_value(v, |h| h.ids()?.element.as_ref().map(|s| s.as_ptr())).unwrap_or(ptr::null())
@@ -484,6 +534,7 @@ pub unsafe extern "C" fn relate_value_element_id(v: *const relate_value) -> *con
 /// # Safety
 /// `v` must be null or a live handle.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_start_element_id(v: *const relate_value) -> *const c_char {
     unsafe { with_value(v, |h| h.ids()?.start.as_ref().map(|s| s.as_ptr())).unwrap_or(ptr::null()) }
 }
@@ -493,6 +544,7 @@ pub unsafe extern "C" fn relate_value_start_element_id(v: *const relate_value) -
 /// # Safety
 /// `v` must be null or a live handle.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_end_element_id(v: *const relate_value) -> *const c_char {
     unsafe { with_value(v, |h| h.ids()?.end.as_ref().map(|s| s.as_ptr())).unwrap_or(ptr::null()) }
 }
@@ -516,6 +568,7 @@ fn entity_id_of(cv: &CypherValue) -> Option<i64> {
 /// # Safety
 /// `v` must be null or a live handle; `out` null or writable.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_id(v: *const relate_value, out: *mut i64) -> relate_status {
     unsafe { read_scalar(v, out, entity_id_of) }
 }
@@ -525,6 +578,7 @@ pub unsafe extern "C" fn relate_value_id(v: *const relate_value, out: *mut i64) 
 /// # Safety
 /// `v` must be null or a live handle; `out` null or writable.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_start_id(
     v: *const relate_value,
     out: *mut i64,
@@ -542,6 +596,7 @@ pub unsafe extern "C" fn relate_value_start_id(
 /// # Safety
 /// `v` must be null or a live handle; `out` null or writable.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_end_id(
     v: *const relate_value,
     out: *mut i64,
@@ -557,6 +612,7 @@ pub unsafe extern "C" fn relate_value_end_id(
 /// # Safety
 /// `v` must be null or a live handle.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_list_len(v: *const relate_value) -> i64 {
     unsafe {
         with_value(v, |h| {
@@ -569,6 +625,7 @@ pub unsafe extern "C" fn relate_value_list_len(v: *const relate_value) -> i64 {
 /// # Safety
 /// `v` must be null or a live handle.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_list_get(
     v: *const relate_value,
     i: i64,
@@ -585,6 +642,7 @@ pub unsafe extern "C" fn relate_value_list_get(
 /// # Safety
 /// `v` must be null or a live handle.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_map_len(v: *const relate_value) -> i64 {
     unsafe { with_value(v, |h| map_entries(h.value()).map(|m| m.len() as i64)).unwrap_or(-1) }
 }
@@ -592,6 +650,8 @@ pub unsafe extern "C" fn relate_value_map_len(v: *const relate_value) -> i64 {
 /// # Safety
 /// `v` must be null or a live handle; `len` null or writable.
 #[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_map_key(
     v: *const relate_value,
     i: i64,
@@ -610,6 +670,8 @@ pub unsafe extern "C" fn relate_value_map_key(
 /// `v` must be null or a live handle; `key` null or a NUL-terminated
 /// string.
 #[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_map_get(
     v: *const relate_value,
     key: *const c_char,
@@ -660,6 +722,7 @@ macro_rules! temporal_component {
         /// # Safety
         /// `v` must be null or a live handle; `out` null or writable.
         #[no_mangle]
+        #[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI contract in relate.h")]
         pub unsafe extern "C" fn $name(
             v: *const relate_value,
             out: *mut i64,
@@ -704,6 +767,7 @@ temporal_component!(
 /// # Safety
 /// `v` must be null or a live handle; `out` null or writable.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_offset_seconds(
     v: *const relate_value,
     out: *mut i64,
@@ -722,6 +786,7 @@ pub unsafe extern "C" fn relate_value_offset_seconds(
 /// # Safety
 /// `v` must be null or a live handle.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_zone(v: *const relate_value) -> *const c_char {
     use relate_value_kind::{RELATE_V_DATETIME, RELATE_V_TIME};
     unsafe {
@@ -738,6 +803,8 @@ pub unsafe extern "C" fn relate_value_zone(v: *const relate_value) -> *const c_c
 /// # Safety
 /// `v` must be null or a live handle; every out-param null or writable.
 #[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_duration(
     v: *const relate_value,
     months: *mut i64,
@@ -770,6 +837,8 @@ pub unsafe extern "C" fn relate_value_duration(
 /// # Safety
 /// `v` must be null or a live handle; every out-param null or writable.
 #[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_point(
     v: *const relate_value,
     srid: *mut i32,
@@ -813,6 +882,7 @@ pub unsafe extern "C" fn relate_value_point(
 /// # Safety
 /// `v` must be null or a live handle.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_vector_dtype(v: *const relate_value) -> *const c_char {
     unsafe {
         with_value(v, |h| match h.kind()? {
@@ -834,6 +904,7 @@ fn vector_coords(cv: &CypherValue) -> Option<&VectorCoords> {
 /// # Safety
 /// `v` must be null or a live handle.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_vector_dim(v: *const relate_value) -> i64 {
     unsafe { with_value(v, |h| vector_coords(h.value()).map(|xs| xs.len() as i64)).unwrap_or(-1) }
 }
@@ -843,6 +914,7 @@ pub unsafe extern "C" fn relate_value_vector_dim(v: *const relate_value) -> i64 
 /// # Safety
 /// `v` must be null or a live handle; `out` null or writable.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_vector_float(
     v: *const relate_value,
     i: i64,
@@ -871,6 +943,7 @@ pub unsafe extern "C" fn relate_value_vector_float(
 /// # Safety
 /// `v` must be null or a live handle; `out` null or writable.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_vector_int(
     v: *const relate_value,
     i: i64,

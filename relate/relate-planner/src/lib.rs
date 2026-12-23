@@ -35,6 +35,8 @@
 //!   raw-string plan-cache hit may run on a thread that never asserted
 //!   the worker's stack, ADR-0663)
 
+#![forbid(unsafe_code)]
+
 mod access;
 mod agg;
 mod bare_node_parts;
@@ -42,6 +44,7 @@ mod binding;
 mod clause_kind;
 mod comma_chain_merge;
 mod const_with;
+mod dead_write;
 mod expr_check;
 mod expr_text;
 mod hit_veto;
@@ -58,6 +61,7 @@ mod pattern;
 mod plan;
 mod query_type;
 mod resolve;
+mod restated_projection;
 mod rewrite;
 mod rewrite_exprs;
 mod rewrite_scopes;
@@ -67,11 +71,12 @@ mod unwind_hoist;
 mod use_target;
 mod validate;
 mod volatile_keys;
+mod where_placement;
 
 pub use crate::clause_kind::{
     clause_is_ddl_command, clause_is_with, clause_keyword, clause_mutates_store,
-    clause_projects_rows, clause_reads_graph, clause_writes_store, refused_arm_conclusion,
-    ClauseReadsGraph,
+    clause_projects_rows, clause_reads_graph, clause_terminates_transactions, clause_writes_store,
+    plan_terminates_transactions, refused_arm_conclusion, ClauseReadsGraph,
 };
 pub use crate::expr_text::expr_text;
 /// The plan-cache hit veto's one verb — the facade's admission calls it
@@ -93,15 +98,16 @@ pub use crate::namespaces::{
     plan_calls_write_procedure, unsupported_system_clause_names, SystemComposition,
 };
 pub use crate::order::{
-    apply_degree, apply_hop_bound, apply_path_degree, best_seek, can_reverse_path,
-    can_reverse_varlen_leg, collect_fused_wcoj_run, detect_junction_split, endpoint_estimate,
-    evaluate_cross_clause_cost, hop_extension, junction_legs_have_cross_inline_refs,
+    apply_degree, apply_hop_bound, apply_path_degree, best_priced_seek, best_seek,
+    can_reverse_path, can_reverse_varlen_leg, collect_fused_wcoj_run, cross_clause_anchor_var,
+    cross_clause_eligible, detect_junction_split, endpoint_estimate, evaluate_cross_clause_cost,
+    hop_extension, junction_legs_have_cross_inline_refs, pattern_has_external_inline_refs,
     patterns_have_cross_inline_refs, plan_value_buckets, plan_wcoj, plan_wcoj_fused, reverse_path,
     reverse_varlen_leg, seed_on_rel_start, seed_rows, split_junction_legs, walk_cost,
-    where_conjuncts_of, Basis, Bound, CachedWcojPlan, CrossClauseCost, CrossClauseSearchEnd,
-    Estimate, FusedWcojRun, Hop, HopExtension, JunctionSplitPoint, MatchStrategy, SeekPick,
-    SelectivityBucket, WcojBackEdge, WcojEdgeRef, WcojPlan, WcojVertexPlan,
-    HASH_JOIN_MIN_SIDE_ROWS,
+    where_conjuncts_of, AnchorRows, Basis, Bound, CachedWcojPlan, CrossClauseCost,
+    CrossClauseSearchEnd, Estimate, FusedWcojRun, Hop, HopExtension, JunctionSplitPoint,
+    MatchStrategy, PricedSeek, SeekPick, SelectivityBucket, WcojBackEdge, WcojEdgeRef, WcojPlan,
+    WcojVertexPlan, HASH_JOIN_MIN_SIDE_ROWS,
 };
 /// ADR-0493's range-seek crossover policy — `pub` for the executor
 /// funnel, the policy's second consumer (the ladder is the first).
@@ -110,13 +116,14 @@ pub use crate::plan::{
     plan, plan_any_clause, plan_contains_dynamic_operands, plan_contains_in_transactions,
     plan_is_create_only, plan_missing_parameters, plan_missing_parameters_where, plan_output_names,
     plan_output_names_expect, plan_parameter_names, plan_with_stats, plan_with_tokens,
-    query_any_clause, try_walk_plan_exprs, walk_plan, walk_plan_clauses, walk_plan_parts,
-    walk_query_parts, LogicalPlan, MatchStrategyMap, PlanPart, WcojPlanMap,
+    plan_with_tokens_and_safe_mode, query_any_clause, try_walk_plan_exprs, walk_plan,
+    walk_plan_clauses, walk_plan_parts, walk_query_parts, LogicalPlan, PlanPart,
 };
-pub use crate::query_type::{query_type, QueryType};
+pub use crate::query_type::{query_type, query_type_under_guard, QueryType};
 pub use crate::stats::{
-    ContainsCount, DegreeDir, DegreeMoments, DirectionalDegreeStats, HeavyValue, KeyStats,
-    NoPatternStats, PatternStats, Provenance, RowEstimate, TwoHopShape,
+    distinct_after_filter, group_count, projection_rows, ContainsCount, DegreeDir, DegreeMoments,
+    DirectionalDegreeStats, HeavyValue, KeyStats, NoPatternStats, PatternStats, ProjectionEstimate,
+    ProjectionInputs, Provenance, RowEstimate, TwoHopShape, VarLabelScope,
 };
 pub use crate::validate::check_union_joiners;
 pub use crate::validate::refuse_empty_body;
@@ -131,6 +138,18 @@ pub(crate) fn plan_of(cypher: &str) -> LogicalPlan {
     let ast =
         relate_front::parse_cypher(cypher).unwrap_or_else(|error| panic!("{cypher}: {error}"));
     plan(ast, &mut |_| false).unwrap_or_else(|error| panic!("{cypher}: {error}"))
+}
+
+/// Test helper: the [`QueryType`] of `cypher` planned with [`plan_of`], no
+/// parameters bound and no write procedures registered. Shared by the
+/// `query_type` and GQL `VALUE` test modules.
+#[cfg(test)]
+pub(crate) fn type_of(cypher: &str) -> QueryType {
+    query_type(
+        &plan_of(cypher),
+        &std::collections::BTreeMap::new(),
+        &mut |_| false,
+    )
 }
 
 /// Test helper: the part-scoped sibling of [`rejection`] — run the
@@ -162,6 +181,28 @@ pub(crate) fn part_error(query: &relate_ir::Query) -> String {
 #[cfg(test)]
 pub(crate) fn query_of(cypher: &str) -> relate_ir::Query {
     relate_front::parse_and_lower(cypher).unwrap_or_else(|error| panic!("{cypher}: {error}"))
+}
+
+/// Test helper: lower `cypher` and return its first part's clauses.
+#[cfg(test)]
+pub(crate) fn clauses_of(cypher: &str) -> Vec<relate_ir::Clause> {
+    query_of(cypher)
+        .parts
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("{cypher}: expected one part"))
+        .clauses
+}
+
+/// Test helper: plan `cypher` and return its first part's rewritten clauses.
+#[cfg(test)]
+pub(crate) fn plan_clauses(cypher: &str) -> Vec<relate_ir::Clause> {
+    plan_of(cypher)
+        .parts
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("{cypher}: expected one part"))
+        .clauses
 }
 
 /// Test helper: the error text of a statement the product parser or the

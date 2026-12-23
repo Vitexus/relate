@@ -58,7 +58,6 @@ impl Postings {
         false
     }
 
-    #[cfg(test)]
     pub(super) fn contains(&self, id: NodeId) -> bool {
         match self {
             Postings::One(existing) => *existing == id,
@@ -87,6 +86,17 @@ impl Postings {
                 ids.sort_unstable();
                 ids
             }
+        }
+    }
+
+    /// The lowest id of the bucket, `None` for an empty one — the member an
+    /// id-ordered scan meets first, found without copying the rest. The facet
+    /// read offers it so that a key shared by an `Int` and an integral `Float`
+    /// (one order key) shows the value the scan shows.
+    pub(super) fn lowest(&self) -> Option<NodeId> {
+        match self {
+            Postings::One(id) => Some(*id),
+            Postings::Many(set) => set.iter().min().copied(),
         }
     }
 
@@ -164,6 +174,8 @@ pub(crate) enum Extremum {
 
 #[derive(Debug, Default)]
 pub(crate) struct RangeIndex {
+    /// Lookups this index served (ADR-0957).
+    reads: super::super::index_reads::IndexReads,
     pub(super) order: BTreeMap<OrderKey, Postings>,
     /// Order keys this node was posted under, so a drain removes it without
     /// scanning every key in the index.
@@ -208,10 +220,7 @@ impl RangeIndex {
     /// index qualifies (its answer is no value).
     pub(super) fn answers_extremum(&self) -> bool {
         let one_variant = match (self.order.first_key_value(), self.order.last_key_value()) {
-            (Some((lo, _)), Some((hi, _))) => matches!(
-                (lo, hi),
-                (OrderKey::Int(_), OrderKey::Int(_)) | (OrderKey::String(_), OrderKey::String(_))
-            ),
+            (Some((lo, _)), Some((hi, _))) => lo.same_extremum_family(hi),
             // Both ends come from the one map, so an index has either
             // both or neither; the mixed arms are unreachable but named,
             // not silently permissive.
@@ -224,24 +233,37 @@ impl RangeIndex {
         self.order_is_complete() && one_variant
     }
 
-    /// The posting just past `from` toward `extremum`; the first (last)
-    /// one when `from` is `None`. Borrowed: the caller walks the bucket
-    /// under the same guard it stepped with — no bucket clone per step.
-    pub(super) fn step_from(
+    /// Whether `key` belongs to the same single-variant family (`Int` or
+    /// `String`) that this index's order map holds (or the map is empty).
+    pub(super) fn cursor_matches_variant(&self, key: &OrderKey) -> bool {
+        match self.order.first_key_value() {
+            None => true,
+            Some((first, _)) => first.same_extremum_family(key),
+        }
+    }
+
+    /// The posting at or past `from` toward `extremum` (`inclusive` includes
+    /// an exact match on `from`; `None` starts at the index's `extremum` end).
+    pub(super) fn step_from_bound(
         &self,
         from: Option<&OrderKey>,
+        inclusive: bool,
         extremum: Extremum,
     ) -> Option<(&OrderKey, &Postings)> {
-        let entry = match (from, extremum) {
-            (None, Extremum::Max) => self.order.last_key_value(),
-            (None, Extremum::Min) => self.order.first_key_value(),
-            (Some(k), Extremum::Max) => self.order.range(..k.clone()).next_back(),
-            (Some(k), Extremum::Min) => self
+        match (from, inclusive, extremum) {
+            (None, _, Extremum::Max) => self.order.last_key_value(),
+            (None, _, Extremum::Min) => self.order.first_key_value(),
+            (Some(k), false, Extremum::Max) => self.order.range(..k.clone()).next_back(),
+            (Some(k), false, Extremum::Min) => self
                 .order
                 .range((Bound::Excluded(k.clone()), Bound::Unbounded))
                 .next(),
-        };
-        entry
+            (Some(k), true, Extremum::Max) => self.order.range(..=k.clone()).next_back(),
+            (Some(k), true, Extremum::Min) => self
+                .order
+                .range((Bound::Included(k.clone()), Bound::Unbounded))
+                .next(),
+        }
     }
 }
 
@@ -285,6 +307,17 @@ pub(in crate::graph) enum OrderKey {
     LocalDateTime(i64),
     DateTime(i64),
     Duration(i64, i64, i128),
+}
+
+impl OrderKey {
+    /// Whether `self` and `other` belong to the same single-variant
+    /// extremum-capable key family (`Int` or `String`).
+    pub(super) fn same_extremum_family(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (OrderKey::Int(_), OrderKey::Int(_)) | (OrderKey::String(_), OrderKey::String(_))
+        )
+    }
 }
 
 #[cfg(test)]
@@ -563,67 +596,84 @@ where
 }
 
 pub(super) fn insert_order(st: &mut RangeIndex, value: &Value, id: NodeId) {
-    // The one posting-destination classification, consulted by the
-    // posting arms and the live reconciliation alike. Two contracts
-    // follow: the forward maps and `unbounded` are the per-version
-    // superset (ADR-0018; `unbounded` gates comparison seeks at ANY
-    // statement snapshot, so a superseded out-of-window temporal must
-    // keep its mark), while `unposted` — the aggregate reads'
-    // exactness-window mark — is written only by the drain's
-    // `reconcile_live`, from the live value.
     let d = Destinations::of(value);
-    if let Some(k) = d.order {
-        post(&mut st.by_node, &mut st.order, id, k);
+    match d.range {
+        RangeTarget::Ordered(k) => post(&mut st.by_node, &mut st.order, id, k),
+        RangeTarget::Unbounded => {
+            st.unbounded.insert(id);
+        }
+        RangeTarget::None => {}
     }
-    if d.unbounded {
-        st.unbounded.insert(id);
-    }
-    if let Some(gk) = d.eq {
+    if let Some(gk) = d.eq_side {
         post(&mut st.eq_by_node, &mut st.eq_only, id, gk);
     }
 }
 
-/// Where one value lands in the index's maps — the one classification,
-/// computed once per value and consumed by [`insert_order`]'s posting
-/// arms and [`RangeIndex::reconcile_live`]'s reach question alike. The
-/// destinations are independent, not exclusive: a zoned DateTime posts
-/// `order` AND `eq_only`, an out-of-window temporal posts `unbounded`
-/// AND `eq_only`. A NaN (alone or inside a list or map) is the one value
-/// with no destination at all.
+/// How a value participates in the ordered range map.
+enum RangeTarget {
+    /// A temporal outside the order-key window: posts nothing in `order`, marks
+    /// `unbounded` so comparison seeks decline, and still uses `eq_only` for `=`.
+    Unbounded,
+    /// A sortable value keyed in `order`; answers `=` directly unless its order
+    /// key is finer than the index identity (zoned `DateTime`).
+    Ordered(OrderKey),
+    /// Carries no order key and is not an out-of-window temporal.
+    None,
+}
+
+/// Which map answers `=` for a value — shared by posting (`Destinations::of`)
+/// and lookup (`equality_postings`).
+enum EqualityTarget {
+    /// Served directly from `RangeIndex::order` under the value's `OrderKey`.
+    Order(OrderKey),
+    /// Served from `RangeIndex::eq_only` under the value's `GroupKey`.
+    SideMap(GroupKey),
+    /// Unpostable (e.g. NaN alone or nested).
+    None,
+}
+
+/// Where one value lands across `RangeIndex`'s maps: computed once per value
+/// for both `insert_order` and `RangeIndex::reconcile_live`. A zoned `DateTime`
+/// posts to both `order` and `eq_only`; an out-of-window temporal marks
+/// `unbounded` and posts to `eq_only`; a NaN reaches no map.
 struct Destinations {
-    /// Its own order key, when the value sorts.
-    order: Option<OrderKey>,
-    /// A temporal outside the order window.
-    unbounded: bool,
-    /// Its index identity, when `=` needs the side map.
-    eq: Option<GroupKey>,
+    range: RangeTarget,
+    eq_side: Option<GroupKey>,
 }
 
 impl Destinations {
-    /// The admission is decided here, in the direction the predicate
-    /// reads: the `eq_only` copy is admitted when there is no order key
-    /// or the key is finer than the `=` identity
-    /// ([`order_key_finer_than_equality`] — a zoned `DateTime` orders by
-    /// instant, so its key cannot answer `=` alone). Each field is then a
-    /// real destination and `reaches_a_map` stays exact.
-    fn of(value: &Value) -> Self {
-        let order = order_key(value);
-        Destinations {
-            eq: if order.is_none() || order_key_finer_than_equality(value) {
-                GroupKey::for_property_index(value)
-            } else {
-                None
-            },
-            // The order key is derived once: an out-of-window temporal is
-            // one that has no key, read off the `order` already bound.
-            unbounded: matches!(value, Value::Temporal(_)) && order.is_none(),
-            order,
+    fn classify_equality(value: &Value, order: Option<OrderKey>) -> EqualityTarget {
+        if !order_key_finer_than_equality(value) {
+            if let Some(key) = order {
+                return EqualityTarget::Order(key);
+            }
+        }
+        match GroupKey::for_property_index(value) {
+            Some(gk) => EqualityTarget::SideMap(gk),
+            None => EqualityTarget::None,
         }
     }
 
-    /// Whether the value reaches any of the index's maps.
+    fn equality_target(value: &Value) -> EqualityTarget {
+        Self::classify_equality(value, order_key(value))
+    }
+
+    fn of(value: &Value) -> Self {
+        let order = order_key(value);
+        let range = match order.clone() {
+            Some(key) => RangeTarget::Ordered(key),
+            None if matches!(value, Value::Temporal(_)) => RangeTarget::Unbounded,
+            None => RangeTarget::None,
+        };
+        let eq_side = match Self::classify_equality(value, order) {
+            EqualityTarget::SideMap(gk) => Some(gk),
+            EqualityTarget::Order(_) | EqualityTarget::None => None,
+        };
+        Destinations { range, eq_side }
+    }
+
     fn reaches_a_map(&self) -> bool {
-        self.order.is_some() || self.unbounded || self.eq.is_some()
+        !matches!(self.range, RangeTarget::None) || self.eq_side.is_some()
     }
 }
 
@@ -676,13 +726,13 @@ fn order_key_finer_than_equality(value: &Value) -> bool {
     matches!(value, Value::Temporal(t) if matches!(&**t, Temporal::DateTime { .. }))
 }
 
-fn equality_postings<'a>(st: &'a RangeIndex, value: &Value) -> Option<&'a Postings> {
-    if !order_key_finer_than_equality(value) {
-        if let Some(k) = order_key(value) {
-            return st.order.get(&k);
-        }
+/// The postings one equality value keys, or `None` when it keys none.
+pub(super) fn equality_postings<'a>(st: &'a RangeIndex, value: &Value) -> Option<&'a Postings> {
+    match Destinations::equality_target(value) {
+        EqualityTarget::Order(key) => st.order.get(&key),
+        EqualityTarget::SideMap(gk) => st.eq_only.get(&gk),
+        EqualityTarget::None => None,
     }
-    st.eq_only.get(&GroupKey::for_property_index(value)?)
 }
 
 pub(super) fn collect_range(
@@ -776,6 +826,12 @@ pub(super) fn prefix_count(order: &BTreeMap<OrderKey, Postings>, prefix: &str) -
     count
 }
 
+impl crate::graph::index_reads::CountedIndex for RangeIndex {
+    fn reads(&self) -> &crate::graph::index_reads::IndexReads {
+        &self.reads
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -789,7 +845,7 @@ impl crate::graph::Graph {
     pub(super) fn labeled_prop_at(
         &self,
         id: NodeId,
-        (lid, kid): (u32, u32),
+        (lid, kid): (relate_names::LabelId, relate_names::PropKeyId),
         ts: u64,
         still_keyed: impl FnOnce(&Value) -> bool,
     ) -> Option<Value> {
@@ -799,11 +855,28 @@ impl crate::graph::Graph {
         self.node_prop_id_at(id, ts, kid).filter(still_keyed)
     }
 
+    /// Whether `id` still holds `key` for `pair` at `ts` — the boolean form
+    /// of [`Self::labeled_prop_at`] the ordered walks ask of a posted id.
+    pub(super) fn holds_key_at(
+        &self,
+        id: NodeId,
+        pair: (relate_names::LabelId, relate_names::PropKeyId),
+        ts: u64,
+        key: &OrderKey,
+    ) -> bool {
+        self.labeled_prop_at(id, pair, ts, |v| order_key(v).as_ref() == Some(key))
+            .is_some()
+    }
+
     /// Whether `(lid, kid)` has a declared range index; when it does its
     /// dirty postings are drained, so the caller reads current postings.
     /// The answer is [`Graph::drain_pair`]'s own presence check — no
     /// second `contains_key` beside it.
-    pub(super) fn drain_range_pair(&self, lid: u32, kid: u32) -> bool {
+    pub(super) fn drain_range_pair(
+        &self,
+        lid: relate_names::LabelId,
+        kid: relate_names::PropKeyId,
+    ) -> bool {
         self.drain_pair(&self.indexes.range_pairs, lid, kid)
     }
 }

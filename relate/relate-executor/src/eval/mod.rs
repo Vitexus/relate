@@ -18,7 +18,7 @@ use crate::ctx::EvalCtx;
 // (`crate::pattern_walk`, LABS-811) — one public path per item, no
 // re-export here.
 use crate::eval_walk::pattern_exists;
-use crate::exec::{eval_shortest, ShortestWant};
+use crate::exec::{eval_shortest, ShortestAsk};
 use crate::overlay::ExecGraph;
 use crate::row::{row_bound, Row};
 
@@ -47,6 +47,7 @@ mod predicates;
 mod quantifier;
 mod regex_cache;
 mod regex_dialect;
+mod regex_engine;
 pub(crate) mod slot_pred;
 mod string;
 mod temporal;
@@ -177,6 +178,7 @@ pub(crate) use function::eval_function_with;
 use function::function;
 pub(crate) use function::is_row_unstable_node;
 pub(crate) use function::reads_entity_state;
+pub(crate) use function::substring_call;
 pub(crate) use predicates::plain_where_holds;
 #[cfg(test)]
 pub(crate) use predicates::take_candidate_passes;
@@ -186,6 +188,7 @@ pub(crate) use predicates::{
 };
 use quantifier::{eval_all_reduce, eval_quantifier, eval_reduce};
 pub(crate) use quantifier::{AllReduceFold, AllReduceStep};
+pub(crate) use string::char_range;
 use string::is_normalized;
 pub(crate) use typematch::value_matches_type;
 
@@ -247,15 +250,14 @@ pub(crate) fn rows_logical_bytes(rows: &[Row]) -> u64 {
 
 /// The one retaining value collector (ADR-0463): charge the output
 /// container's slot buffer, then land each value with its owned payload.
-/// Every charged list-building site — the two comprehension projections
-/// and the list literal — routes through it, so the charge protocol has
-/// one spelling; the aggregate evaluator reaches it through the rebuilt
-/// literal's scalar `eval` arm.
-pub(crate) fn retain_values(
+/// Every charged value-sequence site routes through it (directly, or
+/// through its Cypher-list wrapper [`retain_values`]), so the charge
+/// protocol has one spelling.
+pub(crate) fn retain_value_vec(
     graph: &ExecGraph<'_>,
     bound: usize,
     values: impl Iterator<Item = Result<Value>>,
-) -> Result<Value> {
+) -> Result<Vec<Value>> {
     let mut retained = graph.retain_slots(bound)?;
     let mut out = Vec::with_capacity(bound);
     for value in values {
@@ -263,7 +265,19 @@ pub(crate) fn retain_values(
         retained.add_owned(graph, &value)?;
         out.push(value);
     }
-    Value::checked_list(out)
+    Ok(out)
+}
+
+/// The Cypher-list form of [`retain_value_vec`]: the two comprehension
+/// projections and the list literal wrap the collected sequence as a
+/// depth-checked `Value::List`; the aggregate evaluator reaches it
+/// through the rebuilt literal's scalar `eval` arm.
+pub(crate) fn retain_values(
+    graph: &ExecGraph<'_>,
+    bound: usize,
+    values: impl Iterator<Item = Result<Value>>,
+) -> Result<Value> {
+    Value::checked_list(retain_value_vec(graph, bound, values)?)
 }
 
 /// The one retaining map collector — the map twin of [`retain_values`]:
@@ -610,7 +624,12 @@ pub fn eval(
             Ok(Value::Bool(pattern_exists(graph, row, path, params)?))
         }
         Expr::ShortestPath { all, path } => {
-            eval_shortest(graph, row, params, *all, path, ShortestWant::Path)
+            let ask = if *all {
+                ShortestAsk::AllPaths
+            } else {
+                ShortestAsk::OnePath
+            };
+            eval_shortest(graph, row, params, path, ask)
         }
         Expr::ExistsSubquery { query, origin } => {
             crate::exec::eval_exists_query(graph, row, params, query, origin.path_shadow())

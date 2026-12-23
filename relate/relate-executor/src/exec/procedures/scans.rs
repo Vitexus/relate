@@ -249,19 +249,105 @@ pub(crate) fn fulltext_call_source<'a>(
         // procedure's own, classified before scanning.
         let scan = fulltext::resolve_analyzers(s.ctx.graph, &s.index_name, query_analyzer)?;
         entity_kind_mismatch(s.kind, scan.detail.entity_kind(), "fulltext")?;
+        let ranked =
+            fulltext::search(&corpora, s.ctx.graph, &scan, query, window.0, window.1, &[])?;
+        // One read of the declared index (ADR-0957): this call, once it
+        // parsed and ran, whatever it matched.
+        s.ctx.graph.record_fulltext_read(&s.index_name);
         Ok(
             // The procedure scans carry no SEARCH clause, so no
             // inner-WHERE filters ride the ranking (ADR-0678's gate is
             // the clause's); the survivors materialize through the one
             // ranked composition (exec::candidates) with the procedure's
             // own kind, already checked against the index's.
-            ranked_candidates(
-                s.ctx.graph,
-                s.kind,
-                fulltext::search(&corpora, s.ctx.graph, &scan, query, window.0, window.1, &[])?,
-            ),
+            ranked_candidates(s.ctx.graph, s.kind, ranked),
         )
     })
+}
+
+/// The column count `explainNode` produces per row — the registry row's
+/// `returns` length, asserted where the source is built.
+const EXPLAIN_NODE_COLUMNS: usize = 9;
+
+pub(super) fn explain_node_source<'a>(
+    ctx: ExecCtx<'a>,
+    call: CallSpec<'a>,
+    signature: &'static ProcSignature,
+) -> Result<ComposeSource<'a>> {
+    relate_core::invariant_eq!(
+        signature.returns.len(),
+        EXPLAIN_NODE_COLUMNS,
+        "the registry row and the produced cells share one column list"
+    );
+    let args = call.check_diverted_positional(signature)?;
+    let corpora = fulltext::CorpusMemo::new(ctx.graph);
+    let columns: Vec<_> = signature.return_columns().collect();
+    Ok(ComposeSource::new(
+        &columns,
+        call.yield_items,
+        call.optional,
+        call.where_clause,
+        move |input| {
+            let index =
+                super::contract::string_arg(ctx, input, call.source, 0, "indexName", call.name)?;
+            let query_value = eval(ctx.graph, input, &args[1], ctx.params)?;
+            let Some(query) = fulltext::operand(&query_value)? else {
+                return Ok(Produced::Rows(Vec::new()));
+            };
+            let node = match eval(ctx.graph, input, &args[2], ctx.params)? {
+                Value::Node(node) => node,
+                Value::Null => return Ok(Produced::Rows(Vec::new())),
+                _ => {
+                    return Err(Error::invalid_argument_type(format!(
+                        "{} expects a NODE",
+                        signature.name
+                    )))
+                }
+            };
+            let scan = fulltext::resolve_analyzers(ctx.graph, &index, None)?;
+            entity_kind_mismatch(EntityKind::Node, scan.detail.entity_kind(), "fulltext")?;
+            let Some(explained) =
+                fulltext::explain_node(&corpora, ctx.graph, &scan, query, node.id)?
+            else {
+                return Ok(Produced::Rows(Vec::new()));
+            };
+            // These maps are retained even for a streaming consumer.
+            let score = explained.score;
+            let fields = explained.matches;
+            let cells = fields.len().saturating_mul(EXPLAIN_NODE_COLUMNS);
+            ctx.graph.check_expression_allocation(
+                crate::workspace::map_entries_bytes(cells).saturating_add(
+                    crate::memory::vec_heap_exact(
+                        cells,
+                        std::mem::size_of::<(String, Value)>() as u64,
+                    ),
+                ),
+            )?;
+            Ok(Produced::Rows(
+                fields
+                    .into_iter()
+                    .map(|part| {
+                        let values: [Value; EXPLAIN_NODE_COLUMNS] = [
+                            Value::Int(part.clause as i64),
+                            Value::String(part.field),
+                            Value::String(part.term),
+                            Value::Int(part.tf as i64),
+                            Value::Int(part.df as i64),
+                            Value::Float(part.boost),
+                            Value::Float(part.field_score),
+                            Value::Float(part.contribution),
+                            Value::Float(score),
+                        ];
+                        signature
+                            .return_columns()
+                            .map(str::to_owned)
+                            .zip(values)
+                            .collect()
+                    })
+                    .collect(),
+            ))
+        },
+    ))
 }
 
 /// The vector scan call's composition source — over the shared scan-call

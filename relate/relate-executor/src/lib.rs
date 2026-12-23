@@ -106,7 +106,7 @@ mod vector_similarity;
 
 pub use call_gate::validate_function_calls;
 pub use catalog_meta::{DeprecatedBy, DeprecationForm};
-pub use consumer::{BatchFlow, RowConsumer, StreamSink, BATCH_ROWS};
+pub use consumer::{replay_rows, BatchFlow, RowConsumer, StreamSink, BATCH_ROWS};
 pub use csv::{
     parse_load_csv_max_bytes, require_load_csv_max_bytes, CsvPolicy, CsvRemote, RemoteFailure,
     DEFAULT_LOAD_CSV_MAX_BYTES, LOAD_CSV_MAX_BYTES_CEILING,
@@ -132,11 +132,11 @@ pub use exec::{
 pub use frontier_decline::{FrontierDecline, FrontierDeclineReason, FrontierRunDecline};
 pub use function_registry::builtin_function_deprecation;
 pub use graph::constraint_keys::admission::{ConstraintAdmission, SlotPosition};
-pub use graph::StringIndex;
 pub use graph::{
     AppliedTokenChanges, CheckpointTheater, ContainsCount, DatabaseEntry, DetachedPin, Graph,
-    PinHandle, Procedure, QueryStats, SchemaSnapshot, SnapshotPin,
+    PinHandle, Procedure, QueryStats, SchemaSnapshot, SnapshotPin, TokenSet,
 };
+pub use graph::{RangeIndexGroup, StringIndex};
 // The experimental property-store seam (ADR-0665): a columnar store installed
 // with `Graph::attach_prop_store` implements this trait. Doc-hidden — an
 // evaluation seam, not a stable public API.
@@ -185,9 +185,12 @@ pub use exec::vector::take_vector_parallel_scans;
 // The filter-first engagement count, read by the facade's differential
 // tests to prove a filtered search took the pre-filtered pass (or, under
 // the deny-list override, provably did not).
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
-pub use exec::vector::{take_vector_filter_first_parallel_scans, take_vector_filter_first_scans};
+pub use exec::vector::{
+    take_vector_filter_first_parallel_scans, take_vector_filter_first_scans,
+    take_vector_identity_narrowed_scans,
+};
 // The filter-first plan-time eligibility gate (ADR-0894): the static half
 // of the engagement gate the plan tree's `filter-first: eligible` marker
 // reads; runtime engagement is PROFILE's `VectorScanFilterFirst` counter.

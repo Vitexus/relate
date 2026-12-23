@@ -33,8 +33,7 @@ fn validate_accepts_the_cip178_explanatory_example() {
     assert!(validate_graph_type_body(
         &body,
         relate_core::PreviewFeatures::none(),
-        GraphTypeScope::Declaration,
-        false
+        GraphTypeScope::Declaration
     )
     .is_ok());
 }
@@ -50,8 +49,7 @@ fn validate_rejects_duplicate_identifying_label() {
     assert!(validate_graph_type_body(
         &body,
         relate_core::PreviewFeatures::none(),
-        GraphTypeScope::Declaration,
-        false
+        GraphTypeScope::Declaration
     )
     .is_err());
 }
@@ -62,8 +60,7 @@ fn validate_rejects_ineffectual_edge_type() {
     assert!(validate_graph_type_body(
         &body,
         relate_core::PreviewFeatures::none(),
-        GraphTypeScope::Declaration,
-        false
+        GraphTypeScope::Declaration
     )
     .is_err());
 }
@@ -81,8 +78,7 @@ fn via_as_exempts_only_the_canonicalizer_input_rules() {
     assert!(validate_graph_type_body(
         &body,
         relate_core::PreviewFeatures::none(),
-        GraphTypeScope::Declaration,
-        true
+        GraphTypeScope::CanonicalizerInput
     )
     .is_err());
     // ... while the two exempted CIP-180 shapes pass only with it.
@@ -95,15 +91,13 @@ fn via_as_exempts_only_the_canonicalizer_input_rules() {
         assert!(validate_graph_type_body(
             &body,
             relate_core::PreviewFeatures::none(),
-            GraphTypeScope::Declaration,
-            true
+            GraphTypeScope::CanonicalizerInput
         )
         .is_ok());
         assert!(validate_graph_type_body(
             &body,
             relate_core::PreviewFeatures::none(),
-            GraphTypeScope::Declaration,
-            false
+            GraphTypeScope::Declaration
         )
         .is_err());
     }
@@ -118,7 +112,6 @@ fn validate_rejects_any_union_member_without_the_optional_property_gate() {
         &body,
         relate_core::PreviewFeatures::none(),
         GraphTypeScope::Alteration,
-        false,
     )
     .expect_err("a union member ANY must be rejected without the preview gate");
     assert!(err.to_string().contains("non-storable value type"), "{err}");
@@ -135,8 +128,7 @@ fn validate_accepts_ineffectual_looking_edge_with_a_labelled_source() {
     assert!(validate_graph_type_body(
         &body,
         relate_core::PreviewFeatures::none(),
-        GraphTypeScope::Declaration,
-        false
+        GraphTypeScope::Declaration
     )
     .is_ok());
 }
@@ -426,5 +418,21 @@ fn graph_type_spec_capture_rejects_an_unresolved_options_parameter() {
     assert!(
         error.to_string().contains("unresolved OPTIONS $opts"),
         "{error}"
+    );
+}
+
+#[test]
+fn a_nul_bearing_token_name_is_refused_and_named() {
+    let mut body = body_of("ALTER CURRENT GRAPH TYPE SET { (:X => { p :: STRING }) }");
+    body.node_types[0].identifying_label = "a\0b".into();
+    let error = validate_graph_type_body(
+        &body,
+        relate_core::PreviewFeatures::none(),
+        GraphTypeScope::Alteration,
+    )
+    .expect_err("a NUL-bearing label is refused");
+    assert_eq!(
+        error.to_string(),
+        "SyntaxError: 'a\\u{0}b' is not a valid token name. Token names cannot be empty or contain any null-bytes."
     );
 }

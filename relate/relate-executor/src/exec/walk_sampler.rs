@@ -90,7 +90,9 @@ fn compile_hops<'a>(graph: &Graph, path: &'a PathPattern, reverse: bool) -> Vec<
             } else {
                 rel.direction
             },
-            types: graph.rel_types_of(rel, |name, tok| tok.id_or_else(|| graph.resolve(name).id())),
+            types: graph.rel_types_of(rel, |name, tok| {
+                tok.id_or_else(|| graph.resolve_rel_type(name).id())
+            }),
             next_node: if reverse {
                 &path.nodes[i]
             } else {
@@ -249,7 +251,7 @@ pub(crate) fn sample_walk_work(
         || path.needs_gpm()
         || path.rels.is_empty()
         || path.nodes.len() != path.rels.len() + 1
-        || path.rels.iter().any(|r| r.var_length || r.quantified)
+        || !path.all_rels_plain_single()
     {
         return None;
     }

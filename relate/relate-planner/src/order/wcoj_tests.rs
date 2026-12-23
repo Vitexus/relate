@@ -1,9 +1,10 @@
 //! Unit tests for cost-based directed-fanout WCOJ vertex elimination ordering.
 
+use relate_names::RelTypeId;
 use std::collections::{HashMap, HashSet};
 
 use relate_ir::Expr;
-use relate_names::NamedToken;
+use relate_names::{NamedToken, PropKeyId};
 
 use crate::{
     ContainsCount, DegreeDir, DegreeMoments, DirectionalDegreeStats, NoPatternStats, PatternStats,
@@ -106,14 +107,14 @@ impl DirectedStubStats {
 }
 
 impl PatternStats for DirectedStubStats {
-    fn label_rows(&self, (name, _): &NamedToken) -> Option<u64> {
+    fn label_rows(&self, (name, _): &NamedToken<relate_names::LabelId>) -> Option<u64> {
         name.with_str(|s| self.labels.get(s).copied())
     }
 
     fn equality_rows(
         &self,
-        (label, _): &NamedToken,
-        (prop, _): &NamedToken,
+        (label, _): &NamedToken<relate_names::LabelId>,
+        (prop, _): &NamedToken<PropKeyId>,
         _value: &Expr,
     ) -> Option<u64> {
         self.eq_hits
@@ -123,21 +124,21 @@ impl PatternStats for DirectedStubStats {
 
     fn contains_rows(
         &self,
-        _label: &NamedToken,
-        _property: &NamedToken,
+        _label: &NamedToken<relate_names::LabelId>,
+        _property: &NamedToken<PropKeyId>,
         _needle: &Expr,
     ) -> Option<ContainsCount> {
         None
     }
 
-    fn rel_type_rows(&self, (name, _): &NamedToken) -> Option<u64> {
+    fn rel_type_rows(&self, (name, _): &NamedToken<RelTypeId>) -> Option<u64> {
         name.with_str(|s| self.rels.get(s).copied())
     }
 
     fn degree_moments(
         &self,
-        labels: &[NamedToken],
-        rel_types: &[NamedToken],
+        labels: &[NamedToken<relate_names::LabelId>],
+        rel_types: &[NamedToken<RelTypeId>],
     ) -> Option<DegreeMoments> {
         if !self.enable_directed_sums || labels.is_empty() || rel_types.is_empty() {
             return None;
@@ -159,7 +160,11 @@ impl PatternStats for DirectedStubStats {
         Some(DegreeMoments { sum, sum_sq: sum })
     }
 
-    fn in_degree_sum(&self, labels: &[NamedToken], rel_types: &[NamedToken]) -> Option<u128> {
+    fn in_degree_sum(
+        &self,
+        labels: &[NamedToken<relate_names::LabelId>],
+        rel_types: &[NamedToken<RelTypeId>],
+    ) -> Option<u128> {
         if !self.enable_directed_sums || labels.is_empty() || rel_types.is_empty() {
             return None;
         }
@@ -181,8 +186,8 @@ impl PatternStats for DirectedStubStats {
 
     fn directional_degree_stats(
         &self,
-        (label, _): &NamedToken,
-        (rel, _): &NamedToken,
+        (label, _): &NamedToken<relate_names::LabelId>,
+        (rel, _): &NamedToken<RelTypeId>,
         dir: DegreeDir,
     ) -> Option<DirectionalDegreeStats> {
         self.dir_stats
@@ -193,9 +198,9 @@ impl PatternStats for DirectedStubStats {
     fn two_hop_count(
         &self,
         shape: TwoHopShape,
-        mid_label: Option<&NamedToken>,
-        (t1, _): &NamedToken,
-        (t2, _): &NamedToken,
+        mid_label: Option<&NamedToken<relate_names::LabelId>>,
+        (t1, _): &NamedToken<RelTypeId>,
+        (t2, _): &NamedToken<RelTypeId>,
     ) -> Option<u128> {
         let mid = mid_label.map(|(n, _)| n.to_string());
         let (a, b) = match shape {

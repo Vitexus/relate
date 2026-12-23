@@ -43,20 +43,27 @@ impl BodyGrammar {
     }
 
     fn quantified_relationship_rejection(self, rel: &RelPattern) -> Option<&'static str> {
-        (self == Self::Comprehension && rel.quantified).then_some(
+        (self == Self::Comprehension && rel.is_quantified()).then_some(
             "QuantifiedRelationshipInPatternComprehension: a pattern comprehension body \
              cannot quantify a relationship pattern",
         )
     }
 }
 
+/// The leading keyword of a path-selector prefix, recognized once and shared
+/// by [`Parser::peek_is_path_prefix_start`] and [`Parser::parse_path_prefix`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectorHead {
+    All,
+    Any,
+    Shortest,
+}
+
 /// The property spec and element `WHERE` read after a node or relationship
 /// element's variable and label/type spec.
 #[derive(Default)]
 struct ElementTail {
-    properties: Vec<(SmallName, Expr)>,
-    has_properties: bool,
-    properties_param: Option<Expr>,
+    properties: PatternProperties,
     where_expr: Option<Expr>,
 }
 
@@ -206,6 +213,47 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// True when the cursor is at a path selector (`ALL`, `ANY`, `SHORTEST`) or
+    /// path mode (`WALK`, `TRAIL`, `ACYCLIC`, `SIMPLE`) prefix.
+    pub(super) fn peek_is_path_prefix_start(&self) -> bool {
+        self.peek_selector_head().is_some()
+            || PathMode::modes().any(|mode| self.peek_is_ident(mode.keyword()))
+    }
+
+    fn peek_selector_head(&self) -> Option<SelectorHead> {
+        if self.peek_type() == TokenType::ALL {
+            Some(SelectorHead::All)
+        } else if self.peek_is_ident("any") {
+            Some(SelectorHead::Any)
+        } else if self.peek_is_ident("shortest") {
+            Some(SelectorHead::Shortest)
+        } else {
+            None
+        }
+    }
+
+    /// True when the cursor is at a `shortestPath(` or `allShortestPaths(`
+    /// legacy pattern-function call.
+    pub(super) fn peek_is_shortest_path_function_start(&self) -> bool {
+        self.peek_shortest_path_function_selector().is_some()
+    }
+
+    fn peek_shortest_path_function_selector(&self) -> Option<PathSelector> {
+        if self.peek_at(1).ty != TokenType::LeftParen {
+            return None;
+        }
+        if self.peek_at_is_ident(0, "allshortestpaths") {
+            Some(PathSelector::AllShortest)
+        } else if self.peek_at_is_ident(0, "shortestpath") {
+            Some(PathSelector::Shortest {
+                count: Some(PathCount::Literal(1)),
+                group: false,
+            })
+        } else {
+            None
+        }
+    }
+
     /// The pre-GPM `shortestPath(...)`/`allShortestPaths(...)` function
     /// sugar as a top-level MATCH pattern: `SHORTEST 1 PATH (...)` /
     /// `ALL SHORTEST (...)` respectively. `Some(path)` when the pattern
@@ -223,19 +271,9 @@ impl<'a> Parser<'a> {
     /// path pattern inside the function is the authored rejection, not a
     /// silent partial sugar.
     fn try_parse_shortest_path_function(&mut self) -> ParseResult<Option<PatternPath>> {
-        let selector = if self.peek_at_is_ident(0, "allshortestpaths") {
-            PathSelector::AllShortest
-        } else if self.peek_at_is_ident(0, "shortestpath") {
-            PathSelector::Shortest {
-                count: Some(PathCount::Literal(1)),
-                group: false,
-            }
-        } else {
+        let Some(selector) = self.peek_shortest_path_function_selector() else {
             return Ok(None);
         };
-        if self.peek_at(1).ty != TokenType::LeftParen {
-            return Ok(None);
-        }
         // The sugar's own body keeps the general grammar even inside a
         // comprehension commit: the wrapper's body is a pattern position
         // in its own right (`[p = shortestPath((n)-->(m)) | p]`).
@@ -346,9 +384,8 @@ impl<'a> Parser<'a> {
             }
             match ty {
                 TokenType::LeftParen if self.peek_is_parenthesized_subpath_start() => {
-                    // Parenthesized subpath group (CIP-14): quantified, it
-                    // is one more element; unquantified, it is the whole
-                    // path.
+                    // Parenthesized subpath group: quantified, it is one more
+                    // element; unquantified, it is the whole path.
                     if self.parse_parenthesized_subpath(subpath_binding_allowed, &mut path)? {
                         if let Some(message) =
                             grammar.adopted_relationship_rejection(&path.elements)
@@ -467,48 +504,49 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_path_prefix(
         &mut self,
     ) -> ParseResult<(Option<PathSelector>, Option<PathMode>)> {
-        if self.peek_type() == TokenType::ALL {
-            self.next_token(); // consume ALL
-            if self.consume_ident("shortest") {
-                let mode = self.parse_path_mode_keyword();
-                self.consume_path_or_paths_noise();
-                return Ok((Some(PathSelector::AllShortest), mode));
+        let Some(head) = self.peek_selector_head() else {
+            let mode = self.parse_mode_and_noise(false);
+            return Ok((None, mode));
+        };
+        self.next_token(); // consume ALL / ANY / SHORTEST
+        let (selector, mode) = match head {
+            SelectorHead::All => {
+                let selector = if self.consume_ident("shortest") {
+                    PathSelector::AllShortest
+                } else {
+                    PathSelector::All
+                };
+                (selector, self.parse_mode_and_noise(true))
             }
-            let mode = self.parse_path_mode_keyword();
-            self.consume_path_or_paths_noise();
-            return Ok((Some(PathSelector::All), mode));
-        }
-        if self.peek_is_ident("any") {
-            self.next_token(); // consume ANY
-            if self.consume_ident("shortest") {
-                let mode = self.parse_path_mode_keyword();
-                self.consume_path_or_paths_noise();
-                return Ok((Some(PathSelector::AnyShortest), mode));
+            SelectorHead::Any => {
+                let selector = if self.consume_ident("shortest") {
+                    PathSelector::AnyShortest
+                } else {
+                    PathSelector::Any(self.parse_number_of_paths()?)
+                };
+                (selector, self.parse_mode_and_noise(true))
             }
-            let count = self.parse_number_of_paths()?;
-            let mode = self.parse_path_mode_keyword();
-            self.consume_path_or_paths_noise();
-            return Ok((Some(PathSelector::Any(count)), mode));
-        }
-        if self.peek_is_ident("shortest") {
-            self.next_token(); // consume SHORTEST
-            let count = self.parse_number_of_paths()?;
-            let mode = self.parse_path_mode_keyword();
-            self.consume_path_or_paths_noise();
-            let group = self.consume_ident("group") || self.consume_ident("groups");
-            if !group && count.is_none() {
-                return Err(self.error(
-                    "InvalidNumberOfPaths: SHORTEST requires a number of paths unless followed by GROUP/GROUPS",
-                ));
+            SelectorHead::Shortest => {
+                let count = self.parse_number_of_paths()?;
+                let mode = self.parse_mode_and_noise(true);
+                let group = self.consume_ident("group") || self.consume_ident("groups");
+                if !group && count.is_none() {
+                    return Err(self.error(
+                        "InvalidNumberOfPaths: SHORTEST requires a number of paths unless followed by GROUP/GROUPS",
+                    ));
+                }
+                (PathSelector::Shortest { count, group }, mode)
             }
-            return Ok((Some(PathSelector::Shortest { count, group }), mode));
-        }
-        // No selector: a bare path-mode-only prefix, if any.
+        };
+        Ok((Some(selector), mode))
+    }
+
+    fn parse_mode_and_noise(&mut self, selector_written: bool) -> Option<PathMode> {
         let mode = self.parse_path_mode_keyword();
-        if mode.is_some() {
+        if selector_written || mode.is_some() {
             self.consume_path_or_paths_noise();
         }
-        Ok((None, mode))
+        mode
     }
 
     /// `(name = (` when the group itself carries a subpath variable
@@ -652,17 +690,16 @@ impl<'a> Parser<'a> {
     fn parse_element_property_and_where(&mut self) -> ParseResult<ElementTail> {
         let mut tail = ElementTail::default();
         if self.peek_type() == TokenType::LeftBrace {
-            tail.has_properties = true;
             // Pattern property maps keep Relate's wider key grammar: a
             // quoted string-literal key (`{'a': 1}`) stays accepted here
             // (see `MapKeyGrammar`).
             let pairs = self.parse_map_literal(MapKeyGrammar::NameOrString)?;
-            tail.properties = pairs.into_iter().map(|p| (p.key, p.value)).collect();
+            tail.properties =
+                PatternProperties::Map(pairs.into_iter().map(|p| (p.key, p.value)).collect());
         } else if self.peek_type() == TokenType::Parameter {
-            tail.has_properties = true;
             let tok = self.next_token();
             let span = self.token_span(&tok);
-            tail.properties_param = Some(Expr::new(
+            tail.properties = PatternProperties::Param(Expr::new(
                 ExprKind::Parameter(tok.literal.into_owned()),
                 span,
             ));
@@ -694,9 +731,7 @@ impl<'a> Parser<'a> {
             variable: None,
             variable_span: SourceSpan::default(),
             label_expr: None,
-            properties: Vec::new(),
-            has_properties: false,
-            properties_param: None,
+            properties: PatternProperties::None,
             where_expr: None,
         };
 
@@ -729,9 +764,7 @@ impl<'a> Parser<'a> {
         // Property spec, then the element-pattern WHERE: `(var:LE {props} WHERE ...)`
         // (CIP-17).
         let tail = self.parse_element_property_and_where()?;
-        node.has_properties = tail.has_properties;
         node.properties = tail.properties;
-        node.properties_param = tail.properties_param;
         node.where_expr = tail.where_expr;
 
         self.expect(TokenType::RightParen)?;
@@ -825,15 +858,10 @@ impl<'a> Parser<'a> {
             variable: None,
             variable_span: SourceSpan::default(),
             type_expr: None,
-            properties: Vec::new(),
-            has_properties: false,
-            properties_param: None,
+            properties: PatternProperties::None,
             direction: Direction::Both,
-            min_hops: None,
-            min_hops_span: SourceSpan::default(),
-            max_hops: None,
+            length: RelLength::Single,
             where_expr: None,
-            quantified: false,
             legacy_type_separator: false,
         };
 
@@ -866,9 +894,10 @@ impl<'a> Parser<'a> {
                 ));
             }
             let quantifier = self.parse_quantifier()?;
-            rel.min_hops = Some(quantifier.min);
-            rel.max_hops = quantifier.max;
-            rel.quantified = true;
+            rel.length = RelLength::Quantified {
+                min: quantifier.min,
+                max: quantifier.max,
+            };
         }
 
         Ok(rel)
@@ -890,15 +919,7 @@ fn subpath_binding_allowed(outer_named: bool, selector: Option<&PathSelector>) -
 /// `ALL SHORTEST` and `SHORTEST <n>` are selective. Neo4j 2026 accepts a
 /// named parenthesized sub-path only under a selective search (42N42).
 pub fn selector_is_selective(selector: Option<&PathSelector>) -> bool {
-    matches!(
-        selector,
-        Some(
-            PathSelector::Any(_)
-                | PathSelector::AnyShortest
-                | PathSelector::AllShortest
-                | PathSelector::Shortest { .. }
-        )
-    )
+    selector.is_some_and(PathSelector::is_selective)
 }
 
 mod hop_bounds;

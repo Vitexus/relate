@@ -8,10 +8,16 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[lints]
+workspace = true
+
 [features]
 default = ["parquet"]
 # Parquet snapshot codec (ADR-0105).
 parquet = ["relate-storage/parquet"]
+# Test seam, default off (ADR-0978 follow-up): the planning-work fuzzer's walk
+# counter, forwarded to relate-ir.
+fuzz-counters = ["relate-ir/fuzz-counters"]
 # EXPERIMENTAL codec (ADR-0105's additive-feature rule); default off.
 rkyv-codec = ["relate-storage/rkyv-codec"]
 # Research-only speed-of-light kernels: forwards the executor's
@@ -57,5 +63,9 @@ libc = { workspace = true }
 relate-executor = { workspace = true, features = ["test-hooks"] }
 tempfile = { workspace = true }
 crc32fast = { workspace = true }
-relate-test-support = { workspace = true, features = ["durability", "fold_shapes", "nested_eval", "pokec", "read_log", "vfs_walk"] }
+# The golden-store record's file hashes (tests/integration/golden_release_stores.rs).
+sha2 = { workspace = true }
+relate-test-support = { workspace = true, features = ["crash_vfs", "durability", "fold_shapes", "nested_eval", "pokec", "read_log", "safe_invariance", "store_names", "vfs_walk"] }
 mimalloc = { workspace = true }
+kla = { workspace = true }
+proptest = { workspace = true }

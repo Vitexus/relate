@@ -8,7 +8,7 @@
 //! from the other's.
 
 use relate_ir::{Clause, Query, ValueClause};
-use relate_planner::{LogicalPlan, MatchStrategyMap};
+use relate_planner::{LogicalPlan, PlanPart};
 
 use super::clause::{clause_node, ClauseOperator};
 use super::{fused, notifications, warning, BuildCursor, ClauseMetricsMap, PlanNode};
@@ -31,7 +31,7 @@ pub(super) struct PartView<'a> {
     pub(super) clauses: &'a [Clause],
     pub(super) value_defs: &'a [ValueClause],
     pub(super) stage_value_defs: &'a [ValueClause],
-    pub(super) strategies: Option<&'a MatchStrategyMap>,
+    pub(super) plan: Option<&'a PlanPart>,
 }
 
 /// The per-part vocabulary both stage sources carry — the planner's
@@ -42,6 +42,7 @@ pub(super) struct PartView<'a> {
 trait PartSource {
     fn clauses(&self) -> &[Clause];
     fn value_defs(&self) -> &[ValueClause];
+    fn part_plan(&self) -> Option<&PlanPart>;
 }
 
 impl PartSource for relate_planner::PlanPart {
@@ -50,6 +51,9 @@ impl PartSource for relate_planner::PlanPart {
     }
     fn value_defs(&self) -> &[ValueClause] {
         &self.value_defs
+    }
+    fn part_plan(&self) -> Option<&PlanPart> {
+        Some(self)
     }
 }
 
@@ -60,22 +64,19 @@ impl PartSource for relate_ir::SingleQuery {
     fn value_defs(&self) -> &[ValueClause] {
         &self.value_defs
     }
+    fn part_plan(&self) -> Option<&PlanPart> {
+        None
+    }
 }
 
 /// One part's view: its clauses, its own VALUE definitions, the stage's
-/// layer the arm it feeds carries, and the source's strategy table —
-/// the one construction of the per-part record, read by the single- and
-/// multi-part arms of [`stage_shape_from`] alike.
-fn part_view<'a>(
-    part: &'a impl PartSource,
-    stage_value_defs: &'a [ValueClause],
-    strategies: Option<&'a MatchStrategyMap>,
-) -> PartView<'a> {
+/// layer the arm it feeds carries, and its optional planned part.
+fn part_view<'a>(part: &'a impl PartSource, stage_value_defs: &'a [ValueClause]) -> PartView<'a> {
     PartView {
         clauses: part.clauses(),
         value_defs: part.value_defs(),
         stage_value_defs,
-        strategies,
+        plan: part.part_plan(),
     }
 }
 
@@ -143,7 +144,6 @@ fn stage_shape_from<'a, P>(
     parts: &'a [P],
     union_all: &[bool],
     stage_value_defs: &'a [ValueClause],
-    strategies: Option<&'a MatchStrategyMap>,
 ) -> StageShape<'a>
 where
     P: PartSource,
@@ -153,7 +153,7 @@ where
         // empty case here keeps the union arm's "two or more parts"
         // invariant at the seam where the shape is built.
         [] => unreachable!("a stage carries at least one part"),
-        [part] => StageShape::Single(part_view(part, stage_value_defs, strategies)),
+        [part] => StageShape::Single(part_view(part, stage_value_defs)),
         _ => {
             // The one joiner fact: a multi-part stage carries one flag per
             // boundary, so the two lists pair — the check lives where both
@@ -167,10 +167,7 @@ where
             );
             StageShape::Union {
                 all: union_all[0],
-                parts: parts
-                    .iter()
-                    .map(|part| part_view(part, &[], strategies))
-                    .collect(),
+                parts: parts.iter().map(|part| part_view(part, &[])).collect(),
             }
         }
     }
@@ -178,12 +175,7 @@ where
 
 impl StageView for LogicalPlan {
     fn stage_shape(&self) -> StageShape<'_> {
-        stage_shape_from(
-            &self.parts,
-            &self.union_all,
-            &self.value_defs,
-            Some(&self.match_strategies),
-        )
+        stage_shape_from(&self.parts, &self.union_all, &self.value_defs)
     }
     fn next_stage(&self) -> Option<&Self> {
         self.next.as_deref()
@@ -195,7 +187,7 @@ impl StageView for LogicalPlan {
 
 impl StageView for Query {
     fn stage_shape(&self) -> StageShape<'_> {
-        stage_shape_from(&self.parts, &self.union_all, &self.value_defs, None)
+        stage_shape_from(&self.parts, &self.union_all, &self.value_defs)
     }
     fn next_stage(&self) -> Option<&Self> {
         self.next.as_deref()
@@ -349,6 +341,37 @@ impl ValueLayers<'_> {
     }
 }
 
+/// Whether the clause immediately preceding `clause_index` carries an
+/// output-row estimate (an initial node-only `MATCH` or an upstream `WITH`).
+fn input_is_output(clauses: &[Clause], clause_index: usize) -> bool {
+    let Some(prev_index) = clause_index.checked_sub(1) else {
+        return false;
+    };
+    match &clauses[prev_index] {
+        Clause::Match { patterns, .. } => {
+            prev_index == 0 && patterns.iter().all(|path| path.rels.is_empty())
+        }
+        Clause::With { .. } => true,
+        _ => false,
+    }
+}
+
+/// Projection estimate for `clauses[clause_index]` when its immediate
+/// upstream clause carries an output-sized estimate.
+fn projection_estimate_for(
+    clauses: &[Clause],
+    clause_index: usize,
+    chain: Option<&PlanNode>,
+    var_labels: &relate_planner::VarLabelScope,
+    stats: &dyn PlanStats,
+) -> Option<super::estimate::PlanEstimate> {
+    if !input_is_output(clauses, clause_index) {
+        return None;
+    }
+    let input = chain.and_then(|child| child.estimate)?;
+    super::estimate::projection_estimate(&clauses[clause_index], input, var_labels, stats)
+}
+
 /// The pipeline of one plan part: one node per clause, the projection
 /// outermost, each earlier clause as the child of the one after it. The
 /// part's clause ids are claimed as one block up front
@@ -378,26 +401,36 @@ pub(super) fn part_tree(
     };
     let base = cursor.reserve(part.clauses.len() + layers.count());
     let mut chain: Option<PlanNode> = layers.chain(base, part.clauses.len());
+    let mut var_labels = relate_planner::VarLabelScope::default();
     for (clause_index, clause) in part.clauses.iter().enumerate() {
         let facts = clause_node(
             clause,
-            part.strategies
-                .and_then(|map| map.get(&(pos.part_index, clause_index)).copied()),
+            part.plan.and_then(|plan| plan.match_strategy(clause_index)),
             stats,
         );
+        let estimate = facts.estimate.or_else(|| {
+            projection_estimate_for(
+                part.clauses,
+                clause_index,
+                chain.as_ref(),
+                &var_labels,
+                stats,
+            )
+        });
         let mut node = PlanNode::new(
             facts.operator.name(),
             facts.details,
             facts.identifiers,
             Vec::new(),
         )
-        .with_estimate_of(facts.estimate)
+        .with_estimate_of(estimate)
         .with_warnings(facts.warnings)
         .with_metrics(
             metrics
                 .and_then(|m| m.get(&(pos.stage, pos.part_index, clause_index)))
                 .cloned(),
         );
+        var_labels.advance(clause);
         node.id = base + (part.clauses.len() - 1 - clause_index);
         // LABS-1117: the store's static pattern-engine rung, stamped on a
         // MATCH operator so every EXPLAIN/PROFILE tree carries it.

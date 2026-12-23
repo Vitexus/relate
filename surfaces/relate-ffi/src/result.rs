@@ -5,7 +5,10 @@
 //! because `tabular` — the database and connection handles — is a client
 //! of it, not its home.
 
-#![allow(non_camel_case_types)]
+#![expect(
+    non_camel_case_types,
+    reason = "the C ABI types keep their relate_* names from relate.h"
+)]
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -13,7 +16,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::OnceLock;
 
-use relate::{value_to_cypher, Error, Namespace, QueryResult, QueryStats, QueryType};
+use relate::{
+    value_to_cypher, Error, Namespace, PlanCacheOutcome, QueryResult, QueryStats, QueryType,
+};
 use relate_model::wire;
 
 use crate::abi::engine_error_json;
@@ -49,6 +54,16 @@ fn query_type_to_cstr(qt: QueryType) -> &'static CStr {
     }
 }
 
+pub(crate) fn plan_cache_to_cstr(outcome: PlanCacheOutcome) -> &'static CStr {
+    match outcome {
+        PlanCacheOutcome::HitTemplate => c"hit-template",
+        PlanCacheOutcome::HitRawFastPath => c"hit-raw-fastpath",
+        PlanCacheOutcome::Replan => c"replan",
+        PlanCacheOutcome::Miss => c"miss",
+        PlanCacheOutcome::Bypassed => c"bypassed",
+    }
+}
+
 /// The result handle (ADR-0502 §2) models its two modes as one fact: a
 /// statement either produced a rows frame or failed with the one error
 /// shape. An error result reports the empty frame through every rows
@@ -57,7 +72,10 @@ pub struct relate_query_result {
     body: ResultBody,
 }
 
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the rows variant is the common one; boxing it adds an allocation per result"
+)]
 enum ResultBody {
     Rows(Rows),
     /// The ADR-0502 §2 error shape when the statement failed:
@@ -83,6 +101,14 @@ struct Rows {
     /// write with returned columns) or `"s"` (schema), the split per
     /// ADR-0332.
     query_type: &'static CStr,
+    /// Conservative write-routing signal (ADR-0937): `true` whenever the
+    /// statement routes through the write engine, including constant-false
+    /// dead writes and read-only `LOAD CSV` whose `query_type` is `"r"`.
+    write_routed: bool,
+    /// The statement's plan-cache outcome (ADR-0503, ADR-0687, ADR-0700),
+    /// stamped at construction: `"hit-template"`, `"hit-raw-fastpath"`,
+    /// `"replan"`, `"miss"` or `"bypassed"`.
+    plan_cache: &'static CStr,
     /// The statement's query stats (ADR-0216), held inline to avoid heap
     /// allocation on statement pack.
     stats: QueryStats,
@@ -196,6 +222,8 @@ pub(crate) fn pack_result(r: QueryResult) -> *mut relate_query_result {
         .collect();
     let namespace = namespace_to_cstr(r.header.namespace);
     let query_type = query_type_to_cstr(r.header.query_type);
+    let write_routed = r.is_write_routed();
+    let plan_cache = plan_cache_to_cstr(r.plan_cache());
     // The agent-native plan document (LABS-370): projected here, at the
     // one result-construction boundary, from the engine's plan tree through
     // the shared model projection — empty when the statement planned none.
@@ -237,6 +265,8 @@ pub(crate) fn pack_result(r: QueryResult) -> *mut relate_query_result {
             cells,
             namespace,
             query_type,
+            write_routed,
+            plan_cache,
             stats,
             stats_json,
             plan_json,
@@ -263,6 +293,7 @@ pub(crate) fn pack_error_result(e: &Error) -> *mut relate_query_result {
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_column_count(result: *mut relate_query_result) -> i64 {
     unsafe { guard_rows(result, 0, |r| r.columns.len() as i64) }
 }
@@ -270,6 +301,7 @@ pub unsafe extern "C" fn relate_column_count(result: *mut relate_query_result) -
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_row_count(result: *mut relate_query_result) -> i64 {
     unsafe { guard_rows(result, 0, |r| r.cells.len() as i64) }
 }
@@ -277,6 +309,7 @@ pub unsafe extern "C" fn relate_row_count(result: *mut relate_query_result) -> i
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_column_name(
     result: *mut relate_query_result,
     col: i64,
@@ -295,6 +328,7 @@ pub unsafe extern "C" fn relate_column_name(
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_result_is_error(result: *mut relate_query_result) -> u8 {
     unsafe { guard_result(result, 0, |r| matches!(r.body, ResultBody::Error(_)) as u8) }
 }
@@ -305,6 +339,7 @@ pub unsafe extern "C" fn relate_result_is_error(result: *mut relate_query_result
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_result_error_json(
     result: *mut relate_query_result,
 ) -> *const c_char {
@@ -327,6 +362,7 @@ pub unsafe extern "C" fn relate_result_error_json(
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_result_bookmark(result: *mut relate_query_result) -> *const c_char {
     unsafe {
         guard_rows(result, ptr::null(), |r| {
@@ -338,15 +374,48 @@ pub unsafe extern "C" fn relate_result_bookmark(result: *mut relate_query_result
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_result_query_type(
     result: *mut relate_query_result,
 ) -> *const c_char {
     unsafe { guard_rows(result, ptr::null(), |r| r.query_type.as_ptr()) }
 }
 
+/// Whether the statement routes through the write engine (ADR-0937): `1` when
+/// it does (including constant-false dead writes and read-only `LOAD CSV`
+/// whose [`relate_result_query_type`] is `"r"`), `0` otherwise, on an error
+/// result, or when `result` is NULL.
+///
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
+pub unsafe extern "C" fn relate_result_is_write_routed(result: *mut relate_query_result) -> u8 {
+    unsafe { guard_rows(result, 0, |r| u8::from(r.write_routed)) }
+}
+
+/// The statement's plan-cache stage (ADR-0503, ADR-0687, ADR-0700): exactly
+/// `"hit-template"`, `"hit-raw-fastpath"`, `"replan"`, `"miss"` or
+/// `"bypassed"`.
+///
+/// The returned pointer is owned by the result and valid until
+/// `relate_destroy_result`; it must NOT be freed. NULL on an error result.
+/// NULL result -> NULL.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for this call, matching the C header.
+#[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
+pub unsafe extern "C" fn relate_result_plan_cache(
+    result: *mut relate_query_result,
+) -> *const c_char {
+    unsafe { guard_rows(result, ptr::null(), |r| r.plan_cache.as_ptr()) }
+}
+
+/// # Safety
+/// Pointer arguments must be null or valid for this call, matching the C header.
+#[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_result_namespace(
     result: *mut relate_query_result,
 ) -> *const c_char {
@@ -356,6 +425,7 @@ pub unsafe extern "C" fn relate_result_namespace(
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_result_stats(result: *mut relate_query_result) -> *const c_char {
     unsafe {
         guard_rows(result, ptr::null(), |r| {
@@ -379,6 +449,7 @@ pub unsafe extern "C" fn relate_result_stats(result: *mut relate_query_result) -
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_result_notifications(
     result: *mut relate_query_result,
 ) -> *const c_char {
@@ -401,6 +472,7 @@ pub unsafe extern "C" fn relate_result_notifications(
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_result_plan_json(
     result: *mut relate_query_result,
 ) -> *const c_char {
@@ -419,6 +491,7 @@ pub unsafe extern "C" fn relate_result_plan_json(
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_result_elapsed_ms(result: *mut relate_query_result) -> f64 {
     unsafe { guard_rows(result, 0.0, |r| r.elapsed_ms) }
 }
@@ -432,6 +505,7 @@ pub unsafe extern "C" fn relate_result_elapsed_ms(result: *mut relate_query_resu
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_result_parse_ms(result: *mut relate_query_result) -> f64 {
     unsafe { guard_rows(result, 0.0, |r| r.parse_ms) }
 }
@@ -444,6 +518,7 @@ pub unsafe extern "C" fn relate_result_parse_ms(result: *mut relate_query_result
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_result_plan_ms(result: *mut relate_query_result) -> f64 {
     unsafe { guard_rows(result, 0.0, |r| r.plan_ms) }
 }
@@ -456,6 +531,7 @@ pub unsafe extern "C" fn relate_result_plan_ms(result: *mut relate_query_result)
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_result_execute_ms(result: *mut relate_query_result) -> f64 {
     unsafe { guard_rows(result, 0.0, |r| r.execute_ms) }
 }
@@ -468,6 +544,7 @@ pub unsafe extern "C" fn relate_result_execute_ms(result: *mut relate_query_resu
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_value_at(
     result: *mut relate_query_result,
     row: i64,

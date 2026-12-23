@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 
 use relate_core::{Error, NodeId};
+use relate_names::RelTypeId;
 
 use crate::adjacency::{AdjHop, SealedRegion, Supersede, MAX_SPAN_TYPES};
 use crate::graph::adjacency::AdjSide;
@@ -47,7 +48,7 @@ impl Graph {
         // `created` — only creates already walked are in it, so a delete
         // that precedes its create tombstones nothing, as in the apply path;
         // a rel the store holds comes from its live version.
-        let mut created: HashMap<RelId, (NodeId, NodeId, u32)> = HashMap::new();
+        let mut created: HashMap<RelId, (NodeId, NodeId, RelTypeId)> = HashMap::new();
         let mut pending_out: PendingTombstones = HashMap::new();
         let mut pending_in: PendingTombstones = HashMap::new();
         // ADR-0850: with no reader pinned, the commit reclaims every
@@ -69,7 +70,7 @@ impl Graph {
                     rel_type,
                     ..
                 } => {
-                    let type_id = fresh_ids.resolve(self, rel_type);
+                    let type_id = fresh_ids.resolve_rel_type(self, rel_type);
                     created.insert(*id, (*start, *end, type_id));
                     delta.refusable += out.create(*start, type_id) + inn.create(*end, type_id);
                 }
@@ -95,8 +96,8 @@ impl Graph {
         (
             delta + spilled,
             AdjSpanAdvance {
-                adj_out: out.span,
-                adj_in: inn.span,
+                adj_out: out.span.span(),
+                adj_in: inn.span.span(),
                 sealed_out: sealed.out,
                 sealed_in: sealed.inn,
             },
@@ -137,7 +138,7 @@ impl Graph {
                     ..
                 } = op
                 {
-                    let type_id = fresh_ids.resolve(self, rel_type);
+                    let type_id = fresh_ids.resolve_rel_type(self, rel_type);
                     out.record(*start, type_id)?;
                     inn.record(*end, type_id)?;
                     // One stored hop per endpoint reaches an arena at the
@@ -178,7 +179,7 @@ impl Graph {
     fn price_delete(
         &self,
         id: RelId,
-        created: &HashMap<RelId, (NodeId, NodeId, u32)>,
+        created: &HashMap<RelId, (NodeId, NodeId, RelTypeId)>,
         deleted: &mut HashSet<RelId>,
         reclaimable: bool,
         // Each endpoint as one value: the pending map and the admission
@@ -277,7 +278,7 @@ impl Graph {
         &self,
         start: NodeId,
         end: NodeId,
-        type_id: u32,
+        type_id: RelTypeId,
         id: RelId,
         supersede: Supersede,
     ) -> (i64, i64) {
@@ -293,15 +294,8 @@ impl Graph {
             (self.in_side().sealed(), end),
         ] {
             let region = sealed.region(node);
-            let (mut entries, mut tombstones) = sealed.entry_counts();
-            spill += price_sealed_key(
-                region,
-                type_id,
-                &ids,
-                &mut entries,
-                &mut tombstones,
-                supersede,
-            );
+            let (mut entries, _) = sealed.entry_counts();
+            spill += price_sealed_key(region, type_id, &ids, &mut entries, supersede);
             let mut span = sealed.span();
             let (node_refusable, node_spill) = price_sealed_node(
                 &mut span,
@@ -329,7 +323,10 @@ impl Graph {
 /// committed ids or each other) now lives in exactly one place.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::graph) struct FreshIds {
-    fresh: HashMap<String, u32>,
+    fresh: HashMap<String, RelTypeId>,
+    /// Label names this batch minted: labels are their own id space
+    /// (ADR-0900), so a label and a type of the same name mint apart.
+    fresh_labels: HashMap<String, relate_names::LabelId>,
     next: u32,
 }
 
@@ -337,20 +334,38 @@ impl FreshIds {
     pub(in crate::graph) fn new() -> Self {
         Self {
             fresh: HashMap::new(),
+            fresh_labels: HashMap::new(),
             next: u32::MAX,
         }
     }
 
     /// The interned id, else this batch's earlier mint, else a new
     /// descending id minted and memoized.
-    pub(in crate::graph) fn resolve(&mut self, g: &Graph, name: &str) -> u32 {
+    pub(in crate::graph) fn resolve_rel_type(&mut self, g: &Graph, name: &str) -> RelTypeId {
         g.interner
-            .get_id(name)
+            .rel_type_id(name)
             .or_else(|| self.fresh.get(name).copied())
             .unwrap_or_else(|| {
-                let id = self.next;
+                let id = RelTypeId::from_raw(self.next);
                 self.next = self.next.saturating_sub(1);
                 self.fresh.insert(name.to_string(), id);
+                id
+            })
+    }
+
+    /// [`FreshIds::resolve_rel_type`] for a node label, against the label dictionary.
+    pub(in crate::graph) fn resolve_label(
+        &mut self,
+        g: &Graph,
+        name: &str,
+    ) -> relate_names::LabelId {
+        g.interner
+            .label_id(name)
+            .or_else(|| self.fresh_labels.get(name).copied())
+            .unwrap_or_else(|| {
+                let id = relate_names::LabelId::from_raw(self.next);
+                self.next = self.next.saturating_sub(1);
+                self.fresh_labels.insert(name.to_string(), id);
                 id
             })
     }
@@ -358,7 +373,7 @@ impl FreshIds {
 
 /// A batch's pending delete tombstones on one side: per node, per rel
 /// type, the rel ids that will record one.
-type PendingTombstones = HashMap<NodeId, HashMap<u32, HashSet<RelId>>>;
+type PendingTombstones = HashMap<NodeId, HashMap<RelTypeId, HashSet<RelId>>>;
 
 /// An adjacency estimate's two shares (ADR-0529): `refusable` growth is
 /// committed structure an over-cap batch is refused for; `spill` is what the
@@ -378,8 +393,8 @@ pub(in crate::graph) struct AdjDelta {
 /// struct shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::graph) struct AdjSpanAdvance {
-    pub(in crate::graph) adj_out: usize,
-    pub(in crate::graph) adj_in: usize,
+    pub(in crate::graph) adj_out: crate::memory::PagedSpan,
+    pub(in crate::graph) adj_in: crate::memory::PagedSpan,
     pub(in crate::graph) sealed_out: usize,
     pub(in crate::graph) sealed_in: usize,
 }
@@ -433,7 +448,27 @@ fn place(span: &mut usize, node: NodeId, slot: u64) -> PlacementCharge {
     }
 }
 
-/// One side's create-admission state: the committed pair, the dense span the
+fn place_paged<F: Fn(usize) -> usize>(
+    tracker: &mut crate::memory::PagedSpanTracker<F>,
+    node: NodeId,
+) -> PlacementCharge {
+    match tracker.place(node) {
+        None | Some(crate::memory::PagedPlacement::Inside) => PlacementCharge {
+            dense: 0,
+            side_entry: false,
+        },
+        Some(crate::memory::PagedPlacement::Grew { bytes, .. }) => PlacementCharge {
+            dense: bytes as i64,
+            side_entry: false,
+        },
+        Some(crate::memory::PagedPlacement::SideEntry) => PlacementCharge {
+            dense: 0,
+            side_entry: true,
+        },
+    }
+}
+
+/// One side's create-admission state: the committed pair, the paged span the
 /// batch has grown so far (seeded from the admission walk's
 /// [`DenseSpans`](crate::memory::DenseSpans), not the committed graph — a
 /// group-mate inside a rung the group reserved prices no growth), the wide
@@ -443,34 +478,38 @@ fn place(span: &mut usize, node: NodeId, slot: u64) -> PlacementCharge {
 /// endpoint.
 struct SideAdmission<'a> {
     side: AdjSide<'a>,
-    span: usize,
+    span: crate::memory::PagedSpanTracker<Box<dyn Fn(usize) -> usize + 'a>>,
     wide: HashSet<NodeId>,
     pending: HashMap<NodeId, Vec<SimChunk>>,
-    slot: u64,
     overflow: u64,
 }
 
 impl<'a> SideAdmission<'a> {
-    fn new(side: AdjSide<'a>, seed_span: usize) -> Self {
+    fn new(side: AdjSide<'a>, seed_span: crate::memory::PagedSpan) -> Self {
+        let delta = side.delta();
         Self {
-            span: seed_span,
+            span: crate::memory::PagedSpanTracker::new(
+                seed_span,
+                Box::new(move |page| delta.page_len(page)),
+                adj_page_dir_stride(),
+                adj_slot(),
+            ),
             side,
             wide: HashSet::new(),
             pending: HashMap::new(),
-            slot: adj_slot(),
             overflow: crate::memory::overflow_entry_bytes(adj_value()),
         }
     }
 
     /// The refusable bytes one created rel adds at `node` on this side: the
     /// node's slot when it has no adjacency entry yet, and the hop growth.
-    fn create(&mut self, node: NodeId, type_id: u32) -> i64 {
+    fn create(&mut self, node: NodeId, type_id: RelTypeId) -> i64 {
         let mut bytes = 0;
         if !self.side.delta().contains_key(&node) {
             // A dense growth is committed structure (refusable); a
             // side-map entry is priced once per node per batch — the loop
             // can revisit a node across its ops, so the dedupe is here.
-            let placed = place(&mut self.span, node, self.slot);
+            let placed = place_paged(&mut self.span, node);
             bytes += placed.dense;
             if placed.side_entry && self.wide.insert(node) {
                 bytes += self.overflow as i64;
@@ -498,7 +537,7 @@ impl<'a> SideAdmission<'a> {
 /// [`MAX_SPAN_TYPES`].
 struct TypeWall<'a> {
     side: AdjSide<'a>,
-    nodes: HashMap<NodeId, (HashSet<u32>, HashSet<u32>)>,
+    nodes: HashMap<NodeId, (HashSet<RelTypeId>, HashSet<RelTypeId>)>,
 }
 
 impl<'a> TypeWall<'a> {
@@ -512,9 +551,9 @@ impl<'a> TypeWall<'a> {
     /// One created rel's `(node, type)` pair. The held set is read once
     /// per touched node; the fresh set dedupes a batch that repeats a new
     /// type on the same node.
-    fn record(&mut self, node: NodeId, type_id: u32) -> Result<()> {
+    fn record(&mut self, node: NodeId, type_id: RelTypeId) -> Result<()> {
         let (held, fresh) = self.nodes.entry(node).or_insert_with(|| {
-            let mut held: HashSet<u32> = self
+            let mut held: HashSet<RelTypeId> = self
                 .side
                 .sealed()
                 .region(node)
@@ -592,7 +631,7 @@ fn price_side(
     seed_span: usize,
 ) -> (AdjDelta, usize) {
     let mut span = seed_span;
-    let (mut entries, mut tombstones) = sealed.entry_counts();
+    let (mut entries, _) = sealed.entry_counts();
     let mut priced = AdjDelta::default();
     for (node, keys) in pending {
         // One key loop prices every key's own term: a chunk the region
@@ -603,14 +642,8 @@ fn price_side(
         // region-level arm.
         let region = sealed.region(*node);
         for (type_id, ids) in keys {
-            priced.spill += price_sealed_key(
-                region,
-                *type_id,
-                ids,
-                &mut entries,
-                &mut tombstones,
-                Supersede::Deleted,
-            );
+            priced.spill +=
+                price_sealed_key(region, *type_id, ids, &mut entries, Supersede::Deleted);
         }
         // The region-level term, once per node: a founding delete grows the
         // node's dense span permanently (refusable). Each node reaches this
@@ -633,23 +666,21 @@ fn price_side(
 
 /// One `(node, key)` entry's sealed-tier spill terms — the per-key body
 /// [`price_side`] loops and [`Graph::price_sealed_event`] calls once per
-/// endpoint. `entries`/`tombstones` are the running entry-column counts a
+/// endpoint. `entries` is the running lockstep entry/tombstone column length a
 /// joining chunk grows.
 fn price_sealed_key(
     region: Option<SealedRegion<'_>>,
-    type_id: u32,
+    type_id: RelTypeId,
     ids: &HashSet<RelId>,
     entries: &mut usize,
-    tombstones: &mut usize,
     supersede: Supersede,
 ) -> i64 {
     match region.and_then(|r| r.tombstone_growth_bytes(type_id, ids)) {
         Some(growth) => growth as i64,
         None if supersede == Supersede::Deleted => {
-            let mut spill = crate::adjacency::fresh_sealed_chunk_floor_bytes(ids.len()) as i64;
-            spill += crate::adjacency::entry_column_growth(*entries, *tombstones, 1) as i64;
+            let mut spill = crate::adjacency::tombstone_slots_heap(ids.len()) as i64;
+            spill += crate::adjacency::entry_column_growth(*entries, 1) as i64;
             *entries += 1;
-            *tombstones += 1;
             spill
         }
         None => 0,

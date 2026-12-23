@@ -21,18 +21,18 @@ use std::collections::HashSet;
 use relate_core::Result;
 
 use crate::ctx::{ExecCtx, QueryCtx};
-use crate::exec::feed::{FeedSource, RowStream, StreamedFeed};
+use crate::exec::feed::{FeedSource, StreamedFeed};
+use crate::exec::stream::RowStream;
 use crate::exec::QueryResult;
 use crate::metrics::ParkedRecord;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
-use super::super::seeded_body::CallImports;
 use super::shared::{
     import_invariant_body, needs_homogeneous_input, same_schema, shared_execution_plan,
     SharedExecution,
 };
-use super::{empty_body_row, merge_body_export, row_product, scope_imports, SubquerySpec};
+use super::{emit_body_row, empty_body_row, row_product, scope_imports, SubquerySpec};
 
 #[cfg(test)]
 thread_local! {
@@ -132,17 +132,17 @@ impl SharedBody {
         &mut self,
         ctx: ExecCtx<'_>,
         row: &Row,
-        query: &relate_ir::Query,
+        spec: &SubquerySpec<'_>,
         qctx: QueryCtx<'_>,
     ) -> Result<Vec<Row>> {
-        let imports = CallImports::of(self.imports.as_ref());
+        let imports = spec.call_imports(self.imports.as_ref());
         let body: &QueryResult = match self.body.as_deref() {
             Some(existing) => existing,
             None => {
                 count_shared_body_run();
                 let executed = super::execute_query_scoped(
                     ctx.graph,
-                    query,
+                    spec.query,
                     ctx.params,
                     &self.plan.seed,
                     imports,
@@ -156,7 +156,7 @@ impl SharedBody {
         Ok(body
             .rows
             .iter()
-            .map(|values| merge_body_export(row, &body.columns, values, imports.excluded()))
+            .map(|values| emit_body_row(spec, row, &body.columns, values, imports.excluded()))
             .collect())
     }
 }
@@ -192,10 +192,7 @@ impl<'a> SubquerySource<'a> {
 
 impl FeedSource for SubquerySource<'_> {
     fn open(&mut self, ctx: ExecCtx<'_>, row: Row) -> Result<bool> {
-        // Cleared first: a body run that errors returns with nothing
-        // staged, so an empty staging keeps its one meaning (the
-        // degenerate open) and never the previous row's leftovers.
-        self.staged = Vec::new().into_iter();
+        self.abandon();
         if matches!(self.mode, Mode::Undecided) {
             self.mode = self.decide(ctx.graph, &row)?;
         }
@@ -208,7 +205,7 @@ impl FeedSource for SubquerySource<'_> {
         // from the other.
         let produced: Vec<Row> = match &mut self.mode {
             Mode::Shared(shared) if shared.admits(&row) => {
-                let produced = shared.rows_for(ctx, &row, self.spec.query, self.qctx)?;
+                let produced = shared.rows_for(ctx, &row, &self.spec, self.qctx)?;
                 if produced.is_empty() {
                     empty_body_row(ctx.graph, row, &self.spec)?
                         .into_iter()
@@ -237,6 +234,13 @@ impl FeedSource for SubquerySource<'_> {
     fn pull(&mut self, ctx: ExecCtx<'_>) -> Result<Option<Row>> {
         ctx.graph.cancel_tick()?;
         Ok(self.staged.next())
+    }
+
+    /// Release any staged rows: called at the top of `open` (so a body run
+    /// that errors returns with nothing staged and an empty staging never
+    /// holds the previous row's leftovers) and on early stop.
+    fn abandon(&mut self) {
+        self.staged = Vec::new().into_iter();
     }
 }
 

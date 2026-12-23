@@ -7,10 +7,16 @@ use std::sync::Arc;
 use relate_core::{NodeId, RelId};
 
 use super::*;
-use crate::store::NameCache;
 
 pub(super) mod adjacency;
 pub(super) mod adjacency_sim;
+
+/// Paired byte account and chain shape for a single node or relationship slot.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SlotAccount {
+    pub(super) bytes: u64,
+    pub(super) shape: ChainShape,
+}
 
 impl Graph {
     /// Live graph + index logical bytes (ADR-0042, ADR-0202).
@@ -32,8 +38,8 @@ impl Graph {
         n = n.saturating_add(self.nodes.array_bytes());
         n = n.saturating_add(shard::sum_slots(
             &self.nodes,
-            NameCache::default,
-            |names, vers| self.node_slot_bytes(names, &charge, vers),
+            || (),
+            |(), vers| self.node_slot_bytes(&charge, vers),
         ));
         n = n.saturating_add(self.rels.array_bytes());
         n = n.saturating_add(shard::sum_slots(
@@ -67,33 +73,31 @@ impl Graph {
         n
     }
 
-    /// One node slot's retained bytes: its version chain and every version's
-    /// record account, names resolved through the walk's `names` cache.
-    fn node_slot_bytes(
-        &self,
-        names: &mut NameCache,
-        charge: &crate::memory::IndexCharge,
-        vers: &Chain<LiveNode>,
-    ) -> u64 {
-        let mut bytes = crate::memory::chain_bytes(vers.shape(), node_version_stride());
+    fn slot_bytes<V>(vers: &Chain<V>, stride: u64, account: impl Fn(&V) -> u64) -> u64 {
+        let mut bytes = crate::memory::chain_bytes(vers.shape(), stride);
         for v in vers.iter() {
-            bytes = bytes.saturating_add(crate::memory::live_node_account_named(
-                v.live,
-                names,
-                &self.interner,
-                charge,
-            ));
+            bytes = bytes.saturating_add(account(v.live));
         }
         bytes
     }
 
+    /// One node slot's retained bytes: its version chain and every version's
+    /// record account.
+    pub(super) fn node_slot_bytes(
+        &self,
+        charge: &crate::memory::IndexCharge,
+        vers: &Chain<LiveNode>,
+    ) -> u64 {
+        Self::slot_bytes(vers, node_version_stride(), |live| {
+            crate::memory::live_node_account_live(live, &self.interner, charge)
+        })
+    }
+
     /// One relationship slot's retained bytes.
-    fn rel_slot_bytes(vers: &Chain<LiveRel>) -> u64 {
-        let mut bytes = crate::memory::chain_bytes(vers.shape(), rel_version_stride());
-        for v in vers.iter() {
-            bytes = bytes.saturating_add(crate::memory::live_rel_account_live(v.live));
-        }
-        bytes
+    pub(super) fn rel_slot_bytes(vers: &Chain<LiveRel>) -> u64 {
+        Self::slot_bytes(vers, rel_version_stride(), |live| {
+            crate::memory::live_rel_account_live(live)
+        })
     }
 
     pub fn recompute_used(&self) {
@@ -111,10 +115,10 @@ impl Graph {
     #[doc(hidden)]
     pub fn dense_spans(&self) -> crate::memory::DenseSpans {
         crate::memory::DenseSpans {
-            node: self.nodes.span(),
-            rel: self.rels.span(),
-            adj_out: self.out_side().delta().span(),
-            adj_in: self.in_side().delta().span(),
+            node: self.nodes.paged_span(),
+            rel: self.rels.paged_span(),
+            adj_out: self.out_side().delta().paged_span(),
+            adj_in: self.in_side().delta().paged_span(),
             sealed_out: self.out_side().sealed().span(),
             sealed_in: self.in_side().sealed().span(),
         }
@@ -167,10 +171,12 @@ impl Graph {
         ) = crate::memory::estimate_redo_delta(
             &self.interner,
             ops,
-            |id| self.node(id),
-            |id| self.rel_form(id),
+            |id| self.node_uncached(id),
+            |id| self.rel_props(id),
             |id| self.node_chain_shape(id),
             |id| self.rel_chain_shape(id),
+            |page| self.nodes.page_len(page),
+            |page| self.rels.page_len(page),
             |s| crate::memory::chain_bytes(s, node_version_stride()),
             |s| crate::memory::chain_bytes(s, rel_version_stride()),
             spans,
@@ -193,11 +199,19 @@ impl Graph {
         // or the delta the group admission walk already computed.
         delta += constraint_growth;
         if before.as_ref() != &after {
-            self.nodes.for_each(|id, vers| {
+            // The live record is priced under both charges, never
+            // materialized: the estimate must stay a pure read, and
+            // `to_node` now builds a set's shared label strings on first
+            // hand-out, whose insertion charges the interner's byte account
+            // — a charge the estimate would then attribute to the batch.
+            // The two accounts end in the same `account_parts`, so their
+            // difference is unchanged.
+            self.nodes.for_each(|_id, vers| {
                 for v in vers.iter() {
-                    let n = v.live.to_node(id, &self.interner);
-                    delta += crate::memory::live_node_account(&n, &after) as i64
-                        - crate::memory::live_node_account(&n, &before) as i64;
+                    delta += crate::memory::live_node_account_live(v.live, &self.interner, &after)
+                        as i64
+                        - crate::memory::live_node_account_live(v.live, &self.interner, &before)
+                            as i64;
                 }
             });
         }
@@ -222,15 +236,39 @@ impl Graph {
     }
 
     fn estimate_intern_delta(&self, ops: &[RedoOp]) -> i64 {
-        let mut seen = HashSet::new();
-        let mut extra = 0i64;
-        let mut consider = |s: &str| {
-            if !seen.insert(s.to_string()) {
-                return;
-            }
-            if self.interner.get_id(s).is_none() {
-                extra += crate::memory::interned_string_bytes(s.len()) as i64;
-            }
+        // Three dictionaries, three seen sets (ADR-0900): a label name, a
+        // rel-type name and a key name are separate interned strings even
+        // when spelled the same, so each is charged against its own
+        // dictionary's ids. A name already in its dictionary must not be
+        // charged again — the shared interner no longer holds every kind,
+        // so each kind probes its own.
+        let mut seen_labels = HashSet::new();
+        let mut seen_rel_types = HashSet::new();
+        let mut seen_keys = HashSet::new();
+        let extra = std::cell::Cell::new(0i64);
+        let mut consider_label = |s: &str| {
+            charge_intern(
+                &mut seen_labels,
+                s,
+                || self.interner.label_id(s).is_some(),
+                &extra,
+            )
+        };
+        let mut consider_rel_type = |s: &str| {
+            charge_intern(
+                &mut seen_rel_types,
+                s,
+                || self.interner.rel_type_id(s).is_some(),
+                &extra,
+            )
+        };
+        let mut consider_key = |s: &str| {
+            charge_intern(
+                &mut seen_keys,
+                s,
+                || self.interner.key_id(s).is_some(),
+                &extra,
+            )
         };
         for op in ops {
             match op {
@@ -238,10 +276,10 @@ impl Graph {
                     labels, properties, ..
                 } => {
                     for label in labels.iter() {
-                        consider(label);
+                        consider_label(label);
                     }
                     for key in properties.keys() {
-                        consider(key);
+                        consider_key(key);
                     }
                 }
                 RedoOp::CreateRel {
@@ -249,24 +287,24 @@ impl Graph {
                     properties,
                     ..
                 } => {
-                    consider(rel_type);
+                    consider_rel_type(rel_type);
                     for key in properties.keys() {
-                        consider(key);
+                        consider_key(key);
                     }
                 }
                 RedoOp::SetNodeProp { key, .. }
                 | RedoOp::RemoveNodeProp { key, .. }
                 | RedoOp::SetRelProp { key, .. }
-                | RedoOp::RemoveRelProp { key, .. } => consider(key),
+                | RedoOp::RemoveRelProp { key, .. } => consider_key(key),
                 RedoOp::AddLabels { labels, .. } | RedoOp::RemoveLabels { labels, .. } => {
                     for label in labels {
-                        consider(label);
+                        consider_label(label);
                     }
                 }
                 _ => {}
             }
         }
-        extra
+        extra.get()
     }
 
     pub(super) fn index_charge(&self) -> Arc<crate::memory::IndexCharge> {
@@ -303,9 +341,15 @@ impl Graph {
         edit: impl FnOnce(&crate::graph::adjacency::AdjSide<'_>, &crate::graph::adjacency::AdjSide<'_>),
     ) -> i64 {
         let (out_side, in_side) = (self.out_side(), self.in_side());
-        let before = out_side.floor(start) + in_side.floor(end);
+        let before = out_side.floor(start)
+            + in_side.floor(end)
+            + out_side.delta().array_bytes()
+            + in_side.delta().array_bytes();
         edit(&out_side, &in_side);
-        let after = out_side.floor(start) + in_side.floor(end);
+        let after = out_side.floor(start)
+            + in_side.floor(end)
+            + out_side.delta().array_bytes()
+            + in_side.delta().array_bytes();
         after as i64 - before as i64
     }
 
@@ -330,7 +374,7 @@ impl Graph {
     }
 
     /// The account of the node version visible at the read timestamp, from
-    /// the stored record (its property vectors by real capacity, ADR-0908) —
+    /// the stored record (its property heap the packed record's exact length, ADR-0908, ADR-0909) —
     /// the figure the oracle sums, so a before/after pair of it moves the
     /// counter exactly as the oracle moves.
     ///
@@ -348,21 +392,35 @@ impl Graph {
         crate::memory::live_node_account_live(v.live, &self.interner, &charge)
     }
 
-    pub(super) fn charge_rel_after_edit(
-        &self,
-        id: RelId,
-        before_bytes: u64,
-        before_shape: ChainShape,
-    ) {
-        let after_shape = self.rel_chain_shape(id);
-        let after_bytes = self.visible_rel_account(id);
-        if after_shape != before_shape {
-            let growth =
-                crate::memory::chain_growth(before_shape, after_shape, rel_version_stride());
-            self.charge(after_bytes as i64 + growth);
-        } else {
-            self.charge(after_bytes as i64 - before_bytes as i64);
+    pub(super) fn charge_slot_delta(&self, before: u64, after: u64) {
+        self.charge(after as i64 - before as i64);
+    }
+
+    pub(super) fn node_slot_account(&self, id: NodeId) -> SlotAccount {
+        SlotAccount {
+            bytes: self.visible_node_account(id),
+            shape: self.node_chain_shape(id),
         }
+    }
+
+    pub(super) fn rel_slot_account(&self, id: RelId) -> SlotAccount {
+        SlotAccount {
+            bytes: self.visible_rel_account(id),
+            shape: self.rel_chain_shape(id),
+        }
+    }
+
+    fn charge_after_edit(&self, before: SlotAccount, after: SlotAccount, stride: u64) {
+        if after.shape != before.shape {
+            let growth = crate::memory::chain_growth(before.shape, after.shape, stride);
+            self.charge(after.bytes as i64 + growth);
+        } else {
+            self.charge_slot_delta(before.bytes, after.bytes);
+        }
+    }
+
+    pub(super) fn charge_rel_after_edit(&self, id: RelId, before: SlotAccount) {
+        self.charge_after_edit(before, self.rel_slot_account(id), rel_version_stride());
     }
 
     #[cfg(test)]
@@ -381,15 +439,25 @@ impl Graph {
     }
 
     /// Copy-on-write keeps the previous version. An in-place edit replaces it.
-    pub(super) fn charge_node_after_edit(&self, id: NodeId, before: u64, before_shape: ChainShape) {
-        let after = self.visible_node_account(id);
-        let after_shape = self.node_chain_shape(id);
-        if after_shape != before_shape {
-            let growth =
-                crate::memory::chain_growth(before_shape, after_shape, node_version_stride());
-            self.charge(after as i64 + growth);
-        } else {
-            self.charge(after as i64 - before as i64);
-        }
+    pub(super) fn charge_node_after_edit(&self, id: NodeId, before: SlotAccount) {
+        self.charge_after_edit(before, self.node_slot_account(id), node_version_stride());
+    }
+}
+
+/// One name's intern charge against its kind's dictionary
+/// ([`Graph::estimate_intern_delta`]): a repeat within the batch is the same
+/// interned entry, and a name the dictionary already holds is charged
+/// nothing, so only a first-sighted, not-yet-interned name adds its bytes.
+fn charge_intern(
+    seen: &mut HashSet<String>,
+    name: &str,
+    is_interned: impl FnOnce() -> bool,
+    extra: &std::cell::Cell<i64>,
+) {
+    if !seen.insert(name.to_string()) {
+        return;
+    }
+    if !is_interned() {
+        extra.set(extra.get() + crate::memory::interned_string_bytes(name.len()) as i64);
     }
 }

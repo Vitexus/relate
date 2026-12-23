@@ -128,7 +128,7 @@ impl Connection {
         };
         let stream_engaged = run.stream.as_ref().is_some_and(|stream| stream.engaged());
         let retryable = completed.plan_cache.served_from_cache()
-            && self.txn.is_none()
+            && !self.txn.is_open()
             && !stream_engaged
             && completed
                 .outcome
@@ -167,7 +167,8 @@ impl Connection {
     ) -> Result<CompletedAttempt> {
         for _ in 0..MAX_STALE_PLAN_RETRIES {
             run.token.check()?;
-            let admission = self.admit_statement(run.cypher, run.params, cache, run.started)?;
+            let admission =
+                self.admit_running(run.cypher, run.params, cache, run.started, run.token)?;
             match self.run_admitted_once(admission, run) {
                 Coherent::Ready(completed) => return Ok(completed),
                 Coherent::StalePlan => continue,

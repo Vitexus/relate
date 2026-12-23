@@ -2,7 +2,9 @@
 
 The product Python binding is the native extension in `surfaces/relate-python`.
 Wheels publish to GitHub Releases and to PyPI as `relate-db` on tagged
-releases via trusted publishing (`import relate`).
+releases via trusted publishing (`import relate`). Linux wheels are glibc
+(`manylinux`) only: Alpine/musl images are unsupported, so use a Debian-slim
+base (see the spec's "Supported platforms").
 
 The bytes of a `.rl` bundle — a downloaded artifact, an HTTP response
 body, an attachment — open without a filesystem round-trip through the
@@ -49,11 +51,12 @@ extra — the dependency-light bulk path; `.to_pandas()` and
 checkers and IDEs see the annotations.
 
 `cursor.consume()` (ADR-0215) returns a `ResultSummary` — counters,
-resolved namespace, query type, `elapsed_ms` — engine-reported
-wall-clock milliseconds for the statement (ADR-0221) — its
-`parse_ms`/`plan_ms`/`execute_ms` phase split (ADR-0491), which answers
-*where* a slow statement spends its time, and
-`notifications` (ADR-0363). `Connection.classify(statement, parameters)`
+resolved namespace, query type, `plan_cache` outcome (LABS-1120:
+`"hit-template"`, `"hit-raw-fastpath"`, `"replan"`, `"miss"`, or
+`"bypassed"`), `elapsed_ms` — engine-reported wall-clock milliseconds for
+the statement (ADR-0221) — its `parse_ms`/`plan_ms`/`execute_ms` phase
+split (ADR-0491), which answers *where* a slow statement spends its time,
+and `notifications` (ADR-0363). `Connection.classify(statement, parameters)`
 (ADR-0773) returns that same summary for a statement planned **as sent**
 and never executed — an access gate's classifier: a caller-typed
 `PROFILE` classifies as the statement it wraps and leaves the graph
@@ -100,7 +103,7 @@ stays an optional dependency, with a helpful `ImportError` when it is absent.
 Query parameters (ADR-0219) cover the Python types an application actually
 holds: beyond the scalars, temporals, lists and nested dicts, `uuid.UUID`
 binds the UUID kind and queries return `uuid.UUID` back (ADR-0747), `bytes`/`bytearray` (the PEP 249 `Binary`
-constructor) cross as a list of byte values, tuples convert like lists, and
+constructor) bind the byte array and come back as `bytes` (ADR-0915; it is storable as a property), tuples convert like lists, and
 returned maps keep their key order. Points are explicit-only — a plain dict
 with `srid` and coordinate keys is an ordinary map, never silently
 reinterpreted; build a point with `relate.Point(...)` or `point($coords)`.

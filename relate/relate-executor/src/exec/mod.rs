@@ -57,6 +57,7 @@ pub(crate) mod classification;
 mod clause_arms;
 #[cfg(test)]
 mod closed_expression_tests;
+pub(crate) mod completion;
 pub(crate) mod compose;
 mod conditional_branches;
 pub(crate) mod constraint_validation;
@@ -114,8 +115,10 @@ mod degree_count_tests;
 pub(crate) mod kernels;
 pub(crate) mod ladder_facts;
 pub(crate) mod match_cap;
-pub(crate) mod match_chain;
+mod match_chain;
+mod match_chain_plan;
 pub(crate) mod match_clause;
+mod match_collector;
 pub(crate) mod match_consumer;
 pub(crate) mod match_folds;
 mod match_stage_cache;
@@ -140,10 +143,12 @@ mod morsel_two_hop_intersect;
 mod morsel_zero_hop_kit;
 pub(crate) mod named_path;
 pub(crate) mod order_basis;
+pub(crate) mod ordered_distinct;
 pub(crate) mod ordered_source;
 pub(crate) mod parallel;
 mod parallel_budget;
 mod rel_id_scan;
+mod tracked_fold;
 // The one engine fork (`match_one_path`) every per-path consumer routes
 // through — the driver's pattern loop (match_clause), the hub join's
 // plain-side enumeration, and the exists probe's dispatch — hoisted
@@ -176,8 +181,11 @@ mod seeded_count_tests;
 pub(crate) mod shortest_eval;
 pub(crate) mod sink;
 mod stage_walk;
+pub(crate) mod statement_errors;
 mod stats_short_circuit;
+pub(crate) mod stream;
 pub(crate) mod subquery_eval;
+mod subquery_one_hop;
 pub(crate) mod top_k;
 pub(crate) mod union;
 pub(crate) mod unwind;
@@ -302,7 +310,7 @@ pub(crate) fn declare_plan_names(graph: &ExecGraph<'_>, plan: &LogicalPlan) {
 
 use dispatch::run_clauses;
 use scope::{visible_keys, ExecScope, Scope};
-pub(crate) use shortest_eval::{eval_shortest, ShortestWant};
+pub(crate) use shortest_eval::{eval_shortest, ShortestAsk};
 use stage_walk::walk_statement;
 pub(crate) use subquery_eval::{eval_collect_query, eval_count_query, eval_exists_query};
 
@@ -315,7 +323,7 @@ use crate::ctx::QueryCtx;
 /// Hoisted from `exec/bulk.rs` (round 4, F-4-1): the static-mirror
 /// discrimination the bulk-write recognizer and the count-only shape
 /// recognizer share — one canonical helper per policy.
-pub(crate) fn static_label_tree(expr: &LabelExpr, names: &[(SmallName, Token)]) -> bool {
+pub(crate) fn static_label_tree<K>(expr: &LabelExpr, names: &[(SmallName, Token<K>)]) -> bool {
     fn leaves<'a>(expr: &'a LabelExpr, out: &mut Vec<&'a SmallName>) -> bool {
         match expr {
             LabelExpr::Label(name) => {
@@ -341,7 +349,7 @@ pub(crate) fn static_label_tree(expr: &LabelExpr, names: &[(SmallName, Token)]) 
 /// consults: gate on static-vs-dynamic, never on presence (round 4,
 /// F-4-1/F-4-2: the raw front-lowered shape carries the static mirror,
 /// and a presence gate would decline real pipeline shapes).
-pub(crate) fn label_expr_ok(expr: &Option<LabelExpr>, names: &[(SmallName, Token)]) -> bool {
+pub(crate) fn label_expr_ok<K>(expr: &Option<LabelExpr>, names: &[(SmallName, Token<K>)]) -> bool {
     expr.as_ref().is_none_or(|e| static_label_tree(e, names))
 }
 
@@ -437,6 +445,10 @@ pub struct ExecRequest<'a> {
     /// feature is off, when admission declined physical lowering, or when
     /// profiling.
     pub physical: Option<&'a crate::physical::PhysicalPlan>,
+    /// ADR-0948: store-wide live transaction registry for SHOW/TERMINATE TRANSACTIONS.
+    pub tx_registry: Option<&'a dyn relate_engine_api::TransactionRegistry>,
+    /// ADR-0948: live query progress counters mirrored during statement execution.
+    pub query_progress: Option<&'a std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
 }
 
 impl<'a> ExecRequest<'a> {
@@ -457,6 +469,8 @@ impl<'a> ExecRequest<'a> {
             batch_commit: None,
             plan_metrics: None,
             physical: None,
+            tx_registry: None,
+            query_progress: None,
         }
     }
 }
@@ -571,7 +585,7 @@ fn run_statement(graph: &ExecGraph<'_>, request: &ExecRequest<'_>) -> Result<(Qu
 /// seed row, its write-attempt fact ([`plan_mutates_store`], walked before
 /// any rows flow), the [`QueryCtx`] its clauses run under, and the statement
 /// scope guards (clock and membership-index scope) that must outlive the run.
-struct StatementEntry<'q> {
+struct StatementEntry<'q, 'g, 'a> {
     root: Row,
     attempted: bool,
     ctx: QueryCtx<'q>,
@@ -579,6 +593,8 @@ struct StatementEntry<'q> {
     _clock: QueryClockGuard,
     /// Scopes the thread-local membership index; cleared when the entry drops.
     _membership_index: crate::eval::MembershipIndexGuard,
+    /// Detaches query progress on both success and error drop paths.
+    _progress: crate::overlay::QueryProgressGuard<'g, 'a>,
 }
 
 /// The prelude every statement entry runs, in one place: the one
@@ -590,24 +606,28 @@ struct StatementEntry<'q> {
 /// the clock is the graph's own ([`ExecGraph::transaction_clock`], `None` on
 /// a read view, its transaction clock on a write view), never a parameter
 /// beside the same fact.
-fn begin_statement_entry<'q>(
-    graph: &ExecGraph<'_>,
+fn begin_statement_entry<'q, 'g, 'a>(
+    graph: &'g ExecGraph<'a>,
     request: &'q ExecRequest<'q>,
-) -> Result<StatementEntry<'q>> {
+) -> Result<StatementEntry<'q, 'g, 'a>> {
     let root = graph.begin_statement(request.plan);
     graph.check_cancelled()?;
     let clock = QueryClockGuard::within(graph.transaction_clock());
     let membership_index = crate::eval::MembershipIndexGuard::enter();
     let attempted = plan_mutates_store(request.plan);
+    let progress = graph.attach_query_progress(request.query_progress.cloned());
     let ctx = QueryCtx::new(request.query_text)
         .with_principal(request.principal)
-        .with_batch_commit(request.batch_commit);
+        .with_batch_commit(request.batch_commit)
+        .with_tx_registry(request.tx_registry)
+        .with_query_progress(request.query_progress);
     Ok(StatementEntry {
         root,
         attempted,
         ctx,
         _clock: clock,
         _membership_index: membership_index,
+        _progress: progress,
     })
 }
 
@@ -627,6 +647,7 @@ pub(crate) fn finish_statement(
     graph: &ExecGraph<'_>,
     attempted: bool,
 ) -> Result<QueryResult> {
+    graph.set_query_progress(None);
     result.effect = StatementEffect::from_facts(attempted, graph.applied_ops() > 0);
     result.notifications = graph.take_notifications();
     let result = finish_tokens(result)?;
@@ -777,11 +798,11 @@ pub(crate) fn materialize_rows_strict(
 /// projection pipeline's input shape lives here — the seam the dispatcher
 /// (which builds one), the generator producers (which feed one) and the
 /// projection and aggregation consumers (which read one) all already
-/// reach; the stream machinery itself lives in [`feed`], beside this seam.
+/// reach; the stream machinery itself lives in [`stream`], beside this seam.
 pub(crate) enum RowFeed<'a> {
     /// The one inter-clause stream: a held container, or a generator the
     /// projection is fused with.
-    Held(feed::RowStream<'a>),
+    Held(stream::RowStream<'a>),
     /// Rows already folded into an [`aggregate::Aggregation`] by the
     /// producer: the projection only finishes it. Built by the streaming
     /// match sink.
@@ -820,6 +841,8 @@ mod breaker_stream_tests;
 #[cfg(test)]
 mod chunk_tests;
 #[cfg(test)]
+mod completion_tests;
+#[cfg(test)]
 mod conditional_tests;
 mod count_stats;
 #[cfg(test)]
@@ -828,6 +851,8 @@ mod count_stats_tests;
 mod ddl_tests;
 #[cfg(test)]
 mod direct_fold_tests;
+#[cfg(test)]
+mod distinct_cap_tests;
 #[cfg(test)]
 mod effect_tests;
 #[cfg(test)]
@@ -867,6 +892,8 @@ mod label_set_groups_tests;
 #[cfg(test)]
 mod limit_where_tests;
 #[cfg(test)]
+mod match_cap_tests;
+#[cfg(test)]
 mod match_chain_tests;
 #[cfg(test)]
 mod match_fold_tests;
@@ -884,6 +911,8 @@ mod nested_eval_tests;
 mod next_handoff_tests;
 #[cfg(test)]
 mod one_hop_fold_tests;
+#[cfg(test)]
+mod ordered_ts_cap_tests;
 #[cfg(test)]
 mod parallel_tests;
 #[cfg(test)]
@@ -925,6 +954,8 @@ mod shortest_expression_tests;
 mod shortest_path_tests;
 #[cfg(test)]
 mod subquery_eval_tests;
+#[cfg(test)]
+mod subquery_one_hop_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]

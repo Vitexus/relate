@@ -1,21 +1,12 @@
 use relate_ir::BinaryOp;
+use relate_names::PropKeyId;
 
 #[cfg(feature = "test-hooks")]
 use super::build_counter::BuildCounter;
 use super::*;
 
-/// Lazily materialized equality postings for one `(class, key)` pair
-/// (ADR-0063): the postings are a **superset** of true matches — stale ids
-/// from overwritten/deleted versions are filtered by the seek's residual
-/// snapshot re-verification (ADR-0018). A pair exists only after an
-/// equality seek materialized it; writes to unmaterialized pairs cost
-/// nothing, writes after materialization dirty-mark the entity. A node
-/// pair's class is a label id; a relationship pair's class is a type id
-/// (ADR-0185); the ids share `NodeId`'s/`RelId`'s `i64` shape.
 #[derive(Debug, Default)]
-pub(super) struct PropPairIndex {
-    /// True once the pair has been built from the label index at least once.
-    pub(super) built: bool,
+pub(super) struct BuiltPropPair {
     /// Property value → ids that have carried it for this pair.
     pub(super) postings: super::pair_postings::PairPostings,
     /// Ids whose **current** version carries a value the pair cannot post
@@ -29,6 +20,34 @@ pub(super) struct PropPairIndex {
     pub(super) dirty: HashSet<NodeId>,
 }
 
+/// Lazily materialized equality postings for one `(class, key)` pair
+/// (ADR-0063): the postings are a **superset** of true matches — stale ids
+/// from overwritten/deleted versions are filtered by the seek's residual
+/// snapshot re-verification (ADR-0018). A pair exists only after an
+/// equality seek materialized it; writes to unmaterialized pairs cost
+/// nothing, writes after materialization dirty-mark the entity. A node
+/// pair's class is a label id; a relationship pair's class is a type id
+/// (ADR-0185); the ids share `NodeId`'s/`RelId`'s `i64` shape.
+#[derive(Debug, Default)]
+pub(super) enum PropPairIndex {
+    #[default]
+    Unbuilt,
+    Built(Box<BuiltPropPair>),
+}
+
+impl PropPairIndex {
+    pub(super) fn is_built(&self) -> bool {
+        matches!(self, Self::Built(_))
+    }
+
+    pub(super) fn built_mut(&mut self) -> Option<&mut BuiltPropPair> {
+        match self {
+            Self::Built(built) => Some(built),
+            Self::Unbuilt => None,
+        }
+    }
+}
+
 /// Uncharged, lazily built cross-statement query caches on a [`Graph`]: each
 /// map builds its slot on the first committed read, tracks invalidation via
 /// [`super::dirty_span::DirtySpan`], sits outside `Graph::used_bytes`
@@ -39,7 +58,7 @@ pub(super) struct IndexCaches {
     /// `(label_id, key_id)` → the 1-bit companion for vector SEARCH (ADR-0424,
     /// `graph/vector_companion`).
     pub(super) vector_companions:
-        CoreMap<(u32, u32), Arc<super::vector_companion::VectorCompanionSlot>>,
+        CoreMap<(LabelId, PropKeyId), Arc<super::vector_companion::VectorCompanionSlot>>,
     /// `(entity kind, labels/types, properties, analyzer)` → immutable
     /// inverted corpus for fulltext SEARCH and procedures (ADR-0781,
     /// `graph/fulltext_corpus_cache`). Default SipHash `DashMap` rather than
@@ -67,24 +86,24 @@ impl IndexCaches {
 /// lifecycle lives beside the index code.
 #[derive(Debug)]
 pub(super) struct Indexes {
-    pub(super) label_index: CoreMap<u32, super::label_set::LabelSet>,
+    pub(super) label_index: CoreMap<LabelId, super::label_set::LabelSet>,
     /// `(label_id, key_id)` → lazily materialized equality postings
     /// (ADR-0063 contract applied to equality seeks). A pair exists only
     /// after an equality seek built it; writes after the build dirty-mark.
-    pub(super) prop_pairs: CoreMap<(u32, u32), PropPairIndex>,
+    pub(super) prop_pairs: CoreMap<(LabelId, PropKeyId), PropPairIndex>,
     /// `(rel_type_id, key_id)` → lazily materialized equality postings, the
     /// relationship twin of `prop_pairs` (ADR-0185).
-    pub(super) rel_prop_pairs: CoreMap<(u32, u32), PropPairIndex>,
+    pub(super) rel_prop_pairs: CoreMap<(relate_names::RelTypeId, PropKeyId), PropPairIndex>,
     /// `(label_id, key_id)` → trigram postings for a `CREATE TEXT INDEX`.
-    pub(super) gram_pairs: CoreMap<(u32, u32), GramIndex>,
+    pub(super) gram_pairs: CoreMap<(LabelId, PropKeyId), GramIndex>,
     /// `(label_id, key_id)` → ordered postings for a `CREATE RANGE INDEX`.
-    pub(super) range_pairs: CoreMap<(u32, u32), RangeIndex>,
+    pub(super) range_pairs: CoreMap<(LabelId, PropKeyId), RangeIndex>,
     /// `(label_id, key_id)` → spatial postings for a `CREATE POINT INDEX`.
-    pub(super) point_pairs: CoreMap<(u32, u32), PointIndex>,
+    pub(super) point_pairs: CoreMap<(LabelId, PropKeyId), PointIndex>,
     /// Interned id of the `*` any-label bucket used when a seek has no label.
-    pub(super) star_label_id: u32,
+    pub(super) star_label_id: LabelId,
     /// Interned id of the empty-string bucket for label-less nodes.
-    pub(super) empty_label_id: u32,
+    pub(super) empty_label_id: LabelId,
     /// Label-posting reclamation candidates (ADR-0595, `graph/label_reclaim.rs`):
     /// `pending` holds the current apply's removals; `deferred` holds up to
     /// `MAX_DEFERRED_SUSPECTS` pinned candidates keyed by unlock `xmax`,
@@ -99,6 +118,12 @@ pub(super) struct Indexes {
     /// Uncharged cross-statement query caches (vector companion, fulltext
     /// corpus).
     pub(super) caches: IndexCaches,
+    /// Fulltext index name -> the reads it has served (ADR-0957). Keyed by
+    /// name, not shape: an index may cover several labels or types, and a
+    /// corpus is shared by shape, not by index. Outside [`Indexes::clear`] and the
+    /// caches, so a rebuild keeps the history; `DROP INDEX` removes the entry.
+    /// Default SipHash `DashMap`: the key is a user-chosen name (ADR-0355).
+    pub(super) fulltext_reads: dashmap::DashMap<String, super::index_reads::IndexReads>,
 }
 
 impl Indexes {
@@ -110,12 +135,13 @@ impl Indexes {
             gram_pairs: CoreMap::default(),
             range_pairs: CoreMap::default(),
             point_pairs: CoreMap::default(),
-            star_label_id: interner.intern("*"),
-            empty_label_id: interner.intern(""),
+            star_label_id: interner.intern_label("*"),
+            empty_label_id: interner.intern_label(""),
             label_suspects: Mutex::new(super::label_reclaim::LabelSuspects::default()),
             key_stats: super::key_stats::KeyStatsState::default(),
             charge_cache: Mutex::new(Arc::new(crate::memory::IndexCharge::default())),
             caches: IndexCaches::default(),
+            fulltext_reads: dashmap::DashMap::default(),
         }
     }
 
@@ -142,14 +168,14 @@ impl Indexes {
 /// unbuilt pair costs nothing: its build walks the live records. The one
 /// spelling of the lazy-posting dirty policy the node and relationship
 /// write paths share.
-pub(super) fn dirty_mark_built(
-    pairs: &CoreMap<(u32, u32), PropPairIndex>,
-    key: (u32, u32),
+pub(super) fn dirty_mark_built<K: Eq + std::hash::Hash + Copy>(
+    pairs: &CoreMap<K, PropPairIndex>,
+    key: K,
     id: NodeId,
 ) {
     if let Some(mut st) = pairs.get_mut(&key) {
-        if st.built {
-            st.dirty.insert(id);
+        if let Some(built) = st.built_mut() {
+            built.dirty.insert(id);
         }
     }
 }
@@ -161,12 +187,11 @@ impl Graph {
     /// [`label_index_insert`](Self::label_index_insert), the reclamation
     /// sites ([`suspect_postings`](Self::suspect_postings)) and the fate
     /// predicate ([`label_posting_fate`](Self::label_posting_fate))
-    /// consult. The checkpoint GC's own prune
-    /// ([`index_drop_unused`](Self::index_drop_unused), over
-    /// `collect_index_keys`' string keys) states the same rule a second
-    /// time on the name side — changing the bucket rule means changing
-    /// both.
-    pub(super) fn label_buckets<'a>(&'a self, labels: &'a [u32]) -> &'a [u32] {
+    /// consult. The checkpoint GC and commit-time reclaim prunes
+    /// ([`label_index_drop_unused_sets`](Self::label_index_drop_unused_sets),
+    /// called from [`prune_node_indexes`](Self::prune_node_indexes)) consult
+    /// this same helper so the bucket rule lives in one place.
+    pub(super) fn label_buckets<'a>(&'a self, labels: &'a [LabelId]) -> &'a [LabelId] {
         if labels.is_empty() {
             std::slice::from_ref(&self.indexes.empty_label_id)
         } else {
@@ -178,7 +203,7 @@ impl Graph {
     /// carries no labels, then one entry per label. The one spelling the
     /// write path ([`index_add`](Self::index_add)) and the wholesale rebuild
     /// ([`rebuild_indexes`](Self::rebuild_indexes)) share.
-    fn label_index_insert(&self, id: NodeId, label_ids: &[u32]) {
+    fn label_index_insert(&self, id: NodeId, label_ids: &[LabelId]) {
         for &lid in self.label_buckets(label_ids) {
             self.indexes.label_index.entry(lid).or_default().insert(id);
         }
@@ -194,7 +219,7 @@ impl Graph {
     /// state. Lock contract: the `label_suspects` shard is taken and
     /// released inside this call; the caller takes it with no `nodes` or
     /// `label_index` guard held, and this call takes neither.
-    pub(super) fn suspect_postings(&self, id: NodeId, dying: &[u32]) {
+    pub(super) fn suspect_postings(&self, id: NodeId, dying: &[LabelId]) {
         self.key_stats_note_write(dying);
         self.vector_companion_note_write(dying, id, self.read_ts());
         let buckets = self.label_buckets(dying);
@@ -216,9 +241,9 @@ impl Graph {
             return;
         };
         let live = &v.live;
-        self.label_index_insert(id, &live.labels);
-        self.key_stats_note_write(&live.labels);
-        self.vector_companion_note_write(&live.labels, id, ts);
+        self.label_index_insert(id, live.label_ids(&self.interner));
+        self.key_stats_note_write(live.label_ids(&self.interner));
+        self.vector_companion_note_write(live.label_ids(&self.interner), id, ts);
         // Equality postings are lazy (ADR-0063 contract): dirty-mark only the
         // `(label, key)` pairs already materialized by a seek. A pair nobody
         // seeks costs nothing on the write path.
@@ -232,11 +257,11 @@ impl Graph {
     /// its labels plus the any-label bucket, crossed with every property key.
     /// The one walk `index_add` and `string_dirty_mark_node` share.
     fn declared_dirty_pairs<'a>(
-        &self,
+        &'a self,
         live: &'a LiveNode,
-    ) -> impl Iterator<Item = (u32, u32)> + 'a {
+    ) -> impl Iterator<Item = (LabelId, PropKeyId)> + 'a {
         let star = self.indexes.star_label_id;
-        live.labels
+        live.label_ids(&self.interner)
             .iter()
             .copied()
             .chain(std::iter::once(star))
@@ -288,6 +313,7 @@ impl Graph {
         // Equality and string postings are both lazy (ADR-0063), and
         // relationship equality pairs are lazy the same way (ADR-0185):
         // drop them; the next seek rebuilds from the live graph on demand.
+        let carried_reads = self.carry_declared_reads();
         self.indexes.clear();
         let ts = self.commit_ts();
         // The label index needs only the interned label ids the live row
@@ -295,7 +321,7 @@ impl Graph {
         // per row (the open's dominant allocation churn, REL8-3327).
         self.nodes.for_each(|id, vers| {
             if let Some(v) = visible_version(vers, ts) {
-                self.label_index_insert(id, &v.live.labels);
+                self.label_index_insert(id, v.live.label_ids(&self.interner));
             }
         });
         // ADR-0439: the committed constraint-key map rebuilds wholesale from
@@ -307,167 +333,84 @@ impl Graph {
         // indexes. `rebuild_declared_indexes` refills the pairs named by
         // TEXT / RANGE / POINT; anything else stays a scan.
         self.rebuild_declared_indexes();
+        self.restore_declared_reads(carried_reads);
         // Checkpoint restore installs `index_details` without going through
         // `apply_redo`, so the charge cache is still empty until here.
         self.refresh_index_charge();
         self.recompute_used();
     }
 
-    pub fn gc_versions(&self) {
-        let horizon = self.gc_horizon();
-        // ADR-0551: the checkpoint's GC pass is the one moment the store may
-        // pay the O(chunk) re-encode; a chunk below the watermark stays delta.
-        self.compact_adjacency_at_watermark(horizon);
-        let nids: Vec<NodeId> = self.nodes.keys();
-        for id in nids {
-            self.gc_node_chain(id, horizon);
-        }
-        let rids: Vec<RelId> = self.rels.keys();
-        for id in rids {
-            self.gc_rel_chain(id, horizon);
-        }
-        self.recompute_used();
-    }
-
-    pub(super) fn gc_node_chain(&self, id: NodeId, horizon: u64) {
-        let Some(mut vers) = self.nodes.get_mut(&id) else {
-            return;
-        };
-        if !vers.any_dead(horizon) {
+    pub(super) fn label_index_drop_unused_sets(
+        &self,
+        id: NodeId,
+        labels: &super::reclaim::LabelSetPrune,
+    ) {
+        if labels.dead.iter().all(|s| labels.remaining.contains(s)) {
             return;
         }
-        let dead: Vec<Node> = vers
+        let kept_buckets: HashSet<LabelId> = labels
+            .remaining
             .iter()
-            .filter(|v| v.dead_at(horizon))
-            .map(|v| v.live.to_node(id, &self.interner))
+            .flat_map(|&s| self.label_buckets(self.interner.label_set_ids(s)))
+            .copied()
             .collect();
-        let empty = !vers.collect(horizon);
-        let remaining: Vec<Node> = if empty {
-            Vec::new()
-        } else {
-            vers.iter()
-                .map(|v| v.live.to_node(id, &self.interner))
-                .collect()
-        };
-        drop(vers);
-        if empty {
-            self.nodes.remove(&id);
-        }
-        self.index_drop_unused(id, &dead, &remaining);
-    }
-
-    pub(super) fn gc_rel_chain(&self, id: RelId, horizon: u64) {
-        // Pairs are lazy (ADR-0185): when none was ever built there is
-        // nothing to prune, so the dead/remaining collection — two
-        // `LiveRel` clones per collected version — is skipped. Checked
-        // before the `rels` guard is taken: the pair guard is never taken
-        // while a `rels` guard is held. A pair built racing this check
-        // keeps the collected ids as stale postings: a superset leak,
-        // never a correctness one.
-        let prune = !self.indexes.rel_prop_pairs.is_empty();
-        let Some(mut vers) = self.rels.get_mut(&id) else {
-            return;
-        };
-        if !vers.any_dead(horizon) {
-            return;
-        }
-        // LABS-1116: the chain's endpoints and type, needed to prune its
-        // adjacency hops when the chain empties. The `any(dead_at)` guard
-        // above proves the chain non-empty, and every version of one rel
-        // id shares its endpoints (`cow` clones the previous version's
-        // endpoints; no operation moves a rel) — and `Chain::last` fails
-        // loud on an empty chain, a broken invariant that must not
-        // silently skip the prune (F-1-11).
-        let newest = vers.last();
-        let (start, end, type_id) = (newest.live.start, newest.live.end, newest.live.type_id);
-        let dead: Vec<LiveRel> = if prune {
-            vers.iter()
-                .filter(|v| v.dead_at(horizon))
-                .map(|v| v.live.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let empty = !vers.collect(horizon);
-        let remaining: Vec<LiveRel> = if prune && !empty {
-            vers.iter().map(|v| v.live.clone()).collect()
-        } else {
-            Vec::new()
-        };
-        drop(vers);
-        if empty {
-            self.rels.remove(&id);
-            // LABS-1116: prune the orphaned hops — without this, a chain
-            // the GC collected leaves its hops in adjacency forever, and
-            // every later scan pays a `rels` map miss per ghost hop (the
-            // per-hop visibility probe stays the authority; this only
-            // stops offering it a rel it cannot resolve).
-            self.out_side().remove(start, type_id, id);
-            self.in_side().remove(end, type_id, id);
-        }
-        // Prune after the `rels` guard is released — the pair guard is never
-        // taken while a `rels` guard is held. When `prune` is false both
-        // slices are empty and this is a no-op.
-        self.rel_index_drop_unused(id, &dead, &remaining);
-    }
-
-    pub(super) fn index_drop_unused(&self, id: NodeId, dead: &[Node], remaining: &[Node]) {
-        let mut keep_labels = HashSet::new();
-        let mut keep_props = HashSet::new();
-        for n in remaining {
-            collect_index_keys(n, &mut keep_labels, &mut keep_props);
-        }
-        let mut drop_labels = HashSet::new();
-        let mut drop_props = HashSet::new();
-        for n in dead {
-            collect_index_keys(n, &mut drop_labels, &mut drop_props);
-        }
-        for l in drop_labels {
-            if keep_labels.contains(&l) {
+        for &dead_set in &labels.dead {
+            if labels.remaining.contains(&dead_set) {
                 continue;
             }
-            let lid = if l.is_empty() {
-                self.indexes.empty_label_id
-            } else {
-                match self.interner.get_id(&l) {
-                    Some(lid) => lid,
-                    None => continue,
+            for &lid in self.label_buckets(self.interner.label_set_ids(dead_set)) {
+                if !kept_buckets.contains(&lid) {
+                    if let Some(mut set) = self.indexes.label_index.get_mut(&lid) {
+                        set.remove(&id);
+                    }
                 }
-            };
-            if let Some(mut set) = self.indexes.label_index.get_mut(&lid) {
-                set.remove(&id);
             }
         }
-        // The pair-side prune shares `drop_unused_pairs` with the
-        // relationship twin; the string (label, key) triples resolve to
-        // interned ids here through `string_pair_id`, the one pair-id
-        // resolver (`*` bucket included).
-        let drop_props: Vec<(String, String, GroupKey)> = drop_props.into_iter().collect();
-        let keep_props: Vec<(String, String, GroupKey)> = keep_props.into_iter().collect();
-        Self::drop_unused_pairs(
-            &self.indexes.prop_pairs,
-            id,
-            &drop_props,
-            &keep_props,
-            |(label, key, gk), f| {
-                let Some((lid, kid)) = self.string_pair_id(label, key) else {
-                    return;
-                };
-                f(lid, kid, gk.clone());
-            },
-        );
+    }
+
+    pub(super) fn prune_node_indexes(&self, id: NodeId, prune: super::reclaim::NodePrune) {
+        match prune {
+            super::reclaim::NodePrune::Labels(labels) => {
+                self.label_index_drop_unused_sets(id, &labels);
+            }
+            super::reclaim::NodePrune::Props {
+                labels,
+                dead,
+                remaining,
+            } => {
+                self.label_index_drop_unused_sets(id, &labels);
+                let mut keep_props = HashSet::new();
+                for n in &remaining {
+                    collect_prop_index_keys(n, &mut keep_props);
+                }
+                let mut drop_props = HashSet::new();
+                for n in &dead {
+                    collect_prop_index_keys(n, &mut drop_props);
+                }
+                // The pair-side prune shares `drop_unused_pairs` with the
+                // relationship twin; the string (label, key) triples resolve to
+                // interned ids here through `string_pair_id`, the one pair-id
+                // resolver (`*` bucket included).
+                let drop_props: Vec<(String, String, GroupKey)> = drop_props.into_iter().collect();
+                let keep_props: Vec<(String, String, GroupKey)> = keep_props.into_iter().collect();
+                Self::drop_unused_pairs(
+                    &self.indexes.prop_pairs,
+                    id,
+                    &drop_props,
+                    &keep_props,
+                    |(label, key, gk), f| {
+                        let Some((lid, kid)) = self.string_pair_id(label, key) else {
+                            return;
+                        };
+                        f(lid, kid, gk.clone());
+                    },
+                );
+            }
+        }
     }
 }
 
-fn collect_index_keys(
-    n: &Node,
-    labels: &mut HashSet<String>,
-    props: &mut HashSet<(String, String, GroupKey)>,
-) {
-    if n.labels().is_empty() {
-        labels.insert(String::new());
-    }
-    labels.extend(n.labels().iter().cloned());
+fn collect_prop_index_keys(n: &Node, props: &mut HashSet<(String, String, GroupKey)>) {
     for (k, v) in n.properties() {
         if let Some(gk) = GroupKey::for_property_index(v) {
             for l in n.labels() {
@@ -491,13 +434,18 @@ impl Graph {
     /// Equality hits for a RANGE index on `(label, property)`. `None` when
     /// that index does not exist.
     pub fn pattern_equality_rows(&self, label: &str, property: &str, value: &Value) -> Option<u64> {
-        let lid = self.interner.get_id(label)?;
-        let kid = self.interner.get_id(property)?;
+        let lid = self.interner.label_id(label)?;
+        let kid = self.interner.key_id(property)?;
         self.pattern_equality_rows_by_id(lid, kid, value)
     }
 
     /// [`Graph::pattern_equality_rows`] for already-resolved token ids.
-    pub fn pattern_equality_rows_by_id(&self, lid: u32, kid: u32, value: &Value) -> Option<u64> {
+    pub fn pattern_equality_rows_by_id(
+        &self,
+        lid: LabelId,
+        kid: PropKeyId,
+        value: &Value,
+    ) -> Option<u64> {
         let count = self.range_equality_count(lid, kid, value)?;
         Some(count as u64)
     }
@@ -528,8 +476,8 @@ impl Graph {
         // (interner ids, `range_pairs` membership) spelled at the
         // front; the bound's `order_key` gate stays the count's, where
         // the built seek already carries it.
-        let lid = self.interner.get_id(label)?;
-        let kid = self.interner.get_id(property)?;
+        let lid = self.interner.label_id(label)?;
+        let kid = self.interner.key_id(property)?;
         if !self.indexes.range_pairs.contains_key(&(lid, kid)) {
             return None;
         }
@@ -588,7 +536,7 @@ impl Graph {
     /// what plan-time unknown-key diagnostics need: never warn about a key
     /// the store holds, at the cost of a false negative for a stale name.
     pub(crate) fn has_property_key(&self, key: &str) -> bool {
-        self.interner.get_id(key).is_some()
+        self.interner.key_id(key).is_some()
     }
 }
 

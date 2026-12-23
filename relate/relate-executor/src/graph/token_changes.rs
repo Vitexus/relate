@@ -28,26 +28,60 @@
 //! version and the classify stamp covers them, while a delete's keys do not
 //! survive it.
 
+use relate_names::{LabelId, PropKeyId, RelTypeId};
+
 use super::*;
 
+/// The changed token ids, split by id space (ADR-0900): node labels carry
+/// [`LabelId`]s from the label dictionary, relationship types carry
+/// [`RelTypeId`]s from the rel-type dictionary, and property keys carry
+/// [`PropKeyId`]s from the key dictionary. Ids of equal number across the
+/// spaces name different tokens, so the three sets are distinct — never one
+/// merged set.
+#[derive(Debug, Default)]
+pub struct TokenSet {
+    /// Changed node-label ids.
+    labels: HashSet<LabelId>,
+    /// Changed relationship-type ids.
+    rel_types: HashSet<RelTypeId>,
+    /// Changed property-key ids.
+    keys: HashSet<PropKeyId>,
+}
+
+impl TokenSet {
+    /// The changed node-label ids, in no particular order, each once.
+    pub fn labels(&self) -> &HashSet<LabelId> {
+        &self.labels
+    }
+
+    /// The changed relationship-type ids, in no particular order, each once.
+    pub fn rel_types(&self) -> &HashSet<RelTypeId> {
+        &self.rel_types
+    }
+
+    /// The changed property-key ids, in no particular order, each once.
+    pub fn keys(&self) -> &HashSet<PropKeyId> {
+        &self.keys
+    }
+}
+
 /// What the writes applied since the last drain changed — one of two
-/// shapes, never both: the interned tokens (label ids, relationship-type
-/// ids and property-key ids, one dense append-only id space,
-/// `crate::store::interner`), or a schema op (an index, constraint or
-/// graph-type create/drop). A schema op is the wholesale change no token
-/// footprint describes, so it subsumes every token reported beside it:
-/// the publication moves the full-invalidation epoch and stamps nothing.
+/// shapes, never both: the interned tokens (per id space, [`TokenSet`]),
+/// or a schema op (an index, constraint or graph-type create/drop). A
+/// schema op is the wholesale change no token footprint describes, so it
+/// subsumes every token reported beside it: the publication moves the
+/// full-invalidation epoch and stamps nothing.
 #[derive(Debug)]
 pub enum AppliedTokenChanges {
     /// The changed token ids.
-    Tokens(HashSet<u32>),
+    Tokens(TokenSet),
     /// A schema op landed; the tokens beside it are moot.
     Schema,
 }
 
 impl Default for AppliedTokenChanges {
     fn default() -> Self {
-        Self::Tokens(HashSet::new())
+        Self::Tokens(TokenSet::default())
     }
 }
 
@@ -56,7 +90,18 @@ impl AppliedTokenChanges {
     /// for a schema change — a distinct outcome from `Some` of an empty set
     /// ("no token changed"), because a schema op invalidates everything no
     /// footprint describes.
-    pub fn tokens(&self) -> Option<&HashSet<u32>> {
+    pub fn tokens(&self) -> Option<&TokenSet> {
+        match self {
+            Self::Tokens(tokens) => Some(tokens),
+            Self::Schema => None,
+        }
+    }
+
+    /// [`Self::tokens`]' mutable twin: the set a seam reports into, or
+    /// `None` for a schema change — the report is moot then, not lost,
+    /// because a schema op already subsumes every token beside it. The one
+    /// spelling of that policy, read by every `note_changed_*` seam.
+    fn tokens_mut(&mut self) -> Option<&mut TokenSet> {
         match self {
             Self::Tokens(tokens) => Some(tokens),
             Self::Schema => None,
@@ -72,15 +117,37 @@ impl AppliedTokenChanges {
 }
 
 impl Graph {
-    /// Report `tokens` as changed by the writes applied since the last
-    /// drain — the mutation seams' one call, at the point each still holds
-    /// the entity version whose tokens it reports.
-    pub(in crate::graph) fn note_changed_tokens(&self, tokens: impl IntoIterator<Item = u32>) {
-        match &mut *self.changed_tokens.lock().unwrap() {
-            AppliedTokenChanges::Tokens(set) => set.extend(tokens),
-            // A schema op already subsumes every token reported beside it,
-            // so the report is moot, not lost.
-            AppliedTokenChanges::Schema => {}
+    /// Report `keys` — property-key ids — as changed by the writes applied
+    /// since the last drain. The mutation seams' one call for the key
+    /// dictionary, at the point each still holds the entity version whose
+    /// keys it reports.
+    pub(in crate::graph) fn note_changed_keys(&self, keys: impl IntoIterator<Item = PropKeyId>) {
+        if let Some(set) = self.changed_tokens.lock().unwrap().tokens_mut() {
+            set.keys.extend(keys);
+        }
+    }
+
+    /// Report `labels` — node-label ids — as changed by the writes applied
+    /// since the last drain. The label twin of [`Self::note_changed_keys`]:
+    /// a label id and a key id of equal number are different tokens, so the
+    /// two report into separate sets (ADR-0900).
+    pub(in crate::graph) fn note_changed_labels(&self, labels: impl IntoIterator<Item = LabelId>) {
+        if let Some(set) = self.changed_tokens.lock().unwrap().tokens_mut() {
+            set.labels.extend(labels);
+        }
+    }
+
+    /// Report `rel_types` — relationship-type ids — as changed by the writes
+    /// applied since the last drain. The rel-type twin of
+    /// [`Self::note_changed_labels`]: a rel-type id and a key id of equal
+    /// number are different tokens, so the two report into separate sets
+    /// (ADR-0900).
+    pub(in crate::graph) fn note_changed_rel_types(
+        &self,
+        rel_types: impl IntoIterator<Item = RelTypeId>,
+    ) {
+        if let Some(set) = self.changed_tokens.lock().unwrap().tokens_mut() {
+            set.rel_types.extend(rel_types);
         }
     }
 

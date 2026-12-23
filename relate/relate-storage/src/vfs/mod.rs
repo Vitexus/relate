@@ -1,5 +1,6 @@
 //! Synchronous virtual filesystem for WAL and snapshots (ADR-0072).
 
+mod batch;
 mod bounded;
 mod bundle;
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,6 +13,28 @@ use std::fmt::Write as _;
 use std::io::SeekFrom;
 
 use relate_core::{Error, Result};
+
+pub(crate) use batch::atomic_write_batch;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const IO_WORKER_CAP: usize = 8;
+
+#[cfg(not(target_arch = "wasm32"))]
+const IO_WORKER_STRIPE: usize = 16;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn io_workers(items: usize) -> usize {
+    let avail = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(IO_WORKER_CAP);
+    let stripes = items.div_ceil(IO_WORKER_STRIPE);
+    avail.min(stripes).max(1)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn io_workers(_items: usize) -> usize {
+    1
+}
 
 #[cfg(test)]
 pub(crate) use bounded::CappedSink;
@@ -234,6 +257,7 @@ pub(crate) fn virtual_entry_meta<'a>(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "predates the lint")]
 pub struct VfsOpen {
     pub create: bool,
     /// Atomically create a new file, even if a dangling symlink occupies the name.
@@ -534,8 +558,40 @@ const TEMP_MARK: &str = ".tmp-";
 #[cfg(test)]
 const TEMP_SUFFIX_BYTES: usize = TEMP_MARK.len() + HEX_16_CHARS;
 
-fn temp_path(path: &str) -> Result<String> {
+pub(crate) fn temp_path(path: &str) -> Result<String> {
     Ok(format!("{path}{TEMP_MARK}{}", random_hex_16()?))
+}
+
+/// Whether `entry` is exactly a temporary [`temp_path`] names for `dest`:
+/// `dest` + the temp mark + 32 lowercase hex characters, nothing looser.
+/// The one reading of the temporary-name shape, so a recognizer cannot
+/// drift from the writer.
+pub(crate) fn is_temp_of(entry: &str, dest: &str) -> bool {
+    entry
+        .strip_prefix(dest)
+        .and_then(|rest| rest.strip_prefix(TEMP_MARK))
+        .is_some_and(is_lower_hex_32)
+}
+
+/// Whether `entry` carries the exact [`temp_path`] suffix (`<non-empty>.tmp-<32hex>`)
+/// for any destination name.
+pub(crate) fn is_temp_path(entry: &str) -> bool {
+    entry
+        .rsplit_once(TEMP_MARK)
+        .is_some_and(|(stem, hex)| !stem.is_empty() && is_lower_hex_32(hex))
+}
+
+/// Sync each distinct parent directory of `paths` in sorted order so removals
+/// or renames inside those directories become durable before the next step.
+pub(crate) fn sync_parents<P: AsRef<str>>(vfs: &dyn Vfs, paths: &[P]) -> Result<()> {
+    let parents: std::collections::BTreeSet<&str> = paths
+        .iter()
+        .map(|path| virt_parent(path.as_ref()).unwrap_or(""))
+        .collect();
+    for parent in parents {
+        vfs.sync_dir(parent)?;
+    }
+    Ok(())
 }
 
 fn cleanup_temp(vfs: &dyn Vfs, tmp: &str, original: Error) -> Error {
@@ -565,6 +621,45 @@ pub fn atomic_write(vfs: &dyn Vfs, path: &str, bytes: &[u8]) -> Result<()> {
     atomic_write_stream(vfs, path, |file| file.write_all(bytes))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum FileBarrier {
+    SyncAll,
+    DurabilityBarrier,
+}
+
+pub(super) fn write_temp_then_rename<R>(
+    vfs: &dyn Vfs,
+    path: &str,
+    barrier: FileBarrier,
+    produce: impl FnOnce(&mut dyn VfsFile) -> Result<R>,
+) -> Result<R> {
+    for _ in 0..TEMP_ATTEMPTS {
+        let tmp = temp_path(path)?;
+        let Some(mut file) = vfs.open_exclusive(&tmp)? else {
+            continue;
+        };
+        let written = produce(&mut *file).and_then(|value| {
+            match barrier {
+                FileBarrier::SyncAll => file.sync_all(),
+                FileBarrier::DurabilityBarrier => file.durability_barrier(),
+            }
+            .map(|()| value)
+        });
+        drop(file);
+        let value = match written {
+            Ok(value) => value,
+            Err(e) => return Err(cleanup_temp(vfs, &tmp, e)),
+        };
+        if let Err(e) = vfs.rename(&tmp, path) {
+            return Err(cleanup_temp(vfs, &tmp, e));
+        }
+        return Ok(value);
+    }
+    Err(Error::io(format!(
+        "could not create an exclusive temporary file for {path} after {TEMP_ATTEMPTS} collisions"
+    )))
+}
+
 /// Produce a replacement directly into an exclusive temporary file. The
 /// producer finishes (and drops any source handles it owns) before rename;
 /// its return value is the stream's own return value, so a producer with a
@@ -579,27 +674,8 @@ pub(crate) fn atomic_write_stream<R>(
 ) -> Result<R> {
     let parent = virt_parent(path).unwrap_or("");
     vfs.create_dir_all_for_atomic(parent)?;
-    for _ in 0..TEMP_ATTEMPTS {
-        let tmp = temp_path(path)?;
-        let Some(mut file) = vfs.open_exclusive(&tmp)? else {
-            continue;
-        };
-        let written = produce(&mut *file).and_then(|value| file.sync_all().map(|()| value));
-        // In particular, Windows requires the write handle closed before rename.
-        drop(file);
-        let value = match written {
-            Ok(value) => value,
-            Err(e) => return Err(cleanup_temp(vfs, &tmp, e)),
-        };
-        if let Err(e) = vfs.rename(&tmp, path) {
-            return Err(cleanup_temp(vfs, &tmp, e));
-        }
-        // Once published, never clean up or retry after a failed directory sync.
-        return vfs.sync_dir(parent).map(|()| value);
-    }
-    Err(Error::io(format!(
-        "could not create an exclusive temporary file for {path} after {TEMP_ATTEMPTS} collisions"
-    )))
+    let value = write_temp_then_rename(vfs, path, FileBarrier::SyncAll, produce)?;
+    vfs.sync_dir(parent).map(|()| value)
 }
 
 pub fn read_to_vec(vfs: &dyn Vfs, path: &str) -> Result<Vec<u8>> {
@@ -611,6 +687,9 @@ pub fn read_to_vec(vfs: &dyn Vfs, path: &str) -> Result<Vec<u8>> {
     }
     Ok(buf)
 }
+
+#[cfg(test)]
+mod batch_tests;
 
 #[cfg(test)]
 mod tests;

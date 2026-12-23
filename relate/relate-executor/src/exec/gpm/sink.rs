@@ -165,12 +165,16 @@ impl<'r, 'a> MatchedSink<'r, 'a> {
                 if let Some(row) = tail.finish_row(ctx.graph, row, cap.as_deref_mut())? {
                     tail.store_row(row, used, out);
                 }
-                if cap.as_ref().is_some_and(|cap| cap.full()) {
+                if tail.halted(cap.as_deref()) {
                     self.halt.set(true);
                 }
             }
             SinkKind::Fold { fold } => fold(row)?,
             SinkKind::Stream { sink } => {
+                // A stream rides one leg of a larger match (the junction
+                // split): its finished path completes the clause only when
+                // the residual says so, and a deferred error is decided on
+                // the joined row.
                 if residual_ok(ctx.graph, &row, ctx.params, residual)? && sink(row, used())? {
                     self.halt.set(true);
                 }

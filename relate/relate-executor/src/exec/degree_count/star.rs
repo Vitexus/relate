@@ -12,13 +12,12 @@ use relate_ir::{
     single_var_of, Clause, Direction, Expr, LabelScanShape, MatchMode, NodePattern, PathPattern,
     RelPattern,
 };
-use relate_names::SmallName;
+use relate_names::{RelTypeId, SmallName};
 
 use crate::ctx::ExecCtx;
 use crate::eval::bytecode::{SelectionMask, BATCH_ROWS};
 use crate::exec::agg_fold::FoldedReturn;
-use crate::exec::kernels::matcher;
-use crate::exec::kernels::program::{compile_node_in_scope, NodeTarget, Prog};
+use crate::exec::kernels::program::{compile_node_in_scope, NodeTarget};
 use crate::exec::kernels::{
     count_fold_tail_consuming, count_return, kernels_stood_down, scan_stream,
 };
@@ -33,7 +32,7 @@ use crate::metrics::WalkStart;
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::CandidateStream;
 
-use super::ProvenHop;
+use super::{bare_target, ProvenHop};
 
 /// One raw 1-hop star arm radiating outward from the hub node.
 struct RawArm<'a> {
@@ -375,10 +374,7 @@ fn validate_arms<'a>(
 ) -> Option<Vec<&'a SmallName>> {
     let mut bound = Vec::with_capacity(arms.len() * 2);
     for arm in arms {
-        if !matcher::rel_plain(arm.rel)
-            || !arm.rel.is_single_fixed_hop()
-            || !arm.rel.types_are_complete_filter()
-        {
+        if !arm.rel.is_plain_one_hop() {
             return None;
         }
         if arm.leaf.properties.is_some()
@@ -405,7 +401,7 @@ fn validate_arms<'a>(
 
 /// Whether every arm in `arms` has pairwise disjoint `type_ids`.
 fn arms_have_disjoint_types(arms: &[ProvenHop]) -> bool {
-    let mut seen: HashSet<u32> = HashSet::new();
+    let mut seen: HashSet<RelTypeId> = HashSet::new();
     for arm in arms {
         for &tid in &arm.type_ids {
             if !seen.insert(tid) {
@@ -421,11 +417,7 @@ fn arms_have_disjoint_types(arms: &[ProvenHop]) -> bool {
 fn prove_clause_arms(exec: ExecCtx<'_>, arms: &[RawArm<'_>]) -> Option<Vec<ProvenHop>> {
     let mut proven = Vec::with_capacity(arms.len());
     for arm in arms {
-        let bare_leaf = NodeTarget {
-            pattern: arm.leaf,
-            prog: Prog::Bare,
-            bytecode: None,
-        };
+        let bare_leaf = bare_target(arm.leaf);
         proven.push(ProvenHop::prove(
             exec,
             arm.rel,
@@ -645,10 +637,7 @@ pub(crate) fn try_fold_star_degree_count(ctx: &FoldCtx<'_>) -> Result<Option<Fol
     };
 
     let scope = match_scope(exec.graph, entering, req_patterns);
-    let residual = Residual {
-        conjuncts: &conjuncts,
-        scope: &scope,
-    };
+    let residual = Residual::complete(&conjuncts, &scope);
     let hub_candidates = scan_stream(exec, &hub_target, &residual)?;
     let Some(total) = plan.run(exec, &hub_target, &hub_candidates)? else {
         return Ok(None);

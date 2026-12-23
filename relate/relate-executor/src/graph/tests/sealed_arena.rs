@@ -3,11 +3,12 @@
 //! batches with), the delete estimate's exactness per scenario, and the fully-reclaimed chunk's dead stream.
 
 use relate_core::{NodeId, RelId, Value};
+use relate_names::RelTypeId;
 
 use super::super::accounting::adjacency::AdjDelta;
 use super::super::Graph;
-use super::chain::{props, step_matches_charge};
 use crate::adjacency::{with_arena_wall, Hop, SealedArena, SealedStream, RESTORE_SEAL_HOPS};
+use crate::graph::test_support::{props, step_matches_charge};
 use crate::redo::RedoOp;
 
 /// A wholesale install reserves every buffer at the size the closing fit
@@ -23,7 +24,11 @@ fn a_wholesale_install_leaves_fit_nothing_to_copy() {
     let mut streams = vec![SealedStream::default(), SealedStream::default()];
     for node in 0..40 {
         let stream = &mut streams[node as usize % 2];
-        for type_id in [3, 1, 2] {
+        for type_id in [
+            RelTypeId::from_raw(3),
+            RelTypeId::from_raw(1),
+            RelTypeId::from_raw(2),
+        ] {
             assert!(stream.seal_chunk(node, type_id, &hops));
         }
         stream.end_node();
@@ -45,9 +50,20 @@ fn a_wholesale_install_leaves_fit_nothing_to_copy() {
 
     for node in [0, 7, 39] {
         let region = arena.region(node).expect("every node sealed");
-        assert_eq!(region.type_ids(), vec![1, 2, 3]);
+        assert_eq!(
+            region.type_ids(),
+            vec![
+                RelTypeId::from_raw(1),
+                RelTypeId::from_raw(2),
+                RelTypeId::from_raw(3)
+            ]
+        );
         for type_id in 1..=3 {
-            assert_eq!(region.decoded(type_id), hops, "node {node} type {type_id}");
+            assert_eq!(
+                region.decoded(RelTypeId::from_raw(type_id)),
+                hops,
+                "node {node} type {type_id}"
+            );
         }
     }
 }
@@ -66,10 +82,10 @@ fn reposition_sealed_charge_prices_the_price_side_arms() {
     // A second reposition of the same sealed hop: the tombstone exists,
     // the in-place arm prices zero.
     g.begin_write().unwrap();
-    g.set_property_rel(ids[0], "ts", Value::Int(1000));
+    g.set_property_rel(ids[0], "ts", Value::Int(1000)).unwrap();
     g.commit_write();
     g.begin_write().unwrap();
-    g.set_property_rel(ids[0], "ts", Value::Int(1001));
+    g.set_property_rel(ids[0], "ts", Value::Int(1001)).unwrap();
     g.commit_write();
     assert_eq!(g.used_bytes(), g.accounted_bytes());
 
@@ -77,7 +93,7 @@ fn reposition_sealed_charge_prices_the_price_side_arms() {
     // charge.
     let lone = crate::graph::test_support::doomed_rel(&g, a, b, "V");
     g.begin_write().unwrap();
-    g.set_property_rel(lone, "ts", Value::Int(7));
+    g.set_property_rel(lone, "ts", Value::Int(7)).unwrap();
     g.commit_write();
     assert_eq!(g.used_bytes(), g.accounted_bytes());
 }

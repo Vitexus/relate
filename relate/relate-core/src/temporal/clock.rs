@@ -109,12 +109,16 @@ impl ClockKind {
         matches!(self, ClockKind::DateTime)
     }
 
-    /// Whether the kind's map constructor rejects a `time` key holding null.
-    /// Only `datetime` does: the reference engine's datetime builder selects
-    /// its time source by the key, not by the value (`Cannot construct time
-    /// from: NO_VALUE`); every other kind keeps the null-is-absent rule.
-    pub(super) fn rejects_null_time_source(self) -> bool {
-        matches!(self, ClockKind::DateTime)
+    /// The noun the reference engine words a null `time` map key's
+    /// rejection with (`Cannot construct time from: NO_VALUE`, `Cannot
+    /// construct local time from: NO_VALUE`). `None` for the kinds whose
+    /// own time source is the plain `time`.
+    pub(super) fn null_time_noun(self) -> Option<&'static str> {
+        match self {
+            ClockKind::DateTime => Some("time"),
+            ClockKind::LocalDateTime => Some("local time"),
+            ClockKind::Date | ClockKind::Time | ClockKind::LocalTime => None,
+        }
     }
 
     /// Whether the kind carries both halves (the `datetime` source field).
@@ -396,6 +400,11 @@ impl TransactionClock {
     /// Samples the wall clock as the transaction's instant.
     pub fn begin() -> Self {
         Self(ClockReading::wall_clock())
+    }
+
+    /// The UTC instant in nanoseconds since UNIX epoch.
+    pub fn epoch_nanos(&self) -> i128 {
+        super::utc_epoch_nanos(self.0.utc)
     }
 }
 

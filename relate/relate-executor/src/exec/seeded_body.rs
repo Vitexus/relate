@@ -21,6 +21,7 @@ use crate::ctx::{ExecCtx, QueryCtx};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
+use super::aggregate::EmptyKeylessAgg;
 use super::dispatch::run_nested_clauses;
 use super::row_production::stage_projects_rows;
 use super::scope::{carry_scope_bindings, empty_name_set, BodySeed, ExecScope, Scope};
@@ -124,6 +125,10 @@ impl<'a> BodyScope<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum CallImports<'a> {
     Naked,
+    /// A parser-wrapped braced composite block (`CallOrigin::BracedBlock`):
+    /// sees the full enclosing row across internal `WITH`/`NEXT` stages
+    /// (`BodyScope::RowScope`), but excludes no columns from its own export.
+    BracedBlock,
     Scoped(&'a HashSet<String>),
 }
 
@@ -137,7 +142,7 @@ impl<'a> CallImports<'a> {
     /// The column names the body's export never overwrites in the merge.
     pub(crate) fn excluded(self) -> &'a HashSet<String> {
         match self {
-            Self::Naked => empty_name_set(),
+            Self::Naked | Self::BracedBlock => empty_name_set(),
             Self::Scoped(imports) => imports,
         }
     }
@@ -156,6 +161,7 @@ pub(crate) struct BodyEntry<'a> {
     pub(crate) imports: CallImports<'a>,
     pub(crate) values: Option<&'a ExecScope>,
     pub(crate) arms: ArmColumns<'a>,
+    pub(crate) empty_keyless_agg: EmptyKeylessAgg,
 }
 
 /// The unscoped form: the statement's own `seeds`, no imports, no values.
@@ -177,6 +183,7 @@ pub(crate) fn execute_query_seeded(
             imports: CallImports::Naked,
             values: None,
             arms: ArmColumns::AsProduced,
+            empty_keyless_agg: EmptyKeylessAgg::Identity,
         },
     )
 }
@@ -186,13 +193,16 @@ pub(crate) fn execute_query_seeded(
 /// names ([`ArmColumns::DeclaredOnly`]) so a `RETURN *` arm does not widen
 /// by the outer bindings the body implicitly imports. `values` — the VALUE
 /// definitions in force around the expression — is the one scope an
-/// expression body ever gets.
+/// expression body ever gets; `empty_keyless_agg` carries the expression
+/// subquery's empty-input keyless-`WITH` policy explicitly without riding
+/// [`ExecScope`].
 pub(crate) fn execute_expression_body(
     graph: &ExecGraph<'_>,
     query: &Query,
     params: &BTreeMap<String, Value>,
     seed: &BodySeed,
     values: &ExecScope,
+    empty_keyless_agg: EmptyKeylessAgg,
     qctx: QueryCtx<'_>,
 ) -> Result<QueryResult> {
     execute_query_seeded_in_scope(
@@ -206,6 +216,7 @@ pub(crate) fn execute_expression_body(
             imports: CallImports::Naked,
             values: Some(values),
             arms: ArmColumns::DeclaredOnly(seed.bindings()),
+            empty_keyless_agg,
         },
     )
 }
@@ -295,7 +306,7 @@ fn union_arm_policy<'a>(
     arms: ArmColumns<'a>,
 ) -> ArmColumns<'a> {
     match imports {
-        CallImports::Naked => match arms {
+        CallImports::Naked | CallImports::BracedBlock => match arms {
             ArmColumns::DeclaredOnly(row) if query.parts.len() > 1 => ArmColumns::DeclaredOnly(row),
             // The refined variants are never a caller's base (they arise
             // only under a scope clause's imports); the naked body's rule
@@ -351,14 +362,15 @@ pub(crate) fn execute_query_seeded_in_scope(
     );
     let parallel_results = if can_parallel_arms {
         let stage_importing = entry.scope.scope_row();
-        let query_text = qctx.query_text;
-        let principal = qctx.principal;
+        let worker_qctx = qctx.for_worker();
         let graph_work = graph
             .base()
             .approx_node_count()
             .saturating_add(graph.base().pattern_all_rel_rows());
         super::union::try_run_union_arms_parallel(
-            ExecCtx::new(graph, params).with_principal(principal),
+            ExecCtx::new(graph, params)
+                .with_principal(worker_qctx.principal)
+                .with_query_progress(worker_qctx.query_progress),
             part_count,
             graph_work,
             |worker_ctx, part_idx| {
@@ -366,13 +378,14 @@ pub(crate) fn execute_query_seeded_in_scope(
                 // definitions, so every arm's entry is the stage's own.
                 run_part(
                     worker_ctx,
-                    QueryCtx::new(query_text).with_principal(principal),
+                    worker_qctx.into_query_ctx(),
                     &query.parts[part_idx],
                     PartEntry {
                         seeds: seeds.clone(),
                         importing: Cow::Borrowed(stage_importing),
                     },
                     &stage_values,
+                    entry.empty_keyless_agg,
                 )
             },
         )?
@@ -401,6 +414,7 @@ pub(crate) fn execute_query_seeded_in_scope(
                 part,
                 part_entry,
                 &stage_values,
+                entry.empty_keyless_agg,
             )?;
             let (result, align) = arm_policy.apply(result, &part.clauses)?;
             fold.merge(result, align)?;
@@ -423,6 +437,7 @@ pub(crate) fn execute_query_seeded_in_scope(
                 imports: entry.imports,
                 values: Some(&next_values),
                 arms: entry.arms,
+                empty_keyless_agg: entry.empty_keyless_agg,
             },
         )
     } else {
@@ -442,6 +457,7 @@ fn run_part(
     part: &SingleQuery,
     entry: PartEntry<'_>,
     stage_values: &ExecScope,
+    empty_keyless_agg: EmptyKeylessAgg,
 ) -> Result<QueryResult> {
     let PartEntry {
         mut seeds,
@@ -465,8 +481,15 @@ fn run_part(
         SeedShape::Bound(seed) => resolve_seed_names(ctx, &part.clauses, seed),
         SeedShape::Whole | SeedShape::Other => Cow::Borrowed(&part.clauses[..]),
     };
-    let (rows, last) =
-        run_nested_clauses(ctx.graph, &clauses, ctx.params, seeds, qctx, part_scope)?;
+    let (rows, last) = run_nested_clauses(
+        ctx.graph,
+        &clauses,
+        ctx.params,
+        seeds,
+        qctx,
+        part_scope,
+        empty_keyless_agg,
+    )?;
     Ok(match last {
         Some(result) => result,
         None => rows_as_result(ctx.graph, &rows),

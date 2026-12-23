@@ -43,7 +43,7 @@ use crate::Error;
 /// off: the crossing then recursed ~2 frames/level, so the budget
 /// admitted ~20 000 frames ≈ 6 MB of walk, more than a 1 MiB caller
 /// thread holds.)
-pub const MAX_PLAN_WIRE_DEPTH: u32 = 1_000;
+pub const MAX_PLAN_WIRE_DEPTH: u32 = relate_model::limits::PLAN_WIRE_DEPTH;
 
 /// The depth policy one bridge crossing runs under: the ADR-0462
 /// data-value cap, or ADR-0628's plan-wire budget. Both crossings ride
@@ -374,14 +374,11 @@ pub(crate) fn value_to_cypher_walk(
             // HTTP response, the checkpoint codecs, the FFI walker,
             // Python — renders a real UUID, not its string.
             Input::Value(Value::Uuid(u)) => Some(CypherValue::Uuid(*u)),
-            // ADR-0327 documented deviation: CypherValue has no byte-array
-            // variant, so bytes cross as the LIST<INTEGER> of their byte
-            // values 0-255 — the representation ADR-0219 gives Python
-            // `bytes` parameters. Only the Bolt surface carries real
-            // bytes.
-            Input::Value(Value::Bytes(b)) => Some(CypherValue::List(
-                b.iter().map(|&x| CypherValue::Int(x.into())).collect(),
-            )),
+            // The lossless byte-array crossing (ADR-0915): the model value
+            // carries the kind, replacing the ADR-0327 list of integers.
+            Input::Value(Value::Bytes(b)) => {
+                Some(CypherValue::Bytes(std::sync::Arc::<[u8]>::clone(b)))
+            }
             Input::Value(Value::Point(p)) => Some(CypherValue::Point((**p).clone())),
             Input::Value(Value::Temporal(t)) => Some(temporal_to_cypher(t)),
             Input::Value(Value::List(xs)) => {

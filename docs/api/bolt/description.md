@@ -43,8 +43,8 @@ see [Parameter value decoding](spec.md#parameter-value-decoding-adr-0177).
 Results go the other way with the same encodings, as latest Neo4j sends
 them at the negotiated version: temporal and point values are PackStream structures and
 byte arrays are Bytes, so drivers hydrate their native types (ADR-0325,
-ADR-0326, ADR-0328). Byte arrays are statement-scoped: they cannot be
-stored as properties yet (ADR-0327).
+ADR-0326, ADR-0328). Byte arrays also store as node and relationship
+properties (ADR-0915).
 
 Drivers select one of the fixed namespaces (`neo4j`, `system`) the way they select a Neo4j database:
 `session(database=…)` or `execute_query(database_=…)`, sent as `db` in the
@@ -65,6 +65,12 @@ fit the session's state — COMMIT without BEGIN, a nested BEGIN, PULL with
 nothing to pull — are protocol breaches that close the connection with
 `Neo.ClientError.Request.Invalid` (ADR-0314). See the
 [query-type example](examples/query_type.md).
+
+At 5.4 the ending summary of a statement that has notifications also carries
+a `statuses` list beside the legacy `notifications` list (ADR-0941): Neo4j's
+GQL status entries, so a driver's `gql_status_objects` reports the specific
+status (`01N50` for an unknown label, not a generic `01N42`). See the
+[GQL statuses example](examples/gql_statuses.md).
 
 Compatibility with the latest Neo4j is probed, not assumed: a boltkit
 wire probe and a one-time neo4rs 0.9.0-rc.10 driver probe compared

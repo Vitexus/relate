@@ -699,3 +699,115 @@ fn nine_digit_and_shorter_fractions_parse_and_neighbor_rejections_keep_their_tex
         );
     }
 }
+
+/// A seven-digit compact run is `YYYYDDD`, the year and the day of the
+/// year, never `YYYYMMD`: chrono's one-digit-tolerant `%m%d` read
+/// `0001012` as January 2nd (live-verified 2026.11.0: Neo4j answers
+/// 0001-01-12, `0990129` 0990-05-09). Only the eight-digit run is the
+/// compact calendar; the G2 temporal-grammar differential found it.
+#[test]
+fn a_seven_digit_compact_run_is_the_ordinal_form_in_every_date_kind() {
+    for (kind, text, expected) in [
+        ("date", "0001012", "0001-01-12"),
+        ("date", "0990129", "0990-05-09"),
+        ("date", "2024060", "2024-02-29"),
+        ("date", "2024366", "2024-12-31"),
+        ("datetime", "0001012", "0001-01-12T00:00Z"),
+        ("localdatetime", "0001012", "0001-01-12T00:00"),
+        ("localdatetime", "0990129T2330", "0990-05-09T23:30"),
+        ("datetime", "0990129T2330", "0990-05-09T23:30Z"),
+    ] {
+        assert_eq!(
+            parse_iso(kind, text).unwrap().iso_string(),
+            expected,
+            "{kind}({text})"
+        );
+    }
+    // The eight-digit calendar and six-digit year-month stay.
+    assert_eq!(
+        parse_iso("date", "20240229").unwrap().iso_string(),
+        "2024-02-29"
+    );
+    assert_eq!(
+        parse_iso("date", "202402").unwrap().iso_string(),
+        "2024-02-01"
+    );
+    // A short or long digit run that is no compact form declines.
+    for text in [
+        "2024367",
+        "2024000",
+        "2024001x",
+        "20240",
+        "2024-1-1x",
+        "202402291",
+    ] {
+        assert!(parse_iso("date", text).is_err(), "date({text})");
+    }
+}
+
+/// The quarter date forms with a day of the quarter — `YYYY-Qn`,
+/// `YYYY-Qn-dd`, `YYYYQndd` — are Neo4j's (live-verified 2026.11.0, the
+/// answers below); Relate read only `YYYYQn`. The G2 temporal-grammar
+/// differential found it: every spelling with a dash or a day was
+/// rejected.
+#[test]
+fn quarter_dates_take_a_dash_and_a_day_of_the_quarter() {
+    for (text, expected) in [
+        ("2024-Q1", "2024-01-01"),
+        ("2024Q1", "2024-01-01"),
+        ("2024-Q1-01", "2024-01-01"),
+        ("2024-Q1-1", "2024-01-01"),
+        ("2024-Q1-91", "2024-03-31"),
+        ("2023-Q1-90", "2023-03-31"),
+        ("2024-Q2-91", "2024-06-30"),
+        ("2024-Q3-92", "2024-09-30"),
+        ("2024-Q4-92", "2024-12-31"),
+        ("2024Q101", "2024-01-01"),
+        ("2024Q191", "2024-03-31"),
+        ("2024Q145", "2024-02-14"),
+        ("1970-Q2-45", "1970-05-15"),
+        ("2024Q1-01", "2024-01-01"),
+        ("+2024-Q1-01", "2024-01-01"),
+        ("-2024-Q1-01", "-2024-01-01"),
+        ("+10000-Q1-01", "+10000-01-01"),
+    ] {
+        assert_eq!(
+            parse_iso("date", text).unwrap().iso_string(),
+            expected,
+            "date({text})"
+        );
+    }
+    for (kind, text, expected) in [
+        ("localdatetime", "1000Q145", "1000-02-14T00:00"),
+        ("datetime", "0000Q445", "0000-11-14T00:00Z"),
+        ("datetime", "+9999-Q1-45", "9999-02-14T00:00Z"),
+        ("datetime", "+2024-Q1-01", "2024-01-01T00:00Z"),
+    ] {
+        assert_eq!(
+            parse_iso(kind, text).unwrap().iso_string(),
+            expected,
+            "{kind}({text})"
+        );
+    }
+    for text in [
+        "2024-Q1-92",
+        "2023-Q1-91",
+        "2024-Q2-92",
+        "2024-Q3-93",
+        "2024-Q1-00",
+        "2024-Q5",
+        "2024-Q0",
+        "2024-q1-01",
+        "2024-Q101",
+        "2024-Q1-001",
+        "2024-Q10",
+        "10000-Q1-01",
+        "999-Q1-01",
+        "2024-Q1-",
+        "2024-Q1-+1",
+        "2024Q1-",
+        "2024-Q1x",
+    ] {
+        assert!(parse_iso("date", text).is_err(), "date({text})");
+    }
+}

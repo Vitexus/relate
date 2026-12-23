@@ -23,7 +23,13 @@
 //! `Authorization: Basic` header validated by
 //! [`relate_auth::AuthConfig::check_authorization`].
 
+#![forbid(unsafe_code)]
+
 mod admission;
+#[cfg(test)]
+mod cap_boundary_tests;
+#[cfg(test)]
+mod cap_wire_golden_tests;
 mod content_encoding;
 pub mod framing;
 pub mod http;

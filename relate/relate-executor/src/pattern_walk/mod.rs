@@ -54,8 +54,8 @@
 //!
 //! The real set, grepped:
 //! the binding vocabulary
-//! ([`Binding`]/[`classify`]/[`binding`]/[`rel_binding`]/[`rel_list_binding`]
-//! with the var-length list spelling [`RelListBinding`]/[`bound_id`]),
+//! ([`Binding`]/[`classify`]/[`binding`]/[`rel_binding`]/[`rel_list_binding`]/[`rel_pattern_binding`]
+//! with the var-length list spelling [`RelListBinding`]/[`RelPatternBinding`]/[`bound_id`]),
 //! the stub binders ([`bind_node_stub`]/[`bind_rel_stub`]), the hop-bound
 //! pair
 //! ([`hop_bounds`]/[`hop_bounds_with`]), its containment predicate
@@ -323,6 +323,24 @@ pub(crate) fn rel_list_binding<'a>(rp: &'a RelPattern, row: &Row) -> RelListBind
     classify(rp.variable.as_ref(), row, rel_list_ids)
 }
 
+/// The row binding of a relationship pattern element, discriminated once by
+/// `rp.quantification.is_var_length()`: a fixed-length rel classifies as [`RelBinding`], a
+/// var-length rel as [`RelListBinding`].
+pub(crate) enum RelPatternBinding<'a> {
+    One(RelBinding<'a>),
+    Trail(RelListBinding<'a>),
+}
+
+/// Classifies `rp`'s variable binding in `row` under its own cardinality
+/// (single rel vs var-length trail).
+pub(crate) fn rel_pattern_binding<'a>(rp: &'a RelPattern, row: &Row) -> RelPatternBinding<'a> {
+    if rp.quantification.is_var_length() {
+        RelPatternBinding::Trail(rel_list_binding(rp, row))
+    } else {
+        RelPatternBinding::One(rel_binding(rp, row))
+    }
+}
+
 /// The effective hop bounds of a quantified rel — the one bound-pair
 /// spelling every walk engine reads, parameterized over the unbounded
 /// ceiling: the `var_length` clamp with the caller's default when the
@@ -343,10 +361,9 @@ pub(crate) fn hop_bounds_with(
     rp: &relate_ir::RelPattern,
     unbounded: impl FnOnce() -> u32,
 ) -> (u32, u32) {
-    if rp.var_length {
-        (rp.min_hops, rp.max_hops.unwrap_or_else(unbounded))
-    } else {
-        (1, 1)
+    match rp.quantification.bounds() {
+        Some((min, max)) => (min, max.unwrap_or_else(unbounded)),
+        None => (1, 1),
     }
 }
 

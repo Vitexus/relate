@@ -194,6 +194,13 @@ pub enum DropIndexTarget {
     },
 }
 
+/// The body of a modifier-free `WITH` ([`Clause::modifier_free_with`]).
+#[derive(Debug, Clone, Copy)]
+pub struct WithBody<'a> {
+    pub items: &'a [Projection],
+    pub where_clause: Option<&'a Expr>,
+}
+
 impl Clause {
     /// The `UNWIND` source expression, mutable — the one seam the
     /// hoist's apply step writes through (REL8-3263/REL8-3284).
@@ -214,9 +221,10 @@ impl Clause {
         }
     }
 
-    /// Projection items of a modifier-free `WITH` clause (no `DISTINCT`,
-    /// `GROUP BY`, `ORDER BY`, `SKIP`, `LIMIT`, or `WHERE`), or `None`.
-    pub fn modifier_free_with_items(&self) -> Option<&[Projection]> {
+    /// The items and optional `WHERE` of a `WITH` that carries no other
+    /// modifier (no `DISTINCT`, `GROUP BY`, `ORDER BY`, `SKIP` or `LIMIT`),
+    /// or `None` — the one reading of that shape.
+    pub fn modifier_free_with(&self) -> Option<WithBody<'_>> {
         let Clause::With {
             distinct: false,
             group_by: None,
@@ -224,20 +232,33 @@ impl Clause {
             order,
             skip: None,
             limit: None,
-            where_clause: None,
+            where_clause,
             ..
         } = self
         else {
             return None;
         };
-        order.is_empty().then_some(items.as_slice())
+        order.is_empty().then_some(WithBody {
+            items,
+            where_clause: where_clause.as_ref(),
+        })
     }
 
-    /// A `WITH` carrying no modifiers (distinct/group-by/order/skip/limit/
-    /// where) — derived from [`Self::modifier_free_with_items`], the one
-    /// modifier-free reading (REL8-3263).
-    pub fn with_has_no_modifiers(&self) -> bool {
-        self.modifier_free_with_items().is_some()
+    /// A [`Self::modifier_free_with`] whose every item passes its scope
+    /// through ([`Projection::pass_through`]): the `WITH` only filters.
+    pub fn pass_through_with(&self) -> Option<WithBody<'_>> {
+        let body = self.modifier_free_with()?;
+        body.items
+            .iter()
+            .all(|item| item.pass_through().is_some())
+            .then_some(body)
+    }
+
+    /// [`Self::modifier_free_with`]'s items when the `WITH` also has no
+    /// `WHERE`, else `None`: a `WITH` carrying no modifier at all.
+    pub fn modifier_free_with_items(&self) -> Option<&[Projection]> {
+        let body = self.modifier_free_with()?;
+        body.where_clause.is_none().then_some(body.items)
     }
 
     /// The body of a `CALL { … } IN TRANSACTIONS` clause, `None` on every
@@ -334,6 +355,58 @@ impl Clause {
                 where_clause: None,
             }),
             _ => None,
+        }
+    }
+
+    /// The clause-level plain-`MATCH` gate, admitting an optional `WHERE`:
+    /// a non-optional `MATCH` in the default relationship mode, no `SEARCH`.
+    /// The pattern-level gates stay with each caller.
+    pub fn plain_match_with_where(&self) -> Option<PlainMatch<'_>> {
+        let Clause::Match {
+            optional: false,
+            match_mode: MatchMode::DifferentRelationships,
+            patterns,
+            where_clause,
+            search: None,
+            using_index,
+            using_join,
+        } = self
+        else {
+            return None;
+        };
+        Some(PlainMatch {
+            patterns,
+            where_clause: where_clause.as_ref(),
+            hinted: !using_index.is_empty() || !using_join.is_empty(),
+        })
+    }
+
+    /// The clause-level plain-`MATCH` gate: a non-optional `MATCH` in the
+    /// default relationship mode, no `WHERE`, no `SEARCH`. The pattern-level
+    /// gates stay with each caller.
+    pub fn plain_match(&self) -> Option<PlainMatch<'_>> {
+        self.plain_match_with_where()
+            .filter(|p| p.where_clause.is_none())
+    }
+}
+
+/// A plain `MATCH` clause ([`Clause::plain_match_with_where`]): its patterns,
+/// optional `WHERE`, and whether it carries `USING INDEX` / `USING JOIN` hints
+/// (a facet: the executor's recognizers ignore hints, the scan-order rewrite
+/// refuses them).
+#[derive(Debug, Clone, Copy)]
+pub struct PlainMatch<'a> {
+    pub patterns: &'a [PathPattern],
+    pub where_clause: Option<&'a Expr>,
+    pub hinted: bool,
+}
+
+impl<'a> PlainMatch<'a> {
+    /// The clause's `WHERE` as a 0- or 1-element slice.
+    pub fn where_slice(&self) -> &'a [Expr] {
+        match self.where_clause {
+            Some(expr) => std::slice::from_ref(expr),
+            None => &[],
         }
     }
 }

@@ -246,8 +246,9 @@ pub fn handle_conn<S: Read + Write + SocketTimeouts>(
             }
             Err(_) => break,
         };
-        if let Flow::Close = session.serve_batch(&mut stream, batch, &config)? {
-            break;
+        match session.serve_batch(&mut stream, batch, &config)? {
+            Flow::Continue(next) => session = next,
+            Flow::Close => break,
         }
     }
     Ok(())
@@ -396,6 +397,9 @@ mod route_auth;
 #[cfg(test)]
 #[path = "protocol_runtime_error_tests.rs"]
 mod runtime_error_tests;
+#[cfg(test)]
+#[path = "protocol_statuses_tests.rs"]
+mod statuses_tests;
 #[cfg(test)]
 #[path = "protocol_stream_tests.rs"]
 mod stream_tests;

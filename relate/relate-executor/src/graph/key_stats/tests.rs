@@ -10,7 +10,18 @@ use super::accum::Num;
 use super::build::LabelScan;
 use super::gate::{admission, Admission, KeyClass, MAX_TEXT_BYTES};
 use super::ledger::Ledger;
+
+/// A synthetic label id for the ledger container tests: the ledger is
+/// dictionary-agnostic, so the id only has to be a `LabelId`.
+fn kid(n: u32) -> relate_names::PropKeyId {
+    relate_names::PropKeyId::from_raw(n)
+}
+
+fn lid(n: u32) -> relate_names::LabelId {
+    relate_names::LabelId::from_raw(n)
+}
 use super::sketch::{identity_hash, Hll, TopK, TOP_K};
+use super::sketch_tests::{assert_within, estimate, fixed_hash, RELATIVE_BOUND};
 use super::*;
 
 fn props(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
@@ -142,8 +153,8 @@ fn publishing_nothing_leaves_the_epoch_alone() {
 fn the_pair_builds_distinct_hint_never_requests_a_build() {
     let g = graph(2_000, |i| props(&[("k", Value::Int(i))]));
     let (label, key) = (
-        g.interner.get_id("P").unwrap(),
-        g.interner.get_id("k").unwrap(),
+        g.interner.label_id("P").unwrap(),
+        g.interner.key_id("k").unwrap(),
     );
 
     assert_eq!(g.published_distinct(label, key), None, "unbuilt");
@@ -175,8 +186,8 @@ fn the_pair_builds_distinct_hint_never_requests_a_build() {
 fn the_distinct_hint_is_withdrawn_when_the_label_goes_stale_and_for_the_star() {
     let g = graph(500, |i| props(&[("k", Value::Int(i))]));
     let (label, key) = (
-        g.interner.get_id("P").unwrap(),
-        g.interner.get_id("k").unwrap(),
+        g.interner.label_id("P").unwrap(),
+        g.interner.key_id("k").unwrap(),
     );
     consult_and_build(&g, "P", "k").expect("built");
     assert!(g.published_distinct(label, key).is_some());
@@ -194,7 +205,7 @@ fn the_distinct_hint_is_withdrawn_when_the_label_goes_stale_and_for_the_star() {
         "stale: the sample decides"
     );
 
-    let star = g.interner.get_id("*").unwrap();
+    let star = g.interner.intern_label("*");
     assert_eq!(
         g.published_distinct(star, key),
         None,
@@ -239,25 +250,12 @@ fn the_gate_admits_structured_values_and_short_strings_only() {
 #[test]
 fn hll_counts_distinct_values_within_its_error() {
     for n in [10u64, 1_000, 100_000] {
-        let mut hll = Hll::new();
-        for i in 0..n {
-            hll.insert(identity_hash(&Value::Int(i as i64)).unwrap());
-        }
-        let est = hll.estimate() as f64;
-        let err = (est - n as f64).abs() / n as f64;
-        // 4.5 standard errors of a 1024-register sketch: deterministic in
-        // practice although the hash seed is per process.
-        assert!(err < 0.15, "n={n} estimate={est} err={err}");
+        // The hash seed is per process: the bound is 4.5 standard errors,
+        // so this holds in practice. The every-seed check is
+        // `sketch_tests::the_estimate_stays_within_the_bound_for_every_seed`.
+        let est = estimate((0..n).map(|i| identity_hash(&Value::Int(i as i64)).unwrap()));
+        assert_within(est, n, RELATIVE_BOUND, "process seed");
     }
-}
-
-/// A fixed bijective mixer (splitmix64 finalizer), so the sketch is fed the
-/// same hashes in every process, unlike the seeded identity hash.
-fn fixed_hash(i: u64) -> u64 {
-    let mut z = i.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 #[test]
@@ -265,18 +263,10 @@ fn hll_estimate_is_exact_for_fixed_hashes() {
     // Deterministic: the same hashes give the same estimate in every run, so
     // the 2,000-value case the seeded tests sample is checked at the 3.25%
     // standard error (1.04 / sqrt(1024)) without depending on the seed.
-    let mut hll = Hll::new();
-    for i in 0..2_000u64 {
-        hll.insert(fixed_hash(i));
-    }
-    let est = hll.estimate();
-    let err = (est as f64 - 2_000.0).abs() / 2_000.0;
-    assert!(err < 0.0325 * 3.0, "estimate={est} err={err}");
-    let mut again = Hll::new();
-    for i in 0..2_000u64 {
-        again.insert(fixed_hash(i));
-    }
-    assert_eq!(again.estimate(), est, "the estimate is a pure function");
+    let est = estimate((0..2_000u64).map(fixed_hash));
+    assert_within(est, 2_000, 0.0325 * 3.0, "fixed");
+    let again = estimate((0..2_000u64).map(fixed_hash));
+    assert_eq!(again, est, "the estimate is a pure function");
 }
 
 #[test]
@@ -503,7 +493,7 @@ fn an_unbuilt_label_answers_none_and_a_built_one_answers_a_hit() {
 fn a_consult_during_a_build_returns_none() {
     let g = graph(5_000, |i| props(&[("k", Value::Int(i))]));
     assert!(g.key_stats_named("P", "k").is_none());
-    let label = g.interner.get_id("P").unwrap();
+    let label = g.interner.label_id("P").unwrap();
     assert_eq!(g.indexes.key_stats.claim_requested(), Some(label));
     let mut consulted = 0;
     g.build_key_stats_for(label, || {
@@ -564,7 +554,7 @@ fn an_index_rebuild_forgets_the_statistics() {
 fn the_build_holds_no_store_lock_between_chunks() {
     let g = graph(9_000, |i| props(&[("k", Value::Int(i))]));
     assert!(g.key_stats_named("P", "k").is_none());
-    let label = g.interner.get_id("P").unwrap();
+    let label = g.interner.label_id("P").unwrap();
     assert_eq!(g.indexes.key_stats.claim_requested(), Some(label));
     let first = g.all_node_ids()[0];
     g.build_key_stats_for(label, || {
@@ -572,7 +562,7 @@ fn the_build_holds_no_store_lock_between_chunks() {
         std::thread::scope(|s| {
             s.spawn(|| {
                 g.begin_write().unwrap();
-                g.set_property_node(first, "k", Value::Int(-1));
+                g.set_property_node(first, "k", Value::Int(-1)).unwrap();
                 g.commit_write();
                 done.send(()).unwrap();
             });
@@ -587,7 +577,7 @@ fn the_build_holds_no_store_lock_between_chunks() {
 fn a_build_written_past_its_threshold_still_publishes_and_waits_a_full_threshold() {
     let g = graph(1_000, |i| props(&[("k", Value::Int(i))]));
     assert!(g.key_stats_named("P", "k").is_none());
-    let label = g.interner.get_id("P").unwrap();
+    let label = g.interner.label_id("P").unwrap();
     assert_eq!(g.indexes.key_stats.claim_requested(), Some(label));
     let add = |n: i64| {
         g.begin_write().unwrap();
@@ -627,7 +617,7 @@ fn an_abandoned_build_returns_its_label_to_the_queue() {
         "none claimed"
     );
     let mut chunks = 0;
-    let label = g.interner.get_id("P").unwrap();
+    let label = g.interner.label_id("P").unwrap();
     assert_eq!(g.indexes.key_stats.claim_requested(), Some(label));
     g.build_key_stats_for(label, || {
         chunks += 1;
@@ -660,7 +650,7 @@ fn the_pump_serves_at_most_the_bound_and_the_rest_wait() {
 fn the_any_label_bucket_is_unsupported_and_requests_nothing() {
     let g = graph(10, |i| props(&[("k", Value::Int(i))]));
     let star = g.indexes.star_label_id;
-    let key = g.interner.get_id("k").unwrap();
+    let key = g.interner.key_id("k").unwrap();
     assert!(g.key_stats(star, key).is_none());
     assert_eq!(pump(&g), 0, "no build was requested for it");
 }
@@ -669,29 +659,32 @@ fn the_any_label_bucket_is_unsupported_and_requests_nothing() {
 fn a_structured_key_evicts_text_keys_and_a_text_key_never_evicts() {
     let mut ledger = Ledger::with_budget(100);
     let (text, structured) = (KeyClass::Text, KeyClass::Structured);
-    assert_eq!(ledger.admit((1, 1), 40, text), Some(vec![]));
-    assert_eq!(ledger.admit((1, 2), 40, text), Some(vec![]));
+    assert_eq!(ledger.admit((lid(1), kid(1)), 40, text), Some(vec![]));
+    assert_eq!(ledger.admit((lid(1), kid(2)), 40, text), Some(vec![]));
     assert_eq!(
-        ledger.admit((1, 3), 40, text),
+        ledger.admit((lid(1), kid(3)), 40, text),
         None,
         "text is refused when full"
     );
     assert_eq!(
-        ledger.admit((1, 4), 40, structured),
-        Some(vec![(1, 1)]),
+        ledger.admit((lid(1), kid(4)), 40, structured),
+        Some(vec![(lid(1), kid(1))]),
         "structured evicts text"
     );
     assert_eq!(ledger.used(), 80);
     assert_eq!(
-        ledger.admit((1, 5), 90, structured),
+        ledger.admit((lid(1), kid(5)), 90, structured),
         None,
         "text cannot make room"
     );
     assert_eq!(ledger.used(), 80, "a refused key disturbs nothing");
-    assert_eq!(ledger.admit((1, 6), 40, structured), Some(vec![(1, 2)]));
-    let mut released = ledger.release_label(1);
+    assert_eq!(
+        ledger.admit((lid(1), kid(6)), 40, structured),
+        Some(vec![(lid(1), kid(2))])
+    );
+    let mut released = ledger.release_label(lid(1));
     released.sort_unstable();
-    assert_eq!(released, vec![(1, 4), (1, 6)]);
+    assert_eq!(released, vec![(lid(1), kid(4)), (lid(1), kid(6))]);
     assert_eq!(ledger.used(), 0);
 }
 
@@ -703,7 +696,7 @@ fn the_default_budget_bounds_the_published_bytes() {
     assert!(consult_and_build(&g, "P", "a").is_some());
     let used = g.indexes.key_stats.ledger.lock().unwrap().used();
     assert!(used > 0 && used < BUDGET_BYTES);
-    let label = g.interner.get_id("P").unwrap();
+    let label = g.interner.label_id("P").unwrap();
     assert_eq!(g.key_stats_published(label).len(), 2);
 }
 
@@ -716,17 +709,17 @@ fn a_key_past_the_scan_cap_is_never_published_partially() {
     let text = |s: &str| Value::String(s.into());
     let long = Value::String("y".repeat(MAX_TEXT_BYTES + 1).into());
     for i in 0..10i64 {
-        scan.observe(1, &text(&format!("t{}", i % 3)));
-        scan.observe(2, &Value::Int(i));
+        scan.observe(kid(1), &text(&format!("t{}", i % 3)));
+        scan.observe(kid(2), &Value::Int(i));
         // Key 3 arrives after the cap is full and keeps arriving.
-        scan.observe(3, &Value::Int(i));
-        scan.observe(1, &long);
+        scan.observe(kid(3), &Value::Int(i));
+        scan.observe(kid(1), &long);
     }
     let finished = scan.finish();
-    let keys: Vec<u32> = finished.iter().map(|(k, _, _)| *k).collect();
-    assert_eq!(keys, vec![2, 1], "structured first; key 3 absent");
+    let keys: Vec<relate_names::PropKeyId> = finished.iter().map(|(k, _, _)| *k).collect();
+    assert_eq!(keys, vec![kid(2), kid(1)], "structured first; key 3 absent");
     for (key, _, stats) in &finished {
-        match key {
+        match key.raw() {
             1 => assert_eq!((stats.count, stats.declined), (10, 10)),
             _ => assert_eq!((stats.count, stats.declined), (10, 0)),
         }
@@ -784,16 +777,22 @@ fn integers_above_two_to_the_53rd_order_exactly() {
 #[test]
 fn an_evicted_key_is_not_listed_when_its_label_is_released() {
     let mut ledger = Ledger::with_budget(100);
-    assert_eq!(ledger.admit((2, 1), 60, KeyClass::Text), Some(vec![]));
-    assert_eq!(ledger.admit((1, 1), 30, KeyClass::Text), Some(vec![]));
     assert_eq!(
-        ledger.admit((1, 2), 60, KeyClass::Structured),
-        Some(vec![(2, 1)]),
+        ledger.admit((lid(2), kid(1)), 60, KeyClass::Text),
+        Some(vec![])
+    );
+    assert_eq!(
+        ledger.admit((lid(1), kid(1)), 30, KeyClass::Text),
+        Some(vec![])
+    );
+    assert_eq!(
+        ledger.admit((lid(1), kid(2)), 60, KeyClass::Structured),
+        Some(vec![(lid(2), kid(1))]),
         "the larger text key of another label made room"
     );
-    assert!(!ledger.holds(&(2, 1)));
-    assert!(ledger.release_label(2).is_empty());
-    assert_eq!(ledger.release_label(1).len(), 2);
+    assert!(!ledger.holds(&(lid(2), kid(1))));
+    assert!(ledger.release_label(lid(2)).is_empty());
+    assert_eq!(ledger.release_label(lid(1)).len(), 2);
     assert_eq!(ledger.used(), 0);
 }
 
@@ -815,7 +814,7 @@ fn a_clear_leaves_the_counters_agreeing_with_the_labels() {
 #[test]
 fn requests_racing_clears_are_never_stranded() {
     let g = graph(10, |i| props(&[("k", Value::Int(i))]));
-    let label = g.interner.get_id("P").unwrap();
+    let label = g.interner.label_id("P").unwrap();
     std::thread::scope(|s| {
         s.spawn(|| {
             for _ in 0..2_000 {

@@ -31,9 +31,11 @@ use relate_model::{ConstraintType, EntityKind};
 use relate_names::SmallName;
 use relate_parser::{OptionsForm, SchemaName};
 
-use crate::exec::catalog_schema::{constraint_create_gate, constraint_def};
+use crate::exec::catalog_schema::constraint_def;
 use crate::exec::ddl::{default_index_name, drop_target_exists, SchemaTarget};
-use crate::exec::schema_conflict::{index_conflict_gate, ExistingRule, Gate, IndexFacts};
+use crate::exec::schema_conflict::{
+    constraint_create_gate, index_conflict_gate, ExistingRule, Gate, IndexFacts,
+};
 use crate::graph_type::standalone_verb;
 use crate::overlay::ExecGraph;
 use crate::redo::{IndexDetailSpec, IndexFacts as IndexRowFacts, IndexKindSpec};
@@ -57,17 +59,13 @@ pub fn ddl_notifications(
             if_not_exists,
             label,
             property,
-        } => {
-            // Text renders: the notification layer owns String text.
-            let name_text = name.as_ref().map(|n| n.to_string());
-            legacy_create_index_notifications(
-                graph,
-                name_text.as_deref(),
-                *if_not_exists,
-                label,
-                property,
-            )
-        }
+        } => legacy_create_index_notifications(
+            graph,
+            name.as_deref(),
+            *if_not_exists,
+            label,
+            property,
+        ),
         relate_ir::Clause::DropIndex { if_exists, target } => {
             Ok(legacy_drop_index_notifications(graph, *if_exists, target))
         }

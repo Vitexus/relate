@@ -33,6 +33,7 @@ pub(crate) mod open_config;
 pub(crate) mod parquet;
 #[cfg(rkyv_codec)]
 pub(crate) mod rkyv;
+pub(crate) mod target_codec;
 #[cfg(not(rkyv_codec))]
 pub(crate) mod rkyv {
     use super::{codec_unavailable, SnapshotCodecKind};
@@ -299,7 +300,11 @@ pub(crate) fn codec_ops(codec: SnapshotCodecKind) -> CodecOps {
             sweep_after_open: snapshot::sweep_orphans,
             ..classic_ops(snapshot::checkpoint_at, snapshot::snapshot_data_bytes)
         },
-        SnapshotCodecKind::Json => classic_ops(json::dump, json::snapshot_data_bytes),
+        SnapshotCodecKind::Json => CodecOps {
+            published_checkpoint_lsn: json::published_checkpoint_lsn,
+            has_published_snapshot: json::has_published_snapshot,
+            ..classic_ops(json::dump, json::snapshot_data_bytes)
+        },
         SnapshotCodecKind::Rkyv => classic_ops(rkyv::dump, rkyv::snapshot_data_bytes),
         SnapshotCodecKind::Vortex => classic_ops(vortex::dump, vortex::snapshot_data_bytes),
         SnapshotCodecKind::Markdown | SnapshotCodecKind::Folder => folder_ops(),
@@ -310,7 +315,7 @@ pub(crate) fn codec_ops(codec: SnapshotCodecKind) -> CodecOps {
 /// recorded LSN. A Parquet manifest carries extra fields and a JSON
 /// manifest is only the envelope, so every classic build reports the
 /// same LSN.
-fn classic_checkpoint_lsn(target: &StoreTarget) -> Result<Option<u64>> {
+pub(crate) fn classic_checkpoint_lsn(target: &StoreTarget) -> Result<Option<u64>> {
     Ok(read_envelope(target)?.map(|env| env.checkpoint_lsn))
 }
 
@@ -392,6 +397,24 @@ pub(crate) fn benign_absence(err: &std::io::Error) -> bool {
     )
 }
 
+/// Stat one path-level store-evidence object: its metadata when present,
+/// `None` for a benign absence ([`benign_absence`] — missing, or under a
+/// `.rl` bundle file), and every other error — a present-but-unreadable
+/// object (permissions, an I/O fault) — fails the probe naming the path,
+/// never reads as "no store". `try_exists` is not this: it treats the
+/// bundle's NotADirectory as an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stat_evidence(path: &std::path::Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if benign_absence(&err) => Ok(None),
+        Err(err) => Err(relate_core::Error::storage(format!(
+            "cannot inspect store evidence {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
 /// The root envelope as the classic-evidence probe reads it: the codec
 /// member alone, **required** — the wire envelope defaults every field,
 /// so any JSON object would otherwise parse as one, and a vault
@@ -455,7 +478,7 @@ pub(crate) fn root_envelope_names_classic(path: &std::path::Path) -> bool {
 /// fails to compile until its evidence row exists — none can be
 /// silently absent again.
 #[cfg(not(target_arch = "wasm32"))]
-fn classic_evidence_at(path: &std::path::Path, kind: SnapshotCodecKind) -> bool {
+fn classic_evidence_at(path: &std::path::Path, kind: SnapshotCodecKind) -> Result<bool> {
     match kind {
         // Parquet's evidence is its object families — the shard
         // directories and the retired monolith an envelope-less store
@@ -467,13 +490,20 @@ fn classic_evidence_at(path: &std::path::Path, kind: SnapshotCodecKind) -> bool 
         // object itself is the parse-classified row in
         // `has_classic_store_evidence_at` — a vault folder's own
         // unrelated manifest.json is not engine evidence.
-        SnapshotCodecKind::Json | SnapshotCodecKind::Rkyv | SnapshotCodecKind::Vortex => kind
-            .checkpoint_objects()
-            .iter()
-            .filter(|object| **object != snapshot::MANIFEST_JSON)
-            .any(|object| path.join(object).exists()),
+        SnapshotCodecKind::Json | SnapshotCodecKind::Rkyv | SnapshotCodecKind::Vortex => {
+            for object in kind
+                .checkpoint_objects()
+                .iter()
+                .filter(|object| **object != snapshot::MANIFEST_JSON)
+            {
+                if stat_evidence(&path.join(object))?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         // A folder store never carries root-layout evidence.
-        SnapshotCodecKind::Markdown | SnapshotCodecKind::Folder => false,
+        SnapshotCodecKind::Markdown | SnapshotCodecKind::Folder => Ok(false),
     }
 }
 
@@ -485,13 +515,19 @@ fn classic_evidence_at(path: &std::path::Path, kind: SnapshotCodecKind) -> bool 
 /// codec's evidence row answers through [`classic_evidence_at`] (the
 /// folder stores' row is "none"), and the shared root envelope
 /// carries its parse-classified probe — so no codec can be silently
-/// absent from the guard.
+/// absent from the guard. An evidence object that cannot be inspected
+/// fails the probe with its path named instead of reading as no store.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn has_classic_store_evidence_at(path: &std::path::Path) -> bool {
-    root_envelope_names_classic(path)
-        || SnapshotCodecKind::ALL
-            .into_iter()
-            .any(|kind| classic_evidence_at(path, kind))
+pub(crate) fn has_classic_store_evidence_at(path: &std::path::Path) -> Result<bool> {
+    if root_envelope_names_classic(path) {
+        return Ok(true);
+    }
+    for kind in SnapshotCodecKind::ALL {
+        if classic_evidence_at(path, kind)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The envelope's commit-timestamp policy, the one spelling every codec's
@@ -605,17 +641,6 @@ pub(crate) fn check_available(codec: SnapshotCodecKind) -> Result<()> {
 mod experimental_tests;
 #[cfg(test)]
 mod tests;
-
-/// Join a scoped worker, resuming its panic in the caller — the one
-/// spelling of "a worker's panic is the parent's" the codec tree's
-/// parallel passes share (the Parquet shard load, the markdown vault
-/// walk, and the striped read).
-pub(crate) fn join_or_resume<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
-    match handle.join() {
-        Ok(outcome) => outcome,
-        Err(panic) => std::panic::resume_unwind(panic),
-    }
-}
 
 /// Run `f` with the thread-local test override `cell` set to `value`,
 /// and restore the override it replaced once `f` returns or panics, so

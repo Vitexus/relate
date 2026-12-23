@@ -59,34 +59,47 @@ pub(crate) fn refuse_aggregation(expr: &Expr, position: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether an explicit `GROUP BY` key list names exactly the variables a
-/// `*` item expands to (ADR-0198): non-empty, every key a bare variable,
-/// and the key set equal to the incoming scope's name set — the
-/// star-excluded VALUE bindings aside, which a `*` never expands to.
+fn is_star_item(item: &Projection) -> bool {
+    matches!(item.expr, Expr::Star)
+}
+
+/// Whether an explicit `GROUP BY` key list covers every variable a `*`
+/// item expands to (ADR-0198): non-empty, `outer_names` has at least one
+/// star-visible variable (checked through
+/// [`crate::names::star_expands_nothing`]), and every incoming variable
+/// that survives `*` expansion (neither a star-excluded VALUE binding nor
+/// shadowed by an explicit projection item via
+/// [`Projection::shadowed_name`]) appears as a bare-variable key in
+/// `keys`. Explicit items beside `*` (including any that shadow an
+/// incoming name, e.g. `RETURN *, 10 AS x, count(*) AS cnt GROUP BY x, y`)
+/// are validated individually by the item-grouping loop that follows.
 fn explicit_keys_cover_star_scope(
+    items: &[Projection],
     keys: &[Expr],
     outer_names: &crate::binding::Env,
-    star_excluded: &std::collections::HashSet<String>,
+    value: &ValueFacts,
 ) -> bool {
-    let names: Option<std::collections::HashSet<String>> = keys
+    if keys.is_empty()
+        || crate::names::star_expands_nothing(outer_names.keys(), value.star_excluded())
+    {
+        return false;
+    }
+    let shadowed: std::collections::HashSet<String> = items
         .iter()
-        .map(|k| match k {
+        .enumerate()
+        .filter_map(|(i, item)| item.shadowed_name(i))
+        .collect();
+    let key_vars: std::collections::HashSet<String> = keys
+        .iter()
+        .filter_map(|k| match k {
             Expr::Variable(v) => Some(v.to_string()),
             _ => None,
         })
         .collect();
-    let star_count = outer_names
+    outer_names
         .keys()
-        .filter(|s| !star_excluded.contains(*s))
-        .count();
-    !keys.is_empty()
-        && names.is_some_and(|names| {
-            names.len() == star_count
-                && outer_names
-                    .keys()
-                    .filter(|s| !star_excluded.contains(*s))
-                    .all(|s| names.contains(s))
-        })
+        .filter(|name| !value.star_excluded().contains(*name) && !shadowed.contains(*name))
+        .all(|name| key_vars.contains(name))
 }
 
 // `outer_names` (every aggregation-check fn below) is the incoming
@@ -114,7 +127,7 @@ pub(crate) fn check_agg_projections_scoped(
     if !items.iter().any(|i| is_agg_expr(&i.expr)) && group_by.is_none() {
         return Ok(());
     }
-    let relaxed = relaxed_imports(imports, &value.consts);
+    let relaxed = relaxed_imports(imports, value.consts());
     let group_keys = grouping_keys(items, group_by);
     let mode = if group_by.is_some() {
         SubqueryScopeMode::Explicit
@@ -149,14 +162,14 @@ pub(crate) fn check_agg_projections_scoped(
 /// star is not among the keys and its carried non-key variables would
 /// silently project first-row-of-group values. The gate runs before the
 /// no-aggregates early return: an explicit GROUP BY without aggregate
-/// items still takes the aggregation path (it acts as DISTINCT), so
-/// `WITH *, n GROUP BY n` is the same wrong-answer hole. An
-/// *aggregating* projection whose explicit key list names exactly the
-/// variables `*` expands to is the same grouping, so the star stays
-/// legal there; a key list missing one of them, or built from
-/// expressions, is not. The zero-aggregate form stays rejected: it
-/// takes the DISTINCT path and Relate pins the rejection
-/// (CollectListConcat s23 `WITH *, n GROUP BY n`).
+/// items still takes the aggregation path (it acts as DISTINCT), so any
+/// uncovered variable carried by `*` is rejected there too. When the
+/// explicit key list covers every surviving variable `*` expands to, the
+/// star stays legal for an aggregating projection (allowing explicit
+/// aliases beside `*` to shadow incoming names) and for a pure `*`
+/// projection (`RETURN * GROUP BY a, b`). A zero-aggregate projection
+/// mixing `*` with other items stays rejected (CollectListConcat s23
+/// `WITH *, n GROUP BY n`).
 fn reject_star_with_uncovered_explicit_keys(
     items: &[Projection],
     group_by: Option<&[Expr]>,
@@ -166,13 +179,15 @@ fn reject_star_with_uncovered_explicit_keys(
     let Some(keys) = group_by else {
         return Ok(());
     };
-    let star_item = items.iter().any(|i| matches!(i.expr, Expr::Star));
-    if !star_item || keys.iter().any(|k| matches!(k, Expr::Star)) {
+    if !items.iter().any(is_star_item) {
         return Ok(());
     }
-    let covers_scope = items.iter().any(|i| is_agg_expr(&i.expr))
-        && explicit_keys_cover_star_scope(keys, outer_names, &value.star_excluded);
-    if !covers_scope {
+    if keys.iter().any(|k| matches!(k, Expr::Star)) {
+        return Ok(());
+    }
+    let allows_star_coverage =
+        items.iter().any(|i| is_agg_expr(&i.expr)) || items.iter().all(is_star_item);
+    if !allows_star_coverage || !explicit_keys_cover_star_scope(items, keys, outer_names, value) {
         return Err(Error::syntax(
             "AmbiguousAggregationExpression: `*` projection is not allowed with an explicit GROUP BY",
         ));
@@ -199,7 +214,10 @@ fn key_is_property_of(key: &Expr, item: &Expr) -> bool {
 /// list when the clause has one (`GROUP BY ALL` lowers its non-aggregating
 /// items into that list; `GROUP BY ()` is an empty list), else the inferred
 /// non-aggregating items.
-fn grouping_keys<'a>(items: &'a [Projection], group_by: Option<&'a [Expr]>) -> Vec<&'a Expr> {
+pub(crate) fn grouping_keys<'a>(
+    items: &'a [Projection],
+    group_by: Option<&'a [Expr]>,
+) -> Vec<&'a Expr> {
     match group_by {
         Some(keys) => keys.iter().collect(),
         None => items
@@ -272,39 +290,35 @@ fn leaf_allowed_as_group(leaf: &Expr, group_keys: &[&Expr], imports: &Imports) -
     // (`map.b.c` in `RETURN map.b.c, map.b.c + count(*)`) are compound
     // grouping expressions that are only valid verbatim as whole
     // non-aggregating projection items (already handled above).
-    if leaf_root_name(leaf).is_some() && group_keys.contains(&leaf) {
+    let Some(root) = leaf_root_name(leaf) else {
+        return false;
+    };
+    if group_keys.contains(&leaf) {
         return true;
     }
     // ADR-0198 ruling 1: a `*` projection item carries every in-scope
-    // variable as a grouping key, so any variable leaf resolves against it.
-    // Property leaves are NOT covered: `*` projects the variables, not
-    // their property expressions, so the unprojected-property-leaf
-    // rejection (battery i03) stands under `*` too.
-    if matches!(leaf, Expr::Variable(_)) && group_keys.iter().any(|g| matches!(g, Expr::Star)) {
+    // variable as a grouping key, so a variable leaf — and a single-hop
+    // property of one — resolves against it: the group is the carried row
+    // itself, so its own property is the group's value (live Neo4j agrees).
+    // A property of a variable `*` does not carry, a compound chain
+    // (`a.p.q`) and an unprojected property under an explicit key list
+    // stay rejected (battery i02/i03).
+    if group_keys.iter().any(|g| matches!(g, Expr::Star)) {
         return true;
     }
     // ADR-0453: a CALL-subquery import is a per-row constant, not a
     // grouping-key candidate — a variable leaf naming one (or a property
     // leaf on one) resolves without grouping.
-    if let Expr::Variable(v) = leaf {
-        if v.with_str(|text| imports.contains(text)) {
-            return true;
-        }
+    if root.with_str(|text| imports.contains(text)) {
+        return true;
     }
     // A property — static or dynamic — of a bare-variable grouping key
-    // or import resolves like the key itself (`a.p` under `GROUP BY a`,
-    // `a[$k]` under `GROUP BY a`).
-    if matches!(leaf, Expr::Property { .. } | Expr::DynamicProperty { .. }) {
-        if let Some(v) = leaf_root_name(leaf) {
-            if v.with_str(|text| imports.contains(text)) {
-                return true;
-            }
-            return group_keys
-                .iter()
-                .any(|g| matches!(g, Expr::Variable(k) if k == v));
-        }
-    }
-    false
+    // resolves like the key itself (`a.p` under `GROUP BY a`, `a[$k]`
+    // under `GROUP BY a`).
+    matches!(leaf, Expr::Property { .. } | Expr::DynamicProperty { .. })
+        && group_keys
+            .iter()
+            .any(|g| matches!(g, Expr::Variable(k) if k == root))
 }
 
 /// ADR-0453: whether a projection clause establishes the aggregating

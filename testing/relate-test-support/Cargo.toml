@@ -12,6 +12,9 @@ license.workspace = true
 # only flate2 for the gzip inflater) and the loader bridge (`loopback_opts`
 # builds `LoadOpts`, so `loopback` pulls relate-load and serde_json).
 # The fixture itself serves over std::net, no HTTP stack.
+[lints]
+workspace = true
+
 [dependencies]
 # The DST-overlap fixture (`temporal`) builds `Temporal` values.
 chrono = { workspace = true }
@@ -78,6 +81,13 @@ profiler = ["dep:pprof"]
 # (spelling, mode) enumeration the engine, CLI and Bolt durability pins
 # iterate.
 durability = ["dep:relate"]
+# The store readers the identifier round-trip suites share (`store_names`):
+# the labels, relationship types and property keys a store reports.
+store_names = ["dep:relate"]
+# The safe-mode invariance harness (`safe_invariance`, ADR-0477): runs scenario
+# files with safe mode off and on and reports every difference; the facade's
+# matrix test and `make safe-invariance` share it.
+safe_invariance = ["dep:relate", "dep:serde_json"]
 # The ADR-0395 budget assertion (`nested_eval`): pulls the error registry
 # and the executor's budget constant. Only the two budget-test consumers
 # (relate-executor and relate as dev-deps) enable it, so the
@@ -98,6 +108,10 @@ vfs_walk = ["dep:relate-storage"]
 # The read-tracking `Vfs` wrapper (`read_log`): the store suites' one
 # read-open log, so a checkpoint test names the shards it read.
 read_log = ["dep:relate-storage"]
+# The crash-injecting `Vfs` (`crash_vfs`): a forwarding wrapper that records
+# an event trace and builds crash images from it. Dev-only by convention: no
+# normal dependency enables it.
+crash_vfs = ["dep:relate-storage"]
 # The shared pinned fetch kit (`fetch`): the pin-table parse, the streamed
 # sha256, the verified download and the lock-and-stamp ensure the
 # query-latency data-set fetches use.
@@ -117,3 +131,7 @@ fold_shapes = ["dep:relate-ir", "dep:relate-names"]
 # open. Pulls the facade (the population path is the public API, under
 # test wherever a suite opens the fixture).
 pokec = ["dep:relate"]
+
+[[example]]
+name = "safe_invariance"
+required-features = ["safe_invariance"]

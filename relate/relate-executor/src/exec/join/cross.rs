@@ -6,17 +6,21 @@
 //! an unbounded `Vec<Row>` (ADR-0555).
 
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use relate_core::Result;
 use relate_ir::{path_pattern_vars, Expr, MatchMode, PathPattern};
 use relate_names::SmallName;
-use relate_planner::{evaluate_cross_clause_cost, MatchStrategy};
+use relate_planner::{
+    cross_clause_anchor_var, cross_clause_eligible, evaluate_cross_clause_cost, AnchorRows,
+    CrossClauseCost,
+};
 
 use crate::ctx::ExecCtx;
 use crate::exec::ladder_facts::MatchClauseInputs;
 use crate::exec::sink::SinkProjection;
-use crate::hash_seed::IdMap;
+use crate::hash_seed::IdSet;
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{node_candidates, LadderArm, UsedRels, WalkLadder};
 use crate::row::Row;
@@ -39,6 +43,7 @@ use crate::exec::WalkTallies;
 use crate::pattern_walk::CandidateStream;
 use crate::row::RowNames;
 
+use super::build_storage::{merge_missing_columns, BuildStorage, ChargedBuildTable};
 use super::index::JoinKey;
 use super::semi_mask::SemiMask;
 use super::{
@@ -54,69 +59,98 @@ fn cross_clause_applies<'p>(
     rows: &[Row],
     where_clause: Option<&Expr>,
 ) -> Option<Vec<&'p SmallName>> {
-    if patterns.len() != 1 || rows.is_empty() {
-        return None;
-    }
-    if match_mode == MatchMode::RepeatableElements {
+    if patterns.len() != 1 || rows.is_empty() || match_mode == MatchMode::RepeatableElements {
         return None;
     }
     let p = &patterns[0];
-    if p.nodes.len() < 2
-        || p.rels.is_empty()
-        || p.rels.len() != p.nodes.len() - 1
-        || p.is_shortest_path_function
-        || p.needs_gpm()
-    {
-        return None;
-    }
-    for r in &p.rels {
-        if r.var_length || r.quantified {
-            return None;
-        }
-        if let Some(v) = &r.variable {
-            if rows[0].get_name(v).is_some() {
-                return None;
-            }
-        }
-    }
-
-    if let Some(w) = where_clause {
-        let pat_vars: HashSet<String> = path_pattern_vars(p).map(|v| v.to_string()).collect();
-        if !relate_ir::all_vars_satisfy(w, |v| pat_vars.contains(v)) {
-            return None;
-        }
-    }
-
-    let mut shared = Vec::new();
-    for n in &p.nodes {
-        if let Some(v) = &n.variable {
-            let any_bound = rows.iter().any(|r| r.get_name(v).is_some());
-            if !any_bound {
-                continue;
-            }
-            let all_nodes = rows
-                .iter()
-                .all(|r| matches!(r.get_name(v), Some(relate_core::Value::Node(_))));
-            if !all_nodes {
-                return None;
-            }
-            if !shared.contains(&v) {
-                shared.push(v);
-            }
-        }
-    }
-    if p.rels.iter().any(|r| {
-        r.variable
-            .as_ref()
-            .is_some_and(|v| rows.iter().any(|row| row.get_name(v).is_some()))
+    let where_slice = where_clause.as_slice();
+    let shared = cross_clause_eligible(p, where_slice, &|name| {
+        rows.iter().any(|r| r.get(name).is_some())
+    })?;
+    if !shared.iter().all(|v| {
+        rows.iter()
+            .all(|r| matches!(r.get_name(v), Some(relate_core::Value::Node(_))))
     }) {
         return None;
     }
-    if shared.is_empty() {
+    Some(shared)
+}
+
+struct CrossClauseDecision<'p> {
+    shared_vars: Vec<&'p SmallName>,
+    conjuncts: Vec<Expr>,
+    cost: CrossClauseCost,
+}
+
+fn rows_are_distinct_on(rows: &[Row], var: &SmallName) -> bool {
+    let mut seen = IdSet::default();
+    for row in rows {
+        let Some(id) = try_row_node_id(row, var) else {
+            return false;
+        };
+        if !seen.insert(id) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Single decision head for whether a cross-clause hash join applies and pays.
+///
+/// Decides distinctness lazily without constructing or workspace-charging a
+/// [`SemiMask`]: first prices as [`AnchorRows::Multiset`], and only when that
+/// pays (and isn't overridden) checks whether the expanded anchor endpoint
+/// ([`cross_clause_anchor_var`]) is distinct across `rows`, re-pricing with
+/// [`AnchorRows::Distinct`] if so.
+fn cross_clause_join_decision<'p>(
+    graph: &ExecGraph<'_>,
+    rows: &[Row],
+    patterns: &'p [PathPattern],
+    match_mode: MatchMode,
+    where_clause: Option<&Expr>,
+    params: &std::collections::BTreeMap<String, relate_core::Value>,
+    planning_override: bool,
+) -> Option<CrossClauseDecision<'p>> {
+    if !planning_override && rows.len() < min_side_rows() {
         return None;
     }
-    shared.sort();
-    Some(shared)
+    let shared_vars = cross_clause_applies(patterns, match_mode, rows, where_clause)?;
+    let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
+    let conjunct_refs: Vec<&Expr> = conjuncts.iter().collect();
+    let stats = GraphStats::new(graph.base(), params);
+    let mut cost = evaluate_cross_clause_cost(
+        &patterns[0],
+        &shared_vars,
+        &conjunct_refs,
+        rows.len() as u128,
+        &stats,
+        AnchorRows::Multiset,
+    );
+    if !planning_override {
+        if !cost.pays {
+            return None;
+        }
+        if let Some(anchor_var) = cross_clause_anchor_var(&patterns[0], &shared_vars) {
+            if rows_are_distinct_on(rows, anchor_var) {
+                cost = evaluate_cross_clause_cost(
+                    &patterns[0],
+                    &shared_vars,
+                    &conjunct_refs,
+                    rows.len() as u128,
+                    &stats,
+                    AnchorRows::Distinct,
+                );
+                if !cost.pays {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(CrossClauseDecision {
+        shared_vars,
+        conjuncts,
+        cost,
+    })
 }
 
 pub(crate) fn cross_clause_hash_join_eligible_and_pays(
@@ -126,28 +160,16 @@ pub(crate) fn cross_clause_hash_join_eligible_and_pays(
     where_clause: Option<&Expr>,
     params: &std::collections::BTreeMap<String, relate_core::Value>,
 ) -> bool {
-    if rows.len() < min_side_rows() {
-        return false;
-    }
-    let Some(shared_vars) = cross_clause_applies(
+    cross_clause_join_decision(
+        graph,
+        rows,
         patterns,
         MatchMode::DifferentRelationships,
-        rows,
         where_clause,
-    ) else {
-        return false;
-    };
-    let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
-    let conjunct_refs: Vec<&Expr> = conjuncts.iter().collect();
-    let stats = GraphStats::new(graph.base(), params);
-    evaluate_cross_clause_cost(
-        &patterns[0],
-        &shared_vars,
-        &conjunct_refs,
-        rows.len() as u128,
-        &stats,
+        params,
+        false,
     )
-    .pays
+    .is_some()
 }
 
 /// Check if pattern-internal variables are unused downstream, allowing `BuildTable::Multiplicity`.
@@ -182,36 +204,7 @@ fn is_multiplicity_downstream(
 struct CrossBuildSink<'a> {
     graph: &'a ExecGraph<'a>,
     shared_vars: &'a [&'a SmallName],
-    multiplicity_only: bool,
-    counts: IdMap<JoinKey, u64>,
-    rows: IdMap<JoinKey, Vec<Row>>,
-    build_rows: u64,
-    charge: crate::overlay::RetainedTotal,
-}
-
-impl CrossBuildSink<'_> {
-    fn land_multiplicity(&mut self, key: JoinKey) -> Result<()> {
-        self.build_rows += 1;
-        let existed = self.counts.contains_key(&key);
-        *self.counts.entry(key).or_default() += 1;
-        if !existed {
-            self.charge
-                .add_bytes(self.graph, crate::workspace::map_entries_bytes(1))?;
-        }
-        Ok(())
-    }
-
-    fn land_row(&mut self, key: JoinKey, row: Row) -> Result<()> {
-        self.build_rows += 1;
-        self.charge.add_row(self.graph, row.values())?;
-        let existed = self.rows.contains_key(&key);
-        self.rows.entry(key).or_default().push(row);
-        if !existed {
-            self.charge
-                .add_bytes(self.graph, crate::workspace::map_entries_bytes(1))?;
-        }
-        Ok(())
-    }
+    table: ChargedBuildTable<JoinKey, Row>,
 }
 
 impl BindingSink for CrossBuildSink<'_> {
@@ -219,11 +212,7 @@ impl BindingSink for CrossBuildSink<'_> {
         let Some(key) = try_row_join_key(&row, self.shared_vars) else {
             return Ok(());
         };
-        if self.multiplicity_only {
-            self.land_multiplicity(key)
-        } else {
-            self.land_row(key, row)
-        }
+        self.table.land(self.graph, key, || row, Row::values)
     }
 
     fn halted(&self) -> bool {
@@ -231,20 +220,28 @@ impl BindingSink for CrossBuildSink<'_> {
     }
 }
 
-enum MorselBuildMode {
+enum CrossBuildMode {
     Multiplicity,
-    Rows {
-        row_names: RowNames,
-        bindings: Vec<VarSlot>,
-    },
+    Rows,
+}
+
+enum MorselSinkMode {
+    Multiplicity,
+    Rows(MorselRowSpec),
+}
+
+struct MorselRowSpec {
+    row_names: RowNames,
+    bindings: Vec<VarSlot>,
 }
 
 struct CrossMorselBuildSink<'a, 'b> {
-    build: &'b mut CrossBuildSink<'a>,
+    graph: &'a ExecGraph<'a>,
+    table: &'b mut ChargedBuildTable<JoinKey, Row>,
     shared_slots: Vec<usize>,
     semi_mask: Option<&'b SemiMask>,
     primary_slot: usize,
-    mode: MorselBuildMode,
+    mode: MorselSinkMode,
 }
 
 impl MorselSink for CrossMorselBuildSink<'_, '_> {
@@ -268,16 +265,22 @@ impl MorselSink for CrossMorselBuildSink<'_, '_> {
                 )
             };
             match &self.mode {
-                MorselBuildMode::Multiplicity => self.build.land_multiplicity(key)?,
-                MorselBuildMode::Rows {
-                    row_names,
-                    bindings,
-                } => {
-                    let mut vals = Vec::with_capacity(bindings.len());
-                    for &b in bindings {
-                        vals.push(binding_value(ctx, chunk, r, b));
-                    }
-                    self.build.land_row(key, Row::from_names(row_names, vals))?;
+                MorselSinkMode::Multiplicity => {
+                    self.table.land(self.graph, key, Row::new, Row::values)?;
+                }
+                MorselSinkMode::Rows(spec) => {
+                    self.table.land(
+                        self.graph,
+                        key,
+                        || {
+                            let mut vals = Vec::with_capacity(spec.bindings.len());
+                            for &b in &spec.bindings {
+                                vals.push(binding_value(ctx, chunk, r, b));
+                            }
+                            Row::from_names(&spec.row_names, vals)
+                        },
+                        Row::values,
+                    )?;
                 }
             }
         }
@@ -292,16 +295,17 @@ fn build_cross_table<'a>(
     empty_row: &Row,
     shared_vars: &'a [&'a SmallName],
     semi_mask: Option<&SemiMask>,
-    multiplicity_only: bool,
-) -> Result<CrossBuildSink<'a>> {
+    mode: CrossBuildMode,
+) -> Result<ChargedBuildTable<JoinKey, Row>> {
+    let storage = match mode {
+        CrossBuildMode::Multiplicity => BuildStorage::multiplicity(),
+        CrossBuildMode::Rows => BuildStorage::rows(),
+    };
+    let table = ChargedBuildTable::new(ctx.graph, storage)?;
     let mut build_sink = CrossBuildSink {
         graph: ctx.graph,
         shared_vars,
-        multiplicity_only,
-        counts: IdMap::default(),
-        rows: IdMap::default(),
-        build_rows: 0,
-        charge: ctx.graph.retain_bytes(0)?,
+        table,
     };
 
     let morsel_chain = if pm.rel_seek.is_none() {
@@ -322,23 +326,26 @@ fn build_cross_table<'a>(
             })
             .collect();
         let primary_slot = shared_slots[0];
-        let mode = if multiplicity_only {
-            MorselBuildMode::Multiplicity
-        } else {
-            let (names, bindings): (Vec<_>, Vec<_>) = named_bindings(&chain).into_iter().unzip();
-            MorselBuildMode::Rows {
-                row_names: RowNames::new(&names),
-                bindings,
+        let sink_mode = match mode {
+            CrossBuildMode::Multiplicity => MorselSinkMode::Multiplicity,
+            CrossBuildMode::Rows => {
+                let (names, bindings): (Vec<_>, Vec<_>) =
+                    named_bindings(&chain).into_iter().unzip();
+                MorselSinkMode::Rows(MorselRowSpec {
+                    row_names: RowNames::new(&names),
+                    bindings,
+                })
             }
         };
         let starts = CandidateStream::Ids(candidates);
         let mut runner = PipelineRunner::new(ctx, &chain)?;
         let mut morsel_sink = CrossMorselBuildSink {
-            build: &mut build_sink,
+            graph: build_sink.graph,
+            table: &mut build_sink.table,
             shared_slots,
             semi_mask,
             primary_slot,
-            mode,
+            mode: sink_mode,
         };
         runner.execute_stream(&starts, &chain.start, None, &mut morsel_sink)?;
     } else {
@@ -356,7 +363,7 @@ fn build_cross_table<'a>(
         }
     }
 
-    Ok(build_sink)
+    Ok(build_sink.table)
 }
 
 /// Attempt to engage cross-clause HashJoin across `MATCH ... WITH ... MATCH`.
@@ -367,7 +374,7 @@ pub(crate) fn try_cross_clause_hash_join(
     mut cap: Option<&mut MatchCap<'_>>,
     projection: Option<&SinkProjection<'_>>,
     reduce: Option<&MatchReduce<'_>>,
-    planned_strategy: Option<MatchStrategy>,
+    planner_selected: bool,
 ) -> Result<Option<Vec<Row>>> {
     let MatchClauseInputs {
         optional,
@@ -385,41 +392,36 @@ pub(crate) fn try_cross_clause_hash_join(
         return Ok(None);
     }
 
-    let Some(shared_vars) = cross_clause_applies(patterns, match_mode, rows, where_clause) else {
-        return Ok(None);
-    };
-
     #[cfg(test)]
     let forced = super::HASH_JOIN_FORCED.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let forced = false;
 
-    let planner_selected = planned_strategy == Some(MatchStrategy::HashJoinCrossClause);
+    let planning_override = forced || planner_selected;
 
-    if !forced && !planner_selected && rows.len() < min_side_rows() {
+    let Some(CrossClauseDecision {
+        shared_vars,
+        conjuncts,
+        cost,
+    }) = cross_clause_join_decision(
+        ctx.graph,
+        rows,
+        patterns,
+        match_mode,
+        where_clause,
+        ctx.params,
+        planning_override,
+    )
+    else {
         return Ok(None);
-    }
+    };
 
-    let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
-    let conjunct_refs: Vec<&Expr> = conjuncts.iter().collect();
     let primary_var = shared_vars[0];
-    let stats = GraphStats::new(ctx.graph.base(), ctx.params);
-    let cost = evaluate_cross_clause_cost(
-        &patterns[0],
-        &shared_vars,
-        &conjunct_refs,
-        rows.len() as u128,
-        &stats,
-    );
-    if !forced && !planner_selected && !cost.pays {
-        return Ok(None);
-    }
-    let search_end = cost.cheapest_end;
-
     let semi_mask = Rc::new(SemiMask::from_rows(
         rows.iter().filter_map(|r| try_row_node_id(r, primary_var)),
         |&id| id,
     )?);
+    let search_end = cost.cheapest_end;
 
     let mut pat = patterns[0].clone();
     if search_end.should_reverse() {
@@ -429,10 +431,7 @@ pub(crate) fn try_cross_clause_hash_join(
     let empty_row = Row::new();
     let scope =
         crate::exec::pushdown::match_scope(ctx.graph, &empty_row, std::slice::from_ref(&pat));
-    let residual = Residual {
-        conjuncts: &conjuncts,
-        scope: &scope,
-    };
+    let residual = Residual::complete(&conjuncts, &scope);
 
     let filters = PathFilters::resolve(ctx.graph, &pat, match_mode);
     let rel_filters = match filters {
@@ -504,8 +503,12 @@ pub(crate) fn try_cross_clause_hash_join(
     #[cfg(test)]
     super::HASH_JOIN_ENGAGED.with(|c| c.set(c.get() + 1));
 
-    let multiplicity_only =
-        is_multiplicity_downstream(patterns, &shared_vars, &conjuncts, projection, reduce);
+    let build_mode =
+        if is_multiplicity_downstream(patterns, &shared_vars, &conjuncts, projection, reduce) {
+            CrossBuildMode::Multiplicity
+        } else {
+            CrossBuildMode::Rows
+        };
 
     let tallies = WalkTallies::default();
     let pm = PathMatch {
@@ -521,18 +524,18 @@ pub(crate) fn try_cross_clause_hash_join(
         rel_filters: &rel_filters,
     };
 
-    let build_sink = build_cross_table(
+    let build_table = build_cross_table(
         ctx,
         &pm,
         candidates,
         &empty_row,
         &shared_vars,
         (!primary_at_start).then_some(semi_mask.as_ref()),
-        multiplicity_only,
+        build_mode,
     )?;
 
     count_hash_join(crate::metrics::HashJoinCounters {
-        build_rows: build_sink.build_rows,
+        build_rows: build_table.build_rows(),
         probe_rows: rows.len() as u64,
         semi_mask_rejected: semi_mask.rejected(),
     });
@@ -540,42 +543,41 @@ pub(crate) fn try_cross_clause_hash_join(
     let tail = MatchTail::Finish { reduce };
     let mut out = Vec::new();
     let mut out_charge = ctx.graph.retain_bytes(0)?;
+    let mut emit = |row: Row| -> Result<ControlFlow<()>> {
+        if let Some(finished) = tail.finish_row(ctx.graph, row, cap.as_deref_mut())? {
+            out_charge.add_row(ctx.graph, finished.values())?;
+            out.push(finished);
+        }
+        Ok(if tail.halted(cap.as_deref()) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        })
+    };
 
-    for row in rows {
+    'probe: for row in rows {
         ctx.graph.cancel_tick()?;
         let Some(key) = try_row_join_key(row, &shared_vars) else {
             continue;
         };
-        if multiplicity_only {
-            if let Some(&count) = build_sink.counts.get(&key) {
-                for _ in 0..count {
-                    if let Some(finished) =
-                        tail.finish_row(ctx.graph, row.clone(), cap.as_deref_mut())?
-                    {
-                        out_charge.add_row(ctx.graph, finished.values())?;
-                        out.push(finished);
-                        if cap.as_ref().is_some_and(|c| c.full()) {
-                            return Ok(Some(out));
+        match build_table.storage() {
+            BuildStorage::Multiplicity(counts) => {
+                if let Some(&count) = counts.get(&key) {
+                    for _ in 0..count {
+                        if emit(row.clone())?.is_break() {
+                            break 'probe;
                         }
                     }
                 }
             }
-        } else if let Some(matched_rows) = build_sink.rows.get(&key) {
-            for m in matched_rows {
-                let mut merged = row.clone();
-                for (k, v) in m.iter() {
-                    if !merged.contains_key(k) {
-                        merged.insert(k.to_string(), v.clone());
-                    }
-                }
-                if residual_ok(ctx.graph, &merged, ctx.params, &residual)? {
-                    if let Some(finished) =
-                        tail.finish_row(ctx.graph, merged, cap.as_deref_mut())?
-                    {
-                        out_charge.add_row(ctx.graph, finished.values())?;
-                        out.push(finished);
-                        if cap.as_ref().is_some_and(|c| c.full()) {
-                            return Ok(Some(out));
+            BuildStorage::Rows(matched_map) => {
+                if let Some(matched_rows) = matched_map.get(&key) {
+                    for m in matched_rows {
+                        let merged = merge_missing_columns(row, m);
+                        if residual_ok(ctx.graph, &merged, ctx.params, &residual)?
+                            && emit(merged)?.is_break()
+                        {
+                            break 'probe;
                         }
                     }
                 }

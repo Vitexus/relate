@@ -7,6 +7,9 @@ description = "WAL plus pluggable snapshot codecs (Relate JSON, Parquet behind t
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 default = ["parquet"]
 # Parquet snapshot codec (ADR-0105). Without it, new stores use the JSON codec
@@ -95,7 +98,7 @@ relate-parser = { workspace = true }
 # The one recursive VFS walk the markdown-vault integration suites share
 # with the golden-store suite (`vfs_walk`) and the one read log the store
 # suites name shard reads through (`read_log`); test-only.
-relate-test-support = { workspace = true, features = ["vfs_walk", "graph", "read_log"] }
+relate-test-support = { workspace = true, features = ["vfs_walk", "graph", "read_log", "crash_vfs"] }
 # Property-testing harness for WAL/checkpoint invariants (ADR-0268).
 # Dev-only: never compiled into the library or the released artifact. This was
 # the first crate to adopt proptest; `relate-executor` also does now, for
@@ -104,3 +107,4 @@ relate-test-support = { workspace = true, features = ["vfs_walk", "graph", "read
 # requirement unifies with the workspace's rand 0.9 (ADR-0268).
 proptest = { workspace = true }
 proptest-state-machine = "0.8"
+kla = { workspace = true }

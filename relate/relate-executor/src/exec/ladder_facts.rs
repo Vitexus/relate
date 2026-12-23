@@ -1,10 +1,13 @@
 //! Operator-ladder vocabulary shared by `match_clause`, `agg_fold`, `match_arm`,
 //! `profile_chain`, `profile_tick`, and `dispatch`.
 
-use relate_ir::{Expr, MatchMode, PathPattern};
+use relate_ir::{Expr, MatchMode, PathPattern, PatternElement};
 
 use crate::frontier_decline::FrontierDeclineReason;
 use crate::metrics::KernelRung;
+use crate::row::Row;
+
+use super::statement_errors::predicate_error_defers;
 
 /// The clause inputs the operator ladder and batch chain read, bundled so
 /// signatures carry one value for the `MATCH` clause itself beside the
@@ -69,6 +72,13 @@ pub(crate) struct LadderFacts {
     pub(crate) frontier_decline: Option<FrontierDeclineReason>,
 }
 
+/// What the operator ladder returns: the clause's rows and the
+/// [`LadderFacts`] that describe how they were produced.
+pub(crate) struct LadderRun {
+    pub(crate) rows: Vec<Row>,
+    pub(crate) facts: LadderFacts,
+}
+
 impl LadderFacts {
     /// A clause the per-row walker runs without the ladder (a `SEARCH`
     /// `MATCH`): the walker's rung, no frontier decline.
@@ -77,5 +87,49 @@ impl LadderFacts {
             operator: MatchOperator::Rung(KernelRung::Walker),
             frontier_decline: None,
         }
+    }
+}
+
+/// Whether `patterns` is a single-pattern, single-node clause whose
+/// every candidate binding completes the whole clause (no relationships,
+/// no quantified path elements, no second pattern).
+fn is_single_node_clause(patterns: &[PathPattern]) -> bool {
+    matches!(
+        patterns,
+        [only]
+            if only.rels.is_empty()
+                && only.nodes.len() == 1
+                && matches!(only.elements.as_slice(), [] | [PatternElement::Node(_)])
+    )
+}
+
+/// Whether a specialized rung's error over `patterns` goes back to the
+/// per-row walker instead of failing the statement: the walker re-judges
+/// the clause, deferring a predicate error raised before the clause
+/// completes ([`Completion`]). A kernel filters each node as it binds and
+/// keeps no completion pass, so outside a single-node clause its
+/// predicate error may come from a candidate no match completes; the
+/// walker raises it again exactly when a complete match reads it. The
+/// rungs return finished results, so nothing reached the consumer. Only
+/// an error a predicate raises over a candidate's values declines
+/// ([`predicate_error_defers`] — the one exhaustive classification the
+/// completion policy also reads); every other error, and one over a
+/// single-node clause (every binding completes it), stands.
+///
+/// [`Completion`]: super::completion::Completion
+pub(crate) fn walker_rejudges(patterns: &[PathPattern], error: &relate_core::Error) -> bool {
+    predicate_error_defers(error) && !is_single_node_clause(patterns)
+}
+
+/// A specialized rung's `result` over `patterns`, its error declined to
+/// the walker when the walker re-judges it ([`walker_rejudges`]): the one
+/// spelling of the guard every rung ladder ends at.
+pub(crate) fn declining_to_walker<T>(
+    patterns: &[PathPattern],
+    result: relate_core::Result<Option<T>>,
+) -> relate_core::Result<Option<T>> {
+    match result {
+        Err(error) if walker_rejudges(patterns, &error) => Ok(None),
+        result => result,
     }
 }

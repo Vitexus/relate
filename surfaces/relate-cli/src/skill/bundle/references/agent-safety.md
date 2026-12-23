@@ -35,8 +35,8 @@ transaction. `--read-only` is the fence for that.
   (the same grammar), or the store-committed `relate.yaml` `preview:`
   list — additive, resolved once at open. Unset and absent means the
   pinned dialect floor, no preview syntax; an unknown feature name
-  fails closed naming the known features instead of being silently
-  ignored — the known-features listing is the complete set of togglable
+  emits a warning on stderr naming the known features and is ignored
+  while valid names still take effect (ADR-0931) — the known-features listing is the complete set of togglable
   scopes, because a registry row may also be hidden (ADR-0756): its
   constructs fail closed with plain not-supported errors and no preview
   source names it; `SHOW SETTINGS` reports the resolved rows
@@ -155,11 +155,15 @@ MATCH (n) RETURN count(n);                 -- verify inside the transaction
   `CREATE` you expected never ran. Grep the anchored prefix (`note: write
   statement`, `note: .commit`), not `changed nothing` alone — both lines carry
   that tail.
+  A `--mode envelope` run also says it in-band: every envelope carries
+  `"effect"` (`none` / `attempted` / `applied`, the engine's effect record),
+  `"queryType"` and the 11 `"counters"` — read `"effect": "attempted"` for
+  a write that changed nothing instead of parsing stderr.
 - The note is the engine's effect record: a catalog change (`ALTER DATABASE …`,
   `CREATE GRAPH TYPE`, `CALL db.ontology.set/drop`) applies without moving a
-  mutation counter and prints nothing, and neither does a read the planner
-  classifies as a write (`CALL { … } IN TRANSACTIONS` with a read-only body, `LOAD CSV …
-  RETURN`). A write inside a `CALL { … }` body or an untaken `WHEN` branch is
+  mutation counter and prints nothing, and neither does a read the write route
+  still takes (`CALL { … } IN TRANSACTIONS` with a read-only body, `LOAD CSV …
+  RETURN`, a write after a constant-false filter). A write inside a `CALL { … }` body or an untaken `WHEN` branch is
   an attempt even when the body never runs, so it reports; a change the engine
   rolled back (a failed batch under `IN TRANSACTIONS … ON ERROR CONTINUE`) is
   not applied, so it does not silence the note. `PROFILE` executes its

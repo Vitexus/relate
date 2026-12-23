@@ -24,7 +24,7 @@ db.close()
 
 Parameters are `$name`, passed as a plain dict with string keys
 (ADR-0219; ADR-0747): `uuid.UUID` binds the UUID kind and results return
-`uuid.UUID`; `bytes`/`bytearray` as a list of byte values 0–255, tuples as lists, and
+`uuid.UUID`; `bytes`/`bytearray` as the byte array (returned as `bytes`), tuples as lists, and
 dicts are always maps — a `{"srid": …, "x": …, "y": …}` dict is NOT
 silently turned into a point; pass `relate.Point(srid, x, y)` or use
 `point($coords)` in Cypher. Non-dict params or non-string keys raise
@@ -51,12 +51,13 @@ by the read); `create="must_not_exist"` creates only (`kind
 opens exactly one wins). Default `"if_missing"` keeps the
 adopt-or-create behavior; an unknown value is a `ProgrammingError`.
 
-Preview opt-in (keyword-only, ADR-0719): `relate.connect(path,
+Preview opt-in (keyword-only, ADR-0719, ADR-0931): `relate.connect(path,
 preview="ontology")` / `relate.Database(path, preview="ontology")` —
 a comma-separated feature-name list, the same grammar as
 `RELATE_PREVIEW`, unioned once at the open with the variable and the
-store's `relate.yaml` `preview:` list; a bad name fails the
-construction; the opt-in survives `reset()`.
+store's `relate.yaml` `preview:` list; an unknown preview feature name
+warns on stderr and is ignored while valid names still take effect;
+the opt-in survives `reset()`.
 
 `.rl` bundle bytes (ADR-0835): `relate.Database.open_bytes(data)` —
 `bytes`/`bytearray`, the exact contents of a `.rl` file — is the
@@ -86,7 +87,9 @@ type, `bookmark` (`relate:<n>` after an auto-commit write, else
 `None`), `elapsed_ms` (engine-reported statement elapsed, ADR-0221) with its
 `parse_ms`/`plan_ms`/`execute_ms` phase split (ADR-0491 — the PARSE /
 PLAN / EXECUTE sub-windows of the total, answering where a slow statement
-spends its time), and
+spends its time), its `plan_cache` outcome (LABS-1120 — `"hit-template"`,
+`"hit-raw-fastpath"`, `"replan"`, `"miss"`, or `"bypassed"`, explaining
+a hit's near-zero `parse_ms`), and
 `notifications` — the engine-native query-notification list (ADR-0363;
 empty on a plain run, populated by `EXPLAIN`/`PROFILE`) — and `plan`, the
 structured `relate.plan/v1` document (LABS-370, ADR-0381; `None` on a
@@ -108,8 +111,12 @@ BINARY-quantized index; `RELATE_VECTOR_COMPANION=off` sends it back to the
 exact paths); `filter_first: 1` beside `value_scan: 1` or `companion: 1` marks a
 filtered search the filter-first pre-filter served (ADR-0894) — the exact
 sweep's fused arm or the companion's survivor-mask arm (ADR-0893) —
-`fulltext_scan` (`{postings_read, docs_scored, corpus_warm, corpus_built}`,
-ADR-0897), `combine` on a `COMBINE` operator (`{fused_entries, fused_bytes,
+`fulltext_scan` (`{postings_read, docs_scored, corpus_warm, corpus_built, corpus_cold,
+corpus_rebuilt, corpus_statement_built, corpus_delta, corpus_documents, build_enumerate_ms,
+build_read_tokenize_ms, build_assemble_ms}`, ADR-0897, ADR-0930: warm serve vs
+cold / rebuilt / statement-built corpus, or `corpus_delta` (an exact-term hit
+ranked from the stale corpus plus the edited documents, no build), with the
+build's documents and phase times, all `0` when no build ran), `combine` on a `COMBINE` operator (`{fused_entries, fused_bytes,
 sources: [{source, kind, index, candidates, vector_scan | fulltext_scan}]}`:
 each source's own serving path and counts; EXPLAIN marks a
 filter-first-eligible vector source `(filter-first: eligible)` inside the
@@ -145,7 +152,7 @@ convert to networkx/igraph without a bridge dependency (see
 `relate.Database` is the thin native handle under `connect()` — use it
 for `execute_arrow()` (Arrow IPC stream bytes), engine lifecycle
 (`flush`, explicit transactions), or its `QueryResult` (dict rows
-plus `namespace` / `query_type` / `bookmark` / `column_types` /
+plus `namespace` / `query_type` / `write_routed` / `bookmark` / `column_types` /
 `notifications` / `plan`).
 Everything ergonomic lives on the DB-API side; see
 `references/native-api.md` for the comparison.
@@ -154,7 +161,9 @@ Everything ergonomic lives on the DB-API side; see
 
 `conn.classify(statement, parameters=None)` plans a statement **as
 sent** — parameters bound, nothing executed — and returns a
-`ResultSummary` carrying the plan-derived `query_type`, the structured
+`ResultSummary` carrying the plan-derived `query_type`, the conservative
+`write_routed` flag (ADR-0937: `True` for writes, schema statements,
+constant-false dead writes and read-only `LOAD CSV`), the structured
 `plan` and the plan-time `notifications`: the access gate's classifier.
 `classify("PROFILE CREATE (n)")` answers `"w"` and creates nothing; a
 syntax error raises the same mapped exception text `execute` reports (the
@@ -165,6 +174,9 @@ params=None)`, mirroring `execute`.
 ## Gotchas
 
 - `:memory:` vanishes on close — use a path for durable work.
+- **Alpine/musl is unsupported** — wheels are glibc (`manylinux`), macOS and
+  Windows only; on Alpine pip builds from source (or fails with
+  `--only-binary`). Use a `-slim` Debian base image.
 - **A folder store that names its codec opens with no codec argument** —
   `relate.yaml` `folder.codec: lines` (or `{name, version, sha256}`):
   importing `relate` registers the installed `kind: codec` extensions
@@ -209,12 +221,12 @@ params=None)`, mirroring `execute`.
   parameter. Build new ones in Cypher: `vector($list, 3)` stores the default
   FLOAT16 kind (coordinates round at ingest); `vector($list, 3, FLOAT32)`
   keeps FLOAT32 exactly.
-- `bytes`/`bytearray` parameters arrive as a `LIST<INTEGER>` (0–255) and
-  come back as a `list` of `int`; the engine's real byte array (ADR-0327)
-  is Bolt-only and cannot be stored as a property.
+- `bytes`/`bytearray` parameters bind the engine's byte array and come back
+  as `bytes` (ADR-0915; before it they were a `list` of `int`). It can be
+  stored as a node or relationship property; a list holding one cannot.
 
 Full spec: https://github.com/relatedb/relate — `docs/api/python/`.
-- **Statement timeout (ADR-0692):** `conn.statement_timeout = seconds` bounds each statement on the connection (`None`/`0` clears; the default is none). A statement past it raises `OperationalError` (`query timed out after …`); the connection stays usable.
+- **Statement timeout (ADR-0692):** `conn.statement_timeout = seconds` bounds each statement on the connection (`None`/`0` clears; the default is none). A statement past it raises `OperationalError` (`query timed out after …`); the connection stays usable. The budget covers parsing and planning as well as execution (ADR-0979).
 - **Cancel (ADR-0906):** `conn.cancel()` ends the running statement and is the one connection method callable from another thread. The statement raises `OperationalError` (`query cancelled`); the connection stays usable. A cancel between statements does nothing, so repeat it until the statement returns; a no-op after `close()`.
 - **Read-only statements and transactions (ADR-0887):** `conn.execute(q, params, read_only=True)` refuses a write for that statement; `conn.begin(read_only=True)` does so for a transaction until `commit()`/`rollback()`. A refused write raises `OperationalError` (`kind == "AccessMode"`, 42N02) at admission and writes nothing; it narrows only and never lifts a `read_only=True` handle. Pair with `statement_timeout` to run untrusted stored queries.
 - **Memory charge (ADR-0042):** `conn.memory_usage()` returns `relate.MemoryUsage(used, limit)` — the logical graph+index bytes the `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` cap is enforced on (a vector is `16 + 2|4|8·dim`), not RSS; `limit` is `None` when unlimited.

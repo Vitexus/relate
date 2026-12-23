@@ -203,7 +203,7 @@ pub(crate) fn bind_trail(
     // variable and the named-path seat: a var-length trail (or any
     // multi-hop trail) binds a List of relationships, a single-hop
     // fixed-length trail binds the relationship itself.
-    let single_hop = !rp.var_length && trail.len() == 1;
+    let single_hop = !rp.quantification.is_var_length() && trail.len() == 1;
     let value = || {
         if single_hop {
             bind_rel_stub(graph, trail[0])
@@ -406,7 +406,11 @@ pub(crate) fn bind_path_length(row: &mut Row, path: &PathPattern, rung: &RowRung
 pub(crate) fn path_name_rung(row: &Row, path: &PathPattern) -> RowRung {
     // Map-bridge: the rung's schema names are the String domain; each
     // path name renders once, at this per-walk (memoized) build.
-    let names: Vec<String> = path.path_names().map(|name| name.to_string()).collect();
+    let names: Vec<String> = path
+        .path_names()
+        .chain(path.length_variable.as_deref())
+        .map(|name| name.to_string())
+        .collect();
     RowRung::past(row, names.iter().map(|name| Some(name.as_str())))
 }
 

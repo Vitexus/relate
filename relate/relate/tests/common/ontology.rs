@@ -1,13 +1,30 @@
 //! The `db.ontology.*` preview opt-in and document helpers.
 
-/// Opt this test process into the `ontology` preview feature (ADR-0378):
-/// the `db.ontology.*` procedures are gated behind
-/// `RELATE_PREVIEW=ontology`; `Database::open` reads the variable once per
-/// open. The opt-in does not touch namespace visibility (ADR-0830). Every
-/// test in the enabled-gate ontology crates calls this before its first
-/// open.
+/// Opt this test process into the `ontology` preview feature (ADR-0378)
+/// through `RELATE_PREVIEW` — process-wide and permanent, so a file that
+/// calls it stays its own test binary (docs/testing/test-binaries.md).
+/// Only the suite pinning the environment-variable path itself calls this;
+/// every other ontology suite opts in per open through [`options`].
 pub fn preview_ontology() {
     relate_test_support::preview::preview_ontology();
+}
+
+/// Default open options plus the `ontology` preview opt-in for this open
+/// only (`OpenOptions.preview`, ADR-0719): the per-database form that lets
+/// an ontology suite share the `integration` binary, built by the
+/// registry's one gated-fixture constructor.
+pub fn options() -> relate::OpenOptions {
+    super::fixtures::preview_options(&[relate::PreviewFeature::Ontology])
+}
+
+/// `opts` with the `ontology` preview feature added to its preview set —
+/// for a suite that already carries a codec or store option value, which
+/// [`options`] would replace.
+pub fn with_ontology(opts: relate::OpenOptions) -> relate::OpenOptions {
+    relate::OpenOptions {
+        preview: opts.preview.with_feature(relate::PreviewFeature::Ontology),
+        ..opts
+    }
 }
 
 /// The Relate-authored Ontology Graph Spec 1.1.0 example
@@ -94,6 +111,20 @@ pub fn get_doc(conn: &mut relate::Connection, cypher: &str) -> relate::Value {
     assert_eq!(result.header.columns, ["ontology"]);
     assert_eq!(result.rows.len(), 1);
     result.rows[0][0].clone()
+}
+
+/// The one read of the current graph type's specification.
+pub const SHOW_SPEC: &str = "SHOW CURRENT GRAPH TYPE YIELD specification RETURN specification";
+
+/// Assert the current graph type is empty (`{}`): every apply path (refused,
+/// rolled back, or one that empties the type) must leave `{}`. `context`
+/// names the case in the failure message.
+pub fn assert_graph_type_is_empty(conn: &mut relate::Connection, context: &str) {
+    assert_eq!(
+        super::rows::scalar_one(conn, SHOW_SPEC),
+        relate::Value::String("{}".into()),
+        "{context}"
+    );
 }
 
 /// `db.ontology.apply`'s one result row (ADR-0667, revised by ADR-0826):

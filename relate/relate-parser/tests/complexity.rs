@@ -2,6 +2,8 @@
 //! exponential or quadratic must complete in near-linear time. Public
 //! parser API only.
 
+#![forbid(unsafe_code)]
+
 use relate_names::SmallName;
 use relate_parser::parser::MAX_QUERY_BYTES;
 use relate_parser::{parse, Clause, Expr, ExprKind, LabelExpr, PatternElement};
@@ -66,9 +68,10 @@ fn test_pattern_comprehension_probe_nested_is_not_exponential() {
             "level {level}"
         );
         if level + 1 < K {
-            assert_eq!(node.properties.len(), 1, "level {level}");
-            assert_eq!(node.properties[0].0, "p", "level {level}");
-            cur = &node.properties[0].1;
+            let entries = node.properties.map_entries();
+            assert_eq!(entries.len(), 1, "level {level}");
+            assert_eq!(entries[0].0, "p", "level {level}");
+            cur = &entries[0].1;
         }
     }
 }

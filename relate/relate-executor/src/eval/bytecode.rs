@@ -16,7 +16,7 @@ use std::borrow::Cow;
 
 use relate_core::{CancelToken, NodeId, Result, Value};
 use relate_ir::{is_pred_op, var_prop_named, BinaryOp, Expr, UnaryOp};
-use relate_names::{NamedToken, SmallName};
+use relate_names::{NamedToken, PropKeyId, SmallName};
 
 use crate::ctx::ExecCtx;
 use crate::eval::case_fold::{cmp_case_folded, CaseFold, CaseFoldCmpOp, FoldedSides};
@@ -24,6 +24,9 @@ use crate::eval::function::unwrap_case_fold_expr;
 use crate::eval::ValueScope;
 use crate::eval::{binary_pure, eval, flip_cmp, left_decides};
 use crate::eval::{predicate_value_holds, unary};
+use crate::graph::ViewScratch;
+use crate::store::{Gathered, StrConst};
+use string_cmp::string_compare;
 
 /// Maximum instruction count admitted by a single compiled node predicate.
 /// Expressions exceeding this budget decline cleanly to the general walker.
@@ -70,7 +73,7 @@ enum Op {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NodeBytecode {
     ops: Vec<Op>,
-    keys: Vec<NamedToken>,
+    keys: Vec<NamedToken<PropKeyId>>,
     consts: Vec<Expr>,
 }
 
@@ -82,11 +85,16 @@ pub(crate) struct PreparedBytecode<'a> {
     consts: Vec<Option<Value>>,
     stack: Vec<Value>,
     prop_buffers: Vec<Vec<Option<Value>>>,
+    /// Record views one batch's property reads share; empty between batches.
+    views: Box<ViewScratch>,
+    /// The string constant a single-comparison program last tested, encoded
+    /// once into record form beside its constant index.
+    encoded: Option<Box<(u16, StrConst)>>,
 }
 
 enum Operand<'e> {
     Prop {
-        key: NamedToken,
+        key: NamedToken<PropKeyId>,
         fold: Option<CaseFold>,
     },
     Bound(&'e Expr),
@@ -130,6 +138,7 @@ struct PreparedParts {
     consts: Vec<Option<Value>>,
     stack: Vec<Value>,
     prop_buffers: Vec<Vec<Option<Value>>>,
+    views: Box<ViewScratch>,
 }
 
 /// The value of row-invariant bound `idx`, evaluated on the first read and
@@ -163,7 +172,7 @@ impl NodeBytecode {
     /// without a variable name, compilation declines (`None`).
     pub(crate) fn compile_entries_and_exprs_in_scope<'a>(
         var: Option<&SmallName>,
-        entries: impl IntoIterator<Item = (NamedToken, &'a Expr)>,
+        entries: impl IntoIterator<Item = (NamedToken<PropKeyId>, &'a Expr)>,
         conjuncts: impl IntoIterator<Item = &'a Expr>,
         scope: ValueScope<'_>,
     ) -> Option<Self> {
@@ -190,14 +199,14 @@ impl NodeBytecode {
     /// (`exec/kernels/program.rs`) proves
     /// [`ValueScope::bound_invariant`] once beside the `Prog::Cmp` form
     /// it compiles to the same bound.
-    pub(crate) fn from_cmp(key: NamedToken, op: BinaryOp, bound: &Expr) -> Option<Self> {
+    pub(crate) fn from_cmp(key: NamedToken<PropKeyId>, op: BinaryOp, bound: &Expr) -> Option<Self> {
         let mut code = Self::default();
         code.emit_prop_cmp(key, op, bound)?;
         Some(code)
     }
 
     /// Compile a single null-check predicate into bytecode.
-    pub(crate) fn from_null(key: NamedToken, is_null: bool) -> Option<Self> {
+    pub(crate) fn from_null(key: NamedToken<PropKeyId>, is_null: bool) -> Option<Self> {
         let mut code = Self::default();
         let k = code.intern_key(key)?;
         code.push_op(Op::LoadProp(k))?;
@@ -219,6 +228,7 @@ impl NodeBytecode {
             consts,
             stack: Vec::with_capacity(8),
             prop_buffers,
+            views: Box::default(),
         }
     }
 
@@ -232,7 +242,7 @@ impl NodeBytecode {
     pub(crate) fn estimated_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.ops.capacity() * std::mem::size_of::<Op>()
-            + self.keys.capacity() * std::mem::size_of::<NamedToken>()
+            + self.keys.capacity() * std::mem::size_of::<NamedToken<PropKeyId>>()
             + self.consts.capacity() * std::mem::size_of::<Expr>()
     }
 
@@ -250,12 +260,15 @@ impl NodeBytecode {
             consts,
             stack,
             prop_buffers,
+            views,
         } = parts;
         PreparedBytecode {
             code,
             consts,
             stack,
             prop_buffers,
+            views,
+            encoded: None,
         }
     }
 
@@ -300,7 +313,7 @@ impl NodeBytecode {
         Some(())
     }
 
-    fn intern_key(&mut self, key: NamedToken) -> Option<u16> {
+    fn intern_key(&mut self, key: NamedToken<PropKeyId>) -> Option<u16> {
         if let Some(pos) = self.keys.iter().position(|(name, _)| *name == key.0) {
             return Some(u16::try_from(pos).expect("keys length is bounded by u16::MAX on push"));
         }
@@ -323,7 +336,12 @@ impl NodeBytecode {
     /// [`Self::emit_bool`] through [`operand`]'s
     /// [`ValueScope::admits_bound`] — so the shared emitter states the
     /// proof's contract and never re-runs it.
-    fn emit_prop_cmp(&mut self, key: NamedToken, op: BinaryOp, bound: &Expr) -> Option<()> {
+    fn emit_prop_cmp(
+        &mut self,
+        key: NamedToken<PropKeyId>,
+        op: BinaryOp,
+        bound: &Expr,
+    ) -> Option<()> {
         let k = self.intern_key(key)?;
         let c = self.push_const(bound.clone())?;
         self.push_op(Op::LoadProp(k))?;
@@ -550,15 +568,63 @@ impl PreparedBytecode<'_> {
                 {
                     return Ok(());
                 }
+                let lit = lit.clone();
+                if let Value::String(text) = &lit {
+                    if self.encoded.as_ref().map(|e| e.0) != Some(*c) {
+                        self.encoded = Some(Box::new((*c, StrConst::new(text))));
+                    }
+                }
+                let encoded = self.encoded.as_deref().map(|e| &e.1);
+                if let Some(misses) = gather_compare(ctx, ids, key, *bin_op, &lit, encoded, mask) {
+                    for idx in misses {
+                        let passed = Self::eval_program(
+                            ctx,
+                            &self.code,
+                            &mut self.consts,
+                            &mut self.stack,
+                            ctx.graph.cancel_token(),
+                            |_| {
+                                ctx.graph
+                                    .node_prop_resolved(ids[idx], key)
+                                    .unwrap_or(Value::Null)
+                            },
+                        )?;
+                        if !passed {
+                            mask.clear(idx);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        // Single-property null test: read off the record's tag, loading and
+        // evaluating no value.
+        if let [Op::LoadProp(k), Op::Unary(op @ (UnaryOp::IsNull | UnaryOp::IsNotNull))] =
+            self.code.ops.as_slice()
+        {
+            let want_null = matches!(op, UnaryOp::IsNull);
+            let key = &self.code.keys[*k as usize];
+            let served = ctx.graph.node_prop_visit(ids, key, |idx, slot| {
+                if mask.is_set(idx) && slot.is_null() != want_null {
+                    mask.clear(idx);
+                }
+            });
+            if served.is_some() {
+                return Ok(());
             }
         }
 
         // Batch load referenced properties
-        for (k_idx, key) in self.code.keys.iter().enumerate() {
-            let buf = &mut self.prop_buffers[k_idx];
+        for buf in &mut self.prop_buffers {
             buf.resize(ids.len(), None);
-            ctx.graph.node_prop_batch(ids, key, buf);
         }
+        ctx.graph.node_prop_batches(
+            ids,
+            &self.code.keys,
+            &mut self.prop_buffers,
+            &mut self.views,
+        );
 
         // Evaluate bytecode program per candidate row
         let cancel = ctx.graph.cancel_token();
@@ -581,6 +647,123 @@ impl PreparedBytecode<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// The six plain comparison operators, parsed once from a [`BinaryOp`] at
+/// the gate so the compare itself is exhaustive.
+#[derive(Clone, Copy)]
+enum ColumnCmp {
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+}
+
+impl ColumnCmp {
+    /// The comparison `op` names, or `None` for any other operator.
+    fn of(op: BinaryOp) -> Option<Self> {
+        Some(match op {
+            BinaryOp::Eq => Self::Eq,
+            BinaryOp::Neq => Self::Neq,
+            BinaryOp::Lt => Self::Lt,
+            BinaryOp::Lte => Self::Lte,
+            BinaryOp::Gt => Self::Gt,
+            BinaryOp::Gte => Self::Gte,
+            _ => return None,
+        })
+    }
+
+    /// `a op b`.
+    fn apply<T: PartialOrd>(self, a: T, b: T) -> bool {
+        match self {
+            Self::Eq => a == b,
+            Self::Neq => a != b,
+            Self::Lt => a < b,
+            Self::Lte => a <= b,
+            Self::Gt => a > b,
+            Self::Gte => a >= b,
+        }
+    }
+
+    /// Whether a gathered column of `lit`'s type decides this comparison
+    /// exactly: all six for integers, all but `<>` for floats
+    /// (`NaN <> x` is the evaluator's call), equality only for booleans.
+    fn admits(self, lit: &Value) -> bool {
+        match lit {
+            Value::Int(_) => true,
+            Value::Float(_) => !matches!(self, Self::Neq),
+            Value::Bool(_) => matches!(self, Self::Eq | Self::Neq),
+            _ => false,
+        }
+    }
+}
+
+/// Clear the bits of `mask` whose gathered value fails `value op lit`,
+/// and return the active rows the column could not decide (no value, or
+/// another type) for the general evaluator.
+fn clear_failing<T: Copy + PartialOrd>(
+    column: &Gathered<T>,
+    op: ColumnCmp,
+    lit: T,
+    mask: &mut SelectionMask,
+    len: usize,
+) -> Vec<usize> {
+    for idx in (*mask).iter_set(len) {
+        if column.is_valid(idx) && !op.apply(column.values[idx], lit) {
+            mask.clear(idx);
+        }
+    }
+    column
+        .misses
+        .iter()
+        .copied()
+        .filter(|&idx| mask.is_set(idx))
+        .collect()
+}
+
+/// `property op lit` over `ids` through a typed column gather: `Some` with
+/// the undecided active rows, or `None` when the shape is not served (the
+/// caller batch-loads values instead).
+fn gather_compare(
+    ctx: ExecCtx<'_>,
+    ids: &[NodeId],
+    key: &NamedToken<PropKeyId>,
+    op: BinaryOp,
+    lit: &Value,
+    encoded: Option<&StrConst>,
+    mask: &mut SelectionMask,
+) -> Option<Vec<usize>> {
+    if let (Value::String(lit), Some(encoded)) = (lit, encoded) {
+        return string_compare(ctx, ids, key, op, lit, encoded, mask);
+    }
+    let op = ColumnCmp::of(op).filter(|cmp| cmp.admits(lit))?;
+    let len = ids.len();
+    match *lit {
+        Value::Int(l) => Some(clear_failing(
+            &ctx.graph.node_prop_gather::<i64>(ids, key)?,
+            op,
+            l,
+            mask,
+            len,
+        )),
+        Value::Float(l) => Some(clear_failing(
+            &ctx.graph.node_prop_gather::<f64>(ids, key)?,
+            op,
+            l,
+            mask,
+            len,
+        )),
+        Value::Bool(l) => Some(clear_failing(
+            &ctx.graph.node_prop_gather::<bool>(ids, key)?,
+            op,
+            l,
+            mask,
+            len,
+        )),
+        _ => None,
     }
 }
 
@@ -727,5 +910,8 @@ impl Iterator for SelectionMaskIter {
     }
 }
 
+mod string_cmp;
+#[cfg(test)]
+mod string_tests;
 #[cfg(test)]
 mod tests;

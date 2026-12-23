@@ -135,10 +135,17 @@ if [[ "$AUDITABLE" = 1 ]]; then
 fi
 
 echo "[build-wasm] mode=$MODE  ${CARGO_BUILD[*]} (--profile $PROFILE)"
+# RELATE_WASM_CARGO_FEATURES: extra cargo features for a TEST bundle only
+# (the liveness test's `trap-probe`); never set on a shipping build.
+FEATURE_ARGS=()
+if [[ -n "${RELATE_WASM_CARGO_FEATURES:-}" ]]; then
+  FEATURE_ARGS=(--features "$RELATE_WASM_CARGO_FEATURES")
+fi
 "${CARGO_BUILD[@]}" \
   --manifest-path "$CRATE_DIR/Cargo.toml" \
   --lib \
   --profile "$PROFILE" \
+  ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} \
   --target wasm32-unknown-unknown
 
 # Honor CARGO_TARGET_DIR (the Pages deploy shares one target dir between
@@ -187,7 +194,14 @@ if [[ -z "$PKG_VERSION" ]]; then
 fi
 sed "s/__VERSION__/$PKG_VERSION/g" \
   "$CRATE_DIR/npm/package.json.template" > "$OUT_DIR/package.json"
-cp "$CRATE_DIR/npm/README.md" "$OUT_DIR/README.md"
+# The sources copied unchanged from npm/ to the same path in pkg/: the README,
+# and the library skill (library-skills.io) at the path the other packages use,
+# so `npx library-skills` finds it. COPIED_SOURCES in
+# testing/xtask/src/wasm_pkg.rs mirrors this list (the wasm-package guard).
+for source in README.md .agents/skills/relate/SKILL.md; do
+  mkdir -p "$OUT_DIR/$(dirname "$source")"
+  cp "$CRATE_DIR/npm/$source" "$OUT_DIR/$source"
+done
 echo "[build-wasm] stamped $OUT_DIR/package.json (version $PKG_VERSION)"
 
 SIZE=$(wc -c <"$BG" | tr -d ' ')

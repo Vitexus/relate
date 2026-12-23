@@ -320,7 +320,7 @@ fn snw_q7_benchmark_scale_parity_and_db_hits() {
         .expect("valid planned query");
     assert_eq!(
         planned.match_strategy(0, 2),
-        Some(relate_planner::MatchStrategy::HashJoinCrossClause),
+        Some(&relate_planner::MatchStrategy::HashJoinCrossClause),
         "planner must select HashJoinCrossClause for SNW q7"
     );
 
@@ -384,6 +384,51 @@ fn cross_clause_multi_shared_var_does_not_misapply_primary_semi_mask() {
 }
 
 #[test]
+fn distinct_grouped_anchor_with_unfiltered_one_hop_declines_hash_join_and_streams() {
+    // PageRank-step shape (`snap/q24`): 300 nodes, ~600 edges.
+    // `WITH u, count(*) AS od` guarantees every carried `u` is distinct; the
+    // second `MATCH (u)-[:E]->(v:N)` has no filter on `v`, so building a hash
+    // table over all `:E` edges would waste O(|E|) memory for zero benefit.
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let mut ids = Vec::with_capacity(300);
+    for i in 1..=300i64 {
+        let id = g
+            .create_node(
+                vec!["N".into()],
+                BTreeMap::from([("id".into(), Value::Int(i))]),
+            )
+            .unwrap();
+        ids.push(id);
+    }
+    for i in 0..300usize {
+        g.create_rel(ids[i], ids[(i + 1) % 300], "E".into(), BTreeMap::new())
+            .unwrap();
+        g.create_rel(ids[i], ids[(i + 2) % 300], "E".into(), BTreeMap::new())
+            .unwrap();
+    }
+    g.commit_write();
+
+    let query = "MATCH (u:N)-[:E]->(:N) \
+                 WITH u, count(*) AS od \
+                 MATCH (u)-[:E]->(v:N) \
+                 RETURN v.id AS id, sum(1000000 / od) AS score \
+                 ORDER BY score DESC, id \
+                 LIMIT 10";
+    let _ = take_hash_join_engagements();
+    let res = exec_cypher(&g, query);
+    assert_eq!(
+        take_hash_join_engagements(),
+        0,
+        "unfiltered 1-hop expansion from distinct grouped anchor must stream instead of building an O(|E|) hash table"
+    );
+    assert_eq!(res.rows.len(), 10);
+    for row in &res.rows {
+        assert_eq!(row[1], Value::Int(1_000_000));
+    }
+}
+
+#[test]
 fn cross_clause_named_path_preserves_element_order() {
     let g = build_snw_q7_benchmark_graph(400, 100, 10);
     // `i:Interest` is much smaller than `p:Person`, so an unnamed pattern would reverse.
@@ -415,6 +460,101 @@ fn cross_clause_named_path_preserves_element_order() {
                 ]
                 .into(),
             )
+        );
+    }
+}
+
+fn build_parent_child_graph(parents: i64, children_per_parent: i64) -> Graph {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    for p in 1..=parents {
+        let pid = g
+            .create_node(
+                vec!["Parent".into()],
+                BTreeMap::from([("id".into(), Value::Int(p))]),
+            )
+            .unwrap();
+        for k in 1..=children_per_parent {
+            let cid = g
+                .create_node(
+                    vec!["Child".into()],
+                    BTreeMap::from([("k".into(), Value::Int(k))]),
+                )
+                .unwrap();
+            g.create_rel(
+                cid,
+                pid,
+                "IN".into(),
+                BTreeMap::from([("w".into(), Value::Int(k))]),
+            )
+            .unwrap();
+        }
+    }
+    g.commit_write();
+    g
+}
+
+#[test]
+fn cross_clause_inline_property_reading_outer_variable_declines_and_matches_scan() {
+    const CARRIED_ROWS: i64 = 128;
+    let g = build_parent_child_graph(3, 4);
+
+    // Covers the exact GitHub #2165 / REL8-3785 matrix above the 128-row threshold:
+    // UNWIND variable, WITH alias, reversed pattern, rel inline property, peer bound node,
+    // plus a literal-property control that still engages HashJoin.
+    let cases = [
+        (
+            "MATCH (p:Parent {id: 1}) UNWIND range(1, 128) AS i \
+             MATCH (c:Child {k: i % 4 + 1})-[:IN]->(p) RETURN count(*) AS n",
+            false,
+        ),
+        (
+            "MATCH (p:Parent {id: 1}) UNWIND range(1, 128) AS i \
+             WITH p, i % 4 + 1 AS kk \
+             MATCH (c:Child {k: kk})-[:IN]->(p) RETURN count(*) AS n",
+            false,
+        ),
+        (
+            "MATCH (p:Parent {id: 1}) UNWIND range(1, 128) AS i \
+             MATCH (p)<-[:IN]-(c:Child {k: i % 4 + 1}) RETURN count(*) AS n",
+            false,
+        ),
+        (
+            "MATCH (p:Parent {id: 1}) UNWIND range(1, 128) AS i \
+             MATCH (c:Child)-[r:IN {w: i % 4 + 1}]->(p) RETURN count(*) AS n",
+            false,
+        ),
+        (
+            "MATCH (p:Parent {id: 1}) UNWIND range(1, 128) AS i \
+             MATCH (c:Child {k: p.id})-[:IN]->(p) RETURN count(*) AS n",
+            false,
+        ),
+        (
+            "MATCH (p:Parent {id: 1}) UNWIND range(1, 128) AS i \
+             MATCH (c:Child {k: 1})-[:IN]->(p) RETURN count(*) AS n",
+            true,
+        ),
+    ];
+
+    for (query, expect_engaged) in cases {
+        let _ = take_hash_join_engagements();
+        let res = exec_cypher(&g, query);
+        let engagements = take_hash_join_engagements();
+        if expect_engaged {
+            assert!(
+                engagements >= 1,
+                "inline literal property should engage cross-clause hash join: {query}"
+            );
+        } else {
+            assert_eq!(
+                engagements, 0,
+                "inline property referencing outer/peer variable must decline cross-clause hash join: {query}"
+            );
+        }
+        assert_eq!(
+            res.rows,
+            vec![vec![Value::Int(CARRIED_ROWS)]],
+            "wrong count for: {query}"
         );
     }
 }

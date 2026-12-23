@@ -37,7 +37,7 @@ fn a_failed_batched_statement_leaves_the_cap_tally_in_step_with_the_log() {
         other => panic!("the third statement must be refused by the WAL payload cap: {other}"),
     }
 
-    let txn = conn.txn.as_ref().expect("the batch stays open");
+    let txn = conn.txn.open().expect("the batch stays open");
     let measured = txn.cap_tally.borrow().ops_count();
     let in_log = txn
         .scratch
@@ -69,14 +69,10 @@ fn a_drained_commit_carries_the_drains_deadline_into_its_gate() {
         .drain_commit(&shared, super::TxnMode::Explicit, &token)
         .unwrap()
         .expect("the transaction wrote");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !token.timed_out() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the drain armed the statement deadline"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    relate_test_support::planning_cancel::wait_timed_out(
+        &token,
+        "the drain armed the statement deadline",
+    );
     let error = conn
         .rewriting_deadline(&token, || token.check())
         .expect_err("the gate's cancellation check sees the timeout");
@@ -119,4 +115,26 @@ fn an_inert_gate_commits_without_a_workspace_reservation() {
     );
     assert!(conn.commit().unwrap().is_some(), "the commit landed");
     drop(held);
+}
+
+#[test]
+fn begin_write_batch_during_explicit_txn_is_noop_and_does_not_leak_after_commit() {
+    let db = crate::Database::open(":memory:").expect("the store opens");
+    let mut conn = db.connect().expect("the connection opens");
+    conn.begin().unwrap();
+    conn.begin_write_batch();
+    assert!(conn.in_transaction());
+    conn.query("CREATE (:A)").unwrap();
+    conn.commit().unwrap();
+    assert!(!conn.in_transaction());
+    assert!(matches!(conn.txn, super::TxnSlot::Idle));
+
+    let before = crate::test_opts::wal_lsn(&db).unwrap();
+    conn.query("CREATE (:B)").unwrap();
+    conn.query("CREATE (:C)").unwrap();
+    assert_eq!(
+        crate::test_opts::wal_lsn(&db).unwrap() - before,
+        2,
+        "statements after explicit commit run per-statement, not batched"
+    );
 }

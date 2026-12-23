@@ -65,15 +65,11 @@ pub(crate) fn is_updating_clause(clause: &Clause) -> bool {
     )
 }
 
-/// The `SCORE AS <var>` variable a `<search clause>` optionally
-/// introduces, on top of its `<binding variable reference>` (already one of
-/// the MATCH clause's own pattern element variables, so already covered by
-/// `collect_pattern_element_vars`). Every "which variables does this MATCH
-/// clause bind" scope tracker in this module and in `call_scope` folds this
-/// in too, so a later WHERE/WITH/RETURN/ORDER BY can reference the score
-/// variable regardless of which side of SEARCH the WHERE was written on.
-pub(crate) fn search_score_var(mc: &MatchClause) -> Option<&SmallName> {
-    mc.search.as_ref()?.score_var.as_ref()
+/// The SEARCH score bindings a MATCH introduces in addition to its pattern names.
+pub(crate) fn search_score_vars(mc: &MatchClause) -> impl Iterator<Item = &SmallName> {
+    mc.search
+        .iter()
+        .flat_map(relate_parser::SearchClause::score_vars)
 }
 
 /// Collects every pattern variable name a single `PatternElement` brings
@@ -260,27 +256,39 @@ pub(crate) fn variable_reference_span(expr: &Expr, name: &SmallName) -> Option<r
     found
 }
 
-/// Whether an expression mentions `name` anywhere — the whole-tree
-/// reach over the one find-in-expression scaffolding
+/// Whether an expression reads the outer variable `name` — the
+/// whole-tree reach over the one find-in-expression scaffolding
 /// ([`crate::ast::tree::expr_contains`] with `SubqueryDescent::Enter`,
 /// the lexical-identity exclusions kept, everything else entered):
 /// subquery bodies (`EXISTS`/`COUNT`/`COLLECT { … }`) and comprehension
 /// and quantifier bodies are walked, because a body can *read* an
-/// enclosing variable (a correlated reference) even though the
-/// variables *bound* there are not outer references — the score-half
+/// enclosing variable (a correlated reference) — the score-half
 /// classification of a searching MATCH's outer WHERE needs exactly that
 /// question answered (ADR-0678's split: a score read inside a
 /// correlated body still makes the conjunct a post-filter, or the
-/// pattern-side probe evaluates it with no score binding at all). A
-/// body that *binds* a variable of the same name shadows the enclosing
-/// one for its own reads; such a conjunct classifies by the mention and
-/// still evaluates correctly (its own binding carries), it
-/// post-filters rather than window-restricting.
+/// pattern-side probe evaluates it with no score binding at all).
+///
+/// A body where a binder of the same name is local is *not* a read: the
+/// scope table ([`scoped::shadows_in_child`], the one binder table every
+/// scoped pass shares) skips the edges inside the binder's scope, while
+/// the source list and a `reduce` initializer — evaluated outside it —
+/// are still visited. A bare map-projection selector (`n{s}`) reads the
+/// name without an expression edge (it is `s: s`), unlike the property
+/// selector `n{.s}` and the value of an explicit `n{s: …}` entry.
 pub(crate) fn expr_mentions_variable(expr: &Expr, name: &SmallName) -> bool {
     crate::ast::tree::expr_contains(
         expr,
-        |parent, child| !lexical_identity_excluded(parent, child),
-        |node| matches!(&node.kind, ExprKind::Variable(v) if v == name),
+        |parent, child| {
+            !lexical_identity_excluded(parent, child)
+                && !scoped::shadows_in_child(parent, child, name)
+        },
+        |node| match &node.kind {
+            ExprKind::Variable(v) => v == name,
+            ExprKind::MapProjection(p) => p.items.iter().any(
+                |item| matches!(item, relate_parser::MapProjectionItem::Variable(v) if v == name),
+            ),
+            _ => false,
+        },
         crate::ast::tree::SubqueryDescent::Enter,
     )
 }

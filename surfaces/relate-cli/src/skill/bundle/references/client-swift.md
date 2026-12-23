@@ -31,6 +31,7 @@ try conn.run("MATCH (b:Book {key: \(key)}) SET b += \(try CypherValue(encoding: 
 let books = try r.decode(Book.self)              // Decodable by column; decode(_:column:) for a node
 r.columns; r.rows; r.records                     // [String], [[CypherValue]], [Record] (record.dictionary for a plain map)
 r.queryType      // .read | .write | .readWrite | .schema   (ADR-0162)
+r.writeRouted    // Bool — true when write-routed (ADR-0937: writes, schema, dead writes, read-only LOAD CSV)
 r.namespace      // .neo4j | .system, resolved (ADR-0117)
 r.stats          // QueryStats, the 11 counters
 r.notifications  // [] on a plain run; EXPLAIN / PROFILE populate it
@@ -178,7 +179,7 @@ try CypherValue.Vector(mlMultiArray)                  // a Core ML output, any s
 - **No polygon geometry support** — the engine's geospatial surface is the
   point: `point.distance` and `point.withinBBox` are native, and line/polygon
   work belongs in Swift (`MapKit`, `shapely`-style geometry) over properties.
-- **Statement timeout (ADR-0692):** `try conn.setStatementTimeout(.seconds(5))` bounds each statement on the connection (`nil` clears; the default is none). A statement past it throws `.engine` with code `…TransactionTimedOutClientConfiguration`; the connection stays usable.
+- **Statement timeout (ADR-0692):** `try conn.setStatementTimeout(.seconds(5))` bounds each statement on the connection (`nil` clears; the default is none). A statement past it throws `.engine` with code `…TransactionTimedOutClientConfiguration`; the connection stays usable. The budget covers parsing and planning as well as execution (ADR-0979).
 - **Cancel (ADR-0906):** `conn.canceller` is a `Sendable` `ConnectionCanceller`; `canceller.cancel()` from another thread ends the running statement (`.engine`, code `Neo.ClientError.Transaction.TransactionTimedOut`, `query cancelled`) and the connection stays usable. A cancel between statements does nothing, so repeat it until the statement returns; it is a no-op once the connection is gone. Needs the rebuilt XCFramework (`make build-xcframework`) — the symbols are new in the C ABI.
 - **Read-only scope (ADR-0887):** `try conn.withReadOnly { ... }` runs the body with the connection armed read-only and restores the previous mode: a write is refused at admission with code `Neo.ClientError.Statement.AccessMode` (`42N02`), reads run, a transaction begun and ended inside is read-only, arming only narrows, and a read-only open keeps its own `42N18` refusal. Untrusted-query recipe: read-only scope + statement timeout + a row bound you apply.
 - **Classification without execution (ADR-0773):** `try conn.classify(cypher, params)` plans the statement **as sent** and never executes it: the `QueryResult` carries `queryType`, `plan` and `notifications`, no rows. `classify("PROFILE CREATE (n)")` answers `.write` and creates nothing; a syntax error throws the same `RelateError` text `query` reports (no `EXPLAIN` prefix). Unobserved: classification reaches neither a trace handler nor the commit stream.
@@ -188,3 +189,5 @@ try CypherValue.Vector(mlMultiArray)                  // a Core ML output, any s
 `docs/api/swift/spec.md` (types, value mapping, lifecycle, build flags);
 runnable examples in `docs/api/swift/examples`; the iOS task guide is
 `docs/guides/ios-apps.md`; full iOS app in `examples/ios-snotel`.
+
+- **Byte arrays (ADR-0915):** `CypherValue.bytes(Data)`; a `Data` parameter binds the engine's byte array and results read back with `bytesValue`; it stores as a property, a list holding one is refused.

@@ -6,10 +6,9 @@
 npm install @relate/relate
 ```
 
-The npm packages are pending their first publish (the docs/PUBLISHING.md
-runbook); until then use the client from a repo checkout
-(`clients/javascript`). Requires Node 18+; wraps the typed C ABI v2
-(ADR-0502) via koffi — no install scripts. The client checks
+Requires Node 18+; wraps the typed C ABI v2
+(ADR-0502) via koffi — the client's own packages carry no install
+scripts. The client checks
 `relate_abi_version() === 2` at `require` time and refuses anything
 else with an "incompatible librelate_ffi" error.
 
@@ -40,7 +39,7 @@ const result = conn.query("RETURN 1 AS n");
 // result.plan: object | null — the relate.plan/v1 document (ADR-0381)
 // a seek-started MATCH nests display-only fused children (ADR-0622) — ordinary `children` entries; the wire plan marks them with `FusedInto`; this document adds `fused_into`/`fused_metrics` (null on a real operator)
 // a PROFILE operator's `actual.memo` — {probes, hits, inserts, refused, bytes, disabled_count[, kinds on the root]} — exists only when an expression memo was probed (ADR-0654); `bytes` is not part of `memory_bytes`
-// a vector SEARCH's scan operator carries `actual.vector_scan` — {value_scan, companion, filter_first}, which path served it (ADR-0424; `value_scan: 1` = the companion declined to the exact sweep) and whether the filter-first pre-filter engaged (ADR-0894; the exact sweep's arm or the companion's survivor-mask arm, ADR-0893); `actual.fulltext_scan` ({postings_read, docs_scored, corpus_warm, corpus_built}) is the fulltext twin and a `COMBINE` operator's `actual.combine` ({fused_entries, fused_bytes, sources: [{source, kind, index, candidates, vector_scan | fulltext_scan}]}) names each source's own path and counts (ADR-0897); `actual.expand_into` and `actual.hash_join` appear the same way, only when that operator ran
+// a vector SEARCH's scan operator carries `actual.vector_scan` — {value_scan, companion, filter_first}, which path served it (ADR-0424; `value_scan: 1` = the companion declined to the exact sweep) and whether the filter-first pre-filter engaged (ADR-0894; the exact sweep's arm or the companion's survivor-mask arm, ADR-0893); `actual.fulltext_scan` ({postings_read, docs_scored, corpus_warm, corpus_built, corpus_cold, corpus_rebuilt, corpus_statement_built, corpus_delta, corpus_documents, build_enumerate_ms, build_read_tokenize_ms, build_assemble_ms}; ADR-0930, ADR-0973: warm serve vs cold / rebuilt / statement-built corpus, or corpus_delta (an exact-term hit ranked from the stale corpus plus the edited documents, no build), plus the build's documents and phase times, all 0 on a warm serve) is the fulltext twin and a `COMBINE` operator's `actual.combine` ({fused_entries, fused_bytes, sources: [{source, kind, index, candidates, vector_scan | fulltext_scan}]}) names each source's own path and counts (ADR-0897); `actual.expand_into` and `actual.hash_join` appear the same way, only when that operator ran
 // result.notifications: object[] — engine-native query notifications
 //                            (ADR-0363); [] on a plain run, populated by
 //                            EXPLAIN and PROFILE (PROFILE adds the
@@ -102,14 +101,20 @@ shared (acyclic) reference binds at each place it appears.
   `relate-ffi` first). A missing library throws at `require` time and
   names all three locations. A library with the wrong ABI version (or none
   at all) also throws at `require` time (the version check).
+- **"Blocked install script" warnings from bun/pnpm/deno are harmless** —
+  they name koffi's install script, a cnoke source-build fallback for
+  platforms without a prebuilt koffi binary. On all five published
+  platforms koffi loads its prebuilt `@koromix/koffi-<platform>`
+  optional dependency at `require` time, script or no script; install
+  and query work unchanged. Nothing to approve.
 - **Five platforms only** — `linux-x64`, `linux-arm64`, `darwin-x64`,
   `darwin-arm64`, `win32-x64`. Any other os/arch has no platform package;
   point `RELATE_LIB` at a self-built `librelate_ffi`.
 - **Node 18+** — older runtimes are unsupported (`engines: node >=18`).
 - **No per-column types** (ADR-0502) — every cell carries its own kind
   through the typed value walker, so discriminate per value (`typeof`,
-  `kind`, `instanceof`), not per column. Byte arrays cross as a list of integers 0–255 and cannot
-  be stored as properties; a UUID crosses as its own kind (`UUID`) whose
+  `kind`, `instanceof`), not per column. Byte arrays cross as a `Uint8Array` (ADR-0915; a `Uint8Array`/`Buffer`
+  parameter binds one) and store as properties; a UUID crosses as its own kind (`UUID`) whose
   value is the canonical hyphenated text (ADR-0747) — JavaScript has no
   stdlib UUID type, so the text is the value and the kind discriminates it
   from a STRING.
@@ -143,14 +148,16 @@ shared (acyclic) reference binds at each place it appears.
 - **Classification without execution (ADR-0773)** —
   `conn.classify(cypher, params?)` (tag form and `classifyAsync` too)
   plans the statement **as sent** and never executes it: the resolved
-  `Result` carries `queryType`, `plan` and `notifications`, no rows.
+  `Result` carries `queryType`, `writeRouted` (ADR-0937: `true` for writes,
+  schema statements, constant-false dead writes and read-only `LOAD CSV`),
+  `plan` and `notifications`, no rows.
   `classify("PROFILE CREATE (n)")` answers `"w"` and creates nothing; a
   syntax error throws the same text `query` reports (no `EXPLAIN`
   prefix). Same refusal contract as `query`/`queryAsync`.
 - **Result ergonomics (ADR-0216)** — rows are column-keyed objects;
   `result.stats` carries the 11 mutation counters (snake_case, zeros
   included; Neo4j's counting: labels per node, every property write); `single()` throws `ResultNotSingleError` on zero or >1 rows;
-  `consume()` returns `{ counters, namespace, queryType, elapsedMs,
+  `consume()` returns `{ counters, namespace, queryType, writeRouted, elapsedMs,
   parseMs, planMs, executeMs, bookmark }` (`elapsedMs` is engine-reported — parse,
   plan and run, ADR-0221; `parseMs`/`planMs`/`executeMs` are its phase
   split, ADR-0491 — three disjoint windows whose sum never exceeds the
@@ -204,7 +211,7 @@ shared (acyclic) reference binds at each place it appears.
 
 Full contract: `docs/api/javascript/spec.md` (types, errors, lifecycle,
 namespaces).
-- **Statement timeout (ADR-0692):** `conn.setStatementTimeout(ms)` bounds each statement on the connection (`0` clears; the default is none). A statement past it throws a `RelateError` (`query timed out after …`); the connection stays usable.
+- **Statement timeout (ADR-0692):** `conn.setStatementTimeout(ms)` bounds each statement on the connection (`0` clears; the default is none). A statement past it throws a `RelateError` (`query timed out after …`); the connection stays usable. The budget covers parsing and planning as well as execution (ADR-0979).
 - **Cancel (ADR-0906):** `conn.cancel()` ends the statement a `queryAsync` is running (from a timer or another handler); the promise rejects with `query cancelled` (code `Neo.ClientError.Transaction.TransactionTimedOut`). A cancel between statements does nothing, so repeat it until the promise settles; a no-op after `close()`.
 - **Read-only scope (ADR-0887):** `await conn.readOnly(() => ...)` runs the body with the connection armed read-only and restores the previous mode: a write is refused at admission with code `Neo.ClientError.Statement.AccessMode` (`42N02`), reads run, a transaction begun and ended inside is read-only, arming only narrows, and a read-only open keeps its own `42N18` refusal. Untrusted-query recipe: read-only scope + statement timeout + a row bound you apply.
 - **Bundle bytes open and clone (ADR-0835):** `Database.openBytes(bytes)` opens the store a `.rl` bundle's bytes carry (`Uint8Array` — a `Buffer` is one; anything else is a `TypeError`) as a read-only view — no host file, no lock, no filesystem touch on the source side; writes and checkpoints fail with the engine's read-only refusal (`kind: "WriteOnReadOnlyAccessDatabase"`). `Database.cloneFromBytes(bytes, dest)` publishes the same bytes into a new writable store at `dest` (suffix-inferred format — `.rl`/legacy `.cl` a bundle, anything else a Native directory; exclusive create; failure cleanup; a refused source never creates the destination); it returns no handle — `Database.open(dest)` afterwards. Malformed bytes throw the engine's `StorageError` (`not a Relate .rl bundle`), never an empty database. Runnable example: `docs/api/javascript/examples/bundle_bytes.js`.

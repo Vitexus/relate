@@ -106,7 +106,7 @@ fn interleaved_dirty_clean_rels_stay_one_shard() {
     let ids = graph.all_rel_ids();
     graph.begin_write().unwrap();
     for id in ids.into_iter().filter(|id| id % 2 == 0) {
-        graph.set_property_rel(id, "round", Value::Int(1));
+        graph.set_property_rel(id, "round", Value::Int(1)).unwrap();
     }
     let ts = apply_commit(&graph);
     checkpoint_at(&store, &graph, 0, ts, MAX_FILE).unwrap();
@@ -312,7 +312,9 @@ fn overlapping_legacy_parts_heal_on_next_checkpoint() {
 
     // A write far from the overlap still heals it: node 5 is held once.
     opened.begin_write().unwrap();
-    opened.set_property_node(2_000_000, "round", Value::Int(1));
+    opened
+        .set_property_node(2_000_000, "round", Value::Int(1))
+        .unwrap();
     let ts = apply_commit(&opened);
     checkpoint_at(&store, &opened, 0, ts, MAX_FILE).unwrap();
     assert_healed(&store, &opened);
@@ -455,7 +457,8 @@ fn file_without_rows_is_refused() {
     let store = memory_store();
     let graph = Graph::default();
     let mut owned = Vec::new();
-    let mut ctx = ShardWrite::new(&store, &graph, 1, 1, Rewrite::Coalesce, &mut owned);
+    let anchor = AnchorState::noop();
+    let mut ctx = ShardWrite::new(&store, &graph, 1, 1, Rewrite::Coalesce, &mut owned, &anchor);
     // Ids 7 and 8 get a new window [0, 4096), with no previous file.
     let err = coalesce::rewrite(&mut ctx, Kind::Node, Vec::new(), &[7, 8], &[], 4096).unwrap_err();
     assert!(matches!(err, Error::Storage(_)), "{err}");

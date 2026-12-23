@@ -82,7 +82,7 @@ serve(db, listener, config)?;           // blocking accept loop (diverges)
   `is_public` names those paths that skip the credential check. A query
   route stays authenticated even when `is_public` matches it.
 - Engine `Capacity` (the graph cap, the per-allocation 256 MiB expression
-  cap, ADR-0463, or the per-record 64 MiB WAL payload cap, ADR-0494) is
+  cap, ADR-0463, or the per-record WAL payload cap, 256 MiB by default, `RELATE_WAL_PAYLOAD_LIMIT`, ADR-0494, ADR-0650) is
   **507**. A `concurrent-logical-workspace-limit` refusal,
   and any retryable `ResourceLimit`, is **429**. A receipt adds
   `metrics.peakLogicalBytes` and `metrics.retryable`
@@ -307,6 +307,8 @@ statement rolls the fresh transaction back instead of leaking it.
 
 ### Statement timeout (ADR-0692)
 
+The budget bounds the whole statement, planning included: a statement still being parsed, bound or planned when the deadline passes (or a host cancel arrives) is stopped the same way and returns the same error, not only one that is executing (ADR-0979).
+
 Every statement runs under a wall-clock budget, enforced through the
 engine's `CancelToken` (ADR-0111): the request's `maxExecutionTime`
 (seconds), else the server default `--query-timeout-secs N`
@@ -436,7 +438,7 @@ a server error. No server-side flag silences it.
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `statement` | string | required | One Cypher statement |
-| `parameters` | object | none | `$name` bindings. The request's **Content-Type selects the parameter dialect** (ADR-0425): under `application/vnd.neo4j.query` (the legacy v1.0 alias) or its versioned family, including `.v1.0` and `.v1.2`, values may be plain JSON **or** the typed form `{"$type": …, "_value": …}` the official clients send (decoded by the one typed-value decoder shared with `relate pull`, ADR-0743; an object is typed only when its keys are exactly `$type` and `_value` — a user map with a `$type` key among others stays a map); under plain `application/json` values are plain JSON — an envelope-shaped object stays a user **map**, byte-for-byte what a real server delivers. A typed value binds the engine value its tag names, so a parameter keeps its Cypher type: a temporal payload (its ISO-8601 string) binds `DATE`/`TIME`/`LOCAL TIME`/`LOCAL DATETIME`/`ZONED DATETIME`/`DURATION`, a Point's EWKT string an engine point, a UUID its canonical hyphenated string a `UUID`, and a Vector its `coordinatesType`-declared kind (integer kinds keep integers); a non-finite Float is exactly `Infinity`/`-Infinity`/`NaN`. Numeric payloads are strings, a Point is the EWKT string (not the legacy `{coordinates, crs}` object), and a Vector requires its `coordinatesType` — any other payload shape, graph entities, `Base64`, `Unsupported` and unknown `$type`s are a **400** naming the parameter and tag. Other non-simple request Content-Types receive a **400** naming the accepted spellings; browser-simple or missing types are rejected by the guard described above |
+| `parameters` | object | none | `$name` bindings. The request's **Content-Type selects the parameter dialect** (ADR-0425): under `application/vnd.neo4j.query` (the legacy v1.0 alias) or its versioned family, including `.v1.0` and `.v1.2`, values may be plain JSON **or** the typed form `{"$type": …, "_value": …}` the official clients send (decoded by the one typed-value decoder shared with `relate pull`, ADR-0743; an object is typed only when its keys are exactly `$type` and `_value` — a user map with a `$type` key among others stays a map); under plain `application/json` values are plain JSON — an envelope-shaped object stays a user **map**, byte-for-byte what a real server delivers. A typed value binds the engine value its tag names, so a parameter keeps its Cypher type: a temporal payload (its ISO-8601 string) binds `DATE`/`TIME`/`LOCAL TIME`/`LOCAL DATETIME`/`ZONED DATETIME`/`DURATION`, a Point's EWKT string an engine point, a UUID its canonical hyphenated string a `UUID`, a `Base64` payload (standard padded base64) a byte array (ADR-0915), and a Vector its `coordinatesType`-declared kind (integer kinds keep integers); a non-finite Float is exactly `Infinity`/`-Infinity`/`NaN`. Numeric payloads are strings, a Point is the EWKT string (not the legacy `{coordinates, crs}` object), and a Vector requires its `coordinatesType` — any other payload shape, graph entities, `Unsupported` and unknown `$type`s are a **400** naming the parameter and tag. Other non-simple request Content-Types receive a **400** naming the accepted spellings; browser-simple or missing types are rejected by the guard described above |
 | `includeCounters` | boolean | `false` | Force the `counters` object onto the response |
 | `maxExecutionTime` | number (seconds) | server default (30 s) | The statement's time budget (ADR-0692; the Query API v2 field of the same name). It replaces the server default — shorter or longer — and `0` asks for no bound; the operator's `--query-timeout-max-secs` ceiling, when set, bounds every value. A negative, non-finite or non-numeric value is a **400**. A statement past its budget is cancelled and answers **408** (see [Statement timeout](#statement-timeout-adr-0692)). Also accepted on the transaction routes: on a begin it is the budget of each statement of the transaction (each with its own clock), on a later statement that statement's own |
 
@@ -684,11 +686,13 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   under `application/json` (ADR-0747); the typed request's `UUID`
   parameter tag binds a UUID (ADR-0743), so a parameter echoes under the
   same tag it arrived under.
-- Byte arrays (ADR-0327) — the engine's statement-scoped byte array enters
-  only through Bolt or a Rust `Value::Bytes` parameter, never through this
-  surface's JSON parameters. A result value holding one is a list of
-  integers 0–255 (a `List` of `Integer` when typed); byte arrays cannot be
-  stored as properties.
+- Byte arrays (ADR-0915) — a stored or returned byte array is standard
+  padded base64: a bare JSON string on the plain form, `{"$type": "Base64",
+  "_value": "AP8="}` on the typed form, and its column stamps `BINARY`. The
+  engine's byte array still enters only through Bolt or a Rust
+  `Value::Bytes` parameter: this surface's JSON parameters have no byte
+  array form. It stores as a node or relationship property; a list holding
+  one is the typed `TypeError`.
 - `counters` — the 11 snake_case mutation counters (zeros included); present
   when `includeCounters` was true **or** the statement updated the graph.
 - `bookmarks` — always the empty array; there is no bookmark manager.
@@ -760,9 +764,15 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   exact `Value` sweep and the binary companion each served, and the sweeps
   the filter-first pre-filter engaged, ADR-0894 — the companion's ids are approximate and its
   scores exact, recall set by the expansion factor, ADR-0801; the packed
-  matrix was deleted, ADR-0786), the ADR-0897 entries (`FulltextScanPostingsRead`,
-  `FulltextScanDocsScored`, `FulltextScanCorpusWarm` and
-  `FulltextScanCorpusBuilt` together on an operator that ran a fulltext scan;
+  matrix was deleted, ADR-0786), the ADR-0897 entries (the twelve `FulltextScan*` keys together on an operator that ran a fulltext scan:
+  `FulltextScanPostingsRead`, `FulltextScanDocsScored`, `FulltextScanCorpusWarm`,
+  `FulltextScanCorpusBuilt` (derived: the sum of the three build outcomes),
+  `FulltextScanCorpusCold`, `FulltextScanCorpusRebuilt`,
+  `FulltextScanCorpusStatementBuilt`, `FulltextScanCorpusDelta` (an exact-term
+  hit ranked from the stale cached corpus plus the edited documents, no build;
+  ADR-0973), `FulltextScanCorpusDocuments` and the
+  nanosecond build phases `FulltextScanBuildEnumerateNs`,
+  `FulltextScanBuildReadTokenizeNs`, `FulltextScanBuildAssembleNs`, ADR-0930;
   on a `COMBINE` operator `CombineFusedEntries`, `CombineFusedBytes` and a
   `CombineSources` list of per-source maps — `Source`, `Kind`, `Index`,
   `Candidates` and the `VectorScan*` or `FulltextScan*` keys of the source's
@@ -857,9 +867,18 @@ HTTP status and `code` by failure:
 | 400 | `42N18` | write against a read-only store |
 | 400 | `22N20` / `22N21` / `22N23` / `22N24` / `22G03` | a `point()` map rejection at its own site: dimension mismatch, unknown srid or crs, latitude out of range, non-finite coordinate, wrong-typed argument (code `Neo.ClientError.Statement.ArgumentError`, ADR-0559) |
 | 400 | `42000` | any other caller-facing engine error |
-| 507 | `42000` | engine `Capacity`: the graph cap, the 256 MiB expression cap, or the 64 MiB per-commit WAL payload cap (ADR-0494) — the message names the cap and, for the commit cap, the batching remedy (`CALL { … } IN TRANSACTIONS OF n ROWS` or client-side batches); never the generic 500. Inside a transaction the commit cap is refused on the statement that takes the transaction's redo over it (ADR-0604), so the reply carries the refusal, not the later commit |
+| 507 | `42000` | engine `Capacity`: the graph cap, the 256 MiB expression cap, or the per-commit WAL payload cap (256 MiB by default, `RELATE_WAL_PAYLOAD_LIMIT`, ADR-0494, ADR-0650) — the message names the cap and, for the commit cap, the batching remedy (`CALL { … } IN TRANSACTIONS OF n ROWS` or client-side batches); never the generic 500. Inside a transaction the commit cap is refused on the statement that takes the transaction's redo over it (ADR-0604), so the reply carries the refusal, not the later commit |
 | 500 | `50N42` | engine-internal error; the message is genericized per the ADR-0260 trust-boundary rule (OPLANE_REQ-00340359) |
 | 500 | `42000` | IO, storage and locked failures — the server's own failure, previously mis-filed as a 400; the message is genericized the same way |
+
+## Query input limits (ADR-0257)
+
+The `statement` of every request on the auto-commit and transaction routes is subject to two hard input limits, enforced in the engine's parser before planning or execution (the request-body cap is separate and larger by default):
+
+- **Query text size: 4 MiB (4 194 304 bytes).** The cap counts the UTF-8 bytes of one statement's text and is checked before lexing: a text of exactly 4 194 304 bytes is accepted, 4 194 305 bytes is refused.
+- **Nesting depth: 500.** Parser nesting (parenthesized expressions, list and map literals, `NOT` and unary-minus chains, function arguments, `CASE`, subqueries and similar) is capped at 500 levels; the front-end lowering boundary enforces the same cap again. The enclosing clause occupies levels of the 500, so the deepest nesting that is accepted depends on the construct and on the clauses around it (between 497 and 501 of the construct itself, for example 499 nested parentheses in `RETURN`), and one level more is refused.
+
+A refused statement is answered **400** with code `42N06` (the *malformed request body / Cypher syntax error* row of the table above) and a message that names the exceeded limit. In a managed transaction the transaction stays open for the client to close.
 
 ## Lifecycle
 

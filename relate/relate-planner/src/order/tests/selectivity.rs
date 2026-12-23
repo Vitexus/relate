@@ -2,7 +2,8 @@
 //! predicate narrows its endpoint's estimate as a [`Estimate::Scanned`] on
 //! the [`Basis::Default`] (never a measurement), and a measured level still outranks it.
 
-use relate_names::NamedToken;
+use relate_names::RelTypeId;
+use relate_names::{NamedToken, PropKeyId};
 
 use super::*;
 use crate::stats::{ContainsCount, PatternStats, Provenance, RowEstimate};
@@ -303,22 +304,32 @@ struct TieStub {
 }
 
 impl PatternStats for TieStub {
-    fn label_rows(&self, _: &NamedToken) -> Option<u64> {
+    fn label_rows(&self, _: &NamedToken<relate_names::LabelId>) -> Option<u64> {
         Some(1_000)
     }
-    fn equality_rows(&self, _: &NamedToken, _: &NamedToken, _: &Expr) -> Option<u64> {
+    fn equality_rows(
+        &self,
+        _: &NamedToken<relate_names::LabelId>,
+        _: &NamedToken<PropKeyId>,
+        _: &Expr,
+    ) -> Option<u64> {
         None
     }
-    fn contains_rows(&self, _: &NamedToken, _: &NamedToken, _: &Expr) -> Option<ContainsCount> {
+    fn contains_rows(
+        &self,
+        _: &NamedToken<relate_names::LabelId>,
+        _: &NamedToken<PropKeyId>,
+        _: &Expr,
+    ) -> Option<ContainsCount> {
         None
     }
-    fn rel_type_rows(&self, _: &NamedToken) -> Option<u64> {
+    fn rel_type_rows(&self, _: &NamedToken<RelTypeId>) -> Option<u64> {
         Some(5_000)
     }
     fn equality_estimate(
         &self,
-        _: &NamedToken,
-        property: &NamedToken,
+        _: &NamedToken<relate_names::LabelId>,
+        property: &NamedToken<PropKeyId>,
         _: &Expr,
     ) -> Option<RowEstimate> {
         self.city_rows

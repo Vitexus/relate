@@ -1,7 +1,7 @@
 //! Hop-degree and multi-hop walk cost pricing for pattern ordering.
 
-use relate_ir::{NodePattern, RelPattern};
-use relate_names::NamedToken;
+use relate_ir::{Direction, NodePattern, RelPattern};
+use relate_names::{NamedToken, RelTypeId};
 
 use crate::stats::{NoPatternStats, PatternStats};
 
@@ -28,7 +28,7 @@ pub(super) enum RelTypes<'a> {
     /// An untyped rel.
     None,
     /// Exactly one named type.
-    One(&'a NamedToken),
+    One(&'a NamedToken<RelTypeId>),
     /// An alternation (`[:A|B]`).
     Many,
 }
@@ -42,7 +42,7 @@ impl<'a> RelTypes<'a> {
         }
     }
 
-    pub(super) fn single(self) -> Option<&'a NamedToken> {
+    pub(super) fn single(self) -> Option<&'a NamedToken<RelTypeId>> {
         match self {
             Self::One(rel_type) => Some(rel_type),
             Self::None | Self::Many => None,
@@ -131,7 +131,8 @@ fn scale_degree(
     priced_degree(rows, hop, stats, hop_rows, scale).unwrap_or(rows)
 }
 
-/// One hop's fanout bound for a kernel's cost gate (LABS-991).
+/// One hop's fanout bound for a kernel's cost gate (LABS-991), over distinct
+/// seed nodes ([`HopRows::Seeds`]).
 ///
 /// Exactly-one-type rels ride their per-type priced degree when statistics can
 /// name one; untyped and alternated (`[:A|B]`) rels — and single-type hops
@@ -140,9 +141,7 @@ fn scale_degree(
 /// across a chain's hops) so the upper bound never under-approximates via
 /// per-type mean sums. A hop leaving the walk's seed on the rel's start side
 /// only: in-degree and undirected shapes have no histogram to ride and keep
-/// the input row count, as does a stats source with no histogram. Used by
-/// `relate-executor`'s kernel cost gate and the planner's
-/// `per_row_expand_cost` cross-clause cost.
+/// the input row count, as does a stats source with no histogram.
 pub fn apply_hop_bound(
     rows: u128,
     start: &NodePattern,
@@ -150,24 +149,45 @@ pub fn apply_hop_bound(
     seed_is_start: bool,
     stats: &dyn PatternStats,
 ) -> u128 {
-    let single = RelTypes::of(rel).single();
-    if let Some(priced) = single.and_then(|rel_type| {
-        priced_degree_for_type(
-            rows,
-            Hop::new(start, rel, seed_is_start),
-            rel_type,
-            stats,
-            HopRows::Seeds,
-            1,
-        )
-    }) {
+    hop_bound(
+        rows,
+        Hop::new(start, rel, seed_is_start),
+        stats,
+        HopRows::Seeds,
+    )
+}
+
+/// [`apply_hop_bound`] over a path multiset ([`HopRows::Paths`]) — without the
+/// distinct-seed edge-total clamp. Used when the input rows may repeat the same
+/// anchor node (e.g. two-pattern and non-distinct cross-clause nested
+/// expansion).
+pub(super) fn apply_path_hop_bound(
+    rows: u128,
+    start: &NodePattern,
+    rel: &RelPattern,
+    seed_is_start: bool,
+    stats: &dyn PatternStats,
+) -> u128 {
+    hop_bound(
+        rows,
+        Hop::new(start, rel, seed_is_start),
+        stats,
+        HopRows::Paths,
+    )
+}
+
+fn hop_bound(rows: u128, hop: Hop<'_>, stats: &dyn PatternStats, hop_rows: HopRows) -> u128 {
+    let single = RelTypes::of(hop.rel).single();
+    if let Some(priced) =
+        single.and_then(|rel_type| priced_degree_for_type(rows, hop, rel_type, stats, hop_rows, 1))
+    {
         return priced;
     }
-    if !seed_is_start {
+    if !hop.seed_is_start {
         return rows;
     }
     stats
-        .any_degree_tail(single.map(|(name, _)| name))
+        .any_degree_tail(single)
         .map_or(rows, |tail| rows.saturating_mul(u128::from(tail)))
 }
 
@@ -182,6 +202,20 @@ fn rel_type_rows_sum(rel: &RelPattern, stats: &dyn PatternStats) -> Option<u128>
         stats
             .rel_type_rows(rel_type)
             .map(|n| acc.saturating_add(u128::from(n)))
+    })
+}
+
+/// Direction-aware sum of `stats.rel_type_rows` across all listed types on
+/// `rel`, doubled when traversing `Direction::Both`.
+pub(super) fn rel_type_rows_total(
+    rel: &RelPattern,
+    dir: Direction,
+    stats: &dyn PatternStats,
+) -> Option<u128> {
+    let total = rel_type_rows_sum(rel, stats)?;
+    Some(match dir {
+        Direction::Both => total.saturating_mul(2),
+        Direction::Outgoing | Direction::Incoming => total,
     })
 }
 
@@ -209,7 +243,7 @@ fn priced_degree(
 fn priced_degree_for_type(
     rows: u128,
     hop: Hop<'_>,
-    rel_type: &NamedToken,
+    rel_type: &NamedToken<RelTypeId>,
     stats: &dyn PatternStats,
     hop_rows: HopRows,
     scale: u128,
@@ -305,15 +339,19 @@ fn default_unbounded_hops(min_hops: u32) -> u32 {
 /// or unbounded `*0..` / `*1..`), compounding [`HopRows::Seeds`] on the first
 /// hop and unclamped [`HopRows::Paths`] on subsequent hops so filtered vs
 /// unfiltered seed ratios are preserved across multi-hop walks.
-fn step_var_length(output: u128, hop: Hop<'_>, stats: &dyn PatternStats, scale: u128) -> u128 {
-    let max_h = hop
-        .rel
-        .max_hops
-        .unwrap_or_else(|| default_unbounded_hops(hop.rel.min_hops))
+pub(super) fn step_var_length(
+    output: u128,
+    hop: Hop<'_>,
+    stats: &dyn PatternStats,
+    scale: u128,
+) -> Option<u128> {
+    let (min_hops, max_hops) = hop.rel.quantification.bounds()?;
+    let max_h = max_hops
+        .unwrap_or_else(|| default_unbounded_hops(min_hops))
         .min(MAX_VARLEN_COST_HOPS);
-    let min_h = hop.rel.min_hops.min(max_h);
+    let min_h = min_hops.min(max_h);
     if max_h == 0 {
-        return output;
+        return Some(output);
     }
     let mut total = if min_h == 0 { output } else { 0 };
     let mut frontier = scale_degree(output, hop, stats, HopRows::Seeds, scale);
@@ -329,7 +367,7 @@ fn step_var_length(output: u128, hop: Hop<'_>, stats: &dyn PatternStats, scale: 
             total = total.saturating_add(frontier);
         }
     }
-    total
+    Some(total)
 }
 
 #[derive(Clone, Copy)]
@@ -359,8 +397,8 @@ fn walk_hops<'a>(
             total_work = total_work.saturating_add(output);
             break;
         }
-        if hop.rel.var_length {
-            output = step_var_length(output, hop, stats, scale);
+        if let Some(var_total) = step_var_length(output, hop, stats, scale) {
+            output = var_total;
             total_work = total_work.saturating_add(output);
             prev = None;
             continue;

@@ -1,6 +1,42 @@
 use super::*;
 use crate::redo::PullKind;
 
+#[derive(Clone, Copy)]
+enum ReplayClose {
+    Commit,
+    Abort,
+}
+
+struct ReplayGuard<'a> {
+    graph: &'a Graph,
+    commit_ts: u64,
+    close: ReplayClose,
+}
+
+impl<'a> ReplayGuard<'a> {
+    fn enter(graph: &'a Graph, commit_ts: u64) -> Result<Self> {
+        graph.begin_replay(commit_ts)?;
+        Ok(Self {
+            graph,
+            commit_ts,
+            close: ReplayClose::Abort,
+        })
+    }
+
+    fn commit(mut self) {
+        self.close = ReplayClose::Commit;
+    }
+}
+
+impl Drop for ReplayGuard<'_> {
+    fn drop(&mut self) {
+        match self.close {
+            ReplayClose::Commit => self.graph.end_write(self.commit_ts),
+            ReplayClose::Abort => self.graph.abort_write_at(self.commit_ts),
+        }
+    }
+}
+
 impl Graph {
     pub fn apply_redo(&self, ops: Vec<RedoOp>, commit_ts: u64) -> Result<()> {
         self.validate_redo_applicability(&ops, commit_ts)?;
@@ -54,15 +90,15 @@ impl Graph {
         commit_ts: u64,
         advance_pin: Option<PinHandle>,
     ) -> Result<()> {
-        self.in_write.store(true, Ordering::Release);
-        self.write_ts.store(commit_ts, Ordering::Release);
-        self.record_redo.store(false, Ordering::Release);
+        let guard = ReplayGuard::enter(self, commit_ts)?;
         // ADR-0850: the commit's relationship deletes are collected for
         // the reclaim pass below. Replay takes it too: a replayed
         // delete's chain is dead at the replay's own horizon, and
         // reclaiming it keeps a WAL-replayed adjacency identical to the
         // live writer's (and to a checkpoint rebuild's).
         let mut deleted = Vec::new();
+        let mut touched_nodes = Vec::new();
+        let mut touched_rels = Vec::new();
         for op in ops {
             match op {
                 RedoOp::CreateNode {
@@ -96,29 +132,37 @@ impl Graph {
                 RedoOp::DeleteNode { id } => {
                     self.delete_node(id, true)?;
                     self.drop_pull_identity(PullKind::Node, id);
+                    touched_nodes.push(id);
                 }
                 RedoOp::DeleteRel { id } => {
                     self.delete_rel(id);
                     self.drop_pull_identity(PullKind::Rel, id);
                     deleted.push(id);
+                    touched_rels.push(id);
                 }
                 RedoOp::SetNodeProp { id, key, value } => {
-                    self.set_property_node(id, &key, value);
+                    self.set_property_node(id, &key, value)?;
+                    touched_nodes.push(id);
                 }
                 RedoOp::RemoveNodeProp { id, key } => {
-                    self.set_property_node(id, &key, Value::Null);
+                    self.set_property_node(id, &key, Value::Null)?;
+                    touched_nodes.push(id);
                 }
                 RedoOp::SetRelProp { id, key, value } => {
-                    self.set_property_rel(id, &key, value);
+                    self.set_property_rel(id, &key, value)?;
+                    touched_rels.push(id);
                 }
                 RedoOp::RemoveRelProp { id, key } => {
-                    self.set_property_rel(id, &key, Value::Null);
+                    self.set_property_rel(id, &key, Value::Null)?;
+                    touched_rels.push(id);
                 }
                 RedoOp::AddLabels { id, labels } => {
                     self.add_labels(id, &labels);
+                    touched_nodes.push(id);
                 }
                 RedoOp::RemoveLabels { id, labels } => {
                     self.remove_labels(id, &labels);
+                    touched_nodes.push(id);
                 }
                 RedoOp::CreateIndex {
                     name,
@@ -136,19 +180,7 @@ impl Graph {
                 }
                 RedoOp::DropIndex { name } => {
                     self.note_schema_change();
-                    self.catalog.lock().unwrap().drop_index(&name);
-                    let removed = {
-                        let mut theater = self.theater.lock().unwrap();
-                        theater.index_options.remove(&name);
-                        theater.index_details.remove(&name)
-                    };
-                    if let Some(detail) = removed {
-                        self.drop_detail(&detail);
-                        self.fulltext_drop_detail(&detail);
-                        self.refresh_index_charge();
-                        self.recompute_used();
-                    }
-                    self.invalidate_schema_snapshot();
+                    self.drop_named_index(&name);
                 }
                 RedoOp::CreateConstraint {
                     name,
@@ -172,15 +204,7 @@ impl Graph {
                 }
                 RedoOp::DropConstraint { name } => {
                     self.note_schema_change();
-                    self.catalog.lock().unwrap().drop_constraint(&name);
-                    self.theater
-                        .lock()
-                        .unwrap()
-                        .derived_constraints
-                        .remove(&name);
-                    self.legacy_unenforced.lock().unwrap().remove(&name);
-                    self.constraint_keys_drop(&name);
-                    self.invalidate_schema_snapshot();
+                    self.drop_named_constraint(&name);
                 }
                 RedoOp::CatalogDerivedConstraint { constraint } => {
                     self.note_schema_change();
@@ -225,23 +249,11 @@ impl Graph {
                     detail,
                     options,
                 } => {
-                    self.note_schema_change();
                     // Decode before mutating: a corrupted op is an error,
                     // never a silently dropped index detail/options entry.
                     let options = redo::props_from_json(&options)?;
-                    // The typed detail is the only op that knows whether its
-                    // labels are node labels or relationship types; the
-                    // catalog's `CreateIndex` row is entity-kind-blind.
-                    self.record_schema_names(detail.relationship, detail.labels.iter().cloned());
-                    {
-                        let mut theater = self.theater.lock().unwrap();
-                        theater.index_details.insert(name.clone(), detail.clone());
-                        theater.index_options.insert(name, options);
-                    }
-                    self.refresh_index_charge();
-                    self.materialize_detail(&detail);
-                    self.recompute_used();
-                    self.invalidate_schema_snapshot();
+                    self.note_schema_change();
+                    self.install_index_detail(name, detail, options);
                 }
                 RedoOp::PutDatabase {
                     name,
@@ -285,22 +297,19 @@ impl Graph {
                 }
             }
         }
-        self.end_write(commit_ts);
-        self.record_redo.store(true, Ordering::Release);
+        guard.commit();
         // Defer any pin-advance error until after both reclaim passes finish so
         // commit-time deletes and label suspects are still drained before
         // surfacing the failure (ADR-0595, ADR-0850).
         let pin_result = advance_pin.map_or(Ok(()), |pin| self.pin_slots.advance(pin, commit_ts));
-        // ADR-0850: reclaim this commit's relationship deletes no pinned
-        // snapshot can still see — after the window's end published the
-        // commit ts, so the horizon reads it.
-        self.reclaim_unpinned_rel_deletes(&deleted);
-        // ADR-0595: reclaim the label postings the removal sites
-        // suspected — here, the single-writer apply's tail, after every
-        // op of this commit is installed, so no concurrent `index_add`
-        // can race the removal. An empty candidate set is one horizon
-        // read.
-        self.drain_label_suspects();
+        self.reclaim_commit_tail(
+            &deleted,
+            super::reclaim::TouchedEntities {
+                commit_ts,
+                nodes: &touched_nodes,
+                rels: &touched_rels,
+            },
+        );
         pin_result
     }
 }

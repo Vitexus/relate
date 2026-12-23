@@ -298,6 +298,9 @@ pub(crate) struct CheckpointBusy<'a> {
 
 enum BusyOwner<'a> {
     Borrowed(&'a Shared),
+    // The rotation checkpoint moves its guard into its own thread: a
+    // native-only path, so the wasm32 build never constructs this.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Owned(Arc<Shared>),
 }
 
@@ -348,6 +351,7 @@ pub(crate) fn try_begin_checkpoint(shared: &Shared) -> Option<CheckpointBusy<'_>
 
 /// [`try_begin_checkpoint`] for a caller that hands the guard to a spawned
 /// thread, so it must own its `Shared`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn try_begin_checkpoint_owned(shared: &Arc<Shared>) -> Option<CheckpointBusy<'static>> {
     mark_busy(shared).then(|| CheckpointBusy {
         shared: BusyOwner::Owned(Arc::clone(shared)),
@@ -490,15 +494,18 @@ fn pin_dump_and_recycle(shared: &Shared, trigger: Trigger) -> Result<()> {
         None
     };
     drop(publication);
-    if let Some((_pin, cut)) = cut {
+    let dumped = if let Some((_pin, cut)) = cut {
         // The dump reads rows at the cut's snapshot timestamp from the
         // pinned graph and everything else from its image — the ontology
         // document and the rewrite policy included, frozen in the cut. A
         // failure hands the image's dirty ids back, so the next checkpoint
         // still covers them.
         checkpoint_at_image(&shared.store, &cut)?;
-    }
-    recycle_and_gc(shared, lsn)
+        true
+    } else {
+        false
+    };
+    recycle_and_gc(shared, lsn, dumped)
 }
 
 /// The no-op checkpoint verdict (ADR-0646's skip, the one home): the WAL
@@ -513,12 +520,27 @@ fn nothing_to_publish(shared: &Shared) -> Result<bool> {
     Ok(!pending && relate_storage::has_published_snapshot(&shared.store)?)
 }
 
-fn recycle_and_gc(shared: &Shared, lsn: u64) -> Result<()> {
+fn recycle_and_gc(shared: &Shared, lsn: u64, dumped: bool) -> Result<()> {
     {
         let mut wal = shared.wal.lock()?;
         wal.recycle(lsn)?;
     }
-    shared.graph.gc_versions();
+    if dumped {
+        shared.graph.note_checkpoint_id_floor();
+        shared.graph.gc_versions();
+    } else {
+        // Recycle-only checkpoint on a non-durable store: unpinned commits
+        // already reclaimed their own MVCC versions at commit time, so only
+        // run the O(graph) `gc_versions` walk when a pinned commit deferred
+        // garbage. Clear dirty marks when no published snapshot exists so
+        // they cannot accumulate across repeated writes.
+        if !relate_storage::has_published_snapshot(&shared.store)? {
+            shared.graph.clear_dirty_ids();
+        }
+        if shared.graph.has_pinned_garbage() {
+            shared.graph.gc_versions();
+        }
+    }
     Ok(())
 }
 

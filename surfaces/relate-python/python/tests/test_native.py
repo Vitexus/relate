@@ -86,6 +86,40 @@ def test_execute_phase_timing_split():
     assert result.parse_ms + result.plan_ms + result.execute_ms <= result.elapsed_ms
 
 
+def test_execute_plan_cache_outcome_transitions():
+    # LABS-1120 / REL8-1426: QueryResult.plan_cache reports the ADR-0503
+    # cache outcome ("miss", "hit-raw-fastpath", "hit-template", "replan",
+    # "bypassed").
+    db = Database()
+    db.execute("CREATE (:Item {id: 1, name: 'widget'})")
+    db.execute("CREATE INDEX item_id FOR (n:Item) ON (n.id)")
+
+    # 1. First execution -> "miss"
+    r1 = db.execute("MATCH (n:Item {id: $id}) RETURN n.name", {"id": 1})
+    assert r1.plan_cache == "miss"
+
+    # 2. Second execution of exact same statement -> "hit-raw-fastpath"
+    r2 = db.execute("MATCH (n:Item {id: $id}) RETURN n.name", {"id": 1})
+    assert r2.plan_cache == "hit-raw-fastpath"
+
+    # 3. Same template with a different literal -> "hit-template"
+    t1 = db.execute("RETURN 10 AS x")
+    assert t1.plan_cache == "miss"
+    t2 = db.execute("RETURN 20 AS x")
+    assert t2.plan_cache == "hit-template"
+
+    # 4. After DDL invalidation on a cached statement -> "replan"
+    db.execute("CREATE INDEX item_name FOR (n:Item) ON (n.name)")
+    r3 = db.execute("MATCH (n:Item {id: $id}) RETURN n.name", {"id": 1})
+    assert r3.plan_cache == "replan"
+
+    # 5. Classification / bypass -> "bypassed"
+    cls = db.classify("RETURN 1")
+    assert cls.plan_cache == "bypassed"
+    byp = db.execute("RETURN 1", {"__AUTO_INT_0__": 1})
+    assert byp.plan_cache == "bypassed"
+
+
 def test_execute_error_raises_runtime_error():
     db = Database()
     with pytest.raises(RuntimeError):
@@ -268,10 +302,29 @@ def test_preview_keyword_survives_reset(monkeypatch):
     assert _preview_rows(db) == ["relate.preview.ontology"]
 
 
-def test_preview_keyword_rejects_an_unknown_name(monkeypatch):
+def test_preview_unknown_name_warns_and_keeps_valid_features(monkeypatch, tmp_path, capfd):
     monkeypatch.delenv("RELATE_PREVIEW", raising=False)
-    with pytest.raises(Exception, match="unknown preview feature 'nope'"):
-        Database(":memory:", preview="nope")
+    db = Database(":memory:", preview="ontology,nope")
+    err = capfd.readouterr().err
+    assert _preview_rows(db) == ["relate.preview.ontology"]
+    assert "warning:" in err and "unknown preview feature 'nope'" in err
+
+    monkeypatch.setenv("RELATE_PREVIEW", "ontology,env_nope")
+    env_db = Database(":memory:")
+    err = capfd.readouterr().err
+    assert _preview_rows(env_db) == ["relate.preview.ontology"]
+    assert "warning:" in err and "unknown preview feature 'env_nope'" in err
+    assert "RELATE_PREVIEW" in err
+
+    monkeypatch.delenv("RELATE_PREVIEW", raising=False)
+    store = tmp_path / "cfg_store"
+    store.mkdir()
+    (store / "relate.yaml").write_text("version: 1\npreview:\n  - ontology\n  - cfg_nope\n")
+    cfg_db = Database(str(store))
+    err = capfd.readouterr().err
+    assert _preview_rows(cfg_db) == ["relate.preview.ontology"]
+    assert err.count("unknown preview feature 'cfg_nope'") == 1
+    assert "relate.yaml" in err
 
 
 def test_connect_forwards_the_preview_keyword(monkeypatch):

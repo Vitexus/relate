@@ -27,11 +27,17 @@
 //!
 //! Neither shape runs a nested statement pass, so neither consumes the
 //! nested-evaluation budget (ADR-0395).
+//!
+//! Two entry points: [`as_expression_body`] normalises a definition's body when
+//! it is registered, turning a braced `{ RETURN <expr> LIMIT 1 }` function
+//! body into the expression body `= <expr>` (ADR-0924), and `expand_call`
+//! expands a call of an eligible function at its call site: the resolved
+//! body, or the written body resolved there (ADR-0925).
 
 use relate_names::SmallName;
 use relate_parser::{
-    Expr, ExprEdge, ExprEdgeMut, ExprKind, FunctionCallExpr, LabelExpr, ListComprehensionExpr,
-    LiteralValue, LocalParam,
+    Expr, ExprEdge, ExprEdgeMut, ExprKind, FunctionCallExpr, ListComprehensionExpr, LiteralValue,
+    LocalCallableKind, LocalDefinitionBody, LocalParam,
 };
 
 use relate_core::Result;
@@ -57,6 +63,19 @@ pub(super) fn inlinable(body: &Expr, params: &[LocalParam]) -> bool {
     params.len() <= MAX_INLINE_PARAMS
         && params.iter().all(|param| param.type_expr.is_none())
         && inlinable_body(body, params)
+}
+
+/// Whether every edge of `expr` is an expression edge satisfying `child` or a
+/// dynamic-free label edge (rejecting dynamic labels, patterns and subqueries).
+fn edges_satisfy(expr: &Expr, child: &mut impl FnMut(&Expr) -> bool) -> bool {
+    expr.try_for_each_edge(|edge| match edge {
+        ExprEdge::Expr(c) if child(c) => Ok(()),
+        ExprEdge::Label(label) if !label.contains_dynamic() => Ok(()),
+        ExprEdge::Expr(_) | ExprEdge::Label(_) | ExprEdge::Pattern(_) | ExprEdge::Subquery(_) => {
+            Err(())
+        }
+    })
+    .is_ok()
 }
 
 fn inlinable_body(body: &Expr, params: &[LocalParam]) -> bool {
@@ -91,28 +110,7 @@ fn inlinable_body(body: &Expr, params: &[LocalParam]) -> bool {
         // and every form not listed above.
         _ => false,
     };
-    node_ok
-        && body
-            .try_for_each_edge(|edge| match edge {
-                ExprEdge::Expr(child) if inlinable_body(child, params) => Ok(()),
-                ExprEdge::Label(label) if label_is_static(label) => Ok(()),
-                ExprEdge::Expr(_)
-                | ExprEdge::Label(_)
-                | ExprEdge::Pattern(_)
-                | ExprEdge::Subquery(_) => Err(()),
-            })
-            .is_ok()
-}
-
-/// A label expression made of names only: no `$(…)` atom, so it carries no
-/// expression (and no variable) of its own.
-fn label_is_static(label: &LabelExpr) -> bool {
-    match label {
-        LabelExpr::Label(_) | LabelExpr::Wildcard => true,
-        LabelExpr::Dynamic(_) => false,
-        LabelExpr::Not(inner) => label_is_static(inner),
-        LabelExpr::And(parts) | LabelExpr::Or(parts) => parts.iter().all(label_is_static),
-    }
+    node_ok && edges_satisfy(body, &mut |child| inlinable_body(child, params))
 }
 
 /// The most parameters an inlined function may declare.
@@ -147,15 +145,7 @@ fn evaluates_conditionally(body: &Expr) -> bool {
         ExprKind::FunctionCall(call) => call.name.with_str(|n| n.eq_ignore_ascii_case("coalesce")),
         _ => false,
     };
-    here || body
-        .try_for_each_edge(|edge| match edge {
-            ExprEdge::Expr(child) if evaluates_conditionally(child) => Err(()),
-            ExprEdge::Expr(_)
-            | ExprEdge::Label(_)
-            | ExprEdge::Pattern(_)
-            | ExprEdge::Subquery(_) => Ok(()),
-        })
-        .is_err()
+    here || !edges_satisfy(body, &mut |child| !evaluates_conditionally(child))
 }
 
 /// Calls `visit` on `expr` and every expression below it, pre-order. The one
@@ -195,7 +185,7 @@ fn collect_variables(expr: &Expr, out: &mut IdentHashSet<SmallName>) {
 /// The node count of `expr`: what one substituted copy of it adds to the
 /// expansion budget (the same one-per-expression-node unit `body_weight`
 /// charges for an expression body).
-fn node_count(expr: &Expr) -> u32 {
+pub(super) fn node_count(expr: &Expr) -> u32 {
     let mut count = 0u32;
     for_each_node(expr, &mut |_| count = count.saturating_add(1));
     count
@@ -208,17 +198,7 @@ fn is_closed(arg: &Expr) -> bool {
     // A map projection's bare item (`m{x}`) reads the scope by name and is
     // no `Expr` edge, so a binder could capture it: the argument keeps the
     // subquery rewrite (the same exclusion `inlinable` makes for a body).
-    if matches!(&arg.kind, ExprKind::MapProjection(_)) {
-        return false;
-    }
-    arg.try_for_each_edge(|edge| match edge {
-        ExprEdge::Expr(child) if is_closed(child) => Ok(()),
-        ExprEdge::Label(label) if label_is_static(label) => Ok(()),
-        ExprEdge::Expr(_) | ExprEdge::Label(_) | ExprEdge::Pattern(_) | ExprEdge::Subquery(_) => {
-            Err(())
-        }
-    })
-    .is_ok()
+    !matches!(&arg.kind, ExprKind::MapProjection(_)) && edges_satisfy(arg, &mut is_closed)
 }
 
 /// An argument whose duplication into several uses is unobservable: pure
@@ -232,7 +212,9 @@ fn is_trivial(arg: &Expr) -> bool {
         ExprKind::Literal(LiteralValue::String(text)) => text.len() <= MAX_SUBSTITUTED_STRING,
         ExprKind::Variable(_) | ExprKind::Literal(_) | ExprKind::Parameter(_) => true,
         ExprKind::Paren(inner) => is_trivial(inner),
-        ExprKind::Property(access) => access.key_expr.is_none() && is_trivial(&access.expr),
+        ExprKind::Property(access) => {
+            access.static_property().is_some() && is_trivial(&access.expr)
+        }
         _ => false,
     }
 }
@@ -256,59 +238,109 @@ fn substitute(expr: &mut Expr, map: &[(SmallName, Expr)]) {
     });
 }
 
-impl Resolver {
-    /// The expansion of one call of an [`inlinable`] body with its completed
-    /// argument list: trivial arguments substituted (each copy charged to
-    /// the expansion budget), every other argument bound once by a
-    /// fresh-named one-element comprehension (nested in argument order, so
-    /// evaluation order matches the call). `None` leaves the call to the
-    /// subquery rewrite: an argument holding a pattern or subquery, or more
-    /// bound arguments than [`MAX_BOUND_ARGS`] (each is one nesting level).
-    pub(super) fn inline_function_body(
-        &mut self,
-        params: &[LocalParam],
-        body: &Expr,
-        args: &[Expr],
-    ) -> Result<Option<Expr>> {
-        // An aggregate argument stays inside the subquery of the rewrite:
-        // bound by a comprehension it would become an aggregate item of the
-        // enclosing projection and regroup it.
-        if !args.iter().all(is_closed) || args.iter().any(crate::agg::contains_aggregation_anywhere)
-        {
-            return Ok(None);
+/// The body a function is registered with: a braced `{ RETURN <expr> [AS a]
+/// LIMIT 1 }` body becomes the expression body `= <expr>` and takes the
+/// inline path (ADR-0924); every other body, and every procedure, is
+/// returned unchanged.
+///
+/// The shape that qualifies is `validate::plain_single_row`'s, its one home.
+/// Such a body emits exactly one row holding `<expr>`; the alias is not
+/// visible outside the body, so it is dropped.
+pub(super) fn as_expression_body(
+    kind: LocalCallableKind,
+    body: LocalDefinitionBody,
+) -> LocalDefinitionBody {
+    if let (LocalCallableKind::Function, LocalDefinitionBody::Query(query)) = (kind, &body) {
+        if let Some(expr) = super::validate::plain_single_row(query) {
+            return LocalDefinitionBody::Expression(expr.clone());
         }
-        let conditional = evaluates_conditionally(body);
-        let uses: Vec<u32> = params.iter().map(|p| uses_of(body, &p.name)).collect();
-        // Decided last argument first: a substituted argument is evaluated
-        // inside the body, after every bound one, so a fallible argument
-        // with a bound argument after it is bound too, keeping the failure
-        // that call order would observe first.
-        let mut substituted = vec![false; args.len()];
-        let mut later_bound = false;
-        for i in (0..args.len()).rev() {
-            substituted[i] = uses[i] > 0
-                && is_trivial(&args[i])
-                && !(is_fallible(&args[i]) && (conditional || later_bound));
-            later_bound |= !substituted[i];
+    }
+    body
+}
+
+/// A call's parameters paired with the arguments bound to them, so the
+/// two lists cannot be read out of step.
+type ParamArgs<'a> = [(&'a LocalParam, &'a Expr)];
+
+/// How one argument enters the expansion.
+#[derive(Clone, Copy)]
+enum Binding {
+    /// Substituted into the body's `uses` reads of its parameter.
+    Substitute { uses: u32 },
+    /// Evaluated once under a fresh name.
+    Bind,
+}
+
+/// What a call of a function becomes.
+pub(super) enum Expanded {
+    /// An expression standing where the call was written.
+    Expression(Expr),
+    /// The call stays a subquery; the completed arguments, for its rewrite.
+    Subquery(Vec<Expr>),
+}
+
+/// Whether every argument can ride the expansion: closed (no pattern,
+/// subquery, map projection or dynamic label) and aggregate-free. An
+/// aggregate argument stays inside the subquery of the rewrite: bound by a
+/// comprehension it would become an aggregate item of the enclosing
+/// projection and regroup it.
+fn arguments_expand(args: &[Expr]) -> bool {
+    args.iter().all(is_closed) && !args.iter().any(crate::agg::contains_aggregation_anywhere)
+}
+
+/// How each argument enters `body`.
+///
+/// Decided last argument first: a substituted argument is evaluated inside
+/// the body, after every bound one, so a fallible argument with a bound
+/// argument after it is bound too, keeping the failure that call order
+/// would observe first. An unused parameter still evaluates its argument
+/// once (an undefined variable or a failing read is an error today), so it
+/// is bound, not dropped.
+fn substitution_plan(pairs: &ParamArgs<'_>, body: &Expr) -> Vec<Binding> {
+    let conditional = evaluates_conditionally(body);
+    let mut plan = vec![Binding::Bind; pairs.len()];
+    let mut later_bound = false;
+    for (i, (param, arg)) in pairs.iter().enumerate().rev() {
+        let uses = uses_of(body, &param.name);
+        let substitute =
+            uses > 0 && is_trivial(arg) && !(is_fallible(arg) && (conditional || later_bound));
+        if substitute {
+            plan[i] = Binding::Substitute { uses };
         }
-        if substituted.iter().filter(|&&s| !s).count() > MAX_BOUND_ARGS {
-            return Ok(None);
-        }
-        let mut mentioned = IdentHashSet::default();
-        for arg in args {
-            collect_variables(arg, &mut mentioned);
-        }
-        let mut map: Vec<(SmallName, Expr)> = Vec::with_capacity(params.len());
-        let mut bound: Vec<(SmallName, Expr)> = Vec::new();
-        for (i, (param, arg)) in params.iter().zip(args).enumerate() {
-            // An unused parameter still evaluates its argument once (an
-            // undefined variable or a failing read is an error today), so
-            // it is bound, not dropped.
-            if substituted[i] {
-                self.charge_weight(uses[i].saturating_mul(node_count(arg)))?;
+        later_bound |= !substitute;
+    }
+    plan
+}
+
+/// Whether the plan binds no more arguments than [`MAX_BOUND_ARGS`]: each
+/// bound argument is one comprehension nesting level of the expansion.
+fn within_bound_cap(plan: &[Binding]) -> bool {
+    plan.iter().filter(|b| matches!(b, Binding::Bind)).count() <= MAX_BOUND_ARGS
+}
+
+/// `body` with every parameter replaced: a substituted argument by its
+/// expression (each copy charged to the expansion budget), a bound one by a
+/// fresh variable, returned beside its argument for [`wrap_bindings`].
+fn bind_arguments(
+    resolver: &mut Resolver,
+    pairs: &ParamArgs<'_>,
+    body: &Expr,
+    plan: &[Binding],
+) -> Result<(Expr, Vec<(SmallName, Expr)>)> {
+    let mut mentioned = IdentHashSet::default();
+    for (_, arg) in pairs {
+        collect_variables(arg, &mut mentioned);
+    }
+    let mut map: Vec<(SmallName, Expr)> = Vec::with_capacity(pairs.len());
+    let mut bound: Vec<(SmallName, Expr)> = Vec::new();
+    for (&(param, arg), binding) in pairs.iter().zip(plan) {
+        match *binding {
+            Binding::Substitute { uses } => {
+                resolver.charge_weight(uses.saturating_mul(node_count(arg)))?;
                 map.push((param.name.clone(), arg.clone()));
-            } else {
-                let temp = self.next_internal_name_avoiding(&mentioned);
+            }
+            Binding::Bind => {
+                let temp = resolver.next_internal_name_avoiding(&mentioned);
                 map.push((
                     param.name.clone(),
                     Expr::unspanned(ExprKind::Variable(temp.clone())),
@@ -316,23 +348,89 @@ impl Resolver {
                 bound.push((temp, arg.clone()));
             }
         }
-        let mut expanded = body.clone();
-        substitute(&mut expanded, &map);
-        for (temp, arg) in bound.into_iter().rev() {
-            expanded = Expr::unspanned(ExprKind::FunctionCall(FunctionCallExpr {
-                name: "head".into(),
-                args: vec![Expr::unspanned(ExprKind::ListComprehension(Box::new(
-                    ListComprehensionExpr {
-                        variable: temp,
-                        list_expr: Expr::unspanned(ExprKind::List(vec![arg])),
-                        where_expr: None,
-                        map_expr: Some(expanded),
-                    },
-                )))],
-                distinct: false,
-            }));
+    }
+    let mut expanded = body.clone();
+    substitute(&mut expanded, &map);
+    Ok((expanded, bound))
+}
+
+/// `expanded` under the argument bindings, nested in argument order so
+/// evaluation order matches the call: `head([_lcN IN [<arg>] | …])`.
+fn wrap_bindings(bound: Vec<(SmallName, Expr)>, mut expanded: Expr) -> Expr {
+    for (temp, arg) in bound.into_iter().rev() {
+        expanded = Expr::unspanned(ExprKind::FunctionCall(FunctionCallExpr {
+            name: "head".into(),
+            args: vec![Expr::unspanned(ExprKind::ListComprehension(Box::new(
+                ListComprehensionExpr {
+                    variable: temp,
+                    list_expr: Expr::unspanned(ExprKind::List(vec![arg])),
+                    where_expr: None,
+                    map_expr: Some(expanded),
+                },
+            )))],
+            distinct: false,
+        }));
+    }
+    expanded
+}
+
+impl Resolver {
+    /// What a call of `callable` becomes: its body expanded into the call
+    /// site when its [`CallableBody`] says so, else the call stays a
+    /// subquery. Arguments are completed (arity, defaults, the static type
+    /// check) once, first; a call that stays a subquery hands the completed
+    /// arguments to its rewrite.
+    pub(super) fn expand_call(
+        &mut self,
+        callable: &super::Callable,
+        args: Vec<Expr>,
+    ) -> Result<Expanded> {
+        let args = super::rewrite::complete_args(&callable.name, &callable.params, args)?;
+        Ok(match self.expand_completed(callable, &args)? {
+            Some(expanded) => Expanded::Expression(expanded),
+            None => Expanded::Subquery(args),
+        })
+    }
+
+    /// The expansion of one call with its completed argument list: the
+    /// arguments bound or substituted per the body's plan, a written body
+    /// resolved over the fresh names against the definitions visible where
+    /// it was defined, and the bindings wrapped around the result. The
+    /// arguments never pass through the resolver again (they were resolved
+    /// at the call), and a written body's own subquery calls read only the
+    /// fresh names, so nothing a caller wrote is captured. `None` leaves the
+    /// call to the subquery rewrite: a subquery body, an argument that is not
+    /// expandable ([`arguments_expand`]: a pattern, subquery, map
+    /// projection, dynamic label or aggregate), or more bound arguments than
+    /// [`MAX_BOUND_ARGS`] (each is one nesting level).
+    fn expand_completed(
+        &mut self,
+        callable: &super::Callable,
+        args: &[Expr],
+    ) -> Result<Option<Expr>> {
+        if callable.params.len() != args.len() {
+            return Err(relate_core::Error::internal(
+                "a local function call reached its expansion with an incomplete argument list",
+            ));
         }
-        Ok(Some(expanded))
+        let pairs: Vec<_> = callable.params.iter().zip(args).collect();
+        let (body, plan, visible) = match &callable.body {
+            super::CallableBody::Inline(body) => (body, substitution_plan(&pairs, body), None),
+            super::CallableBody::Authored { written, .. } => (
+                &written.expr,
+                vec![Binding::Bind; pairs.len()],
+                Some(written.visible.as_slice()),
+            ),
+            super::CallableBody::Subquery(_) => return Ok(None),
+        };
+        if !arguments_expand(args) || !within_bound_cap(&plan) {
+            return Ok(None);
+        }
+        let (mut expanded, bindings) = bind_arguments(self, &pairs, body, &plan)?;
+        if let Some(visible) = visible {
+            self.resolve_within(visible, &mut expanded)?;
+        }
+        Ok(Some(wrap_bindings(bindings, expanded)))
     }
 }
 
@@ -348,6 +446,21 @@ mod tests {
                 default: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_procedure_body_is_never_an_expression_body() {
+        // Only a function's braced `RETURN … LIMIT 1` is the expression
+        // `= <expr>`; the same body of a procedure keeps its rows.
+        let stmt = relate_parser::parse(
+            "DEFINE PROCEDURE p(x) :: (a) { RETURN x AS a LIMIT 1 } CALL p(1) YIELD a RETURN a",
+        )
+        .expect("parses");
+        let definition = &stmt.definitions[0];
+        assert!(matches!(
+            as_expression_body(definition.kind, definition.body.clone()),
+            LocalDefinitionBody::Query(_)
+        ));
     }
 
     #[test]

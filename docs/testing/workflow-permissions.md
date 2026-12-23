@@ -93,7 +93,7 @@ file carries no `permissions:` block at all. Verify with
 default, and the jobs that need more carry their own blocks: in
 `.github/workflows/ci.yml` the five job-level blocks are `adr-numbers`
 (`contents: read`), `query-latency` (`actions: read`, `contents: read`),
-and the three PR-comment jobs — `loadtest-baselines`, `memory-controls`,
+the public-API gate jobs `c-abi-diff` and `api-semver` (`checks: read`, `contents: read`, `pull-requests: read`, for the approval-label lookup, ADR-0960), and the three PR-comment jobs — `loadtest-baselines`, `memory-controls`,
 `memory-shape` — which add `pull-requests: write` for the comparison
 comment.
 
@@ -137,7 +137,8 @@ run against the feature branch can exercise them early; see
 
 | Group | Workflows (schedule, first live run post-merge) |
 | --- | --- |
-| Nightly | `proptest-nightly.yml` (03:00 UTC), `graph-examples-nightly.yml` (03:17 UTC), `background-cadences.yml` nightly legs (03:30 UTC), `jepsen.yml` (04:50 UTC) |
+| Nightly | `proptest-nightly.yml` (03:00 UTC), `graph-examples-nightly.yml` (03:17 UTC), `metamorphic-nightly.yml` (03:40 UTC, `issues: write` for its one tracking issue), `plan-work-fuzz-nightly.yml` (04:10 UTC, read-only), `background-cadences.yml` nightly legs (03:30 UTC), `jepsen.yml` (04:50 UTC) |
+| Weekly | `unchecked-invariants.yml` (Sundays 02:20 UTC, read-only) |
 | Cadence | `stellar-nightshift.yml` (hourly, 01:00–06:00 UTC), `background-cadences.yml` 6-hourly legs (:17), `cargo-deny.yml` (Mondays 06:00 UTC — new in the branch, its first live run ever) |
 | Release chain | `release.yml` (next dispatch; chains `release-notes.yml`, and optionally `publish-registries.yml`, whose default path is a direct dispatch against the tag), `release-extensions.yml` (next package release; chains `publish-extensions-json.yml`), `publish-releases-json.yml` |
 

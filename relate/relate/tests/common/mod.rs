@@ -10,9 +10,11 @@
 
 pub mod builtin_arguments;
 pub mod bundle_bytes;
+pub mod cancel;
 pub mod ce_errors;
 pub mod checkpoint;
 pub mod companion;
+pub mod deny_list;
 pub mod env_seam;
 pub mod exists_matrix;
 pub mod fixtures;
@@ -24,6 +26,8 @@ pub mod plan;
 pub mod rows;
 pub mod show_variants;
 pub mod store;
+pub mod tracking_codec;
 pub mod values;
 pub mod vault;
 pub mod vector;
+pub mod vector_cancel;

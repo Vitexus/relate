@@ -24,17 +24,20 @@
 //!
 //! The scan reads posting lists, never a per-document token walk
 //! (ADR-0778): each clause's terms resolve through the addressed fields'
-//! postings, the boolean sets combine, and only the surviving documents
-//! score — an absent term costs one map miss per field, a selective term
-//! costs its matches, whatever the index's size.
+//! postings, one k-way merge of the clauses' document-ordered streams
+//! admits each document by the boolean algebra and scores only the
+//! admitted ones into the top window ([`merge`]) — an absent term costs
+//! one map miss per field, a selective term costs its matches, whatever
+//! the index's size.
 //!
 //! The query syntax accepts the forms `docs/reference/cypher-syntax.md`
 //! documents — terms, exact phrases (`"alpha beta"`), boolean operators,
-//! property prefixes, fuzzy, wildcard, boost, and backslash/quote escaping —
-//! and rejects the rest with an authored syntax error naming the offending
-//! character: grouping parentheses, field groups, ranges, regular
-//! expressions, `+`/`-`/`!` clause modifiers, and phrase slop are never
-//! silently read as a flat OR (see [`query`], ADR-0672, ADR-0805). The index's own
+//! `+`/`-`/`!` clause modifiers, grouping parentheses (`(a OR b)^2`) and
+//! field groups (`field:(a OR b)`), property prefixes, fuzzy, wildcard,
+//! boost, and backslash/quote escaping — and rejects the rest with an
+//! authored syntax error naming the offending character: ranges, regular
+//! expressions, and phrase slop are never silently read as a flat OR (see
+//! [`query`], ADR-0672, ADR-0805, ADR-0927). The index's own
 //! `fulltext.analyzer` config runs its full analysis on the stored tokens —
 //! accent folding for `standard-folding`, stop-word filtering and Porter
 //! stemming for `english`, CJK bigrams for `cjk` — and a query without
@@ -69,11 +72,8 @@ use crate::ctx::ExecCtx;
 use crate::eval::eval;
 use crate::exec::candidates::{ranked_candidates, resolve_search_index, TopWindow};
 use crate::exec::ddl_options::{index_analyzer, index_eventually_consistent};
-use crate::exec::search_filters::{
-    entity_filters_pass, prepare_search_filters, PreparedSearchFilter,
-};
-use crate::memory::{vec_heap, vec_heap_exact};
-use crate::overlay::{intersect_ids, union_ids, ExecGraph};
+use crate::exec::search_filters::{prepare_search_filters, PreparedSearchFilter};
+use crate::overlay::ExecGraph;
 use crate::redo::{IndexDetailSpec, IndexKindSpec};
 
 use crate::row::Row;
@@ -82,20 +82,35 @@ pub(crate) use corpus::CorpusMemo;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use corpus_build::take_fulltext_parallel_corpus_builds;
-use scoring::{clause_matches, resolve_clause, ClauseMatches, ResolvedClause, ENTRY_BYTES};
+pub(crate) use explain::explain_node;
+pub(crate) use restrict::pre_bound_id;
 
 mod analyzer;
+mod bool_tree;
 mod corpus;
 mod corpus_build;
+mod delta;
 mod distance;
+mod explain;
 mod fold;
+mod leapfrog;
+mod merge;
 mod query;
+mod restrict;
 mod scoring;
 mod stemmer;
 mod wildcard;
 
+/// Min-heap of `(doc, stream_index)` shared by the k-way merge frontier
+/// ([`merge`]) and wildcard posting unions ([`scoring`]).
+type DocHeap = std::collections::BinaryHeap<std::cmp::Reverse<(u32, usize)>>;
+
+/// Heap bytes of one [`DocHeap`] slot, shared by the expression-budget charges
+/// in [`merge`] and [`scoring`] (ADR-0463).
+const DOC_HEAP_SLOT_BYTES: u64 = std::mem::size_of::<std::cmp::Reverse<(u32, usize)>>() as u64;
+
 pub(crate) use analyzer::{analyzer_catalog, Analyzer, Analyzers};
-use query::{parse, Occur};
+use query::parse;
 
 /// The SEARCH clause's fulltext candidate generation — the vector
 /// orchestration's twin ([`crate::exec::vector::index_candidates`]):
@@ -103,6 +118,14 @@ use query::{parse, Occur};
 /// `WITH ANALYZER` override), the inner WHERE's single-stage gate
 /// prepared per input row, the posting-list scan, survivor materialization
 /// — living beside [`search`] (the scan it orchestrates).
+///
+/// `bound` is the id of an entity the SEARCH variable is already bound to
+/// (a standalone source over a pre-bound row): it joins the inner WHERE's
+/// prepared gate as one more identity set, so the scan probes that entity's
+/// postings through the same `id_allowlist` seam an inner `id(n) IN $ids`
+/// takes, and no ranked window is widened to find it. The gate only ever
+/// narrows, so the one entity's rank, score and presence are the
+/// unrestricted window's own.
 pub(crate) fn index_candidates(
     ctx: ExecCtx<'_>,
     corpora: &CorpusMemo,
@@ -110,6 +133,7 @@ pub(crate) fn index_candidates(
     index: &SearchIndexSpec,
     query: &str,
     window: usize,
+    bound: Option<i64>,
 ) -> Result<(EntityKind, Vec<(Value, f64)>)> {
     let ExecCtx { graph, params, .. } = ctx;
     // The per-row `WITH ANALYZER` expression; an absent slot — or a NULL
@@ -131,8 +155,13 @@ pub(crate) fn index_candidates(
     // vector scan gives its filters. The preparation returns the entity
     // kind with the prepared predicates — the one derivation — and the
     // survivor materialization below uses that returned kind.
-    let (kind, prepared) =
+    let (kind, mut prepared) =
         prepare_search_filters(&index.filters, &scan.detail, graph, input, params)?;
+    if let Some(id) = bound {
+        prepared.push(PreparedSearchFilter::Ids {
+            ids: std::iter::once(id).collect(),
+        });
+    }
     let candidates = ranked_candidates(
         graph,
         kind,
@@ -250,66 +279,62 @@ fn rank(
     graph: &ExecGraph<'_>,
     scan: &FulltextScan,
     query: &str,
-    mut window: TopWindow,
+    window: TopWindow,
     filters: &[PreparedSearchFilter<'_>],
 ) -> Result<Vec<(i64, f64)>> {
+    rank_joined(
+        memo,
+        graph,
+        scan,
+        query,
+        window,
+        filters,
+        leapfrog::Join::Cost,
+    )
+}
+
+/// [`rank`] with the merge's candidate stream pinned: the differential
+/// suite's seam for running one query through both streams. A parameter,
+/// never a process-wide switch.
+fn rank_joined(
+    memo: &CorpusMemo,
+    graph: &ExecGraph<'_>,
+    scan: &FulltextScan,
+    query: &str,
+    window: TopWindow,
+    filters: &[PreparedSearchFilter<'_>],
+    join: leapfrog::Join,
+) -> Result<Vec<(i64, f64)>> {
     let FulltextScan { detail, analyzers } = scan;
-    let clauses = parse(query, analyzers.query)?;
-    if clauses.is_empty() {
+    let group = parse(query, analyzers.query)?;
+    if group.clauses.is_empty() {
         return Ok(Vec::new());
     }
-    let corpus = memo.corpus(graph, detail, analyzers.index)?;
-    // Each clause beside its resolved match set — the posting lists carry
-    // exactly the documents a clause's terms address, and the fold
-    // preserves the walk's two-level addend order bit-for-bit; the pair
-    // rides together so no two parallel lists meet only by position.
-    // The sets are retained together for the combine, so their running
-    // total is cap-checked after each clause (ADR-0463's exact, stateless
-    // form over the retained figure): the overshoot on a refusal is at
-    // most one clause's set — the memo freeze's own bound.
-    let mut resolved: Vec<(ResolvedClause, ClauseMatches)> = Vec::with_capacity(clauses.len());
-    let mut retained: usize = 0;
-    for clause in &clauses {
-        let resolved_clause = resolve_clause(clause, &corpus);
-        let matches = clause_matches(graph, &resolved_clause, &corpus)?;
-        retained += matches.entry_count();
-        graph.check_expression_allocation(vec_heap(retained, ENTRY_BYTES))?;
-        resolved.push((resolved_clause, matches));
-    }
-    // The boolean combination — the no-MUST-needs-a-SHOULD rule derived
-    // inside it — every MUST clause's documents, the SHOULD union when no
-    // MUST exists, minus every MUST NOT's, ascending by document, the
-    // walk's own order.
-    let candidates = clause_combine(graph, &resolved)?;
-    // The scan's work facts (ADR-0897 §9): the posting entries the
-    // resolved clauses carried and the documents the combination admitted
-    // for scoring. Computed only while a PROFILE arm is armed (the
-    // closure rule of [`crate::exec::count_fulltext_scan`]); the
-    // corpus-resolve half counts at the memo.
-    crate::exec::count_fulltext_scan(|| crate::metrics::FulltextScanCounters {
-        postings_read: retained as u64,
-        docs_scored: candidates.len() as u64,
-        ..crate::metrics::FulltextScanCounters::default()
-    });
-    // The corpus keeps ids only: the gate reads a surviving candidate's
-    // record lazily (the vector scan's own policy), the kind the detail
-    // derives once.
-    let kind = detail.entity_kind();
-    for doc in candidates {
-        // The walk's score fold exactly: each matching clause's field sum
-        // times its boost, clauses in query order.
-        let mut score = 0.0;
-        for (clause, clause_match) in &resolved {
-            if let Some(sum) = clause_match.score_of(doc) {
-                score += sum * clause.boost;
+    // A stale cached corpus plus the journaled edits answers an exact-term
+    // tree (a proven miss included) without a rebuild; anything else resolves
+    // the corpus through the memo.
+    let served = delta::plan(graph, detail, analyzers.index, &group)?;
+    let corpus;
+    let source = match &served {
+        Some(served) => {
+            crate::exec::count_fulltext_scan(|| crate::metrics::FulltextScanCounters {
+                corpus_delta: 1,
+                ..Default::default()
+            });
+            merge::ScanSource {
+                corpus: &served.corpus,
+                delta: Some(&served.delta),
             }
         }
-        let id = corpus.docs[doc as usize];
-        // The lazy gate (ADR-0705, the vector scan's own): a row the
-        // window would not keep never reads its properties.
-        window.push_if_passes(score, id, || entity_filters_pass(graph, kind, id, filters))?;
-    }
-    Ok(window.into_sorted_rows())
+        None => {
+            corpus = memo.corpus(graph, detail, analyzers.index)?;
+            merge::ScanSource {
+                corpus: &corpus,
+                delta: None,
+            }
+        }
+    };
+    merge::rank_streamed(graph, detail, source, &group, window, filters, join)
 }
 
 /// The documents scans on this thread have scored since the last take —
@@ -318,71 +343,7 @@ fn rank(
 #[cfg(test)]
 use crate::exec::profiling::take_fulltext_docs_scored as take_docs_scored;
 
-/// The boolean combination of one query's clauses, each beside its
-/// resolved match set — the query semantics the scoring kernel does not
-/// own, stated beside the rank it serves: the clauses partition by
-/// occurrence kind, then the kind's sets reduce through the canonical
-/// ascending id-list algebra (overlay's `union_ids`/`intersect_ids`) —
-/// MUST sets intersected (every SHOULD ignored, never collected), the
-/// SHOULD union when no MUST exists, the MUST NOT union subtracted.
-/// Ascending by document, the per-document walk's own order; the
-/// window's total comparator makes the result order deterministic
-/// either way.
-///
-/// The combine's own transients — the collected kinds' document sets,
-/// the admitted and prohibited reductions — are allocations the
-/// per-clause adds check does not cover, so the total documents of the
-/// kinds the combine will actually collect is checked before the first
-/// collect: with a MUST present the SHOULD sets are never built and
-/// never counted, and the figure bounds every set and every
-/// intermediate reduction the combine builds.
-fn clause_combine(
-    graph: &ExecGraph<'_>,
-    clauses: &[(ResolvedClause, ClauseMatches)],
-) -> Result<Vec<u32>> {
-    // Partition the clauses by occurrence kind before any set is
-    // collected.
-    let mut must: Vec<&ClauseMatches> = Vec::new();
-    let mut should: Vec<&ClauseMatches> = Vec::new();
-    let mut must_not: Vec<&ClauseMatches> = Vec::new();
-    for (clause, clause_match) in clauses {
-        match clause.occur {
-            Occur::Must => must.push(clause_match),
-            Occur::Should => should.push(clause_match),
-            Occur::MustNot => must_not.push(clause_match),
-        }
-    }
-    // The admitting kind and its reducer, resolved once — the MUST sets
-    // intersected with every SHOULD ignored, or the SHOULD union when no
-    // MUST exists.
-    type Admitting<'a> = (Vec<&'a ClauseMatches>, fn(Vec<u32>, Vec<u32>) -> Vec<u32>);
-    let (admitting, reduce): Admitting<'_> = if must.is_empty() {
-        (should, union_ids)
-    } else {
-        (must, intersect_ids)
-    };
-    // The collected kinds' document total — the admitting sets beside the
-    // MUST NOT sets, exactly the sets the reduce below builds — charged
-    // through the canonical exact-vec helper.
-    let collected: usize = admitting
-        .iter()
-        .chain(&must_not)
-        .map(|clause_match| clause_match.entry_count())
-        .sum();
-    graph.check_expression_allocation(vec_heap_exact(
-        collected,
-        std::mem::size_of::<u32>() as u64,
-    ))?;
-    // The kind's document sets, one collected per clause.
-    fn sets<'a>(kind: Vec<&'a ClauseMatches>) -> impl Iterator<Item = Vec<u32>> + 'a {
-        kind.into_iter().map(|m| m.docs().collect::<Vec<u32>>())
-    }
-    let mut admitted = sets(admitting).reduce(reduce).unwrap_or_default();
-    if let Some(prohibited) = sets(must_not).reduce(union_ids) {
-        admitted.retain(|doc| prohibited.binary_search(doc).is_err());
-    }
-    Ok(admitted)
-}
-
+#[cfg(test)]
+mod merge_tests;
 #[cfg(test)]
 mod rank_tests;

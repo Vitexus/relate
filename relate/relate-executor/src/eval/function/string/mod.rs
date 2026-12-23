@@ -14,8 +14,9 @@ use crate::overlay::ExecGraph;
 
 use super::super::charge_unicode_expansion;
 use super::super::string::{char_range, string_arg, trim_function, trim_spec_function, TrimMode};
-use super::render_scalar;
-use crate::eval::regex_cache::{with_program, Mode, UseError};
+use super::{classify_value_text, ValueText};
+use crate::eval::regex_cache::with_program;
+use crate::eval::regex_dialect::Mode;
 
 mod regex_replace;
 
@@ -31,16 +32,17 @@ pub(super) fn bi_string_interp(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>
     // running total (each part is built and retained) and the cap check.
     let mut retained = graph.retain_bytes(0)?;
     for v in &vals {
-        // A null part nulls the whole interpolation.
-        if matches!(v, Value::Null) {
-            return Ok(Value::Null);
-        }
-        // The scalar renderer shares its `Arc<str>` payload; keep the borrow
+        // The scalar text shares its `Arc<str>` payload; keep the borrow
         // instead of copying it per part.
-        let Some(rendered) = render_scalar(v) else {
-            return Err(Error::ty(
-                "InvalidArgumentValue: string interpolation cannot coerce value to STRING",
-            ));
+        let rendered = match classify_value_text(v) {
+            ValueText::Scalar(text) => text,
+            // A null part nulls the whole interpolation.
+            ValueText::Null => return Ok(Value::Null),
+            ValueText::Bytes | ValueText::Container => {
+                return Err(Error::ty(
+                    "InvalidArgumentValue: string interpolation cannot coerce value to STRING",
+                ));
+            }
         };
         retained.add_allocation(graph, relate_core::str_logical_bytes(&rendered))?;
         out.push_str(&rendered);
@@ -484,10 +486,7 @@ pub(super) fn bi_string_regexreplace(
             let replaced = with_program(pattern, Mode::Search, |program| {
                 replace_all_java(graph, program, input, replacement)
             })
-            .map_err(|failure| match failure {
-                UseError::Invalid(error) => Error::execution(format!("InvalidRegex: {error}")),
-                UseError::Use(error) => error,
-            })?;
+            .map_err(|failure| failure.into_replace_error())?;
             Value::String(replaced.into())
         }
         _ => return Err(Error::invalid_argument_type("string.regexReplace")),

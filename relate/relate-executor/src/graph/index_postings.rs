@@ -5,10 +5,11 @@
 //! orchestration.
 
 use super::declared::DrainState;
-use super::index::PropPairIndex;
-use super::index_lookup::RecheckSpec;
+use super::index::{BuiltPropPair, PropPairIndex};
 use super::pair_postings::PRESIZE_PREFIX;
+use super::recheck::RecheckSpec;
 use super::*;
+use relate_names::PropKeyId;
 
 use crate::group_key::identity_narrower_than_eq;
 use crate::hash_seed::seeded_set;
@@ -27,6 +28,20 @@ pub(in crate::graph) enum EqualityRoute {
     Postings,
     /// Neither: the caller scans (ADR-0614's decline).
     Scan,
+}
+
+impl EqualityRoute {
+    /// Precedence order shared by every equality route decider (ADR-0614):
+    /// declared range index first, else lazy postings, else scan.
+    pub(in crate::graph) fn choose(declared: bool, postings: bool) -> Self {
+        if declared {
+            Self::Declared
+        } else if postings {
+            Self::Postings
+        } else {
+            Self::Scan
+        }
+    }
 }
 
 /// One walked version's recency — the live/superseded distinction the
@@ -52,31 +67,21 @@ impl PairVersion {
     }
 }
 
-/// Feed `ids` to the pair ascending, so each bucket's sorted id vector
-/// grows by append — the one owner of that ordering for a build and a drain.
-fn feed_sorted(mut ids: Vec<i64>, st: &mut PropPairIndex, feed: &impl Fn(i64, &mut PropPairIndex)) {
+fn feed_sorted(mut ids: Vec<i64>, st: &mut BuiltPropPair, feed: &impl Fn(i64, &mut BuiltPropPair)) {
     ids.sort_unstable();
     feed_ascending(&ids, st, feed);
 }
 
-/// Feed already-ascending `ids` in order: the one feed loop under
-/// [`feed_sorted`] and [`feed_build`].
-fn feed_ascending(ids: &[i64], st: &mut PropPairIndex, feed: &impl Fn(i64, &mut PropPairIndex)) {
+fn feed_ascending(ids: &[i64], st: &mut BuiltPropPair, feed: &impl Fn(i64, &mut BuiltPropPair)) {
     for &id in ids {
         feed(id, st);
     }
 }
 
-/// [`feed_sorted`] for the pair's first build: after the first
-/// [`PRESIZE_PREFIX`] candidates the postings size their table once, from
-/// the key statistics' `distinct` count when one is published and from the
-/// prefix's sample otherwise ([`PairPostings::presize`]), so the build's
-/// table never doubles beside its predecessor. The drain keeps
-/// [`feed_sorted`]: it is small.
 fn feed_build(
     mut ids: Vec<i64>,
-    st: &mut PropPairIndex,
-    feed: &impl Fn(i64, &mut PropPairIndex),
+    st: &mut BuiltPropPair,
+    feed: &impl Fn(i64, &mut BuiltPropPair),
     distinct: Option<u64>,
 ) {
     ids.sort_unstable();
@@ -90,13 +95,13 @@ fn feed_build(
 impl Graph {
     /// `(label, key)` strings → interned pair key, honouring the `*`
     /// any-label bucket. `None` when either side was never interned.
-    pub(super) fn string_pair_id(&self, label: &str, key: &str) -> Option<(u32, u32)> {
+    pub(super) fn string_pair_id(&self, label: &str, key: &str) -> Option<(LabelId, PropKeyId)> {
         let lid = if label == "*" {
             self.indexes.star_label_id
         } else {
-            self.interner.get_id(label)?
+            self.interner.label_id(label)?
         };
-        let kid = self.interner.get_id(key)?;
+        let kid = self.interner.key_id(key)?;
         Some((lid, kid))
     }
 
@@ -126,37 +131,33 @@ impl Graph {
     /// guard while it holds its shard. The `relate` tests
     /// `uniqueness_probes_in_a_transaction_complete_beside_concurrent_commits`
     /// and its relationship twin drive both sides at once.
-    pub(super) fn with_pair<R>(
+    pub(super) fn with_pair<R, K: Eq + std::hash::Hash + Copy>(
         &self,
-        pairs: &CoreMap<(u32, u32), PropPairIndex>,
-        pair: (u32, u32),
+        pairs: &CoreMap<(K, PropKeyId), PropPairIndex>,
+        pair: (K, PropKeyId),
         candidates: impl Fn() -> Vec<i64>,
-        // The pair kind's one feed: post one candidate's every version,
-        // and — where the pair keeps a trust mark — reconcile it from the
-        // live version. The node pairs do; the relationship pairs post
-        // alone.
-        feed: impl Fn(i64, &mut PropPairIndex),
-        // The key's published distinct count, asked only when the pair is
-        // built: the node pairs answer from the key statistics, the
-        // relationship pairs have none.
+        feed: impl Fn(i64, &mut BuiltPropPair),
         distinct: impl FnOnce() -> Option<u64>,
-        read: impl FnOnce(&PropPairIndex) -> R,
+        read: impl FnOnce(&BuiltPropPair) -> R,
     ) -> R {
-        let mut st = pairs.entry(pair).or_default();
-        if !st.built {
-            feed_build(candidates(), &mut st, &feed, distinct());
-            st.built = true;
-            st.postings.shrink_to_fit();
+        let mut entry = pairs.entry(pair).or_default();
+        match &mut *entry {
+            PropPairIndex::Built(built) => {
+                if !built.dirty.is_empty() {
+                    let ids: Vec<i64> = std::mem::take(&mut built.dirty).into_iter().collect();
+                    feed_sorted(ids, built, &feed);
+                }
+                read(built)
+            }
+            slot @ PropPairIndex::Unbuilt => {
+                let mut built = BuiltPropPair::default();
+                feed_build(candidates(), &mut built, &feed, distinct());
+                built.postings.shrink_to_fit();
+                let result = read(&built);
+                *slot = PropPairIndex::Built(Box::new(built));
+                result
+            }
         }
-        if !st.dirty.is_empty() {
-            let ids: Vec<i64> = std::mem::take(&mut st.dirty).into_iter().collect();
-            // The feed owns the remove-then-post order (the node pairs' is
-            // `post_pair_node`'s): a live version that carries no value for
-            // the pair leaves whatever a stale version marked cleared, not
-            // trusted.
-            feed_sorted(ids, &mut st, &feed);
-        }
-        read(&st)
     }
 
     /// Prune `id` from the built pairs of `pairs` (ADR-0063, ADR-0185): for
@@ -166,12 +167,12 @@ impl Graph {
     /// remove. The one prune for nodes and relationships; each side's
     /// `triples` closure enumerates its versions' (class, key, value key)
     /// triples.
-    pub(super) fn drop_unused_pairs<V>(
-        pairs: &CoreMap<(u32, u32), PropPairIndex>,
+    pub(super) fn drop_unused_pairs<V, K: Eq + std::hash::Hash + Copy>(
+        pairs: &CoreMap<(K, PropKeyId), PropPairIndex>,
         id: i64,
         dead: &[V],
         remaining: &[V],
-        triples: impl Fn(&V, &mut dyn FnMut(u32, u32, GroupKey)),
+        triples: impl Fn(&V, &mut dyn FnMut(K, PropKeyId, GroupKey)),
     ) {
         let mut keep = seeded_set();
         for v in remaining {
@@ -179,16 +180,14 @@ impl Graph {
                 keep.insert((class, kid, gk));
             });
         }
-        // `unpost` is idempotent, so a triple a dead version repeats is
-        // pruned once and a no-op after.
         for v in dead {
             triples(v, &mut |class, kid, gk| {
                 if keep.contains(&(class, kid, gk.clone())) {
                     return;
                 }
                 if let Some(mut st) = pairs.get_mut(&(class, kid)) {
-                    if st.built {
-                        st.postings.unpost(&gk, id);
+                    if let Some(built) = st.built_mut() {
+                        built.postings.unpost(&gk, id);
                     }
                 }
             });
@@ -198,11 +197,11 @@ impl Graph {
     /// Whether `(lid, kid)` has an equality pair an earlier seek already
     /// built — the lazy pair's own one answer for its readiness, so a
     /// reader outside this module never reaches into the pair map to ask.
-    pub(super) fn prop_pair_built(&self, pair: (u32, u32)) -> bool {
+    pub(super) fn prop_pair_built(&self, pair: (LabelId, PropKeyId)) -> bool {
         self.indexes
             .prop_pairs
             .get(&pair)
-            .is_some_and(|st| st.built)
+            .is_some_and(|st| st.is_built())
     }
 
     /// Build `(label_id, key_id)` from the label index on first use, drain
@@ -213,9 +212,9 @@ impl Graph {
     /// contents and its size cannot drift.
     pub(super) fn with_prop_pair<R>(
         &self,
-        lid: u32,
-        kid: u32,
-        read: impl FnOnce(&PropPairIndex) -> R,
+        lid: LabelId,
+        kid: PropKeyId,
+        read: impl FnOnce(&BuiltPropPair) -> R,
     ) -> R {
         self.with_pair(
             &self.indexes.prop_pairs,
@@ -242,7 +241,7 @@ impl Graph {
         label: &str,
         key: &str,
         value: &Value,
-    ) -> Option<(u32, u32, GroupKey)> {
+    ) -> Option<(LabelId, PropKeyId, GroupKey)> {
         let gk = GroupKey::for_property_index(value)?;
         let (lid, kid) = self.string_pair_id(label, key)?;
         Some((lid, kid, gk))
@@ -277,12 +276,10 @@ impl Graph {
 
     /// Whether the lazy equality postings can answer a keyed equality
     /// lookup's values — a pattern map's or an `IN` list's (ADR-0614):
-    /// the labels are non-empty (the pair engine keys on interned
-    /// labels; the label-less shape scans) and no value's identity is
-    /// narrower than its `=` class — a named-zone datetime, bare or
-    /// nested, whose DST fall-back halves are `=`-equal but key apart,
-    /// so an identity bucket would miss a partner the scan finds. The
-    /// route deciders ([`Self::map_equality_route`],
+    /// no value's identity is narrower than its `=` class — a named-zone
+    /// datetime, bare or nested, whose DST fall-back halves are `=`-equal
+    /// but key apart, so an identity bucket would miss a partner the scan
+    /// finds. The route deciders ([`Self::map_equality_route`],
     /// [`Self::values_equality_route`]) read this one predicate, so
     /// every route declines the same values by construction.
     /// Emptiness is each caller's own invariant — the map form always
@@ -290,11 +287,21 @@ impl Graph {
     /// empty answer — so the predicate states only what it decides. A
     /// NaN has no property-index key at all: the serve answers it
     /// empty (a NaN equals nothing), never by decline.
+    pub(in crate::graph) fn values_postings_serve<'a>(
+        values: impl IntoIterator<Item = &'a Value>,
+    ) -> bool {
+        !values.into_iter().any(identity_narrower_than_eq)
+    }
+
+    /// Whether an equality lookup can be answered from the lazy postings
+    /// (ADR-0614): the labels are non-empty (the pair engine keys on
+    /// interned labels; the label-less shape scans), and no sought value
+    /// has an identity narrower than its `=` class.
     pub(in crate::graph) fn equality_postings_serve<'a>(
         labels: &[String],
-        mut values: impl Iterator<Item = &'a Value>,
+        values: impl IntoIterator<Item = &'a Value>,
     ) -> bool {
-        !labels.is_empty() && !values.any(identity_narrower_than_eq)
+        !labels.is_empty() && Self::values_postings_serve(values)
     }
 
     /// The route for a keyed equality lookup over a property map
@@ -308,13 +315,10 @@ impl Graph {
         labels: &[String],
         props: &BTreeMap<String, Value>,
     ) -> EqualityRoute {
-        if self.range_serves_equality(labels, props) {
-            EqualityRoute::Declared
-        } else if !props.is_empty() && Self::equality_postings_serve(labels, props.values()) {
-            EqualityRoute::Postings
-        } else {
-            EqualityRoute::Scan
-        }
+        EqualityRoute::choose(
+            self.range_serves_equality(labels, props),
+            !props.is_empty() && Self::equality_postings_serve(labels, props.values()),
+        )
     }
 
     /// The route for a single-key `=`/`IN` seek (ADR-0614). Read by the
@@ -326,13 +330,10 @@ impl Graph {
         key: &str,
         values: &[Value],
     ) -> EqualityRoute {
-        if self.range_serves_key(labels, key) {
-            EqualityRoute::Declared
-        } else if Self::equality_postings_serve(labels, values.iter()) {
-            EqualityRoute::Postings
-        } else {
-            EqualityRoute::Scan
-        }
+        EqualityRoute::choose(
+            self.range_serves_key(labels, key),
+            Self::equality_postings_serve(labels, values),
+        )
     }
 
     /// Whether the lazy pair a Postings-route serve of `(labels, key)`
@@ -354,8 +355,8 @@ impl Graph {
     /// ([`Graph::smallest_interned_bucket`]), fail-closed on an
     /// uninterned label or key alike: no node carries either, so the
     /// serve answers empty, exactly what a scan against no bucket finds.
-    fn smallest_serve_pair(&self, labels: &[String], key: &str) -> Option<(u32, u32)> {
-        let kid = self.interner.get_id(key)?;
+    fn smallest_serve_pair(&self, labels: &[String], key: &str) -> Option<(LabelId, PropKeyId)> {
+        let kid = self.interner.key_id(key)?;
         let lid = self.smallest_interned_bucket(labels)?;
         Some((lid, kid))
     }
@@ -384,27 +385,39 @@ impl Graph {
         let Some((key, value)) = props.first_key_value() else {
             return Vec::new();
         };
-        let Some(gk) = GroupKey::for_property_index(value) else {
+        let Some(gk) = GroupKey::for_equality_probe(value) else {
             return Vec::new();
         };
         let Some((lid, kid)) = self.smallest_serve_pair(labels, key) else {
             return Vec::new();
         };
-        let spec = RecheckSpec {
+        let mut walk = RecheckSpec {
             labels,
             props,
             ts,
             cap,
-        };
-        let mut walk = self.recheck_walk(&spec);
+        }
+        .walk(self);
+        self.postings_equality_each(lid, kid, &gk, |id| walk.visit(id));
+        walk.finish()
+    }
+
+    /// Visit each candidate id in `(lid, kid)`'s lazy equality posting bucket
+    /// for `gk`, stopping early when `visit` returns `Break(())`.
+    pub(super) fn postings_equality_each(
+        &self,
+        lid: LabelId,
+        kid: PropKeyId,
+        gk: &GroupKey,
+        mut visit: impl FnMut(NodeId) -> std::ops::ControlFlow<()>,
+    ) {
         self.with_prop_pair(lid, kid, |st| {
-            for id in st.postings.ids(&gk) {
-                if walk.visit(*id).is_break() {
+            for &id in st.postings.ids(gk) {
+                if visit(id).is_break() {
                     break;
                 }
             }
         });
-        walk.finish()
     }
 
     /// The single-key `=`/`IN` serve from the lazy equality postings
@@ -441,7 +454,7 @@ impl Graph {
     /// Candidate ids of a `(label, key)` pair: the label index (the
     /// canonical bucket copy, uncapped), or every node for the `*`
     /// bucket.
-    pub(super) fn pair_candidate_ids(&self, lid: u32) -> Vec<NodeId> {
+    pub(super) fn pair_candidate_ids(&self, lid: LabelId) -> Vec<NodeId> {
         if lid == self.indexes.star_label_id {
             return self.nodes.keys();
         }
@@ -461,8 +474,8 @@ impl Graph {
     pub(super) fn for_each_node_pair_value(
         &self,
         id: NodeId,
-        lid: u32,
-        kid: u32,
+        lid: LabelId,
+        kid: PropKeyId,
         mut f: impl FnMut(&Value, PairVersion),
     ) {
         let Some(vers) = self.nodes.get(&id) else {
@@ -477,11 +490,11 @@ impl Graph {
         // one's.
         let live_at = vers.live_index();
         for (idx, v) in vers.iter().enumerate() {
-            if !star && !v.live.has_label(lid) {
+            if !star && !v.live.has_label(&self.interner, lid) {
                 continue;
             }
-            if let Some(val) = v.live.props.get(kid) {
-                f(val, PairVersion::at(idx, live_at));
+            if let Some(val) = v.live.props.view().get(kid) {
+                f(&val.to_owned(), PairVersion::at(idx, live_at));
             }
         }
     }
@@ -492,12 +505,14 @@ impl Graph {
 /// run. Its posting policy is the lazy superset: `remove_node` does not
 /// unpost (stale versions' buckets are pruned by `drop_unused_pairs`),
 /// it only drops the trust mark the reconcile restates.
-impl DrainState for PropPairIndex {
+impl DrainState for BuiltPropPair {
     fn dirty_mut(&mut self) -> &mut HashSet<NodeId> {
         &mut self.dirty
     }
     fn insert(&mut self, id: NodeId, value: &Value) {
-        prop_pair_post(self, id, GroupKey::for_property_index(value).as_ref());
+        if let Some(gk) = GroupKey::for_property_index(value) {
+            self.postings.post(&gk, id);
+        }
     }
     fn remove_node(&mut self, id: NodeId) {
         self.unposted.clear(id);
@@ -505,16 +520,6 @@ impl DrainState for PropPairIndex {
     fn reconcile_live(&mut self, id: NodeId, live: Option<&Value>) {
         let unpostable = live.is_some_and(|v| GroupKey::for_property_index(v).is_none());
         self.unposted.restate(id, unpostable);
-    }
-}
-
-/// The one posting step both pair feeds take — the identity computed by
-/// the caller, which the node feed also needs for the trust mark. The
-/// `unposted` mark is never decided here: only the live reconciliation
-/// writes it (a superseded NaN must not poison the pair).
-pub(super) fn prop_pair_post(st: &mut PropPairIndex, id: NodeId, gk: Option<&GroupKey>) {
-    if let Some(gk) = gk {
-        st.postings.post(gk, id);
     }
 }
 

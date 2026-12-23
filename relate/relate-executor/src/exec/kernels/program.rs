@@ -33,7 +33,7 @@ use relate_ir::{
     is_pred_op, pattern_prop_key, var_prop_named, BinaryOp, Expr, LabelScanShape, NodePattern,
     UnaryOp,
 };
-use relate_names::{NamedToken, SmallName};
+use relate_names::{NamedToken, PropKeyId, SmallName};
 
 use crate::ctx::ExecCtx;
 use crate::eval::bytecode::{NodeBytecode, PreparedBytecode};
@@ -52,13 +52,16 @@ pub(crate) enum Prog {
     /// evaluator, three-valued logic included (a null operand makes the
     /// comparison null, and a `WHERE` keeps only `true`).
     Cmp {
-        key: NamedToken,
+        key: NamedToken<PropKeyId>,
         op: BinaryOp,
         bound: Expr,
     },
     /// `<var>.<key> IS [NOT] NULL` — answered from the property read
     /// alone; nothing can error.
-    Null { key: NamedToken, is_null: bool },
+    Null {
+        key: NamedToken<PropKeyId>,
+        is_null: bool,
+    },
     /// Multi-predicate, multi-entry property map, or boolean `OR`/`NOT`
     /// expression over the node's own properties, compiled to flat stack
     /// bytecode (ADR-0720).
@@ -91,7 +94,7 @@ fn node_has_resolved(
     graph: &ExecGraph<'_>,
     node: NodeId,
     label: &SmallName,
-    id: Option<u32>,
+    id: Option<relate_names::LabelId>,
 ) -> bool {
     match id {
         Some(id) => matches!(
@@ -111,8 +114,8 @@ fn node_has_resolved(
 /// ([`NodePred::prepare`]): one interner lookup per label, never per
 /// candidate (ADR-0473).
 pub(crate) struct InternedLabels<'a> {
-    required: Vec<(&'a SmallName, Option<u32>)>,
-    any_of: Vec<(&'a SmallName, Option<u32>)>,
+    required: Vec<(&'a SmallName, Option<relate_names::LabelId>)>,
+    any_of: Vec<(&'a SmallName, Option<relate_names::LabelId>)>,
 }
 
 impl InternedLabels<'_> {
@@ -316,7 +319,7 @@ impl<C: PropCheck> PreparedPred<'_, C> {
 
 /// The prepared comparison check: the bound's value, evaluated once per run.
 pub(crate) struct CmpCheck<'a> {
-    key: &'a NamedToken,
+    key: &'a NamedToken<PropKeyId>,
     op: BinaryOp,
     value: Value,
 }
@@ -352,7 +355,7 @@ impl PropCheck for CmpCheck<'_> {
 
 /// The prepared null check: the property key and written polarity.
 pub(crate) struct NullCheck<'a> {
-    key: &'a NamedToken,
+    key: &'a NamedToken<PropKeyId>,
     is_null: bool,
 }
 
@@ -452,7 +455,7 @@ pub(crate) fn compile_node_in_scope<'a>(
         .and_then(|var| grouped.get(var))
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let map_entries: Vec<(NamedToken, &Expr)> = match &pattern.properties {
+    let map_entries: Vec<(NamedToken<PropKeyId>, &Expr)> = match &pattern.properties {
         None => Vec::new(),
         Some(Expr::Map(entries)) => {
             let mut out = Vec::with_capacity(entries.len());

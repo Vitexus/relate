@@ -40,6 +40,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use relate_core::{check_cancelled, CancelToken, NodeId, Result, Value};
+use relate_names::{LabelId, PropKeyId};
 
 use super::access::visible_version;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -154,7 +155,7 @@ impl VectorCompanionSlot {
 impl Graph {
     /// Record a node write for the cached vector companion keyed on one of
     /// `labels`. Free when `labels` is empty or no companion slot exists.
-    pub(super) fn vector_companion_note_write(&self, labels: &[u32], id: NodeId, ts: u64) {
+    pub(super) fn vector_companion_note_write(&self, labels: &[LabelId], id: NodeId, ts: u64) {
         for entry in self.indexes.caches.vector_companions.iter() {
             if labels.contains(&entry.key().0) {
                 entry.value().dirty.note_write(id, ts);
@@ -426,8 +427,8 @@ impl Graph {
     fn companion_centroid(
         &self,
         ids: &[NodeId],
-        lid: u32,
-        kid: u32,
+        lid: LabelId,
+        kid: PropKeyId,
         ts: u64,
         dim: usize,
     ) -> Vec<f32> {
@@ -452,7 +453,14 @@ impl Graph {
     }
 
     /// The carrier's contribution at snapshot `ts`.
-    fn companion_carrier(&self, id: NodeId, lid: u32, kid: u32, ts: u64, dim: usize) -> CarrierRow {
+    fn companion_carrier(
+        &self,
+        id: NodeId,
+        lid: LabelId,
+        kid: PropKeyId,
+        ts: u64,
+        dim: usize,
+    ) -> CarrierRow {
         let Some(versions) = self.nodes.get(&id) else {
             return CarrierRow::Skip;
         };
@@ -460,11 +468,11 @@ impl Graph {
             return CarrierRow::Skip;
         };
         let live = &version.live;
-        if !live.labels.contains(&lid) {
+        if !live.has_label(&self.interner, lid) {
             return CarrierRow::Skip;
         }
-        match live.props.get(kid) {
-            Some(value) => carrier_row(value, dim),
+        match live.props.view().get(kid) {
+            Some(value) => carrier_row(&value.to_owned(), dim),
             None => CarrierRow::Skip,
         }
     }
@@ -492,8 +500,8 @@ impl Graph {
         &self,
         label: &str,
         key: &str,
-        lid: u32,
-        kid: u32,
+        lid: LabelId,
+        kid: PropKeyId,
         ts: u64,
         dim: usize,
         cancel: Option<&CancelToken>,

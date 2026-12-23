@@ -34,11 +34,13 @@
 //! workspace (ADR-0677); with the dependency vetted, the store is product
 //! code behind the gate, and the lab is the harness that measures it.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use relate_core::atomic64::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use relate_core::{Error, NodeId, Result, Value};
 use relate_ir::BinaryOp;
+use relate_names::{LabelId, PropKeyId};
 use rustc_hash::FxHashMap;
 
 use vortex::array::VortexSessionExecute;
@@ -205,28 +207,47 @@ impl ColumnState {
     }
 }
 
-/// One key's column: its gathered state and its decoded cache.
-#[derive(Default)]
-struct Column {
-    state: ColumnState,
-    cache: ColumnCache,
+/// A faithful gathered column after filtering out `Empty` and `Poisoned` keys,
+/// consumed by both `columnar_table` and `side_index`.
+pub(super) enum FaithfulColumn {
+    Int(Vec<Option<i64>>),
+    Str(Vec<Option<String>>),
 }
 
-/// The node-major columnar store.
-/// One committed version of one row since the base snapshot — the
-/// delta-overlay tier (ADR-0665 versioning step 1): sparse, versioned,
-/// appended by the publication feed, read by newest-≤-`ts`. `props` is
-/// the row's FULL state for the keys the store carries (a key absent
-/// here is absent at `ts` — the row state, not a patch).
+impl ColumnState {
+    fn into_faithful(self) -> Option<FaithfulColumn> {
+        match self {
+            Self::Int(values) => Some(FaithfulColumn::Int(values)),
+            Self::Str(values) => Some(FaithfulColumn::Str(values)),
+            Self::Empty | Self::Poisoned => None,
+        }
+    }
+}
+
 #[derive(Clone)]
-struct DeltaVersion {
-    ts: u64,
-    /// The row's labels at `ts` — carried by the feed, read by the set
-    /// arms' overlay rung (step 2); step 1's point path does not read it.
-    #[allow(dead_code)]
-    labels: Vec<u32>,
-    props: FxHashMap<u32, Option<Value>>,
-    deleted: bool,
+enum DeltaVersion {
+    Live {
+        ts: u64,
+        props: FxHashMap<PropKeyId, Value>,
+    },
+    Deleted {
+        ts: u64,
+    },
+}
+
+impl DeltaVersion {
+    fn ts(&self) -> u64 {
+        match self {
+            Self::Live { ts, .. } | Self::Deleted { ts } => *ts,
+        }
+    }
+
+    fn prop(&self, kid: PropKeyId) -> Option<&Value> {
+        match self {
+            Self::Live { props, .. } => props.get(&kid),
+            Self::Deleted { .. } => None,
+        }
+    }
 }
 
 /// The rows changed since the base snapshot, each with its committed
@@ -265,12 +286,12 @@ pub struct VortexStore {
     /// Rows that are visible live nodes at the snapshot (gaps excluded).
     visible: BitSet,
     /// Per-label dense bitsets over rows.
-    label_bits: FxHashMap<u32, BitSet>,
+    label_bits: FxHashMap<LabelId, BitSet>,
     /// Promoted columns by interned key id, each with its fill-once cache.
-    columns: FxHashMap<u32, Column>,
+    columns: FxHashMap<PropKeyId, ColumnCache>,
     /// The sorted `(key,row)` side-file, per interned key: `(value, row)` in
     /// value order.
-    side: FxHashMap<u32, Vec<(Val, NodeId)>>,
+    side: FxHashMap<PropKeyId, Vec<(Val, NodeId)>>,
     /// The lookup arms served, for the dispatch test.
     served: Served,
 }
@@ -323,16 +344,19 @@ impl VortexStore {
         let Gathered {
             visible,
             label_bits,
-            mut columns,
+            columns,
         } = gather(graph, ts, ids, row_count)?;
-        // A poisoned key (an unpromotable value, or two promoted kinds) is not
-        // a faithful column: reading it from the store would answer null for
-        // the skipped values, so it stays off the store entirely and
-        // [`PropStore::carries`] keeps the compact records answering for it.
-        columns.retain(|_, column| !matches!(column.state, ColumnState::Poisoned));
-        let array = columnar_table(&columns, row_count)?;
+        let faithful: FxHashMap<PropKeyId, FaithfulColumn> = columns
+            .into_iter()
+            .filter_map(|(kid, state)| Some((kid, state.into_faithful()?)))
+            .collect();
+        let array = columnar_table(&faithful, row_count)?;
         let (session, rt, vfile) = seal_table(array)?;
-        let side = side_index(&mut columns);
+        let sealed_columns: FxHashMap<PropKeyId, ColumnCache> = faithful
+            .keys()
+            .map(|&kid| (kid, ColumnCache::default()))
+            .collect();
+        let side = side_index(faithful);
         Ok(Self {
             session,
             rt,
@@ -343,7 +367,7 @@ impl VortexStore {
             row_count,
             visible,
             label_bits,
-            columns,
+            columns: sealed_columns,
             side,
             served: Served::default(),
         })
@@ -366,12 +390,12 @@ impl VortexStore {
             .get(&id)?
             .iter()
             .rev()
-            .find(|version| version.ts <= ts)
+            .find(|version| version.ts() <= ts)
     }
 
     /// Equality seek over the sorted `(key,row)` side-file: every row whose
     /// value equals `val`, in row order — the shared run resolution.
-    fn seek(&self, kid: u32, val: &Val) -> Vec<NodeId> {
+    fn seek(&self, kid: PropKeyId, val: &Val) -> Vec<NodeId> {
         let Some(entries) = self.side.get(&kid) else {
             return Vec::new();
         };
@@ -385,7 +409,7 @@ impl VortexStore {
     /// Batched key check: rows whose value is any of `sorted_vals` (sorted
     /// ascending) — the shared galloping member over the side-file, the
     /// #9551 shape.
-    fn member(&self, kid: u32, sorted_vals: &[Val]) -> Vec<NodeId> {
+    fn member(&self, kid: PropKeyId, sorted_vals: &[Val]) -> Vec<NodeId> {
         let Some(entries) = self.side.get(&kid) else {
             return Vec::new();
         };
@@ -395,7 +419,7 @@ impl VortexStore {
     /// The rows carrying every label: the reduce's `None` (no labels) is the
     /// unconstrained scan, the visible set; an uninterned label intersects
     /// with an empty set, so it matches nothing.
-    fn label_candidates(&self, labels: &[u32]) -> BitSet {
+    fn label_candidates(&self, labels: &[LabelId]) -> BitSet {
         labels
             .iter()
             .map(|lid| {
@@ -415,10 +439,9 @@ impl VortexStore {
     /// `Result` non-initializing, so the key stops being carried from the
     /// next read on, and the discovering read falls through to the
     /// compact records (`Graph::point`'s miss path).
-    fn column_values(&self, kid: u32) -> Option<&ColumnValues> {
+    fn column_values(&self, kid: PropKeyId) -> Option<&ColumnValues> {
         let cache = self.columns.get(&kid)?;
         cache
-            .cache
             .values
             .get_or_init(|| self.decode_column(kid))
             .as_ref()
@@ -428,7 +451,11 @@ impl VortexStore {
     /// The aggregate arms' shared resolve: the decoded column and the
     /// label's candidate rows. A key the store does not carry declines
     /// the shape.
-    fn fold_inputs(&self, labels: &[u32], kid: u32) -> Option<(&[Option<Value>], BitSet)> {
+    fn fold_inputs(
+        &self,
+        labels: &[LabelId],
+        kid: PropKeyId,
+    ) -> Option<(&[Option<Value>], BitSet)> {
         let values = self.column_values(kid)?;
         Some((values.as_slice(), self.label_candidates(labels)))
     }
@@ -437,7 +464,7 @@ impl VortexStore {
     /// column-indexed values (filled once by the first reader to touch the
     /// column), already in the seam's `Option<Value>` shape — a hit is one
     /// locate plus one clone, the row store's `prop_by_id` shape.
-    fn value_at(&self, kid: u32, row: usize) -> Option<Value> {
+    fn value_at(&self, kid: PropKeyId, row: usize) -> Option<Value> {
         if row >= self.row_count {
             return None;
         }
@@ -454,7 +481,7 @@ impl VortexStore {
     /// the column's decline: the read falls through to the compact
     /// records (the poisoned-key policy's read-side twin), never a
     /// panic on the user read path.
-    fn decode_column(&self, kid: u32) -> Result<ColumnValues> {
+    fn decode_column(&self, kid: PropKeyId) -> Result<ColumnValues> {
         let name = column_name(kid);
         // The crate's one single-column read.
         let field = projected(&self.rt, &self.vfile, &name)?;
@@ -489,7 +516,7 @@ pub fn attach_vortex_store(graph: &Graph) -> Result<()> {
 }
 
 impl PropStore for VortexStore {
-    fn point(&self, ts: u64, id: NodeId, kid: u32) -> Option<Value> {
+    fn point(&self, ts: u64, id: NodeId, kid: PropKeyId) -> Option<Value> {
         // The delta overlay first (ADR-0665 versioning step 1): a row a
         // commit changed resolves from its newest version at or before
         // `ts` — absent rows answer `None`, present ones read the
@@ -499,11 +526,7 @@ impl PropStore for VortexStore {
         // research measured); an unchanged row never reaches the delta.
         if let Some(delta) = self.delta() {
             if let Some(version) = Self::delta_version(&delta, id, ts) {
-                return if version.deleted {
-                    None
-                } else {
-                    version.props.get(&kid).cloned().flatten()
-                };
+                return version.prop(kid).cloned();
             }
         }
         // No version at or before `ts`: the row reads as it was at the
@@ -513,7 +536,7 @@ impl PropStore for VortexStore {
         self.value_at(kid, id as usize)
     }
 
-    fn point_batch(&self, ts: u64, ids: &[NodeId], kid: u32, out: &mut [Option<Value>]) {
+    fn point_batch(&self, ts: u64, ids: &[NodeId], kid: PropKeyId, out: &mut [Option<Value>]) {
         assert_eq!(
             ids.len(),
             out.len(),
@@ -526,11 +549,7 @@ impl PropStore for VortexStore {
         if let Some(delta) = self.delta() {
             for (i, &id) in ids.iter().enumerate() {
                 if let Some(version) = Self::delta_version(&delta, id, ts) {
-                    out[i] = if version.deleted {
-                        None
-                    } else {
-                        version.props.get(&kid).cloned().flatten()
-                    };
+                    out[i] = version.prop(kid).cloned();
                 } else {
                     let row = id as usize;
                     out[i] = if row < self.row_count {
@@ -556,7 +575,7 @@ impl PropStore for VortexStore {
         &self,
         ts: u64,
         ids: &[NodeId],
-        kid: u32,
+        kid: PropKeyId,
         op: BinaryOp,
         lit: &Value,
         mask: &mut [u64],
@@ -598,11 +617,7 @@ impl PropStore for VortexStore {
             }
             let val = if let Some(ref delta) = delta {
                 if let Some(version) = Self::delta_version(delta, id, ts) {
-                    if version.deleted {
-                        None
-                    } else {
-                        version.props.get(&kid).and_then(|v| v.as_ref())
-                    }
+                    version.prop(kid)
                 } else {
                     let row = id as usize;
                     if row < self.row_count {
@@ -641,14 +656,14 @@ impl PropStore for VortexStore {
         Some(())
     }
 
-    fn carries(&self, kid: u32) -> bool {
+    fn carries(&self, kid: PropKeyId) -> bool {
         // Lock-free, from the one cell that holds the fact: an unpopulated
         // cell is carried (nothing has failed yet), a cached `Ok` is
         // carried, a cached `Err` — a broken column — is not, so every
         // later read of the key falls through to the compact records.
         self.columns
             .get(&kid)
-            .is_some_and(|column| column.cache.values.get().is_none_or(Result::is_ok))
+            .is_some_and(|cache| cache.values.get().is_none_or(Result::is_ok))
     }
 
     fn serves_at(&self, ts: u64) -> bool {
@@ -661,8 +676,8 @@ impl PropStore for VortexStore {
 
     fn equality(
         &self,
-        labels: &[u32],
-        kid: u32,
+        labels: &[LabelId],
+        kid: PropKeyId,
         values: &[Value],
         cap: Option<usize>,
     ) -> Option<Vec<NodeId>> {
@@ -690,7 +705,7 @@ impl PropStore for VortexStore {
         Some(rows)
     }
 
-    fn folds(&self, labels: &[u32], kid: u32, wants: &[PropFold]) -> Option<Vec<Value>> {
+    fn folds(&self, labels: &[LabelId], kid: PropKeyId, wants: &[PropFold]) -> Option<Vec<Value>> {
         if self.declines_step_one() {
             return None;
         }
@@ -699,7 +714,7 @@ impl PropStore for VortexStore {
         Some(compute_folds(present_values(values, &rows), wants))
     }
 
-    fn grouped_counts(&self, labels: &[u32], kid: u32) -> Option<Vec<(Value, u64)>> {
+    fn grouped_counts(&self, labels: &[LabelId], kid: PropKeyId) -> Option<Vec<(Value, u64)>> {
         if self.declines_step_one() {
             return None;
         }
@@ -713,7 +728,7 @@ impl PropStore for VortexStore {
         _ts: u64,
         ids: &[NodeId],
         mask: &[u64],
-        kid: u32,
+        kid: PropKeyId,
         wants: &[PropFold],
     ) -> Option<Vec<Value>> {
         if self.declines_step_one() {
@@ -730,7 +745,7 @@ impl PropStore for VortexStore {
         _ts: u64,
         ids: &[NodeId],
         mask: &[u64],
-        kid: u32,
+        kid: PropKeyId,
     ) -> Option<Vec<(Value, u64)>> {
         if self.declines_step_one() {
             return None;
@@ -765,23 +780,18 @@ impl PropStore for VortexStore {
         let mut guard = self.delta.write().unwrap();
         let delta = Arc::make_mut(&mut *guard);
         for row in rows {
-            let versions = Arc::make_mut(delta.rows.entry(row.id).or_default());
-            let mut props: FxHashMap<u32, Option<Value>> = FxHashMap::default();
-            if !row.deleted {
-                for (kid, value) in &row.props {
-                    props.insert(*kid, Some(value.clone()));
-                }
-            }
-            versions.push(DeltaVersion {
-                ts,
-                labels: if row.deleted {
-                    Vec::new()
-                } else {
-                    row.labels.clone()
+            let versions = Arc::make_mut(delta.rows.entry(row.id()).or_default());
+            let version = match row {
+                PublishedRow::Live { props, .. } => DeltaVersion::Live {
+                    ts,
+                    props: props
+                        .iter()
+                        .map(|(kid, value)| (*kid, value.clone()))
+                        .collect(),
                 },
-                props,
-                deleted: row.deleted,
-            });
+                PublishedRow::Deleted { .. } => DeltaVersion::Deleted { ts },
+            };
+            versions.push(version);
         }
         // The one fact the flag carries is "a version exists": a publication
         // that appends none leaves the base columns exact, so the fast paths
@@ -866,8 +876,8 @@ fn compute_grouped_counts<'a>(values: impl Iterator<Item = &'a Value>) -> Vec<(V
 /// The wire name of one key's column (`k{kid}`) — the one file-schema
 /// fact both phases share: the builder names the struct's children with
 /// it, the decode projects the column back by the same call.
-pub(crate) fn column_name(kid: u32) -> String {
-    format!("k{kid}")
+pub(crate) fn column_name(kid: PropKeyId) -> String {
+    format!("k{}", kid.raw())
 }
 
 fn vortex_error(error: impl std::fmt::Display) -> Error {

@@ -13,7 +13,7 @@ use crate::version::BoltVersion;
 /// The default read timeout armed on test client sockets: a guard against a
 /// wedged server, never the behavior under test (tests that pin a timing
 /// contract set their own).
-pub const CLIENT_READ_GUARD: Duration = Duration::from_secs(30);
+pub const CLIENT_READ_GUARD: Duration = Duration::from_secs(60);
 
 /// Spawn a one-connection server thread running the full `serve_conn`
 /// transport stack with `config` (no TLS, plaintext allowed, no WebSocket);
@@ -173,7 +173,7 @@ pub fn connected_client() -> TcpStream {
 pub fn connected_client_with_db() -> (std::sync::Arc<relate::Database>, TcpStream) {
     let db = memory_db();
     (
-        db.clone(),
+        std::sync::Arc::<relate::Database>::clone(&db),
         open_client_db_at(db, Default::default(), BoltVersion::V4_4, vec![]),
     )
 }
@@ -365,6 +365,19 @@ pub fn engine_error(cypher: &str) -> String {
         .map(|_| ())
         .map_err(|e| relate::client_message(&e).into_owned())
         .unwrap_err()
+}
+
+/// Assert that a `kla` model reaches a state satisfying `found`, returning the
+/// shortest witness trace.
+pub(crate) fn assert_witness<M: kla::Explore + std::fmt::Debug>(
+    init: &M,
+    label: &str,
+    found: impl Fn(&M) -> bool,
+) -> kla::Trace<M> {
+    kla::checker(init.clone())
+        .find(|s, _| found(s))
+        .unwrap()
+        .unwrap_or_else(|| panic!("missing reachability witness: {label}"))
 }
 
 mod wire;

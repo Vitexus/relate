@@ -15,18 +15,85 @@ use super::order::SpatialSeek;
 use super::DrainState;
 use crate::spatial::{bbox_longitude_wraps, EARTH_RADIUS_METERS};
 
-#[derive(Debug)]
+/// Deferred R\*-tree build state for [`PointIndex`] (ADR-0063): during bulk
+/// loading (`BulkLoading`), `PointIndex::pts` is the whole truth so per-point
+/// tree edits are deliberate no-ops; [`Self::seal_from`] bulk-loads the packed
+/// tree once and transitions idempotently to `Built`, after which edits
+/// maintain the tree incrementally.
+#[derive(Debug, Default)]
+enum PointTree {
+    #[default]
+    BulkLoading,
+    Built(RTree<PointLeaf>),
+}
+
+impl PointTree {
+    /// Bulk-load the R\*-tree from `pts` once and leave bulk mode; idempotent
+    /// once `Built`.
+    fn seal_from(&mut self, pts: &HashMap<NodeId, (i32, f64, f64)>) {
+        match self {
+            Self::BulkLoading => {
+                let leaves: Vec<PointLeaf> = pts
+                    .iter()
+                    .filter_map(|(id, (_, x, y))| leaf_of(*id, *x, *y))
+                    .collect();
+                *self = Self::Built(RTree::bulk_load(leaves));
+            }
+            Self::Built(_) => {}
+        }
+    }
+
+    /// Incrementally insert `leaf` when `Built`; deliberate no-op while
+    /// `BulkLoading` because `seal_from` packs all `pts` at once.
+    fn insert_leaf(&mut self, leaf: PointLeaf) {
+        match self {
+            Self::BulkLoading => {}
+            Self::Built(tree) => tree.insert(leaf),
+        }
+    }
+
+    /// Incrementally remove `leaf` when `Built`; deliberate no-op while
+    /// `BulkLoading` because `pts` owns the unsealed truth.
+    fn remove_leaf(&mut self, leaf: &PointLeaf) {
+        match self {
+            Self::BulkLoading => {}
+            Self::Built(tree) => {
+                tree.remove(leaf);
+            }
+        }
+    }
+
+    fn as_built(&self) -> Option<&RTree<PointLeaf>> {
+        match self {
+            Self::BulkLoading => None,
+            Self::Built(tree) => Some(tree),
+        }
+    }
+
+    #[cfg(test)]
+    fn size(&self) -> usize {
+        match self {
+            Self::BulkLoading => 0,
+            Self::Built(tree) => tree.size(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct PointIndex {
+    /// Lookups this index served (ADR-0957).
+    reads: super::super::index_reads::IndexReads,
     /// Every posted point by node: removal needs the coordinates to unpost
     /// from the tree, the seal reads them, and the residual's non-point
     /// arm falls back to the full posting set.
     pts: HashMap<NodeId, (i32, f64, f64)>,
-    tree: RTree<PointLeaf>,
+    tree: PointTree,
     dirty: HashSet<NodeId>,
-    /// True until the pair's seal ([`DrainState::seal`]). Bulk insert
-    /// records into `pts` only; after seal, each edit maintains the tree
-    /// incrementally.
-    bulk: bool,
+    /// Posted leaves the nearest walk found dead at the latest snapshot (a
+    /// delete or a label/property removal posts no dirty mark, and the
+    /// drain reposts a dead node's old version). The walk skips them; a
+    /// dirty re-post of the node clears the entry.
+    nearest_stale: HashSet<NodeId>,
     /// Sticky: a posted point carried a negative height. Heights enter the
     /// residual's distance with a +height radial multiplier, so a negative
     /// height can shrink the great-circle term — no bounded envelope is
@@ -39,19 +106,10 @@ pub(crate) struct PointIndex {
     /// band's |Δlat| bound — no bounded envelope is sound then, and
     /// distance seeks fall back to the full posting set.
     has_out_of_domain_latitude: bool,
-}
-
-impl Default for PointIndex {
-    fn default() -> Self {
-        Self {
-            pts: HashMap::new(),
-            tree: RTree::new(),
-            dirty: HashSet::new(),
-            bulk: true,
-            has_negative_height: false,
-            has_out_of_domain_latitude: false,
-        }
-    }
+    /// Sticky: a posted Cartesian-2D point carried a height. A scan raises
+    /// `InvalidPoint` on it, so the nearest walk, which would step around
+    /// it, declines and leaves the error to the scan.
+    has_malformed_cartesian_2d: bool,
 }
 
 impl PointIndex {
@@ -60,6 +118,11 @@ impl PointIndex {
     #[cfg(feature = "research")]
     pub(crate) fn pt_count(&self) -> usize {
         self.pts.len()
+    }
+
+    #[cfg(test)]
+    fn tree_size(&self) -> usize {
+        self.tree.size()
     }
 }
 
@@ -93,18 +156,8 @@ impl DrainState for PointIndex {
     fn dirty_mut(&mut self) -> &mut HashSet<NodeId> {
         &mut self.dirty
     }
-    /// Bulk-load the tree from the posted points and leave bulk mode —
-    /// the lazy string postings' seal precedent (ADR-0063): a packed tree
-    /// is both faster to build and better shaped than one grown by
-    /// sequential inserts. Idempotent.
     fn seal(&mut self) {
-        let leaves: Vec<PointLeaf> = self
-            .pts
-            .iter()
-            .filter_map(|(id, (_, x, y))| leaf_of(*id, *x, *y))
-            .collect();
-        self.tree = RTree::bulk_load(leaves);
-        self.bulk = false;
+        self.tree.seal_from(&self.pts);
     }
     fn insert(&mut self, id: NodeId, value: &Value) {
         if let Value::Point(p) = value {
@@ -116,14 +169,13 @@ impl DrainState for PointIndex {
     }
 }
 
+/// The one unposting path: the point, its leaf, and any remembered dead-leaf
+/// mark (a re-post or an unposting decides the node afresh).
 fn point_remove_node(st: &mut PointIndex, id: NodeId) {
+    st.nearest_stale.remove(&id);
     if let Some((_, x, y)) = st.pts.remove(&id) {
-        // Bulk mode's tree is not yet built — `pts` is the whole truth
-        // until the seal.
-        if !st.bulk {
-            if let Some(leaf) = leaf_of(id, x, y) {
-                st.tree.remove(&leaf);
-            }
+        if let Some(leaf) = leaf_of(id, x, y) {
+            st.tree.remove_leaf(&leaf);
         }
     }
 }
@@ -141,47 +193,63 @@ pub(crate) fn point_insert(
     if z.is_some_and(|z| z < 0.0) {
         st.has_negative_height = true;
     }
+    if crate::spatial::is_malformed_cartesian_2d(srid, z) {
+        st.has_malformed_cartesian_2d = true;
+    }
     if is_geographic(srid) && !latitude_in_domain(y) {
         st.has_out_of_domain_latitude = true;
     }
-    if !st.bulk {
-        if let Some(leaf) = leaf_of(id, x, y) {
-            st.tree.insert(leaf);
-        }
+    if let Some(leaf) = leaf_of(id, x, y) {
+        st.tree.insert_leaf(leaf);
     }
 }
 
-pub(crate) fn spatial_ids(st: &PointIndex, seek: &SpatialSeek) -> HashSet<NodeId> {
-    // One query site: the seek's envelopes (one or two — a geographic box
-    // can wrap the antimeridian, which one AABB cannot express). An empty
-    // set — a non-Point operand, or heights that make no bounded envelope
-    // sound — falls back to the full posting set; the residual re-check
-    // filters it.
+#[path = "point_nearest.rs"]
+mod nearest;
+
+pub(crate) use nearest::MAX_K as NEAREST_MAX_K;
+
+struct TreeSeek<'a> {
+    tree: &'a RTree<PointLeaf>,
+    envelopes: Vec<AABB<[f64; 2]>>,
+}
+
+fn answering_tree<'a>(st: &'a PointIndex, seek: &SpatialSeek) -> Option<TreeSeek<'a>> {
+    let tree = st.tree.as_built()?;
     let envelopes = seek_envelopes(st, seek);
-    if envelopes.is_empty() {
+    (!envelopes.is_empty()).then_some(TreeSeek { tree, envelopes })
+}
+
+pub(crate) fn spatial_ids(st: &PointIndex, seek: &SpatialSeek) -> HashSet<NodeId> {
+    let Some(TreeSeek { tree, envelopes }) = answering_tree(st, seek) else {
         return st.pts.keys().copied().collect();
-    }
+    };
     let mut out = HashSet::new();
     for envelope in envelopes {
         out.extend(
-            st.tree
-                .locate_in_envelope_intersecting(envelope)
+            tree.locate_in_envelope_intersecting(envelope)
                 .map(|leaf| leaf.id),
         );
     }
     out
 }
 
-/// The candidate count of [`spatial_ids`] without materializing the id
-/// set when one envelope answers it (ADR-0838's plan-time price): the
-/// single-envelope tree walk counts leaves in place, the empty-envelope
-/// fallback is the posting count, and only the wrapped two-envelope box
-/// (whose halves may share leaves) pays the dedup set.
 pub(crate) fn spatial_count(st: &PointIndex, seek: &SpatialSeek) -> usize {
-    match seek_envelopes(st, seek).as_slice() {
-        [] => st.pts.len(),
-        [one] => st.tree.locate_in_envelope_intersecting(*one).count(),
-        _ => spatial_ids(st, seek).len(),
+    let Some(TreeSeek { tree, envelopes }) = answering_tree(st, seek) else {
+        return st.pts.len();
+    };
+    match envelopes.as_slice() {
+        [one] => tree.locate_in_envelope_intersecting(*one).count(),
+        _ => {
+            let mut seen = HashSet::new();
+            for &envelope in &envelopes {
+                seen.extend(
+                    tree.locate_in_envelope_intersecting(envelope)
+                        .map(|leaf| leaf.id),
+                );
+            }
+            seen.len()
+        }
     }
 }
 
@@ -391,6 +459,12 @@ fn distance_envelopes(
     lon_envelopes(origin_x - lon_delta, origin_x + lon_delta, miny, maxy)
 }
 
+impl crate::graph::index_reads::CountedIndex for PointIndex {
+    fn reads(&self) -> &crate::graph::index_reads::IndexReads {
+        &self.reads
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,10 +513,11 @@ mod tests {
                 None,
             );
         }
-        // Bulk mode left the tree unbuilt; the seal is the one build step.
-        assert_eq!(st.tree.size(), 0);
+        assert_eq!(st.tree_size(), 0);
+        assert!(matches!(st.tree, PointTree::BulkLoading));
         st.seal();
-        assert_eq!(st.tree.size(), 2_000);
+        assert_eq!(st.tree_size(), 2_000);
+        assert!(matches!(st.tree, PointTree::Built(_)));
         assert_superset(&st, &seek_bbox(7203, 0.05, 0.05, 0.25, 0.25));
         // A sealed tree keeps taking incremental inserts and removals.
         point_insert(&mut st, 9_999, 4326, 0.10, 0.10, None);
@@ -473,7 +548,7 @@ mod tests {
         assert_superset(&st, &seek);
         assert_superset(&st, &seek_distance(7203, 0.003, 0.003, 150.0));
         assert_eq!(st.pts.len(), 1_000);
-        assert_eq!(st.tree.size(), 1_000);
+        assert_eq!(st.tree_size(), 1_000);
     }
 
     #[test]
@@ -484,7 +559,7 @@ mod tests {
         point_insert(&mut st, 3, 7203, 1.0, 1.0, None);
         assert_eq!(st.pts.len(), 3);
         st.seal();
-        assert_eq!(st.tree.size(), 1);
+        assert_eq!(st.tree_size(), 1);
         assert_eq!(
             spatial_ids(&st, &seek_bbox(7203, -10.0, -10.0, 10.0, 10.0)),
             HashSet::from([3])
@@ -492,7 +567,7 @@ mod tests {
         point_remove_node(&mut st, 1);
         point_remove_node(&mut st, 2);
         assert_eq!(st.pts.len(), 1);
-        assert_eq!(st.tree.size(), 1);
+        assert_eq!(st.tree_size(), 1);
     }
 
     #[test]
@@ -781,7 +856,7 @@ mod tests {
                 }
             }
             st.seal();
-            assert_eq!(st.tree.size(), st.pts.len());
+            assert_eq!(st.tree_size(), st.pts.len());
             for seek in [
                 seek_bbox(7203, -2.0, -2.0, 2.0, 2.0),
                 seek_bbox(7203, 0.0, 0.0, 0.5, 0.5),

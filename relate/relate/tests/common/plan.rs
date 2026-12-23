@@ -169,6 +169,16 @@ pub fn assert_scan_free(tree: &relate::PlanNode, context: &str) {
     );
 }
 
+/// Assert a PROFILE result plans the fulltext `SEARCH` operator (the same
+/// needle every fulltext suite spells), so a statement that silently stopped
+/// searching fails loudly. `context` names the statement for the message.
+pub fn assert_searches(result: &relate::QueryResult, context: &str) {
+    assert!(
+        find_node_where(plan(result), |n| n.details.contains(", SEARCH")).is_some(),
+        "expected SEARCH operator in PROFILE plan ({context})"
+    );
+}
+
 fn collect_scope<'a>(
     node: &'a relate::PlanNode,
     scope: ChildScope,
@@ -262,6 +272,22 @@ pub fn vector_scanning_node(result: &relate::QueryResult) -> &relate::PlanNode {
     .expect("an operator reports the vector scan")
 }
 
+/// The operator carrying the fulltext-scan group — the one operator that
+/// owns it.
+pub fn fulltext_scanning_node(result: &relate::QueryResult) -> &relate::PlanNode {
+    find_node_where(plan(result), |node| {
+        metrics(node).is_some_and(|m| m.fulltext_scan.ran())
+    })
+    .expect("an operator reports the fulltext scan")
+}
+
+/// The fulltext-scan counters of a PROFILE result.
+pub fn fulltext_scan(result: &relate::QueryResult) -> relate::FulltextScanCounters {
+    metrics(fulltext_scanning_node(result))
+        .unwrap()
+        .fulltext_scan
+}
+
 /// The operator carrying the `COMBINE` clause's per-source records
 /// (ADR-0897 §9) — the node a source-record probe and a wire-arg read
 /// share.
@@ -315,6 +341,12 @@ pub fn plan_wire_vector_scan(result: &relate::QueryResult) -> serde_json::Value 
     plan_wire_group(result, "vector_scan")
 }
 
+/// The `fulltext_scan` group the `relate.plan/v1` document carries under a
+/// fulltext operator's `actual`, at any depth.
+pub fn plan_wire_fulltext_scan(result: &relate::QueryResult) -> serde_json::Value {
+    plan_wire_group(result, "fulltext_scan")
+}
+
 /// The first `actual.<key>` group of the `relate.plan/v1` document, found
 /// by one descent — the reader every wire-group accessor shares.
 fn plan_wire_group(result: &relate::QueryResult, key: &str) -> serde_json::Value {
@@ -355,4 +387,29 @@ pub fn wire_arg(node: &relate::PlanNode, key: &str) -> Option<relate::Value> {
 /// that the `to_value` shape omits), cloned out — `None` when absent.
 pub fn neo4j_wire_arg(node: &relate::PlanNode, key: &str) -> Option<relate::Value> {
     root_arg(node.to_neo4j_value("Query\nPlan:"), key)
+}
+
+/// The shared plan-shape assertion of the packed-property suites: `PROFILE`
+/// `query` and require that it does not decline to the walker and that its
+/// `NodeByLabelScan` chain stays batched on `NodeBytecode`.
+pub fn assert_batched_label_scan(
+    c: &mut relate::Connection,
+    query: &str,
+    params: &std::collections::BTreeMap<String, relate::Value>,
+) {
+    let result = c
+        .query_with_params(&format!("PROFILE {query}"), params.clone())
+        .unwrap();
+    let tree = plan(&result);
+    assert!(
+        served(tree).is_none(),
+        "{query}: must not decline to the walker: {tree:?}"
+    );
+    let scan = find_node(tree, "NodeByLabelScan")
+        .unwrap_or_else(|| panic!("{query}: expected NodeByLabelScan: {tree:?}"));
+    assert_eq!(
+        wire_arg(scan, relate_model::wire::plan_keys::BATCHED),
+        Some(relate::Value::Bool(true)),
+        "{query}: scan/filter chain must stay batched on NodeBytecode"
+    );
 }

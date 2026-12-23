@@ -213,6 +213,17 @@ rollback required` until `rollback()`. For concurrent work, or a read that
 must not join the transaction, use another `Connection` from the same
 `Database`: it reads only committed data and runs its own transactions.
 
+## Query input limits (ADR-0257)
+
+Every statement passed to `Connection.query` and `Connection.classify` is subject to two hard input limits, enforced in the engine's parser before planning or execution:
+
+- **Query text size: 4 MiB (4 194 304 bytes).** The cap counts the UTF-8 bytes of one statement's text and is checked before lexing: a text of exactly 4 194 304 bytes is accepted, 4 194 305 bytes is refused.
+- **Nesting depth: 500.** Parser nesting (parenthesized expressions, list and map literals, `NOT` and unary-minus chains, function arguments, `CASE`, subqueries and similar) is capped at 500 levels; the front-end lowering boundary enforces the same cap again. The enclosing clause occupies levels of the 500, so the deepest nesting that is accepted depends on the construct and on the clauses around it (between 497 and 501 of the construct itself, for example 499 nested parentheses in `RETURN`), and one level more is refused.
+
+A refused statement throws a `ClientException` (`Neo.ClientError.*`) with `getCode()` `Neo.ClientError.Statement.SyntaxError`, `getGqlStatus()` `42N06`, `getStage()` `Stage.COMPILE`, `getKind()` `"SyntaxError"`, `isRetryable()` `false` and a `getMessage()` that names the exceeded limit. The process never aborts and the connection stays usable.
+
+The client enforces no size or depth cap of its own: the statement text goes to the C ABI unchanged and the engine's limits are the only ones.
+
 ## Bookmarks (ADR-0502 §7)
 
 A bookmark is the engine's commit sequence, `"relate:<n>"` — `n` grows
@@ -463,6 +474,11 @@ native result is alive (`relate_result_query_type` /
   type without executing it, so `EXPLAIN CREATE (n)` returns `"w"` and
   creates nothing. Any other value from the ABI is a contract violation: a
   `RelateException` reading `ABI contract violated: query type ...`.
+- `Result.isWriteRouted()` (`boolean`) — conservative write-routing flag
+  (ADR-0937): `true` whenever the statement routes through the write engine,
+  including constant-false dead writes and read-only `LOAD CSV` statements
+  whose `getQueryType()` is `QueryType.READ`. Check alongside `getQueryType()`
+  when enforcing read-only gates.
 - `Result.getNamespace()` — the statement's *resolved* namespace: exactly
   `"neo4j"` or `"system"`. This is the `USE` target
   when the statement carries a `USE` clause, otherwise the session
@@ -494,7 +510,7 @@ form. Both are `synchronized` on the connection, like `query`.
 
 See `examples/Classify.java`.
 
-**Byte arrays (ADR-0327).** The engine's statement-scoped byte array enters only through Bolt or a Rust `Value::Bytes` parameter, never through this surface's own parameters. A result value holding one hydrates as a `List` of `Long`s 0–255 (the typed walker crosses a byte array as a LIST of INT; there are no column type stamps to read); byte arrays cannot be stored as properties.
+**Byte arrays (ADR-0915).** A `byte[]` parameter binds the engine's byte array; a result value holding one hydrates as a `byte[]`. A byte array stores as a node or relationship property; a list holding one is refused with a type error.
 
 ## The structured plan (LABS-418, ADR-0381)
 
@@ -595,7 +611,7 @@ conn.setNamespace("NEO4J");             // names match case-insensitively
   `query timed out after <N>s|<N>ms` (code
   `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration`); the
   connection stays usable. `Duration.ZERO` clears the bound (the default:
-  none); a negative duration throws `IllegalArgumentException`.
+  none); a negative duration throws `IllegalArgumentException`. The budget covers parsing and planning as well as execution (ADR-0979).
 - `Connection.cancel()` → `relate_conn_cancel_handle` / `relate_cancel_handle_cancel`
   (ADR-0906): ends the statement running on the connection from another
   thread; the running `query` throws `RelateException` with the message

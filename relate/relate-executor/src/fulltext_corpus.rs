@@ -7,7 +7,7 @@
 //! downward without `graph` ever depending on `exec`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use relate_model::EntityKind;
 
@@ -84,6 +84,54 @@ pub(crate) struct TermPostings {
     positions: Vec<u32>,
 }
 
+/// The named iterator behind [`TermPostings::doc_tf_iter`]: nameable so a
+/// scan can hold it in a struct or enum without boxing.
+pub(crate) struct DocTfIter<'a> {
+    postings: std::slice::Iter<'a, Posting>,
+    prev_end: u32,
+}
+
+impl Iterator for DocTfIter<'_> {
+    type Item = (u32, u32);
+
+    fn next(&mut self) -> Option<(u32, u32)> {
+        let posting = self.postings.next()?;
+        let tf = posting.pos_end - self.prev_end;
+        self.prev_end = posting.pos_end;
+        Some((posting.doc, tf))
+    }
+}
+
+/// The index of the first posting with `posting.doc >= doc` in an ascending
+/// posting slice — the one seek both [`TermPostings::seek`] and
+/// [`DocTfIter::seek_ge`] drive.
+fn first_at_or_after(postings: &[Posting], doc: u32) -> usize {
+    postings.partition_point(|posting| posting.doc < doc)
+}
+
+impl<'a> DocTfIter<'a> {
+    /// A stream with no entries: the stale list of a term the field never held.
+    pub(crate) fn empty() -> Self {
+        Self {
+            postings: [].iter(),
+            prev_end: 0,
+        }
+    }
+
+    /// Skip every remaining posting whose document is below `doc`, so the
+    /// next entry is the first at or past it (a binary search over the
+    /// remaining headers, the `tf` of the entries after the skip unchanged:
+    /// it reads the offsets of the postings just before them).
+    pub(crate) fn seek_ge(&mut self, doc: u32) {
+        let rest = self.postings.as_slice();
+        let skipped = first_at_or_after(rest, doc);
+        if let Some(last) = skipped.checked_sub(1) {
+            self.prev_end = rest[last].pos_end;
+            self.postings = rest[skipped..].iter();
+        }
+    }
+}
+
 impl TermPostings {
     /// Read-only view of the ascending per-document posting headers.
     pub(crate) fn postings(&self) -> &[Posting] {
@@ -100,7 +148,7 @@ impl TermPostings {
     /// exhausted.
     pub(crate) fn seek(&self, cursor: &mut usize, doc: u32) -> Option<u32> {
         let cur = *cursor;
-        let next = cur + self.postings[cur..].partition_point(|p| p.doc < doc);
+        let next = cur + first_at_or_after(&self.postings[cur..], doc);
         *cursor = next;
         self.postings.get(next).map(|p| p.doc)
     }
@@ -119,13 +167,11 @@ impl TermPostings {
 
     /// `(doc, tf)` for every carrying document, ascending by `doc`, without
     /// touching `positions`.
-    pub(crate) fn doc_tf_iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        let mut prev_end = 0u32;
-        self.postings.iter().map(move |posting| {
-            let tf = posting.pos_end - prev_end;
-            prev_end = posting.pos_end;
-            (posting.doc, tf)
-        })
+    pub(crate) fn doc_tf_iter(&self) -> DocTfIter<'_> {
+        DocTfIter {
+            postings: self.postings.iter(),
+            prev_end: 0,
+        }
     }
 
     /// Append one document's strictly ascending positions for this term.
@@ -136,7 +182,7 @@ impl TermPostings {
         );
         let before = self.positions.len();
         self.positions.extend(positions);
-        assert!(
+        relate_core::invariant!(
             self.positions.len() > before,
             "a posting must carry at least one position"
         );
@@ -190,6 +236,11 @@ pub(crate) struct FieldStats {
     pub(crate) total_len: usize,
     pub(crate) postings: HashMap<String, TermPostings>,
     pub(crate) lengths: Vec<u32>,
+    /// Ascending `(document, position)` start of every non-first,
+    /// non-empty list element (ADR-0805): what keeps an exact phrase
+    /// inside one element when dropped stop words leave a gap as wide as
+    /// the inter-element one.
+    pub(crate) element_starts: Vec<(u32, u32)>,
 }
 
 impl FieldStats {
@@ -210,6 +261,18 @@ impl FieldStats {
         f64::from(self.lengths[doc as usize])
     }
 
+    /// Whether an element starts in `doc` after position `start` and at or
+    /// before `end`, i.e. whether a phrase spanning `start..=end` bridges
+    /// two list elements.
+    pub(crate) fn crosses_element_boundary(&self, doc: u32, start: u32, end: u32) -> bool {
+        let next = self
+            .element_starts
+            .partition_point(|&key| key <= (doc, start));
+        self.element_starts
+            .get(next)
+            .is_some_and(|&key| key <= (doc, end))
+    }
+
     /// Merge another build's chunk statistics into this one (ADR-0832's
     /// in-order chunk merge): counts sum, lengths concatenate, postings
     /// append in document order (`TermPostings::append` rebases
@@ -218,6 +281,7 @@ impl FieldStats {
         self.docs += other.docs;
         self.total_len += other.total_len;
         self.lengths.extend_from_slice(&other.lengths);
+        self.element_starts.extend(other.element_starts);
         for (term, term_postings) in other.postings {
             self.postings
                 .entry(term)
@@ -231,6 +295,7 @@ impl FieldStats {
     /// packed positions, and the length column's slots.
     pub(crate) fn heap_bytes(&self) -> usize {
         let mut bytes = self.lengths.capacity() * std::mem::size_of::<u32>();
+        bytes += self.element_starts.capacity() * std::mem::size_of::<(u32, u32)>();
         bytes += self.postings.capacity()
             * (std::mem::size_of::<String>() + std::mem::size_of::<TermPostings>());
         for (term, term_postings) in &self.postings {
@@ -248,6 +313,78 @@ impl FieldStats {
 pub(crate) struct CorpusField {
     pub(crate) property: Arc<str>,
     pub(crate) stats: FieldStats,
+    /// The field's terms in byte order, built on the first prefix lookup
+    /// ([`Self::prefix_postings`]) and kept for the corpus's lifetime: a
+    /// corpus nobody prefix-searches never builds it, and an exact term
+    /// never reads it (the hash map stays the primary dictionary).
+    prefix_directory: OnceLock<Box<[Box<str>]>>,
+}
+
+impl CorpusField {
+    pub(crate) fn new(property: Arc<str>, stats: FieldStats) -> Self {
+        Self {
+            property,
+            stats,
+            prefix_directory: OnceLock::new(),
+        }
+    }
+
+    /// What the prefix directory retains: the terms' boxed slots beside
+    /// their text. The same figure before and after the build (it is a
+    /// function of the dictionary, which is immutable), so [`Corpus::heap_bytes`]
+    /// charges it with the corpus up front — a lazily initialised
+    /// directory therefore never holds bytes the corpus's charge missed.
+    pub(crate) fn directory_bytes(&self) -> usize {
+        self.stats
+            .postings
+            .keys()
+            .map(|term| std::mem::size_of::<Box<str>>() + term.len())
+            .sum()
+    }
+
+    /// Whether the directory is already built.
+    pub(crate) fn directory_built(&self) -> bool {
+        self.prefix_directory.get().is_some()
+    }
+
+    /// What the built directory actually retains (its slots and their
+    /// text), `None` before the build — the measured counterpart of
+    /// [`Self::directory_bytes`].
+    #[cfg(test)]
+    pub(crate) fn built_directory_bytes(&self) -> Option<usize> {
+        self.prefix_directory
+            .get()
+            .map(|d| std::mem::size_of_val(&**d) + d.iter().map(|t| t.len()).sum::<usize>())
+    }
+
+    /// The posting lists of every term that starts with `prefix`, in byte
+    /// order of the terms: a binary search to the first candidate, then
+    /// the run of terms sharing the prefix, so the work is the matches
+    /// plus one search, not the vocabulary. The first call builds the
+    /// directory.
+    pub(crate) fn prefix_postings<'a, 'p>(
+        &'a self,
+        prefix: &'p str,
+    ) -> impl Iterator<Item = &'a TermPostings> + 'p
+    where
+        'a: 'p,
+    {
+        let directory = self.prefix_directory.get_or_init(|| {
+            let mut terms: Box<[Box<str>]> = self
+                .stats
+                .postings
+                .keys()
+                .map(|t| Box::from(&**t))
+                .collect();
+            terms.sort_unstable();
+            terms
+        });
+        let start = directory.partition_point(|term| &**term < prefix);
+        directory[start..]
+            .iter()
+            .take_while(move |term| term.starts_with(prefix))
+            .map(|term| &self.stats.postings[&**term])
+    }
 }
 
 /// One index's documents — the population's entity ids, indexed by the
@@ -268,6 +405,16 @@ pub(crate) struct Corpus {
 }
 
 impl Corpus {
+    /// The posting document index of the entity `id`, `None` when the corpus
+    /// does not carry it. The boundary between the corpus's `i64` entity ids
+    /// and the `u32` document index its postings use — owned here, behind the
+    /// build's one `u32` document-count guarantee. Binary search: a node
+    /// corpus lists its documents in ascending id order.
+    pub(crate) fn doc_index(&self, id: i64) -> Option<u32> {
+        let at = self.docs.binary_search(&id).ok()?;
+        Some(u32::try_from(at).expect("a corpus document index is a u32"))
+    }
+
     /// The corpus's retained allocation — each level of the layout
     /// estimates its own beside its declaration, and this sum adds only
     /// the facts the corpus alone owns: the documents' slot array, the
@@ -278,8 +425,62 @@ impl Corpus {
         let mut bytes = self.docs.capacity() * std::mem::size_of::<i64>();
         bytes += self.fields.capacity() * std::mem::size_of::<CorpusField>();
         for field in &self.fields {
-            bytes += field.property.len() + field.stats.heap_bytes();
+            // The prefix directory is counted whether or not it is built:
+            // it is lazy, so the charge covers its eventual build instead
+            // of missing bytes allocated after the corpus was charged.
+            bytes += field.property.len() + field.stats.heap_bytes() + field.directory_bytes();
         }
         bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "a posting must carry at least one position")]
+    fn a_posting_without_a_position_panics() {
+        TermPostings::default().push_doc(0, std::iter::empty());
+    }
+
+    fn stats(element_starts: &[(u32, u32)]) -> FieldStats {
+        FieldStats {
+            element_starts: element_starts.to_vec(),
+            ..FieldStats::default()
+        }
+    }
+
+    /// A span crosses exactly when an element of the same document starts
+    /// after its first position and at or before its last.
+    #[test]
+    fn a_span_crosses_a_boundary_only_inside_its_own_document() {
+        let stat = stats(&[(0, 101), (0, 250), (2, 101)]);
+        // Before, at and after the boundary of document 0.
+        assert!(!stat.crosses_element_boundary(0, 0, 100));
+        assert!(stat.crosses_element_boundary(0, 0, 101));
+        assert!(stat.crosses_element_boundary(0, 100, 102));
+        // Starting on the boundary is inside the later element.
+        assert!(!stat.crosses_element_boundary(0, 101, 200));
+        assert!(stat.crosses_element_boundary(0, 101, 250));
+        assert!(stat.crosses_element_boundary(0, 0, 1000));
+        assert!(!stat.crosses_element_boundary(0, 250, 1000));
+        // A document without boundaries never crosses, whatever its
+        // neighbours hold.
+        assert!(!stat.crosses_element_boundary(1, 0, u32::MAX));
+        assert!(stat.crosses_element_boundary(2, 0, 101));
+        assert!(!stat.crosses_element_boundary(3, 0, u32::MAX));
+        assert!(!FieldStats::default().crosses_element_boundary(0, 0, u32::MAX));
+    }
+
+    /// Merging chunks keeps the boundaries in document order and counts
+    /// them in the retained estimate.
+    #[test]
+    fn merge_appends_boundaries_and_the_estimate_counts_them() {
+        let mut left = stats(&[(0, 101)]);
+        left.merge(stats(&[(5, 101), (5, 202)]));
+        assert_eq!(left.element_starts, [(0, 101), (5, 101), (5, 202)]);
+        assert!(left.crosses_element_boundary(5, 150, 202));
+        assert!(left.heap_bytes() >= 3 * std::mem::size_of::<(u32, u32)>());
     }
 }

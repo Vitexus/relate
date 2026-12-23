@@ -39,6 +39,7 @@ jobs:
   measure:
     name: "Spec harness (merge run: coverage + baseline)"
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       # Depth 2: the docs-only detection diffs HEAD~1..HEAD (the
       # squash-merge against the tree it landed on).
@@ -110,7 +111,7 @@ jobs:
           python-version: "3.12"
 
       # The same Rust preamble the PR lane uses (toolchain 1.99,
-      # sccache, mold, rust-cache) with the PR lane's release-profile
+      # mold, rust-cache) with the PR lane's release-profile
       # cache key — the merge run shares the PR lane's artifact shape.
       - uses: ./.github/actions/setup-rust-ci
         if: env.DOCS_ONLY != '1'

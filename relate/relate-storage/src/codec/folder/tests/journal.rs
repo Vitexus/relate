@@ -16,6 +16,10 @@ use crate::NativeVfs;
 /// the journal holds the staged old bytes of `a.fake`, the pre-image,
 /// and an intent the disk does not match — recovery must roll back.
 /// Returns a fresh target over the crashed store.
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
 fn crashed_store(root: &Path) -> StoreTarget {
     let vfs: Arc<dyn Vfs> = Arc::new(NativeVfs::new(root.to_path_buf()));
     seed(&*vfs);
@@ -291,4 +295,34 @@ fn a_genuine_crash_still_rolls_back_beside_untracked_files() {
     assert_eq!(text(&*target.vfs(), "notes.txt"), "not the codec's");
     assert!(!dir.path().join(JOURNAL_DIR).exists());
     assert_eq!(graph.all_node_ids_at(u64::MAX).len(), 3);
+}
+
+/// REL8-4136: a crash during journal staging or recovery can leave an
+/// atomic-write temporary file for `intent.json` or `preimage.json` inside
+/// `.relate/checkpoint-journal/` when no `.staged/` directory exists. Recovery
+/// ignores those engine temp files instead of treating them as staged store
+/// paths.
+#[test]
+fn a_leftover_journal_temp_file_does_not_fail_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = crashed_store(dir.path());
+    // Remove `.staged/` to force the root-journal walk, and leave temp files
+    // matching `atomic_write`'s naming beside `intent.json` / `preimage.json`.
+    let staged = dir.path().join(JOURNAL_STAGED);
+    if staged.exists() {
+        std::fs::remove_dir_all(&staged).unwrap();
+    }
+    let journal = dir.path().join(JOURNAL_DIR);
+    std::fs::write(
+        journal.join("intent.json.tmp-0123456789abcdef0123456789abcdef"),
+        b"{}",
+    )
+    .unwrap();
+    std::fs::write(
+        journal.join("preimage.json.tmp-fedcba9876543210fedcba9876543210"),
+        b"[]",
+    )
+    .unwrap();
+    let _graph = open(&target);
+    assert!(!journal.exists());
 }

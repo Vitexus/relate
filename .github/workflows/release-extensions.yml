@@ -52,6 +52,7 @@ jobs:
   release-owner:
     name: Canonical release owner
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'
@@ -64,7 +65,13 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
@@ -77,12 +84,14 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: main
 
   resolve:
     name: Resolve package
     needs: release-owner
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       name: ${{ steps.package.outputs.name }}
       version: ${{ steps.package.outputs.version }}
@@ -98,7 +107,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install --only-upgrade -y ca-certificates
           sudo update-ca-certificates --fresh
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
@@ -183,6 +198,7 @@ jobs:
     name: Test first-party child crates
     needs: resolve
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'
@@ -190,7 +206,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install --only-upgrade -y ca-certificates
           sudo update-ca-certificates --fresh
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
@@ -200,6 +222,7 @@ jobs:
       # while the run is in flight.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.resolve.outputs.sha }}
 
       # Keep @rev in sync with rust-toolchain.toml (channel = "1.99.1") —
@@ -207,17 +230,40 @@ jobs:
       # @rev, including any components/targets.
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
-      # Any test failure in the wire kit or a first-party child fails the
-      # run here, before the tag. The crate list is every row of
-      # distribution/extension-packages.json plus relate-wire — a new
-      # package row without a suite here is a gate gap, not a choice.
+      # Any test failure in the wire kit, shared codec kit, or a first-party
+      # child fails the run here, before the tag. Derived from the extensions/
+      # workspace group (ADR-0431 §11) so a new package or shared kit can never
+      # silently miss the pre-tag gate.
       - name: Run the first-party child suites
-        run: cargo test -p relate-wire -p relate-git-to-graph -p relate-fs-to-graph -p relate-dungeon -p relate-ideas
+        run: |
+          set -euo pipefail
+          pkg_list="$(
+            cargo metadata --no-deps --format-version 1 \
+              | jq -r '.workspace_root as $root
+                  | .packages[]
+                  | select(.manifest_path | startswith($root + "/extensions/"))
+                  | .name' \
+              | LC_ALL=C sort
+          )"
+          args=()
+          pkgs=()
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
+            pkgs+=("$pkg")
+            args+=(-p "$pkg")
+          done <<< "$pkg_list"
+          if [ "${#pkgs[@]}" -eq 0 ]; then
+            echo "::error::no workspace packages found under extensions/" >&2
+            exit 1
+          fi
+          echo "Testing extension crates: ${pkgs[*]}"
+          cargo test "${args[@]}"
 
   build:
     name: Build (${{ matrix.os }}-${{ matrix.arch }})
     needs: resolve
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       # The channel's platform scope (ADR-0068 via ADR-0431 §1):
       # macOS and Linux, amd64 and arm64 — no Windows row to build.
@@ -234,7 +280,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install --only-upgrade -y ca-certificates
           sudo update-ca-certificates --fresh
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
@@ -243,6 +295,7 @@ jobs:
       # version (the version source is the tree the dispatch resolved).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.resolve.outputs.sha }}
 
       # Keep @rev in sync with rust-toolchain.toml (channel = "1.99.1") —
@@ -296,6 +349,7 @@ jobs:
     name: Pack tarballs
     needs: [resolve, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'
@@ -303,13 +357,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install --only-upgrade -y ca-certificates
           sudo update-ca-certificates --fresh
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.resolve.outputs.sha }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -362,6 +423,7 @@ jobs:
     name: Tag release
     needs: [resolve, build, pack, test]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
     steps:
@@ -371,7 +433,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install --only-upgrade -y ca-certificates
           sudo update-ca-certificates --fresh
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
@@ -396,6 +464,7 @@ jobs:
     name: Create Release
     needs: [resolve, tag]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
     steps:
@@ -404,7 +473,7 @@ jobs:
           name: extension-tarballs
           path: release
 
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ needs.resolve.outputs.tag }}
           name: ${{ needs.resolve.outputs.name }} ${{ needs.resolve.outputs.version }}

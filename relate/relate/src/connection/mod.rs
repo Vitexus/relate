@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use relate_core::{ce_messages, ListedNamespace, Namespace};
-use relate_executor::ExecGraph;
 
 use crate::query_worker::Heartbeat;
 use crate::{CancelToken, PullKind, QueryResult, Result, Shared, Value};
@@ -20,6 +19,8 @@ mod cancel_handle;
 mod columns;
 mod outcome;
 mod plan;
+#[cfg(test)]
+mod plan_tests;
 mod render;
 mod reservation;
 #[cfg(not(target_arch = "wasm32"))]
@@ -35,7 +36,9 @@ mod worker;
 pub use cancel_handle::CancelHandle;
 pub use outcome::{Executed, ExecutionFailure};
 pub use stream::StreamEvent;
-use txn::OpenTxn;
+pub(crate) use txn::TxnSlot;
+#[cfg(test)]
+pub(crate) use txn::{BatchCommitAction, Terminates, TxnHealth, TxnKind, TxnMode};
 
 /// Test hook for the processing-memory load test (ADR-0333). Unset in
 /// production, so admission does not sleep. A positive value holds the
@@ -91,18 +94,10 @@ pub enum AccessMode {
 /// statements run in when they carry no `USE` clause (ADR-0116 §3).
 pub struct Connection {
     pub(crate) inner: Arc<Shared>,
-    pub(crate) txn: Option<OpenTxn>,
-    /// Whether a surface armed the pipelined write batch (ADR-0642): the
-    /// next eligible CREATE-only auto-commit statement opens the batch and
-    /// shares its commit. The Bolt session arms it per framed message batch.
-    pub(crate) write_batch_armed: bool,
-    /// The pipelined write batch's commit failure, if one is outstanding
-    /// (ADR-0642): a statement that could not join the batch ends it, and if
-    /// that commit fails the batch's earlier statements have already answered
-    /// SUCCESS on the wire — so the failure is not the joining statement's to
-    /// report alone. [`Connection::commit_write_batch`] re-reports it at the
-    /// batch's end, which is where the session closes the connection.
-    pub(crate) batch_commit_error: std::cell::RefCell<Option<relate_core::Error>>,
+    /// The connection's exclusive transaction / pipelined write-batch slot
+    /// (ADR-0028, ADR-0642): idle, explicit transaction, armed batch, open
+    /// batch, or unreported batch commit failure.
+    pub(crate) txn: TxnSlot,
     /// ADR-0273: the authenticated principal a surface verified for this
     /// connection (the Bolt server sets it after a validated HELLO).
     /// Display-only: read by `dbms.showCurrentUser`; it confers no
@@ -167,9 +162,7 @@ use outcome::QueryOutcome;
 pub(crate) fn fresh(inner: Arc<Shared>, namespace: ListedNamespace) -> Connection {
     Connection {
         inner,
-        txn: None,
-        write_batch_armed: false,
-        batch_commit_error: std::cell::RefCell::new(None),
+        txn: TxnSlot::Idle,
         principal: None,
         namespace,
         #[cfg(not(target_arch = "wasm32"))]
@@ -603,17 +596,17 @@ impl Connection {
         Ok(self.pull_local_alive(kind, local).then_some(local))
     }
 
+    pub(super) fn overlay_scratch(
+        &self,
+    ) -> Option<&std::cell::RefCell<relate_executor::WriteScratch>> {
+        self.txn.open().map(|txn| &txn.scratch)
+    }
+
     fn pull_local_alive(&self, kind: PullKind, id: i64) -> bool {
-        if let Some(txn) = &self.txn {
-            let view = ExecGraph::write(&self.inner.graph, &txn.scratch);
-            return match kind {
-                PullKind::Node => view.node_exists(id),
-                PullKind::Rel => view.rel_exists(id),
-            };
-        }
+        let view = self.statement_view(&self.inner.graph, self.overlay_scratch());
         match kind {
-            PullKind::Node => self.inner.graph.node_exists(id),
-            PullKind::Rel => self.inner.graph.rel_exists(id),
+            PullKind::Node => view.node_exists(id),
+            PullKind::Rel => view.rel_exists(id),
         }
     }
 
@@ -653,10 +646,9 @@ impl Connection {
         cypher: &str,
         params: BTreeMap<String, Value>,
         token: &CancelToken,
-        heartbeat: Option<Heartbeat<'_>>,
+        _heartbeat: Option<Heartbeat<'_>>,
         stream: Option<&mut stream::ConsumerStream<'_>>,
     ) -> QueryOutcome {
-        drop(heartbeat);
         self.run_query(cypher, params, token, stream)
     }
 
@@ -743,17 +735,16 @@ impl Connection {
         if let Some(error) = outcome.error_mut() {
             self.rewrite_deadline(token, error);
         }
-        if matches!(outcome.result, Ok(Executed::Rows(_))) {
+        if outcome.produced_rows() {
             log_logical_bytes(&self.inner);
         }
-        // A retryable admission refusal never ran the statement, so an
-        // explicit transaction stays usable (ADR-0333). Every other error,
-        // including a worker panic that may have left the scratch unknown,
-        // fails the transaction so a rollback is required. Ordinary query
-        // errors already failed it inside `run_query`; this is then a no-op.
-        let retryable_refusal =
-            matches!(&outcome.result, Err(error) if is_retryable_refusal(error));
-        if !matches!(outcome.result, Ok(Executed::Rows(_))) && !retryable_refusal {
+        // An outcome that produced rows, or a retryable admission refusal
+        // that never ran the statement (ADR-0333), leaves an explicit
+        // transaction usable. Every other outcome fails it, including
+        // a worker panic that may have left the scratch unknown, so a
+        // rollback is required. Ordinary query errors already failed it
+        // inside `run_query`; this is then a no-op.
+        if !outcome.produced_rows() && !outcome.is_retryable_refusal() {
             self.fail_txn();
         }
         // An already admitted read owns a pin to the last safe snapshot and
@@ -761,15 +752,6 @@ impl Connection {
         if !outcome.admitted {
             self.inner.check_healthy()?;
         }
-        // ADR-0824: the one place a statement error learns its position,
-        // whether it failed outright or as a staged execution failure.
-        match outcome.result {
-            Err(error) => Err(error.resolve_position(cypher)),
-            Ok(Executed::Failed(mut failure)) => {
-                failure.error = failure.error.resolve_position(cypher);
-                Ok(Executed::Failed(failure))
-            }
-            ok => ok,
-        }
+        outcome.into_positioned(cypher)
     }
 }

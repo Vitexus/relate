@@ -20,14 +20,16 @@ exits; the store opens with a clean WAL. Use it for large datasets instead of
   then the Parquet columns). Only mapped columns import; a bare `name` reads
   the same-named column; quote `"a;b"` names (`""` = a quote).
 - Headers: `id:ID(Group)`, `:START_ID(Group)`, `:END_ID(Group)`, `:LABEL`,
-  `:TYPE`, `:IGNORE`, `name:type` (`string|int|float|boolean|date|localdatetime|datetime`,
+  `:TYPE`, `:IGNORE`, `name:type` (`string|int|float|boolean|date|localdatetime|datetime`; `duration` is not a header type, `SET` it after the import;
+  `"loc:point"` declares a point (cell = a Cypher map, `{x: 1.5, y: 2.0}` or `{longitude: 12.5, latitude: 55.5, crs: 'wgs-84'}`, CSV-quoted), `point{crs:wgs-84}` a default CRS for cells naming none (`wgs-84`, `wgs-84-3d`, `cartesian`, `cartesian-3d`; a cell `srid` beside it is an error), `point[]` `;`-separated maps; no point index is created;
   `[]` arrays split on `;`; Parquet dates and timestamps import as temporals;
   `"emb:vector{dimensions:768}"` declares a vector, coordinates `;`-separated in CSV or a Parquet
   numeric list; `coordinateType` (`byte|short|int|long|float|double`) is optional and
   **omitted stores FLOAT16** (2 B/coord, rounded; declare `float`/`double` for exact storage);
   no vector index is created). Delimiter (`,` `|` tab `;`) and untyped column types are detected;
   headerless one-column node files are ids, two-column relationship files are
-  start,end. Each named id property gets a range index.
+  start,end. Each named id property gets a uniqueness constraint per label (its range index is the owned
+  index; an id shared by several id groups keeps a plain range index).
 - `--null TEXT` (a CSV cell equal to TEXT is null, e.g. pokec's `null`), `--on-error fail|skip`, `--graph-type` (install a graph type from the headers: id = key, other properties typed and optional, one pattern per relationship type; rows are not re-checked), `--check` (validate, write nothing), `--json`,
   `--pretty`, `--max-rows N` (rejected rows listed; agent default 100).
 - Result is one JSON report (counts, `schema`, `rejected`, `elapsed_ms`,

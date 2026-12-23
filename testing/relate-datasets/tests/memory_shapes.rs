@@ -45,7 +45,14 @@ use relate_datasets::shapes::{
 // doubling's own rung (1,024), so their pins stand; dense ring's
 // relationship span (8,008) passes the ladder's 8,090 rung below the
 // doubling's 8,192, so it drops 14,688.
-const BASE: u64 = 258;
+// ADR-0900: a live node stores a 4-byte label-set id instead of a label Vec
+// (24-byte header + 8-byte heap leave the node account, -24,148 on flat); the
+// label-set table's seeded empty set and its interner charge add 176 to base.
+// ADR-0909: a node's properties are one packed, key-sorted byte record, not
+// a vector of keys and `Value` slots, so every shape with 1,000 nodes is
+// 65,640 bytes smaller than under ADR-0900 alone (flat, ring, fanout, dense
+// ring and mid-degree alike); the relationship-free base is untouched.
+const BASE: u64 = 434;
 // REL8-280: every delta chunk's header carries the 8-byte stability
 // baseline, so each unsealed (node, type, direction) chunk charges 40 B —
 // ring and dense ring +16,000 (2,000 out+in chunks), fanout +8,000.
@@ -54,24 +61,41 @@ const BASE: u64 = 258;
 // 288 -> 504, +216 per entry) and incoming endpoints mint their own
 // (end-label, rel-type) entry — ring, dense ring, and mid-degree +216 (1 entry
 // each), fanout +720 (2 entries × 504 vs 1 × 288).
-const RING: u64 = 543_616;
-const FANOUT: u64 = 480_222;
-const FLAT: u64 = 206_688;
-const DENSE_RING: u64 = 1_985_074;
+// ADR-1007: `LiveRel` drops `Payload::Triple` and redundant `type_name: Arc<str>`,
+// shrinking each MVCC relationship slot from 128 B to 56 B (-72 B/slot):
+// ring and fanout -73,728 (1,024 slots), dense ring -582,480 (8,090 slots),
+// mid-degree -6,636,096 (92,168 slots). Relationship-free shapes are untouched.
+// ADR-1024: `IdVec` uses 1,024-slot pages under a 32-byte-per-page directory:
+// 1-page stores gain +32 B per `IdVec` (flat/flat_range/flat_indexed +32 B;
+// ring/fanout +128 B across nodes, rels, out_adj, in_adj); dense ring's 8,008
+// rels span 8 full pages (8,192 slots vs 8,090 ladder rung, +6,064 B); mid-degree's
+// 91,552 rels drop -28,320 B by eliminating ladder slack on full pages.
+const RING: u64 = 380_228;
+const FANOUT: u64 = 316_890;
+const FLAT: u64 = 116_932;
+const DENSE_RING: u64 = 1_318_870;
 /// One label set like ring and dense ring (ADR-0589's +148), one node
 /// label count entry, and the same per-relationship terms as dense ring
 /// at 91,552 relationships — the straddling ladder's smaller group
 /// (1,456 hops over 16 nodes, average 91, REL8-280). The adjacency is
 /// the dominant term: 91 average hops on both endpoints of every node.
-const MID_DEGREE: u64 = 19_680_178;
+const MID_DEGREE: u64 = 12_925_974;
 /// Flat, one attribute, one range index on `id`. `1,000 × 62` on top of [`FLAT`].
-const FLAT_RANGE: u64 = 268_688;
+const FLAT_RANGE: u64 = 178_932;
 /// Flat, one attribute, plus one text, one point, and one range index.
 /// The text term is 14 width-3 postings on `abcdefghijklmnop` (ADR-0207).
 /// The index term is unchanged by the id vector, so this is the previous
 /// pin minus flat's 22,080. ADR-0904 moves it a further -24,000: three
 /// property slots are 48,000 smaller, the boxed point payload adds 24,000.
-const FLAT_INDEXED: u64 = 664_822;
+/// ADR-0929 moves it a further -36,000: a 3-property node (id, text, point)
+/// is built exact at 108 B instead of 144 B (one dead slot of 36 B on the
+/// power-of-two ladder), 1,000 nodes. The 2-property range-only shape sits
+/// on the ladder already, so [`FLAT_RANGE`] is unchanged.
+/// ADR-0909 moves it a further -169,640: the 3-property node is one record,
+/// not a vector of 3 keys and 3 slots (-104,000 beyond the -65,640 every
+/// 1,000-node shape drops), and the same drop takes [`FLAT_RANGE`] to
+/// 178,900 (plus ADR-1024's +32 B page-directory entry).
+const FLAT_INDEXED: u64 = 435_066;
 
 fn apply(
     db: &Database,
@@ -140,14 +164,14 @@ fn small_shapes_pin_logical_bytes() {
     );
 }
 
-/// A second integer property is 12 payload bytes plus the property-vector
-/// growth from `reserved(1)` to `reserved(2)`: 4 more key bytes and one
-/// more value slot (`size_of::<Value>()`). The new key `a1` is interned once.
+/// A second integer property adds one key id, one tag, one offset entry and
+/// a one-byte varint payload to the node's record: 5 bytes a node (ADR-0909).
+/// The new key `a1` is interned once.
 #[test]
 fn a_second_attribute_grows_the_property_vectors() {
     let one = load(GraphShape::Ring);
     let two = load_with(GraphShape::Ring, IndexCounts::NONE, 2);
-    assert_eq!(two - one, 48 * 1_000 + 66);
+    assert_eq!(two - one, 5 * 1_000 + 2);
 }
 
 /// A range index on `id` adds one posting per node. Text and point add

@@ -353,11 +353,43 @@ pub(super) struct PositionedToken {
     pub(super) pos: u32,
 }
 
+/// A field's positioned tokens beside the position each non-first,
+/// non-empty list element starts at. The gap alone cannot keep a phrase
+/// inside one element: dropped stop words leave position gaps as wide as
+/// [`POSITION_INCREMENT_GAP`], so the boundaries are recorded and checked
+/// explicitly (ADR-0805).
+#[derive(Default)]
+pub(super) struct FieldTokens {
+    pub(super) tokens: Vec<PositionedToken>,
+    /// Ascending start position of every non-empty element after the
+    /// first (the position its leading token would take were it unstopped).
+    pub(super) element_starts: Vec<u32>,
+}
+
 /// Position gap inserted between distinct non-empty elements of a
 /// string-list property (Lucene's `Analyzer.getPositionIncrementGap`
-/// convention, ADR-0805) so an exact phrase never bridges across distinct
-/// array elements.
+/// convention, ADR-0805). Removed stop words can leave the same gap, so
+/// the gap is not what separates elements: [`FieldTokens::element_starts`]
+/// is.
 pub(super) const POSITION_INCREMENT_GAP: u32 = 100;
+
+/// A token's index as the postings' `u32` position, or the typed capacity
+/// refusal (the seam the overflow is tested through without a 4G field).
+pub(super) fn position_of(index: usize) -> relate_core::Result<u32> {
+    u32::try_from(index).map_err(|_| {
+        relate_core::Error::capacity_fulltext_positions(index as u64, u64::from(u32::MAX))
+    })
+}
+
+/// `base + by` as a `u32` position, or the typed capacity refusal.
+fn offset_position(base: u32, by: u32) -> relate_core::Result<u32> {
+    base.checked_add(by).ok_or_else(|| {
+        relate_core::Error::capacity_fulltext_positions(
+            u64::from(base) + u64::from(by),
+            u64::from(u32::MAX),
+        )
+    })
+}
 
 impl Analyzer {
     /// The analyzer's tokens with their positions (ADR-0805): `standard`,
@@ -366,7 +398,10 @@ impl Analyzer {
     /// `PositionIncrementAttribute` contract) so dropped stop words leave
     /// gaps that exact phrases preserve (`"cat in the hat"` does not match
     /// `"cat hat"`). Both sides of one scan run this one analysis (ADR-0636).
-    pub(super) fn analyze_positioned(self, text: &str) -> Vec<PositionedToken> {
+    pub(super) fn analyze_positioned(
+        self,
+        text: &str,
+    ) -> relate_core::Result<Vec<PositionedToken>> {
         let (raw, transform): (Vec<String>, fn(String) -> String) = match self {
             Self::Standard => (tokenize(text), |token| token),
             Self::StandardFolding => (tokenize(text), |token| fold(&token)),
@@ -377,41 +412,44 @@ impl Analyzer {
         raw.into_iter()
             .enumerate()
             .filter(|(_, token)| !stop_words.contains(&token.as_str()))
-            .map(|(pos, token)| PositionedToken {
-                term: transform(token),
-                pos: u32::try_from(pos).expect("a fulltext field holds at most u32::MAX tokens"),
+            .map(|(pos, token)| {
+                Ok(PositionedToken {
+                    term: transform(token),
+                    pos: position_of(pos)?,
+                })
             })
             .collect()
     }
 
-    fn push_value_tokens(self, value: &Value, out: &mut Vec<PositionedToken>) {
+    fn push_value_tokens(self, value: &Value, out: &mut FieldTokens) -> relate_core::Result<()> {
         match value {
             Value::String(text) => {
-                let tokens = self.analyze_positioned(text);
+                let tokens = self.analyze_positioned(text)?;
                 if tokens.is_empty() {
-                    return;
+                    return Ok(());
                 }
-                let offset = out.last().map_or(0, |last| {
-                    last.pos
-                        .checked_add(1 + POSITION_INCREMENT_GAP)
-                        .expect("a fulltext field holds at most u32::MAX positions")
-                });
-                out.extend(tokens.into_iter().map(|token| {
-                    PositionedToken {
+                let offset = if let Some(last) = out.tokens.last() {
+                    let start = offset_position(last.pos, 1 + POSITION_INCREMENT_GAP)?;
+                    out.element_starts.push(start);
+                    start
+                } else {
+                    0
+                };
+                for token in tokens {
+                    out.tokens.push(PositionedToken {
                         term: token.term,
-                        pos: offset
-                            .checked_add(token.pos)
-                            .expect("a fulltext field holds at most u32::MAX positions"),
-                    }
-                }));
+                        pos: offset_position(offset, token.pos)?,
+                    });
+                }
             }
             Value::List(values) => {
                 for item in values.iter() {
-                    self.push_value_tokens(item, out);
+                    self.push_value_tokens(item, out)?;
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// The positioned tokens a value contributes to a fulltext field: a string
@@ -422,10 +460,22 @@ impl Analyzer {
     /// property value at all (live 2026.10.1 rejects it with 22N39, "cannot be
     /// stored in properties") — but it keeps the walker total over the value
     /// model instead of silently dropping an inner list.
-    pub(super) fn value_positioned_tokens(self, value: &Value) -> Vec<PositionedToken> {
-        let mut out = Vec::new();
-        self.push_value_tokens(value, &mut out);
-        out
+    pub(super) fn value_positioned_tokens(self, value: &Value) -> relate_core::Result<FieldTokens> {
+        let mut out = FieldTokens::default();
+        self.push_value_tokens(value, &mut out)?;
+        Ok(out)
+    }
+
+    /// The bytes of text a stored value would tokenize: a string, or the
+    /// strings of a list, anything else none — [`Self::push_value_tokens`]'s
+    /// own shape policy, so a size cap over a value never disagrees with what
+    /// is indexed.
+    pub(super) fn value_text_bytes(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.len(),
+            Value::List(values) => values.iter().map(Self::value_text_bytes).sum(),
+            _ => 0,
+        }
     }
 
     /// The analyzer's terms without positions, derived directly from
@@ -433,6 +483,7 @@ impl Analyzer {
     #[cfg(test)]
     fn analyze(self, text: &str) -> Vec<String> {
         self.analyze_positioned(text)
+            .unwrap()
             .into_iter()
             .map(|token| token.term)
             .collect()
@@ -612,7 +663,9 @@ mod tests {
         );
         assert_eq!(Analyzer::English.analyze("The princesses"), ["princess"]);
         assert_eq!(
-            Analyzer::English.analyze_positioned("The cat in the hat"),
+            Analyzer::English
+                .analyze_positioned("The cat in the hat")
+                .unwrap(),
             [
                 PositionedToken {
                     term: "cat".into(),
@@ -680,5 +733,96 @@ mod tests {
             Analyzer::from_value(&Value::Int(42)).unwrap_err(),
             Error::ty("Type mismatch: expected to be STRING but was 'INTEGER'.")
         );
+    }
+
+    fn strings(items: &[&str]) -> Value {
+        Value::List(std::sync::Arc::new(
+            items.iter().map(|s| Value::String((*s).into())).collect(),
+        ))
+    }
+
+    /// Each non-empty element after the first records where it starts —
+    /// one gap past its predecessor's last kept token, whatever stop words
+    /// trail the predecessor or lead the element — and an element the
+    /// analyzer strips bare records nothing.
+    #[test]
+    fn list_elements_record_their_start_positions() {
+        let english = Analyzer::English;
+        let field = english
+            .value_positioned_tokens(&strings(&["cat", "hat"]))
+            .unwrap();
+        assert_eq!(field.element_starts, [1 + POSITION_INCREMENT_GAP]);
+        let positions: Vec<u32> = field.tokens.iter().map(|t| t.pos).collect();
+        assert_eq!(positions, [0, 1 + POSITION_INCREMENT_GAP]);
+
+        // Trailing stop words do not advance the start; leading ones push
+        // the first token past it.
+        let field = english
+            .value_positioned_tokens(&strings(&["cat the", "the hat"]))
+            .unwrap();
+        assert_eq!(field.element_starts, [1 + POSITION_INCREMENT_GAP]);
+        assert_eq!(field.tokens[1].pos, 2 + POSITION_INCREMENT_GAP);
+
+        // Three elements around an all-stop-word one.
+        let field = english
+            .value_positioned_tokens(&strings(&["a cat", "the the", "hat b", "c"]))
+            .unwrap();
+        assert_eq!(
+            field.element_starts,
+            [2 + POSITION_INCREMENT_GAP, 4 + 2 * POSITION_INCREMENT_GAP]
+        );
+
+        // A scalar string and a single element have no boundary.
+        let scalar = Value::String("cat the hat".into());
+        assert!(english
+            .value_positioned_tokens(&scalar)
+            .unwrap()
+            .element_starts
+            .is_empty());
+        assert!(english
+            .value_positioned_tokens(&strings(&["cat hat"]))
+            .unwrap()
+            .element_starts
+            .is_empty());
+    }
+
+    /// A token index or offset past `u32::MAX` is the typed capacity
+    /// refusal, not a panic; the boundary values still convert.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn positions_past_u32_max_are_a_typed_capacity_error() {
+        use relate_core::{CapacityKind, Error};
+        let limit = u64::from(u32::MAX);
+        assert_eq!(position_of(u32::MAX as usize).unwrap(), u32::MAX);
+        let over = u32::MAX as usize + 1;
+        match position_of(over) {
+            Err(Error::Capacity {
+                used,
+                limit: l,
+                kind: CapacityKind::FulltextPositions,
+            }) => assert_eq!((used, l), (over as u64, limit)),
+            other => panic!("expected the fulltext capacity refusal, got {other:?}"),
+        }
+        assert_eq!(offset_position(u32::MAX - 1, 1).unwrap(), u32::MAX);
+        match offset_position(u32::MAX, 1) {
+            Err(Error::Capacity {
+                used,
+                kind: CapacityKind::FulltextPositions,
+                ..
+            }) => assert_eq!(used, limit + 1),
+            other => panic!("expected the fulltext capacity refusal, got {other:?}"),
+        }
+    }
+
+    /// The refusal reads as a plain-language structural bound.
+    #[test]
+    fn the_capacity_refusal_names_the_bound() {
+        let text = relate_core::Error::capacity_fulltext_positions(4_294_967_296, 4_294_967_295)
+            .to_string();
+        assert!(
+            text.contains("at least 4294967296 token positions"),
+            "{text}"
+        );
+        assert!(text.contains("at most 4294967295"), "{text}");
     }
 }

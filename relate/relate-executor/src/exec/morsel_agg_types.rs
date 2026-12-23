@@ -6,13 +6,14 @@ use std::sync::Arc;
 use relate_core::{NodeId, RelId, Result, Value};
 use relate_ir::{classify_aggregate, var_prop_named, AggregateKind, Expr, Projection};
 use relate_model::canonical_key::f64_exact_i64;
-use relate_names::{NamedToken, SmallName};
+use relate_names::{NamedToken, PropKeyId, SmallName};
 
 use crate::distinct_set::DistinctSet;
 use crate::eval::{expr_vars, extreme_offer, Aggregate, Extreme, SumAcc};
 use crate::hash_seed::{seeded_map, SeededMap};
 use crate::overlay::{ExecGraph, RetainedTotal};
 use crate::row::Row;
+use crate::store::ValueRef;
 
 use super::agg_fold::{project_ranked_row, Rank};
 use super::kernels::matcher::Chain;
@@ -71,7 +72,7 @@ pub(super) fn chain_var_names(chain: &Chain<'_>) -> HashSet<String> {
 #[derive(Clone, Debug)]
 pub(super) enum KeySpec {
     Node(usize),
-    NodeProp(usize, NamedToken),
+    NodeProp(usize, NamedToken<PropKeyId>),
     Rel(usize),
 }
 
@@ -100,7 +101,7 @@ pub(super) enum AggSpec {
     },
     CountNodeProp {
         slot: usize,
-        prop: NamedToken,
+        prop: NamedToken<PropKeyId>,
         distinct: bool,
     },
     CountRel {
@@ -113,21 +114,21 @@ pub(super) enum AggSpec {
     },
     SumNodeProp {
         slot: usize,
-        prop: NamedToken,
+        prop: NamedToken<PropKeyId>,
         distinct: bool,
     },
     AvgNodeProp {
         slot: usize,
-        prop: NamedToken,
+        prop: NamedToken<PropKeyId>,
         distinct: bool,
     },
     MinNodeProp {
         slot: usize,
-        prop: NamedToken,
+        prop: NamedToken<PropKeyId>,
     },
     MaxNodeProp {
         slot: usize,
-        prop: NamedToken,
+        prop: NamedToken<PropKeyId>,
     },
     CollectNode {
         slot: usize,
@@ -135,7 +136,7 @@ pub(super) enum AggSpec {
     },
     CollectNodeProp {
         slot: usize,
-        prop: NamedToken,
+        prop: NamedToken<PropKeyId>,
         distinct: bool,
     },
 }
@@ -725,14 +726,23 @@ impl Default for SingleScalarIndex {
 impl SingleScalarIndex {
     #[inline]
     pub(super) fn get(&self, val: &Value) -> Option<usize> {
+        self.get_ref(&ValueRef::from(val))
+    }
+
+    /// The slot for a value read in place from a record: no owned
+    /// [`Value`] built (a string probes by its `&str`). The one
+    /// implementation of the scalar-equivalence policy; [`Self::get`]
+    /// delegates here.
+    #[inline]
+    pub(super) fn get_ref(&self, val: &ValueRef<'_>) -> Option<usize> {
         match val {
-            Value::Null => self.null_slot,
-            Value::Bool(b) => self.bools[usize::from(*b)],
-            Value::Int(i) => self.ints.get(i).copied(),
-            Value::Float(f) if !f.is_nan() => {
+            ValueRef::Null => self.null_slot,
+            ValueRef::Bool(b) => self.bools[usize::from(*b)],
+            ValueRef::Int(i) => self.ints.get(i).copied(),
+            ValueRef::Float(f) if !f.is_nan() => {
                 f64_exact_i64(*f).and_then(|i| self.ints.get(&i).copied())
             }
-            Value::String(s) => self.strings.get(s.as_ref()).copied(),
+            ValueRef::Str(s) => self.strings.get(&**s).copied(),
             _ => None,
         }
     }
@@ -749,7 +759,7 @@ impl SingleScalarIndex {
             Value::Float(f) if !f.is_nan() => {
                 f64_exact_i64(*f).is_some_and(|i| self.ints.insert(i, idx).is_none())
             }
-            Value::String(s) => self.strings.insert(s.clone(), idx).is_none(),
+            Value::String(s) => self.strings.insert(Arc::clone(s), idx).is_none(),
             _ => false,
         };
         if inserted {

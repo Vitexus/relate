@@ -57,6 +57,17 @@ pub(super) struct QueryResult {
     pub(super) namespace: &'static str,
     #[pyo3(get)]
     pub(super) query_type: &'static str,
+    /// Conservative write-routing signal (ADR-0937): `True` whenever the
+    /// statement routes through the write engine, including constant-false
+    /// dead writes and read-only `LOAD CSV` whose `query_type` is `"r"`.
+    #[pyo3(get)]
+    pub(super) write_routed: bool,
+    /// The statement's plan-cache outcome (LABS-1120): which ADR-0503 stage
+    /// served the plan — `"hit-template"`, `"hit-raw-fastpath"`,
+    /// `"replan"`, `"miss"`, or `"bypassed"`. Zero-allocation static string
+    /// explaining a hit's near-zero `parse_ms`.
+    #[pyo3(get)]
+    pub(super) plan_cache: &'static str,
     /// The statement's bookmark (ADR-0502 §7): an auto-commit write's
     /// commit sequence spelled `relate:<n>` (ADR-0310), monotonic per
     /// store; `None` when the statement committed nothing — a read, or any
@@ -114,6 +125,8 @@ impl QueryResult {
 
         let namespace = result.header.namespace.as_str();
         let query_type = result.header.query_type.as_str();
+        let write_routed = result.is_write_routed();
+        let plan_cache = result.plan_cache().as_str();
         let elapsed_ms = result.elapsed_ms();
         // The ADR-0491 phase split, read from the same engine result before
         // its header fields are moved out below.
@@ -141,6 +154,8 @@ impl QueryResult {
             stats,
             namespace,
             query_type,
+            write_routed,
+            plan_cache,
             bookmark: result.bookmark,
             elapsed_ms,
             parse_ms,

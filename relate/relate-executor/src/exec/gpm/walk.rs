@@ -33,10 +33,12 @@
 
 use std::sync::Arc;
 
+use relate_core::tokens::{workspace_accounting, WorkspaceCharge};
 use relate_ir::{NodePattern, QuantifiedPathPattern, RelPattern};
 
-use crate::graph::PeerHop;
+use crate::overlay::HopCursor;
 
+use super::rel;
 use super::*;
 
 /// Which element sequence a frame walks: the pattern's top level, or the
@@ -55,73 +57,81 @@ pub(super) enum Seq {
     Body { body: usize, owner: usize },
 }
 
-/// One hop level of a var-length relationship expansion — the recursive
-/// `gpm_rel_dfs` activation's whole state. `state` is the walk state this
-/// level owns, `None` exactly while the child level above holds it;
-/// `opened_by` is the hop-undo record of the hop that opened this level
-/// (`None` for the expansion's first level), applied when the level
-/// finishes and the state returns to its parent.
-pub(super) struct RelLevel<'a> {
+/// Expansion-invariant metadata carried across all hop levels of one
+/// var-length relationship expansion.
+#[derive(Clone, Copy)]
+pub(super) struct RelExpansion<'a> {
     pub(super) seq: Seq,
     pub(super) rel: &'a RelPattern,
     pub(super) filter: &'a RelFilter,
     pub(super) target: Option<&'a NodePattern>,
-    /// Where the walk continues in `seq` on an accepted stop — the
-    /// element behind the rel, when one follows.
     pub(super) continue_at: usize,
-    /// The resolved hop-bound pair (`pattern_walk::hop_bounds_with` with
-    /// the GPM engine's unbounded ceiling, `GpmCtx::unbounded_dfs_cap`),
-    /// computed once at the expansion's seed.
     pub(super) bounds: (u32, u32),
-    pub(super) hops: u32,
-    /// Where this expansion's rel segment begins in the walk state's
-    /// `rels` — the stop binds `rels[base..]`.
     pub(super) base: usize,
-    /// This level's candidate hops, collected once in the `Armed` phase
-    /// (after the stop-offer, the recursive order); the loop walks it by
-    /// `cursor`, degree-bounded.
-    pub(super) neighbors: Vec<PeerHop>,
-    pub(super) cursor: usize,
-    pub(super) phase: RelPhase,
+}
+
+impl<'a> RelExpansion<'a> {
+    pub(super) fn stop_completion(self, gctx: &GpmCtx<'_>) -> Completion {
+        gctx.completion_at(self.seq, self.continue_at)
+    }
+
+    pub(super) fn admission_completion(self, gctx: &GpmCtx<'_>) -> Completion {
+        if !defers_inline(self.rel) {
+            return Completion::Complete;
+        }
+        let at = match self.target {
+            Some(_) => self
+                .continue_at
+                .checked_sub(1)
+                .expect("an expansion with a target continues past it"),
+            None => self.continue_at,
+        };
+        gctx.completion_at(self.seq, at)
+    }
+}
+
+pub(super) struct RelPrefix<'a> {
+    pub(super) exp: RelExpansion<'a>,
+    pub(super) hops: u32,
     pub(super) opened_by: Option<HopFrame>,
-    pub(super) state: Option<GpmState>,
+}
+
+impl<'a> RelPrefix<'a> {
+    pub(super) fn with_phase(self, phase: RelPhase<'a>) -> RelLevel<'a> {
+        let charge = phase.state_charge();
+        RelLevel {
+            prefix: self,
+            phase,
+            charge,
+        }
+    }
+}
+
+pub(super) struct RelLevel<'a> {
+    pub(super) prefix: RelPrefix<'a>,
+    pub(super) phase: RelPhase<'a>,
+    pub(super) charge: u64,
 }
 
 impl<'a> RelLevel<'a> {
-    /// One level descended from `parent`'s: the expansion-invariant half
-    /// (`seq`, `rel`, `filter`, `target`, `continue_at`, `bounds`,
-    /// `base`) carried whole from the parent, the level's own hop count,
-    /// undo record and state the caller's. The mirror of
-    /// [`QppLevel::descended`] — both construction sites (the element
-    /// walk's seed and the loop's child push) call it, so the
-    /// expansion-invariant fields are spelled once.
+    pub(super) fn split(self) -> (RelPrefix<'a>, RelPhase<'a>) {
+        (self.prefix, self.phase)
+    }
+
     pub(super) fn descended(
-        parent: &Self,
+        exp: RelExpansion<'a>,
         hops: u32,
         opened_by: Option<HopFrame>,
         state: GpmState,
     ) -> Self {
-        RelLevel {
-            seq: parent.seq,
-            rel: parent.rel,
-            filter: parent.filter,
-            target: parent.target,
-            continue_at: parent.continue_at,
-            bounds: parent.bounds,
+        RelPrefix {
+            exp,
             hops,
-            base: parent.base,
-            neighbors: Vec::new(),
-            cursor: 0,
-            phase: RelPhase::Entry,
             opened_by,
-            state: Some(state),
         }
+        .with_phase(RelPhase::Entry(state))
     }
 
-    /// The expansion's first level, seeded by the element walk with the
-    /// state it popped — [`Self::descended`] with no parent to carry. The
-    /// stop's continuation arrives as the [`expansion_tail`] pair it was
-    /// computed as (the target and the position behind it are one fact).
     pub(super) fn seeded(
         seq: Seq,
         rel: &'a RelPattern,
@@ -131,21 +141,20 @@ impl<'a> RelLevel<'a> {
         base: usize,
         state: GpmState,
     ) -> Self {
-        RelLevel {
-            seq,
-            rel,
-            filter,
-            target: tail.0,
-            continue_at: tail.1,
-            bounds,
+        RelPrefix {
+            exp: RelExpansion {
+                seq,
+                rel,
+                filter,
+                target: tail.0,
+                continue_at: tail.1,
+                bounds,
+                base,
+            },
             hops: 0,
-            base,
-            neighbors: Vec::new(),
-            cursor: 0,
-            phase: RelPhase::Entry,
             opened_by: None,
-            state: Some(state),
         }
+        .with_phase(RelPhase::Entry(state))
     }
 }
 
@@ -195,42 +204,71 @@ pub(super) struct QppLevel<'a> {
     pub(super) parent: Option<usize>,
     pub(super) expansion: QppExpansion<'a>,
     pub(super) count: u32,
-    /// This level's accumulators, each carrying its vocabulary name — a
-    /// stop binds them as the group lists, a descent clones and extends
-    /// them into the child level. The name rides with the list, so no
-    /// consumer re-aligns two parallel vectors.
-    pub(super) lists: Vec<(Arc<str>, Arc<Vec<Value>>)>,
     pub(super) reduces: Vec<qpp::BranchReduce<'a>>,
     pub(super) marks: (usize, usize),
     pub(super) phase: QppPhase,
-    pub(super) trail: Option<GpmState>,
+    pub(super) charge: u64,
 }
 
 impl<'a> QppLevel<'a> {
-    /// One level descended from `parent`'s: the expansion-invariant half
-    /// carried whole (one clone), the level's own state the caller's.
-    /// The `owner` is the frame index the descent runs from — the child
-    /// returns its trail there when it finishes. The child's count and
-    /// truncation marks are derived here from the parent and the trail,
-    /// never passed beside them — the truncation point cannot disagree
-    /// with the trail it is built from.
+    pub(super) fn with_phase(mut self, phase: QppPhase) -> Self {
+        self.charge = phase.state_charge();
+        self.phase = phase;
+        self
+    }
+
+    /// One level descended from `expansion`: the count is advanced by the caller,
+    /// and the truncation marks are derived here from `qtrail` — the truncation point
+    /// cannot disagree with the trail it is built from.
     pub(super) fn descended(
-        parent: &Self,
+        expansion: QppExpansion<'a>,
         owner: usize,
-        lists: Vec<(Arc<str>, Arc<Vec<Value>>)>,
+        count: u32,
         reduces: Vec<qpp::BranchReduce<'a>>,
-        trail: GpmState,
+        qtrail: QppTrail,
     ) -> Self {
+        let marks = (qtrail.trail.nodes.len(), qtrail.trail.rels.len());
         QppLevel {
             parent: Some(owner),
-            expansion: parent.expansion.clone(),
-            count: parent.count + 1,
-            lists,
+            expansion,
+            count,
             reduces,
-            marks: (trail.nodes.len(), trail.rels.len()),
-            phase: QppPhase::Entry,
-            trail: Some(trail),
+            marks,
+            phase: QppPhase::WaitingChild,
+            charge: 0,
         }
+        .with_phase(QppPhase::Entry(qtrail))
+    }
+}
+
+/// One element-walk position: process `seq`'s element at `index` against `state`.
+pub(super) struct StepFrame {
+    pub(super) seq: Seq,
+    pub(super) index: usize,
+    pub(super) state: GpmState,
+    charge: u64,
+}
+
+impl StepFrame {
+    pub(super) fn new(seq: Seq, index: usize, state: GpmState) -> Self {
+        let charge = gpm_state_bytes(&state);
+        StepFrame {
+            seq,
+            index,
+            state,
+            charge,
+        }
+    }
+
+    pub(super) fn charge(&self) -> u64 {
+        self.charge
+    }
+
+    pub(super) fn refresh_charge(&mut self, meter: &mut WalkMeter) {
+        let old = self.charge;
+        let new = gpm_state_bytes(&self.state);
+        self.charge = new;
+        meter.replace(ChargeKind::FrameState, old, new);
     }
 }
 
@@ -238,50 +276,366 @@ impl<'a> QppLevel<'a> {
 /// recursive engine held in native frames (ADR-0758 §1). A frame is
 /// pushed by the arm that consumes it and popped by the driver when its
 /// work is done; only the top frame runs.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Frame<'a> {
-    /// One element-walk position: process `seq`'s element at `index`
-    /// against `state` — the recursive `gpm_walk_elements` activation.
-    /// A node element's accept advances `index` in place; a relationship
-    /// or quantified element pops this frame and pushes its expansion
-    /// seeded with the state; the sequence's end is the terminal (the
-    /// pattern's sink, or the quantified arm's body-end descent).
-    Step {
-        seq: Seq,
-        index: usize,
-        state: GpmState,
-    },
-    /// One [`RelLevel`] hop level — the rel arm's frame.
+    Step(StepFrame),
     Rel(RelLevel<'a>),
-    /// One [`QppLevel`] repetition level — the quantified arm's frame.
     Qpp(QppLevel<'a>),
 }
 
-/// One rel level's progress through its activation (the recursive
-/// function's entry-to-loop ordering, spelled as phases so a pushed
-/// continuation suspends the level exactly where the recursion's
-/// `deliver` call did).
-#[derive(Clone, Copy)]
-pub(super) enum RelPhase {
-    /// The stop-offer has not run yet.
-    Entry,
-    /// The stop-offer ran (its continuation may sit above); the max gate
-    /// and the neighbor collection are pending.
-    Armed,
-    /// The candidate loop is live.
-    Loop,
+pub(super) enum RelPhase<'a> {
+    Entry(GpmState),
+    Armed(GpmState),
+    Loop {
+        state: GpmState,
+        cursor: HopCursor<'a>,
+    },
+    WaitingChild {
+        cursor: HopCursor<'a>,
+    },
 }
 
-/// One repetition level's progress through its activation — the
-/// [`RelPhase`] shape over the quantified arm's entry (stop-offer, then
-/// max gate and body build, then the body walk above).
-#[derive(Clone, Copy)]
+impl RelPhase<'_> {
+    pub(super) fn state(&self) -> Option<&GpmState> {
+        match self {
+            RelPhase::Entry(state) | RelPhase::Armed(state) | RelPhase::Loop { state, .. } => {
+                Some(state)
+            }
+            RelPhase::WaitingChild { .. } => None,
+        }
+    }
+
+    pub(super) fn state_charge(&self) -> u64 {
+        self.state().map_or(0, gpm_state_bytes)
+    }
+}
+
+/// Helper returning the exact heap capacity in bytes of a vector.
+#[inline]
+pub(super) fn vec_cap_bytes<T>(v: &Vec<T>) -> u64 {
+    crate::memory::vec_heap_exact(v.capacity(), std::mem::size_of::<T>() as u64)
+}
+
+pub(super) fn gpm_state_bytes(state: &GpmState) -> u64 {
+    if !workspace_accounting() {
+        return 0;
+    }
+    let mut bytes = vec_cap_bytes(&state.nodes);
+    bytes = bytes.saturating_add(vec_cap_bytes(&state.rels));
+    bytes = bytes.saturating_add(crate::workspace::buffer_bytes(
+        state.used.len(),
+        std::mem::size_of::<relate_core::RelId>() as u64,
+    ));
+    bytes = bytes.saturating_add(crate::workspace::row_landing_bytes(state.row.values()));
+    bytes
+}
+
+/// A quantified group accumulator list with recorded per-value charges in a single entry buffer.
+#[derive(Clone, Default)]
+pub(super) struct ChargedList {
+    items: Vec<(Value, u64)>,
+}
+
+impl ChargedList {
+    pub(super) fn values(&self) -> impl Iterator<Item = &Value> {
+        self.items.iter().map(|(v, _)| v)
+    }
+
+    pub(super) fn equals_pinned(&self, pinned: &Value) -> bool {
+        match pinned {
+            Value::List(pinned_list) => {
+                pinned_list.len() == self.items.len()
+                    && pinned_list
+                        .iter()
+                        .zip(&self.items)
+                        .all(|(a, (b, _))| a.eq_non_null(b))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The mutable walk state and accumulated group lists passed linearly down
+/// and up the repetition levels of a quantified group expansion. Carried
+/// inside [`QppPhase::{Entry, Armed, Body}`] so [`QppPhase::WaitingChild`]
+/// holds neither, making accumulator desync unrepresentable.
+pub(super) struct QppTrail {
+    pub(super) trail: GpmState,
+    pub(super) lists: Vec<(Arc<str>, ChargedList)>,
+    elements_heap: u64,
+}
+
+impl QppTrail {
+    pub(super) fn new(trail: GpmState, lists: Vec<(Arc<str>, ChargedList)>) -> Self {
+        QppTrail {
+            trail,
+            lists,
+            elements_heap: 0,
+        }
+    }
+
+    pub(super) fn push_value(&mut self, list_idx: usize, val: Value) {
+        let charge = if workspace_accounting() {
+            crate::workspace::owned_heap(&val)
+        } else {
+            0
+        };
+        self.elements_heap = self.elements_heap.saturating_add(charge);
+        self.lists[list_idx].1.items.push((val, charge));
+    }
+
+    pub(super) fn truncate_lists(&mut self, target_len: usize) {
+        for (_, list) in &mut self.lists {
+            if list.items.len() > target_len {
+                for (_, charge) in &list.items[target_len..] {
+                    self.elements_heap = self.elements_heap.saturating_sub(*charge);
+                }
+                list.items.truncate(target_len);
+            }
+        }
+    }
+
+    pub(super) fn retained_bytes(&self) -> u64 {
+        let mut bytes = self.elements_heap;
+        bytes = bytes.saturating_add(vec_cap_bytes(&self.lists));
+        for (_, list) in &self.lists {
+            bytes = bytes.saturating_add(vec_cap_bytes(&list.items));
+        }
+        bytes
+    }
+}
+
 pub(super) enum QppPhase {
-    /// The stop-offer has not run yet.
-    Entry,
-    /// The stop-offer ran; the max gate and the body build are pending.
-    Armed,
-    /// The body walk is (or was) running above this level.
-    Body,
+    Entry(QppTrail),
+    Armed(QppTrail),
+    Body(QppTrail),
+    WaitingChild,
+}
+
+impl QppPhase {
+    pub(super) fn state_charge(&self) -> u64 {
+        match self {
+            QppPhase::Entry(t) | QppPhase::Armed(t) | QppPhase::Body(t) => {
+                gpm_state_bytes(&t.trail)
+            }
+            QppPhase::WaitingChild => 0,
+        }
+    }
+}
+
+impl<'a> Frame<'a> {
+    pub(super) fn charge(&self) -> u64 {
+        match self {
+            Frame::Step(step) => step.charge(),
+            Frame::Rel(level) => level.charge,
+            Frame::Qpp(level) => level.charge,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChargeKind {
+    FrameState,
+    Neighbors,
+    Qpp,
+}
+
+/// Running meter tracking dynamic heap allocations retained by the walk machine.
+#[derive(Default)]
+pub(super) struct WalkMeter {
+    frames_state: u64,
+    neighbors: u64,
+    qpp: u64,
+}
+
+impl WalkMeter {
+    fn slot(&mut self, kind: ChargeKind) -> &mut u64 {
+        match kind {
+            ChargeKind::FrameState => &mut self.frames_state,
+            ChargeKind::Neighbors => &mut self.neighbors,
+            ChargeKind::Qpp => &mut self.qpp,
+        }
+    }
+
+    pub(super) fn add(&mut self, kind: ChargeKind, bytes: u64) {
+        let slot = self.slot(kind);
+        *slot = slot.saturating_add(bytes);
+    }
+
+    pub(super) fn sub(&mut self, kind: ChargeKind, bytes: u64) {
+        let slot = self.slot(kind);
+        *slot = slot.saturating_sub(bytes);
+    }
+
+    pub(super) fn replace(&mut self, kind: ChargeKind, old: u64, new: u64) {
+        let slot = self.slot(kind);
+        *slot = slot.saturating_sub(old).saturating_add(new);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn get(&self, kind: ChargeKind) -> u64 {
+        match kind {
+            ChargeKind::FrameState => self.frames_state,
+            ChargeKind::Neighbors => self.neighbors,
+            ChargeKind::Qpp => self.qpp,
+        }
+    }
+
+    pub(super) fn total_bytes(&self) -> u64 {
+        self.frames_state
+            .saturating_add(self.neighbors)
+            .saturating_add(self.qpp)
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.frames_state = 0;
+        self.neighbors = 0;
+        self.qpp = 0;
+    }
+}
+
+/// The frame stack tracking active walk frames and their incremental meter state.
+pub(super) struct FrameStack<'a> {
+    frames: Vec<Frame<'a>>,
+    meter: WalkMeter,
+}
+
+impl<'a> FrameStack<'a> {
+    pub(super) fn new() -> Self {
+        FrameStack {
+            frames: Vec::new(),
+            meter: WalkMeter::default(),
+        }
+    }
+
+    pub(super) fn push(&mut self, frame: Frame<'a>) {
+        self.meter.add(ChargeKind::FrameState, frame.charge());
+        self.frames.push(frame);
+    }
+
+    pub(super) fn pop(&mut self) -> Option<Frame<'a>> {
+        let frame = self.frames.pop()?;
+        self.meter.sub(ChargeKind::FrameState, frame.charge());
+        Some(frame)
+    }
+
+    /// The step frame's pop, whole — the step arm's one consume helper (the
+    /// terminal and both expansion seeds).
+    pub(super) fn pop_step(&mut self) -> (Seq, usize, GpmState) {
+        match self.pop() {
+            Some(Frame::Step(step)) => (step.seq, step.index, step.state),
+            _ => unreachable!("the step arm pops the step frame it dispatched on"),
+        }
+    }
+
+    pub(super) fn top(&self) -> Option<&Frame<'a>> {
+        self.frames.last()
+    }
+
+    pub(super) fn step_head(&self) -> (Seq, usize) {
+        match self.frames.last() {
+            Some(Frame::Step(step)) => (step.seq, step.index),
+            _ => unreachable!("the step arm runs with a step frame on top"),
+        }
+    }
+
+    pub(super) fn advance_step(
+        &mut self,
+        gctx: &GpmCtx<'_>,
+        node: &'a NodePattern,
+    ) -> Result<bool> {
+        let step = match self.frames.last_mut() {
+            Some(Frame::Step(step)) => step,
+            _ => unreachable!("the step arm runs with a step frame on top"),
+        };
+        let completion = gctx.completion_at(step.seq, step.index + 1);
+        if gpm_accept_node(gctx, node, &mut step.state, completion)? {
+            step.index += 1;
+            step.refresh_charge(&mut self.meter);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub(super) fn qpp_level_mut(&mut self, owner: usize) -> &mut QppLevel<'a> {
+        match self.frames.get_mut(owner) {
+            Some(Frame::Qpp(l)) => l,
+            _ => unreachable!("the level at owner must be a Qpp level"),
+        }
+    }
+
+    pub(super) fn take_qpp_trail(&mut self, owner: usize) -> (QppExpansion<'a>, u32, QppTrail) {
+        let level = match self.frames.get_mut(owner) {
+            Some(Frame::Qpp(l)) => l,
+            _ => unreachable!("the level at owner must be a Qpp level"),
+        };
+        let QppPhase::Body(qtrail) = std::mem::replace(&mut level.phase, QppPhase::WaitingChild)
+        else {
+            unreachable!("the owner level holds its trail in Body while its body walks");
+        };
+        let old_charge = level.charge;
+        level.charge = 0;
+        self.meter.sub(ChargeKind::FrameState, old_charge);
+        (level.expansion.clone(), level.count, qtrail)
+    }
+
+    pub(super) fn restore_qpp_trail(&mut self, owner: usize, mut qtrail: QppTrail) {
+        let level = match self.frames.get_mut(owner) {
+            Some(Frame::Qpp(l)) => l,
+            _ => unreachable!("the level at owner must be a Qpp level"),
+        };
+        let QppPhase::WaitingChild = level.phase else {
+            unreachable!("a descent-pushed level finishes on a WaitingChild parent");
+        };
+        let old_qpp_bytes = qtrail.retained_bytes();
+        qtrail.trail.nodes.truncate(level.marks.0);
+        qtrail.trail.rels.truncate(level.marks.1);
+        let target_len = level.count as usize;
+        qtrail.truncate_lists(target_len);
+        let new_qpp_bytes = qtrail.retained_bytes();
+        level.phase = QppPhase::Body(qtrail);
+        let charge = level.phase.state_charge();
+        level.charge = charge;
+        self.meter
+            .replace(ChargeKind::Qpp, old_qpp_bytes, new_qpp_bytes);
+        self.meter.add(ChargeKind::FrameState, charge);
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.frames.clear();
+        self.meter.reset();
+    }
+
+    pub(super) fn add_charge(&mut self, kind: ChargeKind, bytes: u64) {
+        self.meter.add(kind, bytes);
+    }
+
+    pub(super) fn sub_charge(&mut self, kind: ChargeKind, bytes: u64) {
+        self.meter.sub(kind, bytes);
+    }
+
+    pub(super) fn replace_charge(&mut self, kind: ChargeKind, old: u64, new: u64) {
+        self.meter.replace(kind, old, new);
+    }
+
+    pub(super) fn retained_bytes(&self) -> u64 {
+        vec_cap_bytes(&self.frames).saturating_add(self.meter.total_bytes())
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn frame_state_bytes(&self) -> u64 {
+        self.meter.get(ChargeKind::FrameState)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn scan_frames_state_bytes(&self) -> u64 {
+        self.frames.iter().map(Frame::charge).sum()
+    }
 }
 
 /// The GPM walk machine: the driver loop over the frame stack. Built once
@@ -295,7 +649,7 @@ pub(super) struct WalkMachine<'a, 'sink> {
     /// body slot tables, borrowed as one value so the machine cannot be
     /// built from two unrelated patterns' halves.
     filters: &'a GpmFilters<'a>,
-    frames: Vec<Frame<'a>>,
+    stack: FrameStack<'a>,
     /// The pattern's sink: every complete top-level state (the
     /// [`Seq::Top`] end) is delivered here, in enumeration order.
     sink: &'sink mut StateSink<'sink>,
@@ -303,6 +657,7 @@ pub(super) struct WalkMachine<'a, 'sink> {
     /// Reset in [`WalkMachine::run`] so each start state gets the full budget
     /// while a cyclic explosion fails promptly with `WalkBudgetExceeded`.
     budget: crate::pattern_walk::TrailWalkBudget,
+    charge: WorkspaceCharge,
 }
 
 impl<'a> WalkMachine<'a, '_> {
@@ -317,10 +672,22 @@ impl<'a> WalkMachine<'a, '_> {
         WalkMachine {
             gctx,
             filters,
-            frames: Vec::new(),
+            stack: FrameStack::new(),
             sink,
             budget: crate::pattern_walk::TrailWalkBudget::default(),
+            charge: WorkspaceCharge::empty(),
         }
+    }
+
+    fn sync_charge(&mut self) -> Result<()> {
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            self.stack.frame_state_bytes(),
+            self.stack.scan_frames_state_bytes(),
+            "incremental frames_state_bytes drifted from full scan"
+        );
+        let stack = &self.stack;
+        self.charge.resize_with(|| stack.retained_bytes())
     }
 
     /// Run one start state's whole walk: the element walk from `index`
@@ -331,13 +698,13 @@ impl<'a> WalkMachine<'a, '_> {
     /// dead frames never leak into the next start state's walk.
     pub(super) fn run(&mut self, index: usize, state: GpmState) -> Result<()> {
         self.budget.reset();
-        self.frames.push(Frame::Step {
-            seq: Seq::Top,
-            index,
-            state,
-        });
-        let walked = self.drive();
-        self.frames.clear();
+        self.stack
+            .push(Frame::Step(StepFrame::new(Seq::Top, index, state)));
+        let walked = self.sync_charge().and_then(|()| self.drive());
+        self.stack.clear();
+        self.charge
+            .resize(0)
+            .expect("releasing a workspace charge never refuses");
         walked
     }
 
@@ -349,21 +716,18 @@ impl<'a> WalkMachine<'a, '_> {
     /// the arms never re-read the top frame to recover it.
     fn drive(&mut self) -> Result<()> {
         while !self.gctx.halted() {
-            let Some(frame) = self.frames.last() else {
+            let Some(frame) = self.stack.top() else {
                 return Ok(());
             };
             // The driver's invariant: only the top frame runs.
             match frame {
-                Frame::Step { .. } => self.step()?,
-                Frame::Rel(level) => {
-                    let phase = level.phase;
-                    self.rel(phase)?
-                }
-                Frame::Qpp(level) => {
-                    let phase = level.phase;
-                    qpp::qpp_entry(self.gctx, &mut self.frames, phase)?
+                Frame::Step(_) => self.step()?,
+                Frame::Rel(_) => rel::rel_entry(self.gctx, &mut self.stack, &mut self.budget)?,
+                Frame::Qpp(_) => {
+                    qpp::qpp_entry(self.gctx, &mut self.stack)?;
                 }
             }
+            self.sync_charge()?;
         }
         Ok(())
     }
@@ -374,41 +738,27 @@ impl<'a> WalkMachine<'a, '_> {
     /// element pops this frame and pushes its expansion seeded with the
     /// state; the sequence's end is its terminal.
     fn step(&mut self) -> Result<()> {
-        let WalkMachine {
-            gctx,
-            filters,
-            frames,
-            sink,
-            ..
-        } = self;
-        let gctx = *gctx;
-        let (seq, index) = step_head(frames);
+        let (seq, index) = self.stack.step_head();
         // `Seq` resolved once into the two facts it stands for: the
         // element table the position indexes, and the terminal the
         // sequence's end takes (the pattern's sink at the top level; the
         // body-end descent for a group body, by its owner's frame index).
         let (slots, terminal): (&[Slot<'a>], Option<usize>) = match seq {
-            Seq::Top => (&filters.slots, None),
-            Seq::Body { body, owner } => (&filters.bodies[body], Some(owner)),
+            Seq::Top => (&self.filters.slots, None),
+            Seq::Body { body, owner } => (&self.filters.bodies[body], Some(owner)),
         };
         let Some(slot) = slots.get(index) else {
             // The sequence's end: the terminal.
-            let (_, _, state) = pop_step(frames);
+            let (_, _, state) = self.stack.pop_step();
             return match terminal {
-                None => (*sink)(state),
-                Some(owner) => qpp::qpp_descend(gctx, frames, owner, state),
+                None => (*self.sink)(state),
+                Some(owner) => qpp::qpp_descend(self.gctx, &mut self.stack, owner, state),
             };
         };
         match slot {
             Slot::Node(node) => {
-                // The four-stage node-accept pipeline (`gpm_accept_node`)
-                // — a failed stage drops the state, before the following
-                // elements enumerate for it.
-                let (index, state) = step_fields(frames);
-                if gpm_accept_node(gctx, node, state.current, &mut state.row)? {
-                    *index += 1;
-                } else {
-                    frames.pop();
+                if !self.stack.advance_step(self.gctx, node)? {
+                    let (_, _, _) = self.stack.pop_step();
                 }
                 Ok(())
             }
@@ -417,166 +767,28 @@ impl<'a> WalkMachine<'a, '_> {
             // the state moves into the level.
             Slot::Rel(rel, filter) => {
                 let tail = expansion_tail(slots, index);
-                let (seq, _, state) = pop_step(frames);
-                let bounds = crate::pattern_walk::hop_bounds_with(rel, || gctx.unbounded_dfs_cap());
+                let (seq, _, state) = self.stack.pop_step();
+                let bounds =
+                    crate::pattern_walk::hop_bounds_with(rel, || self.gctx.unbounded_dfs_cap());
                 let base = state.rels.len();
-                frames.push(Frame::Rel(RelLevel::seeded(
+                self.stack.push(Frame::Rel(RelLevel::seeded(
                     seq, rel, filter, tail, bounds, base, state,
                 )));
                 Ok(())
             }
             Slot::Group(qpp, predicates, body) => {
                 let tail = expansion_tail(slots, index);
-                let (_, _, state) = pop_step(frames);
-                qpp::qpp_seed(gctx, frames, qpp, predicates, *body, tail, state)
-            }
-        }
-    }
-
-    /// The Rel arm — the recursive `gpm_rel_dfs` activation: the
-    /// stop-offer at entry, the max gate, then the candidate loop; each
-    /// admitted candidate's hop pushes the next level with the walk state
-    /// moved into it. One candidate per dispatch — the loop holds no sink
-    /// call, so nothing can suspend it mid-candidate.
-    fn rel(&mut self, phase: RelPhase) -> Result<()> {
-        let WalkMachine {
-            gctx,
-            frames,
-            budget,
-            ..
-        } = self;
-        let gctx = *gctx;
-        let GpmCtx { graph, params, .. } = *gctx;
-        match phase {
-            RelPhase::Entry => {
-                // The stop-offer: the state's rel segment binds (or
-                // reconciles), the early conjuncts whose reading completed
-                // at this rel run, then the target accept — an accepted
-                // stop delivers its clone to the continuation, exactly
-                // where the recursion's `deliver` call ran it.
-                let continuation = {
-                    let level = rel_level(frames);
-                    level.phase = RelPhase::Armed;
-                    let state = level
-                        .state
-                        .as_mut()
-                        .expect("the level holds its state at entry");
-                    if level.hops < level.bounds.0 {
-                        return Ok(());
-                    }
-                    // The shared clone-free early reject the stops take
-                    // before copying the state (`target_rejects_before_clone`):
-                    // its label-only verdict is the post-clone accept's.
-                    if target_rejects_before_clone(gctx, state, level.target)? {
-                        return Ok(());
-                    }
-                    let mut accepted = state.clone();
-                    let bound = gpm_bind_rel(
-                        graph,
-                        &mut accepted.row,
-                        level.rel,
-                        &state.rels[level.base..],
-                    );
-                    if bound
-                        && gctx.walk.early.holds_at(
-                            graph,
-                            &accepted.row,
-                            level.rel.variable.as_ref(),
-                            params,
-                        )?
-                        && gpm_accept_target(gctx, &mut accepted, level.target)?
-                    {
-                        Some((level.seq, level.continue_at, accepted))
-                    } else {
-                        None
-                    }
-                };
-                if let Some((seq, index, state)) = continuation {
-                    frames.push(Frame::Step { seq, index, state });
-                }
-                Ok(())
-            }
-            RelPhase::Armed => {
-                // The max gate, then the neighbor collection — the
-                // recursion's order: the stop-offer first, the enumeration
-                // after. This level's candidate hops, collected once into
-                // the frame's own degree-bounded list — the same fused hop
-                // walk the recursion enumerated per candidate (the base
-                // walk copies hop ids out of its guard before callbacks,
-                // so collecting adds no re-entrancy).
-                let over_max = {
-                    let level = rel_level(frames);
-                    level.hops >= level.bounds.1
-                };
-                if over_max {
-                    rel_finish(frames);
-                    return Ok(());
-                }
-                rel_level(frames).phase = RelPhase::Loop;
-                let mut collected = Vec::new();
-                {
-                    let level = rel_level(frames);
-                    let current = level.state.as_ref().expect("armed holds the state").current;
-                    graph.try_for_each_hop_resolved(
-                        current,
-                        level.rel.direction,
-                        &level.filter.types,
-                        |rid, peer| {
-                            // The cancellation window, per resolved hop —
-                            // the deleted DFS's own cadence, kept so a
-                            // statement cancel interrupts the scan of a
-                            // high-degree node instead of running past it
-                            // to the first Loop-phase tick.
-                            graph.cancel_tick()?;
-                            collected.push(PeerHop { peer, rid });
-                            Ok::<(), relate_core::Error>(())
-                        },
-                    )?;
-                    level.neighbors = collected;
-                }
-                Ok(())
-            }
-            RelPhase::Loop => {
-                let candidate = {
-                    let level = rel_level(frames);
-                    level.neighbors.get(level.cursor).copied()
-                };
-                let Some(PeerHop { peer, rid }) = candidate else {
-                    // The candidates are exhausted: the level is done.
-                    rel_finish(frames);
-                    return Ok(());
-                };
-                // The candidate's ordered checks, the recursion's own
-                // order: the cancellation tick, the uniqueness gate, the
-                // admission, the walk tally, then the hop. A rejected
-                // candidate advances the cursor and re-dispatches.
-                let child = {
-                    let level = rel_level(frames);
-                    let state = level
-                        .state
-                        .as_mut()
-                        .expect("the loop holds the state between candidates");
-                    graph.cancel_tick()?;
-                    budget.charge()?;
-                    // One admission verdict — a candidate that may not be
-                    // taken (already consumed under the uniqueness gate,
-                    // or refused by the admission pipeline) — one
-                    // advance-and-return tail.
-                    let admitted = !(gctx.walk.enforce_unique && state.used.contains(&rid))
-                        && rel_admission_ok(gctx, &state.row, level.rel, level.filter, rid)?;
-                    if !admitted {
-                        level.cursor += 1;
-                        return Ok(());
-                    }
-                    gctx.walk.tallies.walk();
-                    // Descend in place: the hop's mutations go onto the
-                    // state and come off again when the child level
-                    // returns (the parent module's HopFrame pairing).
-                    let hop = state.push_hop(graph, rid, peer);
-                    let state = level.state.take().expect("the loop held the state");
-                    RelLevel::descended(level, level.hops + 1, Some(hop), state)
-                };
-                frames.push(Frame::Rel(child));
+                let (_, _, state) = self.stack.pop_step();
+                let qpp_bytes = qpp::qpp_seed(
+                    self.gctx,
+                    &mut self.stack,
+                    qpp,
+                    predicates,
+                    *body,
+                    tail,
+                    state,
+                )?;
+                self.stack.add_charge(ChargeKind::Qpp, qpp_bytes);
                 Ok(())
             }
         }
@@ -595,117 +807,6 @@ fn expansion_tail<'a>(slots: &[Slot<'a>], index: usize) -> (Option<&'a NodePatte
     }
 }
 
-/// The step frame's head, copied — the step arm's one guard on the
-/// driver's dispatch invariant (the driver runs the step arm only on a
-/// step frame), for the arm's read-only uses.
-fn step_head(frames: &[Frame<'_>]) -> (Seq, usize) {
-    match frames.last() {
-        Some(Frame::Step { seq, index, .. }) => (*seq, *index),
-        _ => unreachable!("the step arm runs with a step frame on top"),
-    }
-}
-
-/// The step frame's mutable fields — the same invariant as
-/// [`step_head`], for the node arm's in-place advance.
-fn step_fields<'f>(frames: &'f mut [Frame<'_>]) -> (&'f mut usize, &'f mut GpmState) {
-    match frames.last_mut() {
-        Some(Frame::Step { index, state, .. }) => (index, state),
-        _ => unreachable!("the step arm runs with a step frame on top"),
-    }
-}
-
-/// The step frame's pop, whole — the same invariant again, for the arm's
-/// three consume sites (the terminal and both expansion seeds).
-fn pop_step(frames: &mut Vec<Frame<'_>>) -> (Seq, usize, GpmState) {
-    match frames.pop() {
-        Some(Frame::Step { seq, index, state }) => (seq, index, state),
-        _ => unreachable!("the step arm pops the step frame it dispatched on"),
-    }
-}
-
-/// The machine's rel-level accessor: the driver dispatches the rel arm
-/// only on a rel level, so this is the arm's one guard on that invariant.
-pub(super) fn rel_level<'f, 'a>(frames: &'f mut [Frame<'a>]) -> &'f mut RelLevel<'a> {
-    match frames.last_mut() {
-        Some(Frame::Rel(level)) => level,
-        _ => unreachable!("the rel arm runs with a rel level on top"),
-    }
-}
-
-/// One rel level's finish: a level a parent level's loop opened (the
-/// `opened_by` hop record) unwinds that hop and hands the walk state
-/// back, the parent's candidate cursor moving past the returned one.
-/// A step-seeded level — an element position, or an accepted stop's
-/// continuation, which owns its own state exactly as the recursion's
-/// nested call did — drops the state with the expansion: the frame
-/// below it is some other expansion's suspended machinery, never its
-/// parent.
-pub(super) fn rel_finish(frames: &mut Vec<Frame<'_>>) {
-    let level = match frames.pop() {
-        Some(Frame::Rel(level)) => level,
-        _ => unreachable!("rel_finish runs with a rel level on top"),
-    };
-    let mut state = level.state.expect("a finishing level holds its state");
-    let Some(hop) = level.opened_by else {
-        // Step-seeded: the state dies with the expansion.
-        return;
-    };
-    hop.pop(&mut state);
-    match frames.last_mut() {
-        Some(Frame::Rel(parent)) => {
-            parent.state = Some(state);
-            parent.cursor += 1;
-        }
-        // The driver's invariant: a hop-opened level sits directly on the
-        // parent level whose loop pushed it.
-        _ => unreachable!("a hop-opened rel level finishes on its parent"),
-    }
-}
-
-/// The per-neighbor rel admission pipeline — the type-expression label
-/// match and the property-map comparison (the classic walker's own
-/// spelling of the pair, `rel_edge_ok`: the type through the rel's stub,
-/// the wanted property entries read key by key — never the full record,
-/// LABS-853), then the inline `WHERE` (with the rel variable bound to
-/// its stub for the predicate's read — property reads go through the
-/// graph, `prop`'s graph-first policy) — the one spelling the walk's
-/// per-neighbor loop reads; the classic walker reads the same
-/// `rel_edge_ok` beside `static_rel_type_ok` (`hop_candidate`). Both
-/// engines enumerate by the element's static `types` (interned ids,
-/// LABS-801): the resolved `filter` is the walk's once-computed verdict,
-/// and `rel_edge_ok` reads it through the `RelHop` carrier.
-fn rel_admission_ok(
-    gctx: &GpmCtx<'_>,
-    row: &Row,
-    rel: &RelPattern,
-    filter: &RelFilter,
-    rid: RelId,
-) -> Result<bool> {
-    let GpmCtx { graph, params, .. } = *gctx;
-    if !rel_edge_ok(
-        graph,
-        rid,
-        RelHop {
-            pattern: rel,
-            filter,
-        },
-        row,
-        params,
-    )? {
-        return Ok(false);
-    }
-    // The rel's optional inline `WHERE`, the one per-edge spelling
-    // (`rel_inline_where_ok`): the absent gate and the stub row live
-    // there; this site's delta is the readiness fold, deferring an
-    // unready predicate to the completion check.
-    if !crate::pattern_walk::rel_inline_where_ok(
-        graph,
-        row,
-        rel,
-        rid,
-        |predicate_row, predicate| unready_or_holds(graph, predicate_row, predicate, params),
-    )? {
-        return Ok(false);
-    }
-    Ok(true)
-}
+#[cfg(test)]
+#[path = "walk_tests.rs"]
+mod tests;

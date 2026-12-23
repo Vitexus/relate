@@ -39,7 +39,13 @@ impl ExecGraph<'_> {
             std::sync::Arc::clone(&labels),
             std::sync::Arc::clone(&properties),
         ))?;
-        let id = s.alloc_node()?;
+        let id = match self.base.pop_free_node_id() {
+            Some(id) => {
+                s.record_borrowed_node(id, self.base.free_nodes_arc());
+                id
+            }
+            None => s.alloc_node()?,
+        };
         s.statement.stats.nodes_created += 1;
         s.net_label_stats(labels_added, labels_removed);
         s.statement.stats.properties_set += properties.len() as i64;
@@ -83,7 +89,13 @@ impl ExecGraph<'_> {
             rel_type.clone(),
             std::sync::Arc::clone(&properties),
         ))?;
-        let id = s.alloc_rel()?;
+        let id = match self.base.pop_free_rel_id() {
+            Some(id) => {
+                s.record_borrowed_rel(id, self.base.free_rels_arc());
+                id
+            }
+            None => s.alloc_rel()?,
+        };
         s.statement.stats.relationships_created += 1;
         s.statement.stats.properties_set += properties.len() as i64;
         s.batch.rels.insert(
@@ -246,44 +258,27 @@ impl ExecGraph<'_> {
         self.set_property(EntityId::Rel(id), key, value);
     }
 
+    pub(crate) fn merge_properties(&self, entity: EntityId, map: &BTreeMap<String, Value>) {
+        if map.is_empty() {
+            return;
+        }
+        self.with_grouped_writes(entity, || {
+            for (k, v) in map {
+                self.set_property(entity, k, v.clone());
+            }
+        });
+    }
+
     /// `SET n += map`: per-key merge through the set verb (an existing
     /// key keeps its position, a new one is added) — the node and
     /// relationship forms are the same loop over their set verbs.
     pub fn merge_properties_node(&self, id: NodeId, map: &BTreeMap<String, Value>) {
-        self.with_grouped_writes(EntityId::Node(id), || {
-            for (k, v) in map {
-                self.set_property_node(id, k, v.clone());
-            }
-        });
+        self.merge_properties(EntityId::Node(id), map);
     }
 
     /// The relationship form of [`Self::merge_properties_node`].
     pub fn merge_properties_rel(&self, id: RelId, map: &BTreeMap<String, Value>) {
-        self.with_grouped_writes(EntityId::Rel(id), || {
-            for (k, v) in map {
-                self.set_property_rel(id, k, v.clone());
-            }
-        });
-    }
-
-    pub fn replace_properties_node(&self, id: NodeId, map: BTreeMap<String, Value>) {
-        let keys: Vec<String> = self
-            .node(id)
-            .map(|n| n.properties().keys().cloned().collect())
-            .unwrap_or_default();
-        self.with_grouped_writes(EntityId::Node(id), || {
-            replace_props(keys, map, |k, v| self.set_property_node(id, k, v));
-        });
-    }
-
-    pub fn replace_properties_rel(&self, id: RelId, map: BTreeMap<String, Value>) {
-        let keys: Vec<String> = self
-            .rel(id)
-            .map(|r| r.properties().keys().cloned().collect())
-            .unwrap_or_default();
-        self.with_grouped_writes(EntityId::Rel(id), || {
-            replace_props(keys, map, |k, v| self.set_property_rel(id, k, v));
-        });
+        self.merge_properties(EntityId::Rel(id), map);
     }
 
     /// The kind-addressed forms of the three property verbs a resolved
@@ -317,20 +312,16 @@ impl ExecGraph<'_> {
         }
     }
 
-    /// [`Self::set_property`]'s full-replacement form.
+    /// [`Self::set_property`]'s full-replacement form: null out every
+    /// current key the map does not name, then set every entry.
     pub(crate) fn replace_properties(&self, entity: EntityId, map: BTreeMap<String, Value>) {
-        match entity {
-            EntityId::Node(id) => self.replace_properties_node(id, map),
-            EntityId::Rel(id) => self.replace_properties_rel(id, map),
-        }
-    }
-
-    /// [`Self::set_property`]'s per-key merge form.
-    pub(crate) fn merge_properties(&self, entity: EntityId, map: &BTreeMap<String, Value>) {
-        match entity {
-            EntityId::Node(id) => self.merge_properties_node(id, map),
-            EntityId::Rel(id) => self.merge_properties_rel(id, map),
-        }
+        let keys: Vec<String> = match entity {
+            EntityId::Node(id) => self.node_prop_keys(id),
+            EntityId::Rel(id) => self.rel_prop_keys(id),
+        };
+        self.with_grouped_writes(entity, || {
+            replace_props(keys, map, |k, v| self.set_property(entity, k, v));
+        });
     }
 
     pub fn delete_rel(&self, id: RelId) {

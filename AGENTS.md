@@ -72,6 +72,11 @@ product fit), `examples/` (runnable).
 Surfaces: `rust`, `c`, `cli`, `python`, `javascript`, `java`, `go`, `swift`,
 `dotnet`, `bolt`, `http`, `mcp`, `wasm`, `extensions`.
 
+- **Breaking changes to a public interface require human escalation.** Any
+  breaking change to a public surface — including return types, signatures,
+  error or wire shapes, CLI flags/output, or behavioral contracts — must be
+  escalated to the human driver for explicit approval, and explicitly
+  pointed out in both the PR description and the governing ADR
 - No public function, type, or protocol message ships without spec +
   description + ≥ 1 example. Examples are tests (Rust doctests /
   `examples/` crates, client integration tests, compiled C samples in CI)
@@ -201,6 +206,58 @@ No behavior without tests.
   (serve-only items are dead code without a surface feature — a combination
   the other gates never lint; the serve nextest leg stays in the
   cli-bundles lane, LABS-638)
+
+**Verification gates beyond these** (shape ratchet, unsafe policy, API/ABI
+diff, crash model, release dry-run, …) are tabled in
+[`docs/testing/verification-gates.md`](docs/testing/verification-gates.md):
+status, local command, and how to react when red. Run the local ones
+before opening a PR (`make verify-local`). A ratchet or allowlist only
+shrinks — never add an entry to make a PR pass; a gate you cannot fix is
+escalated, never bypassed. A PR that adds or changes a gate updates its row.
+
+### Hard gates you can hit
+
+A failing gate prints its own remediation (rule, fix, escalation); the full
+table is [`docs/testing/verification-gates.md`](docs/testing/verification-gates.md).
+Never add an allowlist or baseline entry, never apply `api-break-approved`
+yourself, never merge over a red gate: escalate to the human driver.
+
+- **Public API semver / C ABI diff** (ADR-0960): keep the API, or add the
+  new form beside it. An intended break is escalated; a maintainer applies
+  `api-break-approved` after your last push and the PR body and ADR name the
+  break.
+- **`cargo xtask check-guards`** (shape, unsafe, invariants, vocabulary,
+  lint-baseline, boundaries): fix the code; ratchets only shrink, an entry
+  that cannot be avoided goes to the human driver.
+- **Claims** (`check-claims`): a gate row flipped to `live on main` is cited
+  on `docs/claims.md` in the same change; the failure prints the exact line.
+- **ADR number check** (ADR-0621): mint with `scripts/adr_mint.py` once the
+  text is written; an implementation PR cites only accepted ADRs.
+- **Merged-tree check** (`scripts/premerge-check.sh`): rebase onto main, fix
+  the code or the test on the branch; no bypass.
+- **Cache saves main-only, zizmor, gitleaks, golden stores**: fix the
+  workflow, secret or compatibility break; exemptions go through their own
+  reviewed change.
+- **Release dry-run** (ADR-0967, 0968, 0970, 0971): a manifest, include list or
+  sdist that cannot be packaged or installed fails the PR that introduced
+  it; fix the packaging, never skip the leg.
+- **Shard coverage exemptions** (`.github/scripts/tests/shard-exemptions.txt`,
+  checked by `scripts/check_shard_exemptions.py` from the base copy): the
+  table only shrinks. Put the crate in a shard list in `.sonic/ci.yml` and
+  delete its line; a new line passes only with `shard-exemption-approved`
+  from a maintainer other than the author after your last push, never
+  yours to apply. The old in-code `EXEMPTED` table never comes back.
+- **Job timeouts** (`timeout-minutes` on every CI job): a job past its
+  limit shows `cancelled` and "exceeded the maximum execution time"; treat
+  it as a hang to investigate and ticket, never raise the limit to pass.
+- **Answer audits and matrices** (loadtest/perf-det audits, safe-mode and
+  constraint matrices, crash model): a wrong answer is an engine bug, file
+  it with the reproduction; a shrink-only list entry is never added to pass.
+
+A PR that adds a hard gate, or a limit that can fail another agent's PR,
+lands in the same change a line here and a failure message that names the
+rule, the fix and the escalation, with a test that the message appears —
+never a silent new limit.
 
 ## Crate layout
 
@@ -332,6 +389,14 @@ rate.
 - **Parallel state = bug.** No two tables, literal subsets, or second
   `match` over the same vocabulary — derive one from the other. Never
   split one exhaustive `match` into two glued by `_ =>`
+- **No implicit state machines — states and transitions are explicit.**
+  Never encode lifecycles, phases, modes, or protocol/iterator/parser states
+  as constellations of booleans (`started`, `closed`, `failed`, `exhausted`,
+  `in_quote`), paired or phase-gated `Option<T>` fields, or numeric/sentinel
+  stage counters. Model them as an explicit `enum` whose variants own the
+  state-specific data, with transitions driven by exhaustive `match` so
+  illegal or half-applied states are unrepresentable at compile time and
+  transitions are directly testable
 - **One public path.** Never `pub mod x` + re-export its items; new items
   are `pub(crate)` until a second crate needs them
 - **Layering.** Sibling-shared helpers go in the lowest shared module;
@@ -361,6 +426,12 @@ rate.
   an_unwind_feed_streams_into_the_window_whatever_the_input_count` fails on
   it (a 2M-row windowed answer refuses under a 16 MiB pool the moment the
   input is held)
+- **64-bit atomics come from `relate_core::atomic64`** (ADR-1026). Engine
+  code (`relate/*`) never imports `AtomicU64`/`AtomicI64` from
+  `std::sync::atomic`: ESP-IDF and other 32-bit-atomics targets have none
+  (surfaces and tools are host code and keep std's).
+  The seam is std's types on native and wasm32, so it costs nothing there;
+  use `try_update`, not the deprecated `fetch_update`
 - **No 1k-line creep.** Split before a file crosses 1000 lines (`wc -l`
   every file you grow). Exempt: pinned vendored artifacts byte-identical
   to upstream (e.g.
@@ -384,6 +455,21 @@ rate.
   schedule a follow-up deletion PR for the bespoke rungs it supersedes
   (driving pattern dispatch rungs down toward 3–4: general morsel pipeline,
   frontier NFA for regular/QPP, shortest-path engine)
+- **Specialisations are declared, switchable and differentially tested**
+  (ADR-1010). Any path, storage form, rung, constant or threshold that
+  fires only for one data shape, schema, name, benchmark query or dataset
+  size — in storage, planner or executor — needs an accepted ADR naming
+  the general path it shortcuts, an off switch (diagnostic switch read at
+  open, cfg or test hook) that runs the general path, and a test that
+  requires identical answers on and off over generated data whose schema
+  varies (unique names, counts across representation boundaries, types,
+  node vs relationship), after WAL and checkpoint reopen for storage
+- **Benchmark vocabulary never appears in engine code; benchmarks check
+  their answers** (ADR-1010). No property key, label or relationship type
+  from a dataset, loadtest or benchmark query as a string literal in
+  `relate/*/src` non-test code — the allowlist cites an ADR per term and
+  file, and only shrinks. Every loadtest and benchmark checks its results
+  (non-empty, non-null, expected aggregates) outside the timed loop
 - **Dedup refactors preserve semantics** (kill/reap on deadline, error
   text); doc comments stay attached to their item; `use` blocks ordered
 
@@ -418,7 +504,8 @@ Process, not code shape:
 - **A CI lane that compiles Rust joins the shared build caches.** Any
   workflow job that builds the engine, directly or through a script
   (`cargo build`, `maturin`, a benchmark harness's `run.sh env`), runs
-  `./.github/actions/setup-rust-ci` first (pinned toolchain, mold, sccache;
+  `./.github/actions/setup-rust-ci` first (pinned toolchain, mold; sccache is off by default and on only
+  where it measurably works;
   [`docs/testing/build-caches.md`](docs/testing/build-caches.md)). A
   cold from-source build in a lane that runs per PR is a finding, not a
   cost of doing business: the SQLite gate spent 12-19 minutes building
@@ -461,6 +548,30 @@ Process, not code shape:
   `agent-dx`. Bug = its Area + `correctness`; speed = + `perf`. Missing
   label or project = invisible to night-shift queries and dashboards.
   `issue update --labels` REPLACES the label set (no add-label form)
+- **Create Linear tickets one at a time, with a read-back — never in a
+  loop.** A bulk `linear issue create` loop drifts by one the moment a
+  single create returns no parseable id: the retry makes a duplicate and
+  every later title, body, label and priority lands on the wrong ticket
+  (REL8-3821..3827 shipped with shifted bodies while implementers were
+  already dispatched). Take the new identifier from the `url:` line only
+  (the output echoes the description, which may quote other `REL8-NNNN`
+  ids), never retry blind (search by title for a ticket the failed call
+  may have made first), and after each create read the ticket back and
+  assert its title and first body line before using the id. After a
+  batch, audit every child with one GraphQL query before announcing the
+  ids or dispatching work from them
+- **A card created in response to a public GitHub issue starts in
+  `Triage`** — never Backlog, Todo or Agent Backlog. Triage is the
+  owner's intake: the owner decides what leaves it for Todo. The card
+  still carries the `relate` project, one Area and one Theme label, and
+  the GitHub issue URL attached
+- **Compat-automation cards in `Triage` are work to pick up.** The cypher
+  compat repo's weekly CIP ledger refresh files `CIP Preview` cards on the
+  REL8 team in `Triage` (no project, assignee or parent). An agent working
+  in that area takes them up per the compat repo's
+  `docs/cip-preview-implementation-process.md`, and before merging any
+  change that follows a compat test change confirms the engine is green on
+  it: the spec-harness ADR-0661 gate plus the touched crates' suites
 - **Frame performance tickets by capability/operator, never by benchmark
   query ID.** Do not file tickets as "Optimize LDBC Q7" or "Make Pokec Q4
   < 50ms" — frame them around the missing operator or planner capability
@@ -569,6 +680,24 @@ Process, not code shape:
   into the released section as maintainer record, and the release-notes
   generator treats it as Internal-rollup source only, never as
   release-notes material
+- **Credit the reporter** (ADR-1016) — there are no outside pull requests,
+  so a report is the contribution, and two things recognise it:
+  - **Release notes, automatic.** The release-notes run ends with a
+    `## Thank you to our reporters` block (how many issues, how many
+    people, `@handle: #N` per person), built by
+    `.github/scripts/release-notes-thanks.sh` from issues **closed as
+    completed** between the previous tag and this one. So close a fixed
+    issue as *completed* and a declined or duplicate one as *not planned*
+    — the close reason is the whole input. `.github/release-notes-thanks-exclude.txt`
+    lists who is never credited: add a new maintainer there, and a reporter
+    who asks (in their issue) not to be named
+  - **`Co-authored-by`, by judgment.** When the reporter supplied the
+    diff, the failing test or the root cause the fix is built on, the
+    fixing PR's squashed commit carries
+    `Co-authored-by: <name> <<id>+<login>@users.noreply.github.com>`
+    (`gh api users/<login> -q .id` for the id). A report that only
+    described the symptom is credited in the notes, not in a trailer.
+    Never invent an email address
 - **Read the `changelog:` label before merging** — the pr-classify Action
   labels every PR (drafts included) `changelog:none|internal|user-facing`
   from the diff itself, the same three-way split as the fragment kinds
@@ -617,10 +746,13 @@ Process, not code shape:
   is reported as a conflict; a tree that merges and does not compile is
   the case it exists for. Rebase onto current `main` first when it pays
   (above), so the checked tree is the merged one
-- **Safety capabilities are declarative.** Resource caps,
-  statement-shape guardrails, read-only scope are selected through one
-  registry (LABS-703; the `PreviewFeatures` seam,
-  relate-core/src/preview.rs) so levels/profiles need no new machinery
+- **Safety capabilities are declarative.** Statement-shape guardrails and
+  read-only scope are selected through one registry (LABS-703; the
+  `PreviewFeatures` seam, relate-core/src/preview/mod.rs) so
+  levels/profiles need no new machinery. Implementation limits (nesting
+  depths, size caps, literal ranges) are not in that registry: each is a
+  row of the one limits table, `relate-model/src/limits.rs` (ADR-0996), and
+  a new limit constant is a new row there, never a constant elsewhere
 - **Rebase, never merge.** Branches stay linear: `git rebase <base>`,
   never `git merge <base>` — merge commits break GitHub's stacked-PR
   tooling and create conflicts the stack UI cannot resolve
@@ -691,7 +823,9 @@ Process, not code shape:
   driver smokes, corpus, feature bundles, loadtest gates,
   clients, WASM/site) runs only when ready. **A clean fast gate is the
   agent's own flip signal: mark the PR ready then** — the flip starts the
-  full matrix and authorizes nothing beyond it
+  full matrix and authorizes nothing beyond it (which workflows
+  trigger on a PR and how each treats drafts:
+  [`docs/testing/pr-checks.md`](docs/testing/pr-checks.md))
 - **Catch findings locally first** — local gates are cheaper and faster
   than any CI round. Run the stellar round through its one entry point,
   `.github/scripts/stellar-prep.sh local [--quick] [PR_NUMBER]` (no PR →
@@ -828,12 +962,15 @@ client contract — any directory store, or in-band inside a `.rl` bundle:
 every publish/clone carries the file's exact bytes into the destination
 it creates, and a writable open imports a `relate.yaml` beside the
 bundle in-band and renames it `relate.loaded.yaml` (an empty one
-clears); the engine never edits the file, and an unknown key, name,
-or format version refuses the open naming the file), and the typed
+clears); the engine never edits the file; an unknown key or format
+version refuses the open naming the file, while an unknown preview
+feature name warns and is ignored (ADR-0931)), and the typed
 `OpenOptions.preview` field, carried as the CLI `--preview NAME[,NAME]`
 flag, the Python `preview=` kwarg and the wasm open parameter (the only
 source a wasm host has). Unset, empty, or
-absent disables all; unknown name = loud fail-closed open error; no
+absent disables all; an unknown preview feature name warns and is
+ignored across all sources (ADR-0931; valid names in the same list still
+take effect); no
 runtime surface reads or writes the set afterwards (`SHOW SETTINGS`
 reports the resolved rows, each preview row's description naming the
 sources that enabled it); a gated feature invoked while disabled

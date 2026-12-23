@@ -6,10 +6,8 @@
 npm install @relate/relate-wasm
 ```
 
-The npm packages are pending their first publish (the docs/PUBLISHING.md
-runbook); until then build the bundle from a repo checkout with
-`make build-wasm` (writes `surfaces/relate-wasm/pkg/`). The package is a
-wasm-bindgen `--target web` ESM bundle.
+The package is a wasm-bindgen `--target web` ESM bundle; build it from
+a repo checkout with `make build-wasm` (writes `surfaces/relate-wasm/pkg/`).
 
 ## Minimal usage
 
@@ -58,6 +56,12 @@ drop is the implicit rollback).
   globals `init()` accepts, so checking it without `skipLibCheck` needs
   `"lib": ["esnext", "dom"]`; with `skipLibCheck` on, the types resolve
   under any modern lib set.
+- **Nesting is budgeted by host stack** — the browser build has no worker
+  thread, so the nesting cap is a joint host-stack budget (about 188 nested
+  expressions, about 52–72 nested subquery or `FOREACH` bodies, mixes summed)
+  instead of the 500 levels of the other surfaces; a statement past it returns
+  the `maximum nesting depth exceeded` error envelope and the handle stays
+  usable (wasm spec, "Query input limits").
 - **Wire-JSON envelope** — `execute` returns a **string**; always
   `JSON.parse` it. Rows are column-keyed objects (`[{ n: 1 }]`), not
   positional arrays. Engine errors (parse, planning, execution) flow through
@@ -86,36 +90,67 @@ drop is the implicit rollback).
   it first (`reset()` on a handle there). Bundle bytes must be the exact
   contents of a `.rl` file: `new Uint8Array(await (await
   fetch(url)).arrayBuffer())`.
-- **Bundles for the browser carry a JSON checkpoint** — wasm32 has no
-  Parquet codec (ADR-0085, ADR-0105): a bundle whose checkpoint is
-  Parquet (the native default) refuses on both `openBundle` and
+- **Hand a store back as bytes: `db.exportBundle()`** — returns the
+  handle's store as the exact bytes of a `.rl` bundle (ADR-0935), a
+  `Uint8Array` a page can download, upload or save; the same bytes
+  reopen through `openBundle` or a native `relate` open. The image keeps
+  the handle's own codec (the one `clone` keeps): a JSON handle exports
+  a JSON image and a Markdown vault view a Markdown image, both of which
+  this build's `openBundle` decodes. Export reads and never writes, so
+  every handle exports — `:memory:`, OPFS and the read-only `openBundle`
+  view. Uncheckpointed commits are in the image, and an open explicit
+  transaction is excluded (the image is the last committed state; it
+  does not refuse).
+- **Bundles for the browser carry a JSON or Markdown checkpoint** —
+  wasm32 has no Parquet codec (ADR-0085, ADR-0105): a bundle whose
+  checkpoint is Parquet refuses on both `openBundle` and
   `cloneBundle` with
   `storage error: parquet snapshot codec is not compiled into this build (the browser (wasm32) build reads JSON or Markdown checkpoints only — republish the bundle with \`relate clone --to-snapshot-format json SOURCE DEST.rl\`)`.
-  Republish browser-bound bundles with
+  Republish a Parquet-codec store with
   `relate clone --to-snapshot-format json data.rl web.rl` (`relate info
-  data.rl` names the codec first); a bundle with no checkpoint yet
-  opens too. Malformed bytes throw the engine's typed storage error
-  (never an empty database).
+  data.rl` names the codec first); a store already on the JSON codec
+  exports a browser-openable image directly, and a bundle with no
+  checkpoint yet opens too. Malformed bytes throw the engine's typed
+  storage error (never an empty database).
 - **`isWasmTrap` for poisoned instances** — a Rust panic traps the module
   (JS sees a `WebAssembly.RuntimeError`), and so does stack exhaustion
   (`Maximum call stack size exceeded` in Chromium/WebKit, `too much
-  recursion` in Firefox; an overflowed instance then throws `recursive
-  use of an object detected…` on the next call). The instance is dead:
-  replace it (new worker or page reload). Classify with `isWasmTrap` from
+  recursion` in Firefox). The instance is dead and refuses every later
+  call with `engine poisoned: … reload the module and reopen the database`,
+  marked `code: "ENGINE_POISONED"` (an envelope `error` for `execute`/`classify`/`executeScript`, a throw
+  elsewhere, on every handle and on a new `RelateDb`): replace it (new
+  worker or page reload). Classify with `isWasmTrap` from
   `@relate/relate-wasm/trap.js`; false means the instance is still
   usable.
 - **Parse results with `parseEnvelope` for 64-bit integers** — `JSON.parse`
   on an envelope rounds any INTEGER beyond ±(2^53 − 1). Import
   `parseEnvelope` from `@relate/relate-wasm/envelope.js`: such integers come
   back as `bigint`, small ones and floats stay `number`.
-- **No byte arrays** — the engine's byte array (ADR-0327) is Bolt-only and
-  statement-scoped; were one in a result it would arrive as a list of
-  integers 0–255 with column type `BINARY`, and it can never be stored as a
-  property.
+- **Byte arrays are base64 text** (ADR-0915) — a result byte array arrives
+  as a padded base64 string with column type `BINARY`; it can be stored as
+  a property, a list holding one is refused.
 - **JSON snapshots, single-threaded** — no Parquet codec and no background
   checkpointing on wasm32; `:memory:` and OPFS both use the JSON codec.
+- **Physical memory backstop (ADR-0975)** — on wasm32, execution is protected
+  by a cooperative physical memory backstop polled every 1,024 ticks. Unconfigured
+  handles default to a **512 MiB** live allocation delta ceiling
+  (`resource limit exceeded: wasm-default-memory-limit`), while configured handles
+  enforce `options.concurrentLogicalWorkspaceLimit`
+  (`resource limit exceeded: concurrent-logical-workspace-limit`). The 512 MiB
+  default counts live allocation delta since statement start (writes included),
+  so a single large write/`CREATE` adding > 512 MiB of live data in one statement
+  on an unconfigured handle is refused unless raised via
+  `options.concurrentLogicalWorkspaceLimit` (e.g.,
+  `{ concurrentLogicalWorkspaceLimit: 1024 * 1024 * 1024 }`) or split into smaller
+  statements. In addition, total linear memory is checked against a **1.5 GiB** hard
+  ceiling (`resource limit exceeded: wasm-linear-memory-limit`), gated on growth
+  during the statement. Both limits return a typed error envelope and leave the
+  handle intact; after a linear-memory refusal, subsequent statements that reuse
+  freed heap pages without growing linear memory further continue to succeed cleanly.
 
 Full contract: `docs/api/wasm/spec.md` (API, build pipeline, wire envelope).
-- **Classification without execution (ADR-0773):** `db.classify(query, paramsJson)` plans the statement **as sent** and never executes it; the envelope is `execute`'s shape plus `queryType` (`"r"`/`"w"`/`"rw"`/`"s"`), with `plan`/`notifications` populated and no rows — the access gate's classifier. A syntax error's `error` echoes the caller's own statement (no `EXPLAIN` prefix); `renderResult` renders the envelope like any other.
-- **Statement deadline (ADR-0815):** `db.setStatementTimeout(ms)` bounds each following statement; past it the statement returns a `timed out` error envelope and the handle stays usable (`0`/`undefined` clears). The deadline is polled, not timer-driven, so a statement ends at its next poll. `db.setCancelSignal(new Int32Array(new SharedArrayBuffer(4)))` registers a host flag (ADR-0870): `Atomics.store(flag, 0, 1)` from another thread ends the running statement with `query cancelled`; the host clears it (`Atomics.store(flag, 0, 0)`) after `execute` settles. Needs a cross-origin-isolated page in a browser; the `RelateDb` lives in a worker.
+The package also ships a library skill at `.agents/skills/relate/SKILL.md`
+(hand-written, so a change here updates it too).
+- **Classification without execution (ADR-0773):** `db.classify(query, paramsJson)` plans the statement **as sent** and never executes it; the envelope is `execute`'s shape plus `queryType` (`"r"`/`"w"`/`"rw"`/`"s"`) and `writeRouted` (`boolean`, ADR-0937: `true` for writes, schema statements, constant-false dead writes and read-only `LOAD CSV`), with `plan`/`notifications` populated and no rows — the access gate's classifier. A syntax error's `error` echoes the caller's own statement (no `EXPLAIN` prefix); `renderResult` renders the envelope like any other.
+- **Statement deadline (ADR-0815):** `db.setStatementTimeout(ms)` bounds each following statement; past it the statement returns a `timed out` error envelope and the handle stays usable (`0`/`undefined` clears). The deadline is polled, not timer-driven, so a statement ends at its next poll. `db.setCancelSignal(new Int32Array(new SharedArrayBuffer(4)))` registers a host flag (ADR-0870): `Atomics.store(flag, 0, 1)` from another thread ends the running statement with `query cancelled`; the host clears it (`Atomics.store(flag, 0, 0)`) after `execute` settles. Needs a cross-origin-isolated page in a browser; the `RelateDb` lives in a worker. The budget covers parsing and planning as well as execution (ADR-0979).
 - **Transactions are methods, not Cypher (ADR-0028 §8, ADR-0775):** `BEGIN` / `COMMIT` / `ROLLBACK` as statements are parse errors — use `db.begin()` / `db.commit()` / `db.rollback()`. Nested `begin()` throws `already in a transaction`; `commit()` / `rollback()` without one throw `no transaction`; after a failed statement the transaction stays failed until `rollback()` (`transaction failed; rollback required`).

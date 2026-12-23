@@ -14,11 +14,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::analyzer::PositionedToken;
+use super::analyzer::FieldTokens;
 use super::corpus::CorpusMemo;
-use super::query::{parse, Occur};
-use super::scoring::{bm25_idf, bm25_score, resolve_clause, FieldMatch, ResolvedClause};
-use super::{rank, resolve_analyzers, take_docs_scored, Analyzer, FulltextScan};
+use super::leapfrog::Join;
+use super::query::{parse, Group, Leaf, Node, Occur};
+use super::scoring::{bm25_idf, bm25_score, resolve_leaf, FieldMatch};
+use super::{rank, rank_joined, resolve_analyzers, take_docs_scored, Analyzer, FulltextScan};
 use crate::exec::candidates::{index_population, TopWindow};
 use crate::exec::test_support::exec_autocommit;
 use crate::graph::Graph;
@@ -50,7 +51,8 @@ const WORDS: &[&str] = &[
 /// The battery every round runs through both paths: exact terms, the
 /// boolean operators, property filters (addressed and unaddressed),
 /// fuzzy and wildcard terms, boosts, stop-word-only queries, and the
-/// absent term.
+/// absent term, plus the multi-clause mixes (repeats, `MUST` beside
+/// `SHOULD`, several `MUST NOT`s, every target kind in one query).
 const QUERIES: &[&str] = &[
     "alpha",
     "zzqxv",
@@ -87,6 +89,97 @@ const QUERIES: &[&str] = &[
     "body:\"alpha bravo\" AND NOT title:\"lamp alpha\"",
     "\"alpha zzqxv\"",
     "\"company holding\"",
+    "alpha alpha",
+    "alpha AND bravo charlie",
+    "alpha AND bravo AND NOT charlie AND NOT delta",
+    "lamp* kolleger~1 \"alpha bravo\"",
+    "alpha^3 alpha",
+    "body:lamp* title:alpha",
+    "NOT alpha NOT bravo",
+    "alpha AND NOT alpha",
+    "alpha~1 AND NOT lamp*",
+    "title:\"alpha bravo\" body:\"alpha bravo\"^2",
+    // Grouping parentheses, nested groups, group boosts, field groups, and
+    // `+`/`-`/`!` clause modifiers.
+    "(alpha OR bravo) AND charlie",
+    "alpha OR (bravo AND charlie)",
+    "alpha AND NOT (bravo OR charlie)",
+    "alpha AND NOT (bravo AND charlie)",
+    "((alpha OR bravo)^2 AND (charlie OR delta))^1.5",
+    "(alpha OR bravo)^0 AND charlie",
+    "title:(alpha OR bravo)",
+    "title:(alpha AND body:(bravo OR charlie))",
+    "title:(alpha AND *:bravo)^2",
+    "+alpha -bravo",
+    "+alpha !bravo",
+    "alpha -bravo",
+    "alpha !bravo",
+    "-alpha",
+    "!alpha",
+    "+alpha bravo",
+    "alpha +bravo",
+    "+(alpha OR bravo) -(charlie OR delta)",
+    "+title:\"alpha bravo\" -body:charlie",
+    "alpha AND NOT (NOT bravo)",
+    "title:(+alpha -bravo) OR body:(+charlie !delta)",
+    // Required groups with dead alternatives (the pre-merge early exit):
+    // all dead, one dead and one live (never vetoed), nested, negation-only,
+    // dead phrase / wildcard / fuzzy / unknown-field alternatives, boosted.
+    "alpha AND (zzqxv OR absent)",
+    "(zzqxv OR absent) AND alpha",
+    "alpha AND (bravo OR zzqxv)",
+    "alpha AND (zzqxv OR bravo)",
+    "alpha AND (zzqxv AND bravo)",
+    "alpha AND (-bravo)",
+    "alpha AND (-zzqxv)",
+    "alpha AND (NOT bravo NOT charlie)",
+    "alpha AND (zzqxv OR (absent AND bravo))",
+    "alpha AND (bravo OR (zzqxv AND absent))",
+    "alpha AND ((zzqxv OR absent) OR charlie)",
+    "alpha AND (\"alpha gamma\" OR zzqxv)",
+    "alpha AND (\"alpha bravo\" OR zzqxv)",
+    "alpha AND (lamp* OR zzqxv*)",
+    "alpha AND (zzqxv~1 OR absent~1)",
+    "alpha AND (nosuchfield:alpha OR zzqxv)",
+    "alpha AND nosuchfield:(alpha OR bravo)",
+    "alpha AND (zzqxv^3 OR absent^2)^2",
+    "+alpha +(zzqxv absent)",
+    "+alpha +(bravo zzqxv) -charlie",
+    "alpha AND (+zzqxv bravo)",
+    "alpha AND NOT (zzqxv OR absent)",
+    "alpha OR (zzqxv AND absent)",
+    "(alpha OR bravo) AND (zzqxv OR absent)",
+    "alpha AND (title:zzqxv OR body:bravo)",
+    // Required spines the leapfrog candidate stream drives: a rare term
+    // beside the common `the`, term order both ways, nested required
+    // groups, `SHOULD` and `MUST NOT` followers, boosts, fuzzy and
+    // multi-field required leaves, and spines it must decline (a required
+    // wildcard or phrase, an optional-only group).
+    "the AND alpha",
+    "alpha AND the",
+    "the AND alpha AND bravo",
+    "the AND (alpha AND bravo)",
+    "the AND (alpha AND (bravo AND charlie))",
+    "the AND alpha zzqxv",
+    "the AND alpha bravo",
+    "the AND alpha NOT bravo",
+    "+the +alpha^2 -delta",
+    "the^3 AND alpha^2",
+    "the AND (alpha OR bravo)",
+    "the AND (+alpha bravo)",
+    "the AND (+alpha -bravo)",
+    "(the AND alpha) OR bravo",
+    "title:the AND body:alpha",
+    "title:the AND alpha",
+    "alpha~1 AND the",
+    "kolleger~1 AND the",
+    "the AND lamp*",
+    "the AND \"alpha bravo\"",
+    "the AND alpha AND lamp*^2",
+    "the AND NOT alpha",
+    "the AND zzqxv",
+    "the AND alpha AND zzqxv",
+    "the AND alpha AND the",
 ];
 
 /// The windows the battery runs under: a small window, a page, and a
@@ -98,7 +191,7 @@ const WINDOWS: &[(usize, usize)] = &[(0, 3), (2, 4), (0, 100)];
 /// walk's own `doc.fields` shape.
 struct WalkDoc {
     id: i64,
-    tokens: Vec<Option<Vec<PositionedToken>>>,
+    tokens: Vec<Option<FieldTokens>>,
 }
 
 /// The walk's own per-field statistics: how many documents carry the
@@ -126,7 +219,7 @@ impl WalkCorpus {
     /// never shared with the posting build.
     fn build(graph: &ExecGraph<'_>, detail: &IndexDetailSpec, analyzer: Analyzer) -> Self {
         let properties: Vec<Arc<str>> = detail.properties.iter().map(|p| Arc::from(&**p)).collect();
-        let population = index_population(graph, detail);
+        let population = index_population(graph, detail).expect("rank test runs uncancelled");
         let mut stats: Vec<WalkFieldStats> = properties
             .iter()
             .map(|_| WalkFieldStats::default())
@@ -137,17 +230,17 @@ impl WalkCorpus {
             for (field, property) in properties.iter().enumerate() {
                 let field_tokens = values
                     .get(property)
-                    .map(|value| analyzer.value_positioned_tokens(value))
+                    .map(|value| analyzer.value_positioned_tokens(value).unwrap())
                     .unwrap_or_default();
-                if field_tokens.is_empty() {
+                if field_tokens.tokens.is_empty() {
                     tokens.push(None);
                     continue;
                 }
                 let stat = &mut stats[field];
                 stat.docs += 1;
-                stat.total_len += field_tokens.len();
+                stat.total_len += field_tokens.tokens.len();
                 let mut seen = HashSet::new();
-                for token in &field_tokens {
+                for token in &field_tokens.tokens {
                     if seen.insert(token.term.as_str()) {
                         *stat.df.entry(token.term.clone()).or_insert(0) += 1;
                     }
@@ -160,31 +253,99 @@ impl WalkCorpus {
     }
 }
 
-/// One clause's contribution on one document — the walk's own scoring,
+/// One leaf's contribution on one document — the walk's own scoring,
 /// verbatim: fields fold in property order, alternatives in resolution
 /// order, a field's alternatives folded into a field sum before the
 /// field sums add.
-fn walk_clause_score(
-    clause: &ResolvedClause,
+fn walk_leaf_score(
+    leaf: &Leaf,
+    resolved: &[(usize, FieldMatch)],
     doc: &WalkDoc,
     stats: &[WalkFieldStats],
 ) -> Option<f64> {
-    let fields = clause.fields.iter().filter_map(|(field, field_match)| {
+    let fields = resolved.iter().filter_map(|(field, field_match)| {
         let tokens = doc.tokens[*field].as_ref()?;
         walk_field_score(field_match, tokens, &stats[*field])
     });
     fields
         .fold(None, |sum, score| Some(sum.unwrap_or(0.0) + score))
-        .map(|score| score * clause.boost)
+        .map(|score| score * leaf.boost)
+}
+
+/// Forward-walk resolved node mirroring [`Group`] / [`Node`].
+enum WalkNode<'a> {
+    Leaf(&'a Leaf, Vec<(usize, FieldMatch)>),
+    Group(WalkGroup<'a>),
+}
+
+struct WalkGroup<'a> {
+    clauses: Vec<(Occur, WalkNode<'a>)>,
+    boost: f64,
+}
+
+fn resolve_walk_group<'a>(
+    group: &'a Group,
+    corpus: &crate::fulltext_corpus::Corpus,
+) -> WalkGroup<'a> {
+    let clauses = group
+        .clauses
+        .iter()
+        .map(|c| {
+            let node = match &c.node {
+                Node::Leaf(leaf) => WalkNode::Leaf(leaf, resolve_leaf(leaf, corpus)),
+                Node::Group(sub) => WalkNode::Group(resolve_walk_group(sub, corpus)),
+            };
+            (c.occur, node)
+        })
+        .collect();
+    WalkGroup {
+        clauses,
+        boost: group.boost,
+    }
+}
+
+/// Recursive forward-walk evaluation of one boolean group on one document.
+fn walk_group_score(group: &WalkGroup<'_>, doc: &WalkDoc, stats: &[WalkFieldStats]) -> Option<f64> {
+    let needs_should = !group.clauses.iter().any(|(occur, _)| *occur == Occur::Must);
+    let mut musts_hold = true;
+    let mut should_holds = false;
+    let mut prohibited = false;
+    let mut score = 0.0;
+    for (occur, node) in &group.clauses {
+        let contribution = match node {
+            WalkNode::Leaf(leaf, fields) => walk_leaf_score(leaf, fields, doc, stats),
+            WalkNode::Group(sub) => walk_group_score(sub, doc, stats),
+        };
+        match occur {
+            Occur::MustNot => prohibited |= contribution.is_some(),
+            Occur::Must => {
+                musts_hold &= contribution.is_some();
+                if let Some(s) = contribution {
+                    score += s;
+                }
+            }
+            Occur::Should => {
+                if let Some(s) = contribution {
+                    should_holds = true;
+                    score += s;
+                }
+            }
+        }
+    }
+    if !(musts_hold && !prohibited && (should_holds || !needs_should)) {
+        return None;
+    }
+    Some(score * group.boost)
 }
 
 /// One clause's score on one document field, the walk's own — `None`
 /// when the field holds no term the clause matches there.
 fn walk_field_score(
     field_match: &FieldMatch,
-    tokens: &[PositionedToken],
+    field: &FieldTokens,
     stat: &WalkFieldStats,
 ) -> Option<f64> {
+    let tokens = &field.tokens;
     match field_match {
         FieldMatch::Weighted(alternatives) => {
             let n = stat.docs as f64;
@@ -232,6 +393,14 @@ fn walk_field_score(
                     let Some(target) = base.checked_add(pt.offset) else {
                         return false;
                     };
+                    // An occurrence never bridges two list elements.
+                    if field
+                        .element_starts
+                        .iter()
+                        .any(|&pos| base < pos && pos <= target)
+                    {
+                        return false;
+                    }
                     tokens[start_idx..]
                         .binary_search_by_key(&target, |t| t.pos)
                         .is_ok_and(|at| tokens[start_idx + at].term == pt.term)
@@ -258,36 +427,17 @@ fn walk_rank(
     skip: usize,
     limit: usize,
 ) -> Vec<(i64, f64)> {
-    let clauses = parse(query, scan.analyzers.query).expect("a battery query parses");
-    if clauses.is_empty() {
+    let group = parse(query, scan.analyzers.query).expect("a battery query parses");
+    if group.clauses.is_empty() {
         return Vec::new();
     }
     let corpus = memo
         .corpus(graph, &scan.detail, scan.analyzers.index)
         .unwrap();
-    let resolved: Vec<ResolvedClause> = clauses
-        .iter()
-        .map(|clause| resolve_clause(clause, &corpus))
-        .collect();
-    let needs_should = !resolved.iter().any(|clause| clause.occur == Occur::Must);
+    let resolved = resolve_walk_group(&group, &corpus);
     let mut window = TopWindow::new(skip, limit);
     for doc in &walk.docs {
-        let mut musts_hold = true;
-        let mut should_holds = false;
-        let mut prohibited = false;
-        let mut score = 0.0;
-        for clause in &resolved {
-            let contribution = walk_clause_score(clause, doc, &walk.stats);
-            if let Some(contribution) = contribution {
-                score += contribution;
-            }
-            match clause.occur {
-                Occur::MustNot => prohibited |= contribution.is_some(),
-                Occur::Must => musts_hold &= contribution.is_some(),
-                Occur::Should => should_holds |= contribution.is_some(),
-            }
-        }
-        if musts_hold && !prohibited && (should_holds || !needs_should) {
+        if let Some(score) = walk_group_score(&resolved, doc, &walk.stats) {
             window.push(score, doc.id);
         }
     }
@@ -304,6 +454,45 @@ fn posting_rank(
     limit: usize,
 ) -> Vec<(i64, f64)> {
     rank(memo, graph, scan, query, TopWindow::new(skip, limit), &[]).expect("a battery query scans")
+}
+
+/// The same rank through one pinned candidate stream.
+fn joined_rank(
+    graph: &ExecGraph<'_>,
+    memo: &CorpusMemo,
+    scan: &FulltextScan,
+    query: &str,
+    skip: usize,
+    limit: usize,
+    join: Join,
+) -> Vec<(i64, u64)> {
+    let window = TopWindow::new(skip, limit);
+    rank_joined(memo, graph, scan, query, window, &[], join)
+        .expect("a battery query scans")
+        .into_iter()
+        .map(|(id, score)| (id, score.to_bits()))
+        .collect()
+}
+
+/// Either candidate stream, pinned, answers the walk's ids in the walk's
+/// order with the walk's score bits.
+fn assert_pinned_streams_agree(
+    graph: &ExecGraph<'_>,
+    memo: &CorpusMemo,
+    scan: &FulltextScan,
+    query: &str,
+    skip: usize,
+    limit: usize,
+    walked: &[(i64, f64)],
+) {
+    let walked_bits: Vec<(i64, u64)> = walked.iter().map(|&(id, s)| (id, s.to_bits())).collect();
+    for join in [Join::Sequential, Join::Leapfrog] {
+        assert_eq!(
+            joined_rank(graph, memo, scan, query, skip, limit, join),
+            walked_bits,
+            "{query:?} {join:?} skip {skip} limit {limit}"
+        );
+    }
 }
 
 /// The differential: every battery query, every window, both indexes,
@@ -394,6 +583,9 @@ fn the_posting_scan_answers_what_the_document_walk_did() {
                         posting, walked,
                         "round {round} {index_name} {query:?} skip {skip} limit {limit}"
                     );
+                    assert_pinned_streams_agree(
+                        &graph, &memo, &scan, query, *skip, *limit, &walked,
+                    );
                 }
             }
         }
@@ -444,6 +636,15 @@ fn the_scan_scores_only_the_admitted_documents() {
     let (rows, scored) = run("\"straw haystack\"");
     assert_eq!((rows, scored), (0, 0));
     let (rows, scored) = run("\"needle zzqxv\"");
+    assert_eq!((rows, scored), (0, 0));
+    // Grouped queries and +/-/! modifiers still score only admitted documents.
+    let (rows, scored) = run("(needle OR straw) AND haystack");
+    assert_eq!((rows, scored), (2, 2));
+    let (rows, scored) = run("+haystack -needle -straw");
+    assert_eq!((rows, scored), (1, 1));
+    let (rows, scored) = run("+haystack !(needle OR straw)");
+    assert_eq!((rows, scored), (1, 1));
+    let (rows, scored) = run("(zzqxv OR missing) AND haystack");
     assert_eq!((rows, scored), (0, 0));
 }
 
@@ -499,16 +700,17 @@ fn second_statement_work_is_flat_across_index_sizes() {
         let warm = run_stmt("uniquetoken");
         assert_eq!(warm, (1, 1, 1, 1));
 
-        // Second, third and fourth statements hit the graph cache: zero
-        // builds, flat scored-document work across index sizes.
+        // Second, third, fourth and fifth statements hit the graph cache:
+        // zero builds, flat scored-document work across index sizes.
         let absent = run_stmt("zzqxv_absent");
         let rare = run_stmt("uniquetoken");
         let phrase = run_stmt("\"uniquetoken common\"");
-        (absent, rare, phrase)
+        let grouped = run_stmt("+(uniquetoken OR zzqxv_absent) -filler");
+        (absent, rare, phrase, grouped)
     };
 
-    let (small_absent, small_rare, small_phrase) = measure("FtFlatSmall", 100);
-    let (large_absent, large_rare, large_phrase) = measure("FtFlatLarge", 1_000);
+    let (small_absent, small_rare, small_phrase, small_grouped) = measure("FtFlatSmall", 100);
+    let (large_absent, large_rare, large_phrase, large_grouped) = measure("FtFlatLarge", 1_000);
 
     assert_eq!(small_absent, (0, 0, 0, 1));
     assert_eq!(large_absent, (0, 0, 0, 1));
@@ -516,4 +718,66 @@ fn second_statement_work_is_flat_across_index_sizes() {
     assert_eq!(large_rare, (1, 1, 0, 1));
     assert_eq!(small_phrase, (1, 1, 0, 1));
     assert_eq!(large_phrase, (1, 1, 0, 1));
+    assert_eq!(small_grouped, (1, 1, 0, 1));
+    assert_eq!(large_grouped, (1, 1, 0, 1));
+}
+
+/// Many-clause sums are order-sensitive in floating point: a query of
+/// several boosted, repeated, field-qualified clauses over documents of
+/// varied lengths and frequencies must add its addends in the walk's
+/// exact order, so the scores agree to the last bit (the battery's
+/// short queries add too few addends to tell a reordered fold apart).
+#[test]
+fn many_clause_sums_match_the_walk_bit_for_bit() {
+    let g = Graph::default();
+    exec_autocommit(
+        &g,
+        "CREATE FULLTEXT INDEX bits_ft FOR (d:Bits) ON EACH [d.title, d.body]",
+    )
+    .unwrap();
+    let mut rng = Rng(0xB175_0F5E);
+    let text = |rng: &mut Rng, max: u64| {
+        (0..1 + rng.below(max))
+            .map(|_| rng.pick(WORDS).to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for _ in 0..150 {
+        let (title, body) = (text(&mut rng, 6), text(&mut rng, 30));
+        exec_autocommit(
+            &g,
+            &format!("CREATE (:Bits {{title: '{title}', body: '{body}'}})"),
+        )
+        .unwrap();
+    }
+    let graph = ExecGraph::read(&g);
+    let memo = CorpusMemo::new(&graph);
+    let scan = resolve_analyzers(&graph, "bits_ft", None).unwrap();
+    let walk = WalkCorpus::build(&graph, &scan.detail, scan.analyzers.index);
+    let mut multi_addend_rows = 0;
+    for _ in 0..80 {
+        let query = (0..4 + rng.below(6))
+            .map(|_| {
+                let mut clause = rng.pick(WORDS).to_string();
+                match rng.below(5) {
+                    0 => clause = format!("title:{clause}"),
+                    1 => clause = format!("body:{clause}"),
+                    _ => {}
+                }
+                if rng.below(3) == 0 {
+                    clause = format!("{clause}^{:.3}", 0.2 + 2.0 * rng.unit());
+                }
+                clause
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let posting = posting_rank(&graph, &memo, &scan, &query, 0, 400);
+        let walked = walk_rank(&graph, &memo, &scan, &walk, &query, 0, 400);
+        let bits = |rows: &[(i64, f64)]| -> Vec<(i64, u64)> {
+            rows.iter().map(|&(id, s)| (id, s.to_bits())).collect()
+        };
+        assert_eq!(bits(&posting), bits(&walked), "{query:?}");
+        multi_addend_rows += posting.len();
+    }
+    assert!(multi_addend_rows > 1000, "the battery must score real rows");
 }

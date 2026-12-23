@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use relate_ir::{BinaryOp, Expr};
-use relate_names::{NamedToken, SmallName};
+use relate_names::{LabelId, NamedToken, PropKeyId, RelTypeId, SmallName};
 
 use super::ContainsCount;
 use super::DegreeMoments;
@@ -265,14 +265,14 @@ impl<'a> StatsMemo<'a> {
 }
 
 impl PatternStats for StatsMemo<'_> {
-    fn label_rows(&self, label: &NamedToken) -> Option<u64> {
+    fn label_rows(&self, label: &NamedToken<LabelId>) -> Option<u64> {
         self.inner.label_rows(label)
     }
 
     fn equality_rows(
         &self,
-        label: &NamedToken,
-        property: &NamedToken,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
         value: &Expr,
     ) -> Option<u64> {
         self.pair_consult(
@@ -286,8 +286,8 @@ impl PatternStats for StatsMemo<'_> {
 
     fn range_rows(
         &self,
-        label: &NamedToken,
-        property: &NamedToken,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
         op: BinaryOp,
         bound: &Expr,
     ) -> Option<u64> {
@@ -316,8 +316,8 @@ impl PatternStats for StatsMemo<'_> {
 
     fn contains_rows(
         &self,
-        label: &NamedToken,
-        property: &NamedToken,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
         needle: &Expr,
     ) -> Option<ContainsCount> {
         self.pair_consult(
@@ -329,11 +329,15 @@ impl PatternStats for StatsMemo<'_> {
         )
     }
 
-    fn rel_type_rows(&self, rel_type: &NamedToken) -> Option<u64> {
+    fn rel_type_rows(&self, rel_type: &NamedToken<RelTypeId>) -> Option<u64> {
         self.inner.rel_type_rows(rel_type)
     }
 
-    fn key_stats(&self, label: &NamedToken, property: &NamedToken) -> Option<Arc<KeyStats>> {
+    fn key_stats(
+        &self,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
+    ) -> Option<Arc<KeyStats>> {
         let mut consults = self.consults.borrow_mut();
         if let Some((_, answer)) = consults
             .keys
@@ -351,8 +355,8 @@ impl PatternStats for StatsMemo<'_> {
 
     fn equality_estimate(
         &self,
-        label: &NamedToken,
-        property: &NamedToken,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
         value: &Expr,
     ) -> Option<RowEstimate> {
         self.pair_consult(
@@ -368,45 +372,57 @@ impl PatternStats for StatsMemo<'_> {
         self.inner.bound_value(bound)
     }
 
-    fn degree_tail(&self, label: &NamedToken, rel_type: &NamedToken) -> Option<u64> {
+    fn degree_tail(
+        &self,
+        label: &NamedToken<LabelId>,
+        rel_type: &NamedToken<RelTypeId>,
+    ) -> Option<u64> {
         self.inner.degree_tail(label, rel_type)
     }
 
-    fn any_degree_tail(&self, rel_type: Option<&SmallName>) -> Option<u64> {
+    fn any_degree_tail(&self, rel_type: Option<&NamedToken<RelTypeId>>) -> Option<u64> {
         self.inner.any_degree_tail(rel_type)
     }
 
     fn degree_moments(
         &self,
-        labels: &[NamedToken],
-        rel_types: &[NamedToken],
+        labels: &[NamedToken<LabelId>],
+        rel_types: &[NamedToken<RelTypeId>],
     ) -> Option<DegreeMoments> {
         self.inner.degree_moments(labels, rel_types)
     }
 
-    fn in_degree_sum(&self, labels: &[NamedToken], rel_types: &[NamedToken]) -> Option<u128> {
+    fn in_degree_sum(
+        &self,
+        labels: &[NamedToken<LabelId>],
+        rel_types: &[NamedToken<RelTypeId>],
+    ) -> Option<u128> {
         self.inner.in_degree_sum(labels, rel_types)
     }
 
     fn directional_degree_stats(
         &self,
-        label: &NamedToken,
-        rel_type: &NamedToken,
+        label: &NamedToken<LabelId>,
+        rel_type: &NamedToken<RelTypeId>,
         dir: super::DegreeDir,
     ) -> Option<super::DirectionalDegreeStats> {
         self.inner.directional_degree_stats(label, rel_type, dir)
     }
 
-    fn in_degree_tail(&self, label: &NamedToken, rel_type: &NamedToken) -> Option<u64> {
+    fn in_degree_tail(
+        &self,
+        label: &NamedToken<LabelId>,
+        rel_type: &NamedToken<RelTypeId>,
+    ) -> Option<u64> {
         self.inner.in_degree_tail(label, rel_type)
     }
 
     fn two_hop_count(
         &self,
         shape: super::TwoHopShape,
-        mid_label: Option<&NamedToken>,
-        first_type: &NamedToken,
-        second_type: &NamedToken,
+        mid_label: Option<&NamedToken<LabelId>>,
+        first_type: &NamedToken<RelTypeId>,
+        second_type: &NamedToken<RelTypeId>,
     ) -> Option<u128> {
         self.inner
             .two_hop_count(shape, mid_label, first_type, second_type)

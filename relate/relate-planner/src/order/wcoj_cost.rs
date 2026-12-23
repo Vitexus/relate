@@ -5,7 +5,7 @@
 //! modules stay concise and focused.
 
 use relate_ir::{Direction, PathPattern, RelPattern};
-use relate_names::NamedToken;
+use relate_names::{LabelId, NamedToken};
 
 use crate::stats::PatternStats;
 
@@ -67,7 +67,7 @@ struct WcojCostCtx<'a> {
     raw_edges: &'a [RawEdge],
     adj: &'a [Vec<usize>],
     vertex_est: &'a [u128],
-    vertex_labels: &'a [Vec<NamedToken>],
+    vertex_labels: &'a [Vec<NamedToken<LabelId>>],
     vertex_label_pop: &'a [Option<u64>],
     stats: &'a dyn PatternStats,
 }
@@ -83,11 +83,11 @@ struct DpState {
 fn collect_vertex_labels(
     patterns: &[&PathPattern],
     vertex_occs: &[Vec<(usize, usize)>],
-) -> Vec<Vec<NamedToken>> {
+) -> Vec<Vec<NamedToken<LabelId>>> {
     vertex_occs
         .iter()
         .map(|occs| {
-            let mut labels: Vec<NamedToken> = Vec::new();
+            let mut labels: Vec<NamedToken<LabelId>> = Vec::new();
             for &(pi, ni) in occs {
                 for label in &patterns[pi].nodes[ni].labels {
                     if !labels.iter().any(|existing| existing.0 == label.0) {
@@ -112,7 +112,7 @@ fn collect_vertex_labels(
 ///    divided by `from_vid`'s label population.
 /// 4. [`DEFAULT_EDGE_FANOUT`] when stats or endpoint population are unavailable.
 fn base_directed_edge_fanout(
-    from_labels: &[NamedToken],
+    from_labels: &[NamedToken<LabelId>],
     from_pop: Option<u64>,
     rel: &RelPattern,
     dir_from_bound: Direction,
@@ -151,19 +151,8 @@ fn base_directed_edge_fanout(
             .map(|(m, inbound)| m.sum.saturating_add(inbound)),
     };
 
-    let directed_sum = primary_sum.or_else(|| {
-        if rel.types.is_empty() {
-            return None;
-        }
-        let mut total = 0u128;
-        for rel_type in &rel.types {
-            total = total.saturating_add(u128::from(stats.rel_type_rows(rel_type)?));
-        }
-        Some(match dir_from_bound {
-            Direction::Both => total.saturating_mul(2),
-            Direction::Outgoing | Direction::Incoming => total,
-        })
-    });
+    let directed_sum =
+        primary_sum.or_else(|| super::walk_cost::rel_type_rows_total(rel, dir_from_bound, stats));
 
     match directed_sum {
         Some(sum) => {

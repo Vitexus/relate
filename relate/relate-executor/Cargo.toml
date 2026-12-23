@@ -7,6 +7,9 @@ description = "In-memory graph and Cypher physical executor"
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 # EXPERIMENTAL, default off (ADR-0703): the Vortex columnar property store
 # of ADR-0665 — the engine adapter (graph/vortex_store.rs) behind the
@@ -79,3 +82,4 @@ tempfile = { workspace = true }
 # `relate-storage`, and its rand requirement unifies with the workspace's
 # rand (ADR-0360).
 proptest = { workspace = true }
+kla = { workspace = true }

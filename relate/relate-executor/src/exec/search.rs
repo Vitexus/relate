@@ -27,17 +27,19 @@ use crate::row::Row;
 use super::fulltext;
 use super::ladder_facts::MatchClauseInputs;
 use super::match_clause::bind_pattern_nulls;
-use super::pattern_policies::RowFold;
+use super::pattern_policies::{fold_rows, RowFold};
 use super::vector::{self, vector_operand};
 
 mod combine;
 mod deferred;
 mod direct;
 mod growth;
+mod source_scores;
 
 use combine::combine_candidates;
 use deferred::deferred_search_rows;
 use direct::{direct_search_rows, pre_bound_search_rows};
+use source_scores::SourceScores;
 
 /// The SEARCH clause's legacy `InvalidValueType` detail channel: the class
 /// token is spelled once for the helper's users here, the call site owns
@@ -91,12 +93,37 @@ fn eval_window_int(
     }
 }
 
-/// What one SEARCH clause's scans share: the execution context and the
-/// fulltext corpora, built on the first scan of an index and reused by every
-/// later row and growth round of the clause.
+/// What one SEARCH clause's scans share: the execution context, the
+/// fulltext corpora (built on the first scan of an index and reused by every
+/// later row and growth round of the clause) and the clause's declared
+/// COMBINE source aliases, resolved once before the row loop.
 pub(super) struct SearchEnv<'a> {
     ctx: ExecCtx<'a>,
     corpora: fulltext::CorpusMemo,
+    /// The clause's `SCORE AS` aliases on COMBINE sources, in query order
+    /// (ADR-0953): every row of the clause carries exactly these columns,
+    /// null where the source did not rank the entity.
+    source_aliases: Vec<&'a SmallName>,
+}
+
+impl SearchEnv<'_> {
+    /// Bind every declared source alias on `row` to the score its source
+    /// ranked the entity `id` with, null where it did not — the standalone
+    /// SEARCH's rule. The declared list is the one set of columns a row
+    /// carries.
+    fn attach_source_scores(&self, row: &mut Row, scores: &SourceScores, id: i64) {
+        for alias in &self.source_aliases {
+            let score = scores.score(alias, id).map_or(Value::Null, Value::Float);
+            alias.with_str(|name| row.insert_name(name, score));
+        }
+    }
+
+    /// The OPTIONAL null row's half: every declared alias null.
+    fn bind_source_nulls(&self, row: &mut Row) {
+        for alias in &self.source_aliases {
+            alias.with_str(|name| row.insert_name(name, Value::Null));
+        }
+    }
 }
 
 /// What an un-deferred row source reads about its MATCH clause: the clause's
@@ -118,6 +145,9 @@ struct RowSourceCtx<'a> {
 pub(super) struct SpecCandidates {
     kind: EntityKind,
     candidates: Vec<(Value, f64)>,
+    /// The `SCORE AS` evidence of a COMBINE fetch's emitted candidates
+    /// (ADR-0953); empty for an index fetch and for an unaliased COMBINE.
+    source_scores: SourceScores,
     /// For an index fetch: `true` when the fetch filled its depth, so a
     /// wider fetch may reach deeper candidates and the growth loop
     /// continues; `false` when the scan is exhausted or the source
@@ -129,9 +159,15 @@ pub(super) struct SpecCandidates {
 /// The OPTIONAL rule's null row for one input row: the pattern's bound
 /// variables nulled, the score column (if named) nulled -- the one shape
 /// `search_match_clause` emits for an input row its sources left unmatched.
-fn optional_null_row(mut row: Row, patterns: &[PathPattern], score_var: Option<&SmallName>) -> Row {
+fn optional_null_row(
+    env: &SearchEnv<'_>,
+    mut row: Row,
+    patterns: &[PathPattern],
+    score_var: Option<&SmallName>,
+) -> Row {
     bind_pattern_nulls(&mut row, patterns);
     attach_score(&mut row, score_var, Value::Null);
+    env.bind_source_nulls(&mut row);
     row
 }
 
@@ -145,17 +181,39 @@ fn optional_null_row(mut row: Row, patterns: &[PathPattern], score_var: Option<&
 pub(super) enum Growth {
     /// A fixed-window fetch: no widening (the fusion's source fetches).
     Fixed,
-    /// The growth loops' demand: widen the index fetch by this many
-    /// entries past the window.
+    /// A growth loop's first fetch: the window's own depth, nothing widened
+    /// yet.
+    First,
+    /// A growth loop's later round: widen the index fetch by this many
+    /// (non-zero) entries past the window.
     Widen(usize),
 }
 
 impl Growth {
+    /// The demand of a growth loop's round with `extra` entries of widening:
+    /// the first fetch at none, a later round otherwise.
+    fn round(extra: usize) -> Self {
+        if extra == 0 {
+            Growth::First
+        } else {
+            Growth::Widen(extra)
+        }
+    }
+
     /// The extra-candidate budget this demand adds to an index fetch.
     fn extra_candidates(self) -> usize {
         match self {
-            Growth::Fixed => 0,
+            Growth::Fixed | Growth::First => 0,
             Growth::Widen(extra) => extra,
+        }
+    }
+
+    /// Whether this fetch starts its query: every fetch but a growth loop's
+    /// widening re-run of one already issued.
+    fn is_first_fetch(self) -> bool {
+        match self {
+            Growth::Fixed | Growth::First => true,
+            Growth::Widen(_) => false,
         }
     }
 }
@@ -167,23 +225,23 @@ impl Growth {
 /// evaluated absent (a NULL or non-list VECTOR query), so the source
 /// contributes no rows -- the caller applies the OPTIONAL rule, exactly
 /// as the pre-CIP-278 top-level index path did.
+///
+/// `bound` restricts a standalone fulltext source to one pre-bound entity
+/// ([`crate::exec::fulltext::pre_bound_id`] owns when and how); every other
+/// caller passes `None`.
 fn search_spec_candidates(
     env: &SearchEnv<'_>,
     input: &Row,
     spec: &SearchSpec,
     window: SearchWindow,
     growth: Growth,
+    bound: Option<i64>,
     binding_var: &SmallName,
 ) -> Result<Option<SpecCandidates>> {
     match spec {
-        SearchSpec::Index(index) => search_index_candidates(
-            env,
-            input,
-            index,
-            window,
-            growth.extra_candidates(),
-            binding_var,
-        ),
+        SearchSpec::Index(index) => {
+            search_index_candidates(env, input, index, window, growth, bound, binding_var)
+        }
         // A combined specification's fused list is a fixed window: its
         // sources' LIMITs are fusion inputs that fix each source's ranks,
         // and its fused results never widen — no growth reaches it.
@@ -193,54 +251,54 @@ fn search_spec_candidates(
     }
 }
 
-/// The clause's own window as a named pair — `skip` before `limit`,
-/// never a positional tuple at a call site. The `limit` field's one
-/// sentinel: `usize::MAX` is an absent fused LIMIT ("keep every fused
-/// result"), built only by [`SearchWindow::unbounded`] and documented
-/// there — an index source's LIMIT is mandatory, so every other
-/// `SearchWindow` carries a real bound.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct SearchWindow {
-    pub(super) skip: usize,
-    pub(super) limit: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SearchWindow {
+    Paged { skip: usize, limit: usize },
+    Unbounded,
 }
 
 impl SearchWindow {
-    /// The absent fused LIMIT: keep every fused result. The one
-    /// constructor of the `usize::MAX` sentinel.
-    fn unbounded() -> Self {
-        Self {
-            skip: 0,
-            limit: usize::MAX,
+    pub(super) fn skip(self) -> usize {
+        match self {
+            Self::Paged { skip, .. } => skip,
+            Self::Unbounded => 0,
         }
     }
 
-    /// The window is satisfied once `survivors` entities have been kept:
-    /// the one spelling of "enough survivors", LIMIT 0 included (satisfied
-    /// before any candidate is seen).
-    fn satisfied(self, survivors: usize) -> bool {
-        survivors >= self.limit
+    pub(super) fn limit(self) -> Option<usize> {
+        match self {
+            Self::Paged { limit, .. } => Some(limit),
+            Self::Unbounded => None,
+        }
     }
 
-    /// The window a pre-bound entity can never fill: a SKIP window consumes
-    /// the one entity that could survive, and a LIMIT-0 window keeps
-    /// nothing, so the answer is empty without fetching.
-    fn empty_for_one_entity(self) -> bool {
-        self.skip > 0 || self.satisfied(0)
+    pub(super) fn satisfied(self, survivors: usize) -> bool {
+        self.limit().is_some_and(|limit| survivors >= limit)
+    }
+
+    pub(super) fn empty_for_one_entity(self) -> bool {
+        self.skip() > 0 || self.satisfied(0)
+    }
+
+    pub(super) fn has_enough_survivors(self, survivors: usize) -> bool {
+        self.limit()
+            .is_some_and(|limit| survivors >= self.skip().saturating_add(limit))
+    }
+
+    pub(super) fn widen_base(self) -> usize {
+        self.limit().unwrap_or(1)
+    }
+
+    pub(super) fn widen_base_with_skip(self) -> usize {
+        self.limit()
+            .map_or(1, |limit| self.skip().saturating_add(limit))
+    }
+
+    pub(super) fn top_window(self, skip: usize, total: usize) -> super::candidates::TopWindow {
+        super::candidates::TopWindow::new(skip, self.limit().unwrap_or(total))
     }
 }
 
-/// The clause's own window — the SKIP and LIMIT a source specification
-/// states, evaluated against the input row (never a pattern binding: the
-/// front rejects window expressions that read one). The one spelling of
-/// the window statement: every fetch is handed the window its caller
-/// stated once for that row, so no path re-derives it per growth round.
-/// An index source's window is its optional SKIP (fulltext-only; the
-/// front rejects SKIP on a VECTOR source — the scan never applies it,
-/// the SKIP window pages over the entities the whole MATCH keeps in the
-/// caller's loop) beside its mandatory LIMIT; a combined specification's
-/// own window is its optional LIMIT with no SKIP (its sources' SKIP
-/// pages their own ranked lists before the fusion).
 fn spec_window(env: &SearchEnv<'_>, input: &Row, spec: &SearchSpec) -> Result<SearchWindow> {
     let ExecCtx { graph, params, .. } = env.ctx;
     match spec {
@@ -250,48 +308,40 @@ fn spec_window(env: &SearchEnv<'_>, input: &Row, spec: &SearchSpec) -> Result<Se
                 Some(expr) => eval_window_int(graph, input, expr.as_ref(), params, "SKIP/OFFSET")?,
                 None => 0,
             };
-            Ok(SearchWindow { skip, limit })
+            Ok(SearchWindow::Paged { skip, limit })
         }
         SearchSpec::Combine(combine) => {
             let limit = match &combine.limit_expr {
                 Some(expr) => eval_window_int(graph, input, expr, params, "LIMIT")?,
-                None => return Ok(SearchWindow::unbounded()),
+                None => return Ok(SearchWindow::Unbounded),
             };
-            Ok(SearchWindow { skip: 0, limit })
+            Ok(SearchWindow::Paged { skip: 0, limit })
         }
     }
 }
 
-/// One `<index specification clause>`'s candidates for one
-/// incoming row -- the pre-CIP-278 top-level index behavior, unchanged,
-/// now also serving as a weighted source inside a COMBINE. The window is
-/// the caller's once-stated [`SearchWindow`] for this row (see
-/// [`spec_window`]).
 fn search_index_candidates(
     env: &SearchEnv<'_>,
     input: &Row,
     index: &SearchIndexSpec,
     window: SearchWindow,
-    extra_candidates: usize,
+    growth: Growth,
+    bound: Option<i64>,
     binding_var: &SmallName,
 ) -> Result<Option<SpecCandidates>> {
     let ExecCtx { graph, params, .. } = env.ctx;
-    // The fetch depth spans the source's own SKIP and LIMIT plus the
-    // caller's growth demand: the growth loops need skip+limit survivors
-    // from the fetched list, and a COMBINE source's list is paged raw
-    // (its SKIP drops the fetched prefix, so the fetch must reach
-    // skip+limit deep to keep `limit` entries — the rank semantics the
-    // fusion counts on). The clause's LIMIT stays the number of survivors
-    // it keeps. The window stays in its named shape — `skip` and `limit`
-    // read as fields at their use sites, the family's one policy.
-    let fetch_depth = window
-        .skip
-        .saturating_add(window.limit)
-        .saturating_add(extra_candidates);
+    let SearchWindow::Paged { skip, limit } = window else {
+        return Err(Error::internal(
+            "index search source requires a bounded window",
+        ));
+    };
+    let fetch_depth = skip
+        .saturating_add(limit)
+        .saturating_add(growth.extra_candidates());
     // The FOR expression is the query for both kinds — evaluated once,
     // each arm only interprets the resulting value.
     let query = eval(graph, input, &index.for_expr, params)?;
-    let (kind, candidates) = match index.kind {
+    let (kind, candidates, widenable) = match index.kind {
         SearchKind::Vector => {
             let Some(query) = vector_operand(&query)? else {
                 return Ok(None);
@@ -302,7 +352,9 @@ fn search_index_candidates(
             // arm states only the growth-loop depth it asks for. The
             // binding variable rides along for the filter-first pre-filter's
             // synthesized conjuncts.
-            vector::index_candidates(env.ctx, index, binding_var, input, &query, fetch_depth)?
+            let (kind, candidates) =
+                vector::index_candidates(env.ctx, index, binding_var, input, &query, fetch_depth)?;
+            (kind, candidates, true)
         }
         SearchKind::Fulltext => {
             // CIP-225: the fulltext query is a STRING (the per-index
@@ -315,17 +367,36 @@ fn search_index_candidates(
             // analyzers, live BM25, the inner WHERE's single-stage gate)
             // lives beside `fulltext::search` in `exec/fulltext.rs`;
             // this arm states only the growth-loop depth it asks for.
-            fulltext::index_candidates(env.ctx, &env.corpora, input, index, query, fetch_depth)?
+            let (kind, candidates) = fulltext::index_candidates(
+                env.ctx,
+                &env.corpora,
+                input,
+                index,
+                query,
+                fetch_depth,
+                bound,
+            )?;
+            // One read of the declared index (ADR-0957) per query, not per
+            // fetch: a growth round re-runs the same query at a wider depth,
+            // so only the first fetch counts. A query that failed to resolve
+            // or parse returned above and counts nothing.
+            if growth.is_first_fetch() {
+                env.ctx.graph.record_fulltext_read(&index.index_name);
+            }
+            // A fetch restricted to one pre-bound entity cannot widen: its
+            // candidate set is that entity, which the first round holds.
+            (kind, candidates, bound.is_none())
         }
     };
     // `true` when the fetch filled its depth, so a wider fetch may reach
     // deeper candidates and the growth loop continues; `false` when the
     // scan is exhausted (fewer passing candidates than the depth) or the
     // source cannot widen, and the loop stops.
-    let may_widen = candidates.len() == fetch_depth;
+    let may_widen = widenable && candidates.len() == fetch_depth;
     Ok(Some(SpecCandidates {
         kind,
         candidates,
+        source_scores: SourceScores::empty(),
         may_widen,
     }))
 }
@@ -442,9 +513,16 @@ pub(crate) fn search_match_clause(
     // binding and the pattern matches per candidate (`direct`).
     let reads_pattern = search_reads_pattern(search, patterns);
     let corpora = fulltext::CorpusMemo::new(ctx.graph);
-    let env = SearchEnv { ctx, corpora };
+    let env = SearchEnv {
+        ctx,
+        corpora,
+        source_aliases: search.spec.source_score_vars(),
+    };
     let mut out = Vec::new();
     for input in rows {
+        if fold.is_some_and(RowFold::page_full) {
+            break;
+        }
         let mut matched = if reads_pattern {
             deferred_search_rows(
                 &env,
@@ -481,6 +559,7 @@ pub(crate) fn search_match_clause(
         // through with the score null.
         let matched = if matched.is_empty() && optional {
             vec![optional_null_row(
+                &env,
                 input,
                 patterns,
                 search.score_var.as_ref(),
@@ -492,11 +571,9 @@ pub(crate) fn search_match_clause(
         // aggregation, a run of stages) takes each matched row as its
         // input row's walk yields it: the clause's output is never held
         // (ADR-0555, ADR-0660's `expand` disposition).
-        for row in matched {
-            match fold {
-                Some(fold) => fold.offer(env.ctx.graph, row)?,
-                None => out.push(row),
-            }
+        match fold {
+            Some(fold) => fold_rows(fold, env.ctx.graph, matched)?,
+            None => out.extend(matched),
         }
     }
     Ok(out)

@@ -20,7 +20,8 @@ use std::ops::ControlFlow;
 use relate_names::SmallName;
 
 use crate::walk::{
-    collect_path_pattern_mentions, each_label_expr_child, expr_var_names, until_break,
+    collect_path_pattern_mentions, each_label_expr_child, expr_var_names,
+    expr_var_names_outside_bodies, until_break,
 };
 use crate::Bearing;
 use crate::{Clause, Expr, LabelExpr, PathPattern, Query};
@@ -155,6 +156,11 @@ pub trait ClauseVisitor<'a, B = ()> {
     /// and every clause walk above it — at the first expression that
     /// answers, the early-exit seam [`Expr::any_deep`](crate::Expr::any_deep)
     /// and the fallible direct-slot enumerators ride.
+    ///
+    /// The descent enters an expression subquery's body itself, so an
+    /// implementation must not also walk that body from here (it would be
+    /// walked twice per nesting level — REL8-3925): read the expression's
+    /// own names and leave the bodies to the descent.
     fn on_expr(&mut self, _expr: &'a Expr, _role: ExprRole) -> ControlFlow<B> {
         ControlFlow::Continue(())
     }
@@ -280,6 +286,7 @@ impl<'a> ClauseVisitor<'a> for ExprNameSink<'_> {
 struct OuterNameSink {
     mentioned: BTreeSet<SmallName>,
     bound: BTreeSet<SmallName>,
+    expands_scope: bool,
 }
 
 impl<'a> ClauseVisitor<'a> for OuterNameSink {
@@ -294,14 +301,52 @@ impl<'a> ClauseVisitor<'a> for OuterNameSink {
         self.bound.extend(clause_anchor_names(clause));
         self.mentioned
             .extend(call_import_vars(clause).iter().cloned());
+        if clause.projects_star()
+            || matches!(
+                clause,
+                Clause::CallSubquery {
+                    scope: crate::CallScope::Wildcard,
+                    ..
+                } | Clause::Catalog(_)
+            )
+        {
+            self.expands_scope = true;
+        }
         ControlFlow::Continue(())
     }
 
     fn on_expr(&mut self, expr: &'a Expr, role: ExprRole) -> ControlFlow<()> {
         if matches!(role, ExprRole::Read) {
-            expr_var_names(expr, &mut self.mentioned);
+            expr_var_names_outside_bodies(expr, &mut self.mentioned);
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// Which outer bindings an expression subquery body may read:
+/// - [`Self::All`]: at least one clause expands the whole scope (`WITH *`,
+///   `RETURN *`, `CALL (*) { … }`) or carries parser-level expressions lowered
+///   at runtime ([`Clause::Catalog`], e.g. `SHOW … WHERE …` / `SHOW SETTINGS`),
+///   so every outer binding must remain visible.
+/// - [`Self::Named`]: no such clause is present, so only outer bindings named
+///   in the set can be read by the body.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OuterRefs {
+    All,
+    Named(BTreeSet<SmallName>),
+}
+
+/// Which outer bindings `query` may read, collected in one descent:
+/// [`OuterRefs::All`] if any clause expands the whole scope (`WITH *`,
+/// `RETURN *`, `CALL (*) { … }`) or is a [`Clause::Catalog`] whose expressions
+/// are lowered at runtime, otherwise [`OuterRefs::Named`] with every variable
+/// name the body mentions ([`exists_outer_vars`]).
+pub fn subquery_outer_refs(query: &Query) -> OuterRefs {
+    let sink = outer_name_sink(query);
+    if sink.expands_scope {
+        OuterRefs::All
+    } else {
+        OuterRefs::Named(sink.mentioned)
     }
 }
 
@@ -476,11 +521,23 @@ pub fn query_any_value_def(query: &Query) -> bool {
 /// data — never derived from the callback order. The crate-internal
 /// visitor seam: the adapters and sinks in this module and the
 /// name-collection visitors (`walk/vars.rs`) ride it directly.
+///
+/// While a planning poll is armed and tripped (relate-core's
+/// `planning_pruned`), the walk returns `Continue` without descending: the
+/// result is then incomplete, and the caller's stage boundary
+/// (`check_planning`) fails the statement before it is consumed. Every
+/// recursion into a nested body passes through here, so this is the one gate.
 pub(crate) fn walk_query_at<'a, B, V: ClauseVisitor<'a, B>>(
     query: &'a Query,
     nested: bool,
     visitor: &mut V,
 ) -> ControlFlow<B> {
+    // The statement was cancelled while planning: do not descend. The result
+    // is incomplete and never consumed — the stage boundary's
+    // `check_planning` fails the statement first (planning poll).
+    if relate_core::planning_pruned() {
+        return ControlFlow::Continue(());
+    }
     // `NEXT` is a statement stage, not a nested body: every stage of the
     // chain walks at the head's own nesting, through the one stage cursor
     // (`Query::stages`), never a hand-rolled `while let` loop per stage.
@@ -610,6 +667,8 @@ pub(crate) fn walk_expr<'a, B, V: ClauseVisitor<'a, B>>(
     role: ExprRole,
     visitor: &mut V,
 ) -> ControlFlow<B> {
+    #[cfg(feature = "fuzz-counters")]
+    crate::work_counter::tick();
     visitor.on_expr(expr, role)?;
     if !visitor.descent().descends_into_exprs() {
         return ControlFlow::Continue(());
@@ -699,5 +758,7 @@ fn walk_label_expr<'a, B, V: ClauseVisitor<'a, B>>(
     )
 }
 
+#[cfg(test)]
+mod nested_tests;
 #[cfg(test)]
 mod tests;

@@ -71,8 +71,7 @@ HELLO with auth on, the ADR-0126 gate answers it first, with the
 Unauthorized FAILURE.
 
 Not supported: reactive, the Bolt 5.7+ manifest handshake (decided
-against, ADR-0484 — see [Compatibility](#compatibility)), byte arrays as
-graph properties (statement-scoped only, ADR-0327), UTF-8 identifier quirks.
+against, ADR-0484 — see [Compatibility](#compatibility)), UTF-8 identifier quirks.
 
 ### Namespace selection (ADR-0117)
 
@@ -173,8 +172,17 @@ exact `Value` sweep and the binary companion's prune-and-rerank each served,
 ADR-0424 (approximate ids, exact scores, recall set by the expansion factor,
 ADR-0801), and the sweeps the filter-first pre-filter engaged (ADR-0894);
 the packed matrix was deleted, ADR-0786), on an operator that ran a
-fulltext scan `FulltextScanPostingsRead` + `FulltextScanDocsScored` +
-`FulltextScanCorpusWarm` + `FulltextScanCorpusBuilt` together, and on a
+fulltext scan the twelve `FulltextScan*` keys together (ADR-0897, ADR-0930, ADR-0973):
+`FulltextScanPostingsRead`, `FulltextScanDocsScored`, `FulltextScanCorpusWarm`,
+`FulltextScanCorpusBuilt` (derived: the sum of the three build outcomes), the build outcomes `FulltextScanCorpusCold` (first build of an index in the
+shared cache), `FulltextScanCorpusRebuilt` (rebuilt after a write) and
+`FulltextScanCorpusStatementBuilt` (built by the statement because the shared
+cache could not serve its snapshot), `FulltextScanCorpusDelta` (an exact-term hit
+ranked from the stale cached corpus plus the documents edited since it was
+built: no build ran), `FulltextScanCorpusDocuments` and the
+three build phase times `FulltextScanBuildEnumerateNs`,
+`FulltextScanBuildReadTokenizeNs`, `FulltextScanBuildAssembleNs` (nanoseconds;
+`0` means no build ran, a build that ran never reports `0`), and on a
 `COMBINE` operator `CombineFusedEntries` + `CombineFusedBytes` + a
 `CombineSources` list together (ADR-0897) — one map per source in first-seen
 order with `Source` (dot-joined 0-based path, `"1.0"` inside a nested
@@ -213,7 +221,7 @@ anchored-equality point read on a range-indexed `(label, property)` pair,
 for a per-row keyed lookup (LABS-1083: an equality predicate whose bound
 is a row expression, or a label disjunction's per-arm union — the
 `Details` string reading `RANGE INDEX <var>:<Label>(<prop>)`, one target
-per arm, with no count of its own), the `Details` string of the counted
+per arm, with no count of its own; a lookup on several keys names every index it reads: one `(<prop>, <prop>)` target for a composite index the keys cover, or one target per index joined by ` INTERSECT ` when separate single-property indexes serve them (ADR-0942); a `MERGE` carries the same line in its details.), the `Details` string of the counted
 seeks reading `RANGE INDEX <var>:<Label>(<prop>) WHERE <prop> <op> <bound>` and
 `EstimatedRows` carrying the seek's own count. A POINT-indexed `point.distance`
 (`<`/`<=`/`>`/`>=`) or `point.withinBBox` window narrates the same
@@ -284,12 +292,49 @@ than failing a legal driver value. A wrong-typed value or an unknown
 severity fails `Neo.ClientError.Request.Invalid`. Pinned by
 `surfaces/relate-bolt/tests/compat/scripts/protocol/notifications-filter.bolt`.
 
+### GQL statuses (ADR-0941)
+
+At 5.4 the ending SUCCESS of a statement that has notifications also
+carries a `statuses` list, right after `notifications` and before the
+plan pair. It is **omitted whenever `notifications` is** — a statement with
+no notifications (or whose notifications the filter dropped) sends neither
+key — and is never sent at 4.4, whose summary is exactly what it was. Each
+entry is a map in Neo4j's `statuses` shape, in this key order:
+
+| key | value |
+| --- | --- |
+| `gql_status` | the five-character GQLSTATUS: the notification kind's specific status (`01N50`, `01N51`, `01N52`, `03N90`, …) or the result status |
+| `status_description` | the notification's `description` text exactly as the legacy entry carries it, or the result status's note |
+| `neo4j_code` | the notification's `code` (notification entries only) |
+| `title` | the notification's `title` (notification entries only) |
+| `diagnostic_record` | a map: `OPERATION` (`""`), `OPERATION_CODE` (`"0"`), `CURRENT_SCHEMA` (`"/"`) and, for a notification, `_severity` and `_classification` (the legacy `severity` and `category`) |
+
+There is no `_position` key. The list always carries **one result status**,
+because a driver that reads `statuses` adds none of its own: `00000` when
+the result returned rows, `02000` (`note: no data`) when it has columns but
+returned no rows, `00001` (`note: successful completion - omitted result`)
+when the statement returns no columns (an `EXPLAIN`, a write without
+`RETURN`). Entries are ordered by Neo4j's precedence — no data, then
+warnings, then success (the result status leading, then the `00NA*` schema
+notes), then informational — with notification order kept inside a class.
+
+The legacy `notifications` list is unchanged: same key, five keys, order and
+filter. Both lists come from the one filtered notification list, so a
+`statuses` entry and its `notifications` entry cannot disagree. The Python
+(5.28.8 and 6.1.0) and Go (5.28.5 and 6.0.0) drivers surface `statuses` in
+`gql_status_objects` / `GqlStatusObjects()`; the Java driver (5.28.5 and
+6.3.0) and the Python 5.15 and 4.4 drivers keep reading the legacy list and
+are unaffected. Pinned by `surfaces/relate-bolt/src/protocol_statuses_tests.rs`
+and the three driver smokes (`tests/python_driver_smoke.py`,
+`go_driver_smoke`, `java_driver_smoke`); see the
+[GQL statuses example](examples/gql_statuses.md).
+
 ### Parameter value decoding (ADR-0177)
 
 A RUN's second field is a PackStream map of parameters. Scalars — `Null`,
 `Bool`, `Int`, `Float` and `String` — decode to themselves, `Bytes` decodes
-to the engine's statement-scoped byte array (ADR-0328, see [Byte
-arrays](#byte-arrays-adr-0327-adr-0328)), and `List` and `Map` decode
+to the engine's byte array (ADR-0328, see [Byte
+arrays](#byte-arrays-adr-0328-adr-0915)), and `List` and `Map` decode
 recursively; every map key, at any depth, must be a string. Nine struct
 tags decode to engine values on every connection, so Bolt 4.4 drivers can
 send temporal, duration and point parameters instead of having them
@@ -312,7 +357,7 @@ decision 7):
 | `0x45` | Duration `[months: Int, days: Int, seconds: Int, nanoseconds: Int]` | `duration` |
 | `0x58` | Point2D `[srid: Int, x: Float, y: Float]` | `point` (2D) |
 | `0x59` | Point3D `[srid: Int, x: Float, y: Float, z: Float]` | `point` (3D) |
-| `CC`/`CD`/`CE` (marker, not a struct) | Bytes `[8/16/32-bit length, bytes]` | byte array (statement-scoped; ADR-0328) |
+| `CC`/`CD`/`CE` (marker, not a struct) | Bytes `[8/16/32-bit length, bytes]` | byte array (ADR-0328, ADR-0915) |
 
 `0x46` carries local epoch seconds plus an offset, so it decodes with
 `zone: None` — the same representation as `datetime('...+01:00')` — and a
@@ -384,8 +429,12 @@ references a parameter missing from the RUN parameters fails the RUN with
 and RESET recovers. A parameter supplied as `null` stays `null`.
 
 `RUN` queries are subject to the ADR-0257 input limits: query text of at
-most 4 MiB (4 194 304 bytes) and nesting depth of at most 500. Violations
-fail as syntax errors naming the exceeded limit.
+most 4 MiB (4 194 304 bytes; exactly that is accepted, one byte more is
+refused) and nesting depth of at most 500 (the enclosing clause occupies
+levels, so the accepted nesting of one construct is 497 to 501 depending on
+the construct and the clauses around it). Violations fail the RUN with
+`Neo.ClientError.Statement.SyntaxError` and a message naming the exceeded
+limit; the connection stays usable (FAILURE, then RESET recovers).
 
 Those limits bound static shape; nesting multiplies dynamically. Per
 ADR-0395, every top-level statement also carries a **nested evaluation
@@ -515,7 +564,7 @@ engine's own text, verbatim. An engine error maps by its typed
 | `Semantic` carrying the `AccessMode:` token (a write, read-write or schema statement under a READ access mode, ADR-0742) | `Neo.ClientError.Statement.AccessMode` |
 | `Cancelled` (the caller's own `CancelToken`) | `Neo.ClientError.Transaction.TransactionTimedOut` |
 | `Conflict` (`write-write conflict`) | `Neo.TransientError.Transaction.Outdated` (retryable) |
-| `Capacity` — the `--logical-graph-size-limit` cap (`capacity exceeded: used=… limit=… requested=… (raise --logical-graph-size-limit)`, ADR-0817), the per-allocation 256 MiB expression cap (ADR-0463, plain-language detail line), or the per-commit 64 MiB WAL payload cap (ADR-0494, plain-language detail line naming the record and the cap; inside an explicit transaction the refusal arrives with the statement that takes the transaction's redo over it, ADR-0604) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
+| `Capacity` — the `--logical-graph-size-limit` cap (`capacity exceeded: used=… limit=… requested=… (raise --logical-graph-size-limit)`, ADR-0817), the per-allocation 256 MiB expression cap (ADR-0463, plain-language detail line), or the per-commit WAL payload cap (256 MiB by default, `RELATE_WAL_PAYLOAD_LIMIT`, ADR-0494, ADR-0650, plain-language detail line naming the record and the cap; inside an explicit transaction the refusal arrives with the statement that takes the transaction's redo over it, ADR-0604) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
 | every other `Semantic` and `Execution` | `Neo.ClientError.Statement.SemanticError` |
 | `Internal`, `Storage`, `Io`, `Locked` | `Neo.DatabaseError.General.UnknownError`, message `internal error` |
 
@@ -612,7 +661,7 @@ retain their own error messages.
 | `--max-connections <N>` | unlimited (`0`; `RELATE_MAX_CONNECTIONS`) | Maximum concurrent connections in this process (ADR-0110, ADR-0333). Each accepted connection holds one permit for its lifetime; an over-cap connection is accepted then immediately closed (accept-then-close) and never queued. `0`, omit, or an unset env is unlimited. On `relate serve`, Bolt, HTTP, and MCP share this one cap. |
 | `--ws-max-connections <N>` | unlimited (`0`; `RELATE_WS_MAX_CONNECTIONS`) | Opt-in cap on concurrent **WebSocket** sessions (ADR-0459), applied on top of `--max-connections`: the permit is taken before the upgrade read and held for the session, and an over-cap upgrade is accepted then immediately closed with no HTTP response. `0`, omit, or an unset env is unlimited — the default, because bulk data-transfer workloads legitimately run many parallel sessions. Available on `relate serve` as the same flag. |
 | `--max-traversal-depth <N>` | unset (`RELATE_MAX_TRAVERSAL_DEPTH`, else 500) | Largest explicit traversal hop bound a general enumeration statement may ask for (ADR-0466, ADR-0843). Values 1 through 10000. An `*1..N` / `{1,N}` bound above it returns FAILURE `TraversalDepthExceeded` under `Neo.ClientError.Statement.SyntaxError` at RUN, before the statement plans or walks; trail-or-stricter shortest-path queries are exempt. A safety limit protecting against excessive traversal work, not a database limit. |
-| `--safe` / `--no-safe` | off (`RELATE_SAFE_MODE=1/0`) | Opt-in safe mode for the served store (LABS-680, ADR-0477), passed to the open: a refused statement shape (a new named node without a label, an unbounded `MATCH` read, or an unfiltered whole-store `MATCH (n)` feeding a `DELETE`, `SET` or `REMOVE`, ADR-0849) returns FAILURE `SafeModeViolation` under `Neo.ClientError.Statement.SemanticError` at RUN. The standalone `relate-bolt` crate's `Args` carries no flag; an embedding host opts in through `OpenOptions::safe_mode`. A statement that writes, on a session that may not write (a read-only store, or the READ access mode), is refused with the access-mode error instead, whatever its shape; a read shape safe mode refuses stays the `SafeModeViolation`. |
+| `--safe` / `--no-safe` | off (`RELATE_SAFE_MODE=1/0`) | Opt-in safe mode for the served store (LABS-680, ADR-0477), passed to the open: a refused statement shape (a new named node without a label, an unbounded `MATCH` read, or a whole-store `DELETE`, `SET`, or `REMOVE` whose target derives from an un-narrowed scan or unknown source, ADR-0849, ADR-1009) returns FAILURE `SafeModeViolation` under `Neo.ClientError.Statement.SemanticError` at RUN. The standalone `relate-bolt` crate's `Args` carries no flag; an embedding host opts in through `OpenOptions::safe_mode`. A statement that writes, on a session that may not write (a read-only store, or the READ access mode), is refused with the access-mode error instead, whatever its shape; a read shape safe mode refuses stays the `SafeModeViolation`. |
 | `--concurrent-logical-workspace-limit <SIZE>` | unset (`RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT`; omit leaves admission off) | Pool capacity in logical bytes (ADR-0452). A positive value turns admission on; the engine does not default a pool. `SIZE` uses the `--logical-graph-size-limit` grammar. `0` is rejected. Off, overlap is not refused and responses carry no workspace receipt fields. On, charges round up to 4096-byte quanta (`CHARGE_QUANTUM_BYTES`); a new admission reserves at least 4096 logical bytes. A new reservation must leave one eighth of the pool free (`reserved + cost + tail <= capacity`, `tail = capacity / 8`). The next reservation that does not fit returns retryable `resource limit exceeded: concurrent-logical-workspace-limit limit=<N>`. A running query may grow into that tail. A set `RELATE_TOKEN_ADMISSION` fails open. |
 | `--handshake-timeout-secs <N>` | `5` | Seconds for the whole connection negotiation: one wall-clock deadline computed at accept, spanning the first-byte read, TLS handshake, post-TLS first-byte peek, WebSocket upgrade read, and Bolt magic/version exchange (ADR-0110, ADR-0141); every read in those loops re-arms the remaining budget, so a client trickling a byte per read window still dies at the deadline. After the version exchange it discharges into the idle timeout. `0` disables the bound. |
 | `--idle-timeout-secs <N>` | `300` | Seconds a connection may stall waiting for the next chunk of a Bolt message before it is closed (ADR-0110). The same budget also bounds the whole window one message may take: the deadline is armed when the message read starts and re-armed per chunk, so a byte-at-a-time trickle cannot hold a message open indefinitely. `0` disables the idle timeout. |
@@ -715,22 +764,19 @@ server it negotiates 5.4, where the same structures apply with no patch
 (ADR-0484). Every other temporal
 structure is unchanged by the patch.
 
-### Byte arrays (ADR-0327, ADR-0328)
+### Byte arrays (ADR-0328, ADR-0915)
 
-A PackStream Bytes parameter, at any depth, becomes the engine's
-statement-scoped byte array and comes back as the same PackStream Bytes:
-`RETURN $b AS b` with `b = bytes 00 01 FF` answers `RECORD [bytes 00 01 FF]`,
-`CC 03 00 01 FF` on the wire, and the column type is `BINARY`. Byte arrays
-compare byte-wise and type as `LIST<INTEGER NOT NULL>` in Cypher. They live
-only inside a statement: storing one as a node or relationship property
-(CREATE, MERGE, SET), alone or in a list, fails the statement with the
-typed engine `TypeError` (`type error: TypeError: byte array values cannot
-be stored as node or relationship properties; they live only inside a
-statement (parameter to result)`), which Bolt reports as
-`Neo.ClientError.Statement.TypeError`, and nothing is written. Persistent
-byte-array properties are the Linear follow-up **"Engine: persist bytes
-(byte-array) values as node and relationship properties (WAL, snapshot and
-Parquet/JSON checkpoint codecs)"**.
+A PackStream Bytes parameter, at any depth, becomes the engine's byte array
+and comes back as the same PackStream Bytes: `RETURN $b AS b` with
+`b = bytes 00 01 FF` answers `RECORD [bytes 00 01 FF]`, `CC 03 00 01 FF` on
+the wire, and the column type is `BINARY`. Byte arrays compare byte-wise and
+type as `LIST<INTEGER NOT NULL>` in Cypher. A byte array is a valid node or
+relationship property value (CREATE, MERGE, SET), the empty array included,
+and reads back as PackStream Bytes. A list holding a byte array, at any
+depth, fails the statement with the typed engine `TypeError` (`type error:
+TypeError: Collections containing collections can not be stored in
+properties.`), which Bolt reports as `Neo.ClientError.Statement.TypeError`,
+and nothing is written.
 
 ### Authentication (ADR-0126)
 
@@ -1218,6 +1264,7 @@ defaults apply on every serve-run Bolt surface.
   the request's `tx_timeout` (integer milliseconds in the `RUN` extra, or in
   the `BEGIN` extra for every statement of that transaction, each with its
   own clock), else the server default, under the ceiling when one is set.
+  The budget covers the whole statement, planning included (ADR-0979).
   `tx_timeout: 0` asks for no bound; a negative or non-Int value is a
   `Neo.ClientError.Request.Invalid` FAILURE and nothing executes. A request
   may extend the default as well as shorten it (as in Neo4j), so an

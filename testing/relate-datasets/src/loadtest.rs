@@ -24,7 +24,9 @@ use crate::report::{LatencyNs, Rank};
 
 mod args;
 pub mod fraud;
+mod fraud_audit;
 pub mod identity;
+mod identity_audit;
 mod memory;
 mod report;
 
@@ -193,6 +195,15 @@ pub trait LoadtestDataset: Copy + Send + Sync + 'static {
     fn generate(self, cfg: &LoadtestConfig) -> Result<Self::Graph>;
     /// Load the generated graph into a freshly opened database.
     fn load(self, conn: &mut Connection, graph: &Self::Graph) -> Result<()>;
+    /// Post-load result-invariant assertions (ADR-1007, REL8-4073). Called once after `load`.
+    fn verify_loaded(self, _conn: &mut Connection) -> Result<()> {
+        Ok(())
+    }
+    /// Post-run answer audit (ADR-1010): called once on the quiescent final
+    /// store, after the timed phase and outside every measured duration.
+    fn verify_answers(self, _conn: &mut Connection, _graph: &Self::Graph) -> Result<()> {
+        Ok(())
+    }
     /// Dataset-specific snapshot scalars (`accounts`, `users`, …).
     fn snapshot_scalars(self, conn: &mut Connection) -> Result<BTreeMap<String, i64>>;
     /// Build the workload picker from the generated graph.
@@ -306,6 +317,7 @@ pub fn run<D: LoadtestDataset>(dataset: D, cfg: &LoadtestConfig) -> Result<Loadt
     let mut conn = db.connect()?;
     let after_open_mem = sample_rss(None, dataset.unit());
     dataset.load(&mut conn, &graph)?;
+    dataset.verify_loaded(&mut conn)?;
 
     let start_size = snapshot(&mut conn, dataset)?;
     let start_mem = sample_rss(Some(&start_size), dataset.unit());
@@ -346,6 +358,9 @@ pub fn run<D: LoadtestDataset>(dataset: D, cfg: &LoadtestConfig) -> Result<Loadt
     let finished_ms = unix_ms();
     let duration_ms = wall.elapsed().as_millis() as u64;
     let throughput = throughput_from(&records, worker_duration_ms);
+    // After every duration above was taken: the audit cannot move ops/s,
+    // p99 or the wall clock the report states.
+    dataset.verify_answers(&mut conn, &graph)?;
 
     let report = LoadtestReport {
         schema_version: REPORT_SCHEMA_VERSION,

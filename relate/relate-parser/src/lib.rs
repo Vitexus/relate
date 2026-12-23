@@ -1,3 +1,8 @@
+#![forbid(unsafe_code)]
+// ADR-0963: every waiver is a reasoned `#[expect]`; the workspace table
+// adopts this once every crate is converted.
+#![deny(clippy::allow_attributes, clippy::allow_attributes_without_reason)]
+
 pub mod ast;
 // The auto-parameter vocabulary in both directions (ADR-0503/0718) and
 // the bracket classification (REL8-1423). Both module paths are private;
@@ -11,6 +16,7 @@ pub mod error;
 pub mod lexer;
 mod normalize;
 pub mod parser;
+pub(crate) mod stack_budget;
 pub mod token;
 pub mod type_normalize;
 
@@ -31,8 +37,8 @@ pub use normalize::{
     normalize_statement, NormalizeOutcome, Normalized, NormalizedLiteral, NormalizedValue,
 };
 pub use parser::{
-    literal_argument_mismatch, parse, parse_graph_type_body, parse_with_options,
-    selector_is_selective,
+    composite_union_arm_inner, literal_argument_mismatch, parse, parse_graph_type_body,
+    parse_with_options, selector_is_selective,
 };
 pub use token::{Token, TokenType};
 pub use type_normalize::*;

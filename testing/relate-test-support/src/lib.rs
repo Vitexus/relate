@@ -17,7 +17,10 @@ pub type AttachHook = fn(&relate::Database) -> Result<(), String>;
 
 #[cfg(feature = "bolt")]
 pub mod bolt;
+pub mod cap_table;
 pub mod counting_alloc;
+#[cfg(feature = "crash_vfs")]
+pub mod crash_vfs;
 pub mod deep_plan;
 #[cfg(feature = "durability")]
 pub mod durability;
@@ -37,6 +40,8 @@ pub mod fused_seek;
 pub mod git;
 #[cfg(feature = "graph")]
 pub mod graph;
+pub mod hostile_names;
+pub mod input_caps;
 #[cfg(any(feature = "wire", feature = "loopback"))]
 pub mod loopback;
 pub mod markdown_vault;
@@ -44,6 +49,7 @@ pub mod markdown_vault;
 pub mod nested_eval;
 pub mod peak_pool;
 pub mod plan_rung;
+pub mod planning_cancel;
 #[cfg(feature = "pokec")]
 pub mod pokec;
 pub mod preview;
@@ -52,8 +58,14 @@ pub mod range_index;
 #[cfg(feature = "read_log")]
 pub mod read_log;
 pub mod recording_engine;
+pub mod remediation;
 pub mod rng;
+pub mod rss_gate;
+#[cfg(feature = "safe_invariance")]
+pub mod safe_invariance;
 pub mod stacks;
+#[cfg(feature = "store_names")]
+pub mod store_names;
 /// The merged-test-binary guard (`assert_every_file_is_declared`).
 pub mod test_binaries;
 
@@ -214,6 +226,21 @@ pub fn virt_join(prefix: &str, name: &str) -> String {
 /// place.
 pub const GOLDEN_STORE_SETS: &[&str] = &["v0.8.0", "v0.16.0"];
 
+/// Every golden set described by a `GOLDEN.toml`-style record, as `(set
+/// directory, record path relative to `testdata/stores/`)`, oldest last. These
+/// sets hold many stores each (no single `graph.cl`), so the `graph.cl`
+/// suites that walk [`GOLDEN_STORE_SETS`] do not open them; the release-store
+/// gate (`golden_release_stores`) does, and a release that adds a recorded
+/// set edits this list.
+pub const GOLDEN_RECORDED_SETS: &[(&str, &str)] = &[
+    ("v1.7.0", "v1.7.0/GOLDEN.toml"),
+    ("v1.7.0-json-markers", "v1.7.0-json-markers/GOLDEN.toml"),
+    (
+        "v1.5.0-checkpoint-only",
+        "GOLDEN-v1.5.0-checkpoint-only.toml",
+    ),
+];
+
 /// A committed fixture store: `subpath` below the versioned set `set` of
 /// `testdata/stores/` (a [`GOLDEN_STORE_SETS`] member, or another committed
 /// set directory such as `v1.5.0-checkpoint-only`). The one spelling of the
@@ -248,6 +275,18 @@ pub fn walk_tree<T>(
         });
     }
     out
+}
+
+/// Total bytes of every file under `root`; a missing `root` is 0. A symlink
+/// counts as its own entry (its link length), never its target, matching
+/// `walk_tree`, which does not follow links: a link to a large file or back
+/// into the tree neither inflates the sum nor loops.
+pub fn tree_bytes(root: &std::path::Path) -> u64 {
+    walk_tree(root, |file, _| {
+        std::fs::symlink_metadata(file).unwrap().len()
+    })
+    .into_iter()
+    .sum()
 }
 
 /// Copy the directory tree at `from` to `to` (created, with its parents):
@@ -632,5 +671,22 @@ mod tests {
             "the panic path restores too"
         );
         std::env::remove_var(VAR);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tree_bytes_tests {
+    use super::*;
+
+    #[test]
+    fn a_symlink_counts_as_itself_not_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("big"), vec![0u8; 100_000]).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("big"), &link).unwrap();
+        let link_len = std::fs::symlink_metadata(&link).unwrap().len();
+        assert!(link_len < 4096);
+        assert_eq!(tree_bytes(dir.path()), 100_000 + link_len);
+        assert_eq!(tree_bytes(&dir.path().join("missing")), 0);
     }
 }

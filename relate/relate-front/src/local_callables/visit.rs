@@ -8,12 +8,12 @@
 
 use relate_core::Result;
 use relate_model::Spanned;
-use relate_names::SmallName;
 use relate_parser::{
-    CallProcedureClause, Clause, Expr, ExprEdgeMut, GraphTypeBody, LabelExpr, LocalCallableKind,
-    PageStage, PatternElement, PatternPath, ReturnItem, SearchSpec,
+    CallProcedureClause, Clause, Expr, ExprEdgeMut, ExprKind, GraphTypeBody, LabelExpr,
+    LocalCallableKind, PageStage, PatternElement, PatternPath, ReturnItem, SearchSpec,
 };
 
+use super::inline::Expanded;
 use super::rewrite::CallEnd;
 use super::{validate, Resolver};
 use crate::validate::CallSite;
@@ -88,12 +88,61 @@ impl Resolver {
         self.rewrite_procedure_call(
             &callable.name,
             &callable.params,
-            &callable.body,
+            &callable.definition_body(),
             call,
             site,
             end,
         )
         .map(Some)
+    }
+
+    /// The function-invocation rewrite arm of [`Self::visit_expr`]: looks the
+    /// name up and replaces the call expression -- by its expansion into the
+    /// call site when the callable's body says so (ADR-0813, ADR-0924,
+    /// ADR-0925; see [`Resolver::expand_call`]), otherwise by the
+    /// scalar-subquery rewrite. The arguments are already visited by the
+    /// caller.
+    pub(in crate::local_callables) fn rewrite_function_call(
+        &mut self,
+        expr: &mut Expr,
+    ) -> Result<()> {
+        let call_span = expr.span;
+        let ExprKind::FunctionCall(call) = &mut expr.kind else {
+            return Ok(());
+        };
+        let Some(callable) = call
+            .name
+            .with_str(|text| self.lookup(LocalCallableKind::Function, text))?
+        else {
+            return Ok(());
+        };
+        let args = std::mem::take(&mut call.args);
+        let distinct = call.distinct;
+        // The call-shape rule this arm owns: DISTINCT is an aggregate
+        // modifier and a local function is never one -- rejected here, at
+        // the shape's owner, before either expansion arm runs.
+        if distinct {
+            return Err(relate_core::Error::syntax(format!(
+                "invalid use of DISTINCT with non-aggregate function. DISTINCT cannot be used \
+                 with the {}() function",
+                callable.name
+            )));
+        }
+        match self.expand_call(&callable, args)? {
+            // The expansion stands where the call was written.
+            Expanded::Expression(expanded) => {
+                *expr = Expr::new(expanded.kind, call_span);
+            }
+            Expanded::Subquery(args) => {
+                *call = self.rewrite_function_invocation(
+                    &callable.name,
+                    &callable.params,
+                    &callable.definition_body(),
+                    args,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Visits one clause at call site `site`: a local procedure call is
@@ -138,17 +187,15 @@ impl Resolver {
             Clause::Set(set) => self.visit_set_items(&mut set.items),
             Clause::Remove(remove) => {
                 for item in &mut remove.items {
-                    if let Some(property) = &mut item.property {
-                        self.visit_expr(&mut property.expr)?;
-                        if let Some(key) = &mut property.key_expr {
-                            self.visit_expr(key)?;
+                    match &mut item.kind {
+                        relate_parser::RemoveItemKind::Property(property) => {
+                            self.visit_property_access(property)?;
                         }
-                    }
-                    // Dynamic-label atoms (CIP-162): a local-call
-                    // invocation in a REMOVE label expression is a call
-                    // site like any other slot.
-                    for label in &mut item.labels {
-                        self.visit_label_expr(label)?;
+                        relate_parser::RemoveItemKind::Labels(set) => {
+                            for label in &mut set.labels {
+                                self.visit_label_expr(label)?;
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -403,7 +450,6 @@ impl Resolver {
                 self.visit_element_slots(
                     &mut node.label_expr,
                     &mut node.properties,
-                    &mut node.properties_param,
                     &mut node.where_expr,
                 )
             }
@@ -412,7 +458,6 @@ impl Resolver {
                 self.visit_element_slots(
                     &mut rel.type_expr,
                     &mut rel.properties,
-                    &mut rel.properties_param,
                     &mut rel.where_expr,
                 )
             }
@@ -428,25 +473,14 @@ impl Resolver {
         }
     }
 
-    /// The four mutable slots a node and a relationship element share —
-    /// the label/type expression (both [`Option<LabelExpr>`]), the
-    /// property map, the whole-map `$param` and the element's own `WHERE`
-    /// — one helper, matching `walk_element_fields_tree`'s shape (the
-    /// immutable walks' slot enumeration), so the two arms visit them
-    /// once and a future element variant with the same slots cannot miss
-    /// one.
     fn visit_element_slots(
         &mut self,
         label_or_type: &mut Option<Spanned<LabelExpr>>,
-        properties: &mut [(SmallName, Expr)],
-        properties_param: &mut Option<Expr>,
+        properties: &mut relate_parser::PatternProperties,
         where_expr: &mut Option<Expr>,
     ) -> Result<()> {
-        for (_, value) in properties {
+        for value in properties.exprs_mut() {
             self.visit_expr(value)?;
-        }
-        if let Some(param) = properties_param {
-            self.visit_expr(param)?;
         }
         if let Some(label_expr) = label_or_type {
             self.visit_label_expr(label_expr)?;
@@ -496,22 +530,36 @@ impl Resolver {
         }
     }
 
+    fn visit_property_access(
+        &mut self,
+        property: &mut relate_parser::PropertyAccess,
+    ) -> Result<()> {
+        self.visit_expr(&mut property.expr)?;
+        if let relate_parser::PropertyKey::Dynamic(key) = &mut property.key {
+            self.visit_expr(key)?;
+        }
+        Ok(())
+    }
+
     fn visit_set_items(&mut self, items: &mut [relate_parser::SetItem]) -> Result<()> {
         for item in items {
-            if let Some(property) = &mut item.property {
-                self.visit_expr(&mut property.expr)?;
-                if let Some(key) = &mut property.key_expr {
-                    self.visit_expr(key)?;
+            match &mut item.kind {
+                relate_parser::SetItemKind::Property { target, value } => {
+                    self.visit_property_access(target)?;
+                    self.visit_expr(value)?;
                 }
-            }
-            if let Some(value) = &mut item.value {
-                self.visit_expr(value)?;
-            }
-            if let Some((expr, _)) = &mut item.labels_function {
-                self.visit_expr(expr)?;
-            }
-            for label in &mut item.labels {
-                self.visit_label_expr(label)?;
+                relate_parser::SetItemKind::Variable { value, .. } => {
+                    self.visit_expr(value)?;
+                }
+                relate_parser::SetItemKind::Labels(set) => {
+                    for label in &mut set.labels {
+                        self.visit_label_expr(label)?;
+                    }
+                }
+                relate_parser::SetItemKind::LabelsFunction { target, value, .. } => {
+                    self.visit_expr(target)?;
+                    self.visit_expr(value)?;
+                }
             }
         }
         Ok(())

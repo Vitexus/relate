@@ -125,6 +125,17 @@ non-printable characters appear as `\uXXXX` escapes and the echo is bounded
 (64 characters for a value, 256 for a payload), so a hostile native library
 cannot inject log lines (CWE-117).
 
+## Query input limits (ADR-0257)
+
+Every statement passed to `Query`, `QueryParams`, `Classify` and `ClassifyParams` is subject to two hard input limits, enforced in the engine's parser before planning or execution:
+
+- **Query text size: 4 MiB (4 194 304 bytes).** The cap counts the UTF-8 bytes of one statement's text and is checked before lexing: a text of exactly 4 194 304 bytes is accepted, 4 194 305 bytes is refused.
+- **Nesting depth: 500.** Parser nesting (parenthesized expressions, list and map literals, `NOT` and unary-minus chains, function arguments, `CASE`, subqueries and similar) is capped at 500 levels; the front-end lowering boundary enforces the same cap again. The enclosing clause occupies levels of the 500, so the deepest nesting that is accepted depends on the construct and on the clauses around it (between 497 and 501 of the construct itself, for example 499 nested parentheses in `RETURN`), and one level more is refused.
+
+A refused statement is a statement failure: the call returns the `*relate.Error` (and no result) with `Code` `Neo.ClientError.Statement.SyntaxError`, `GQLStatus` `42N06`, `Stage` `StageCompile`, `Kind` `"SyntaxError"`, `Retryable` `false` and a `Message` that names the exceeded limit. The process never aborts and the connection stays usable.
+
+The client enforces no size or depth cap of its own: the statement text goes to the C ABI unchanged and the engine's limits are the only ones.
+
 ## Values (ADR-0502 §1)
 
 `Query` and `QueryParams` decode each cell through the typed value walker. The
@@ -154,7 +165,7 @@ maps to one Go type:
 
 Temporals are components. The zoned kinds report their local wall clock; `Zone`
 is the IANA id, or `""` when the value carries only an offset. Byte arrays come
-back as `[]any` of `int64`; a UUID comes back as its kind's canonical
+back as `[]byte` (ADR-0915); a UUID comes back as its kind's canonical
 hyphenated `string` (ADR-0747 — Go's stdlib has no UUID type, so the text
 is the value). A node's `ElementID` is `""`
 in the `system` namespace, which has no element ids. Every entity also carries
@@ -178,7 +189,8 @@ value maps to one value kind:
 | any signed or unsigned integer | `INT` (an unsigned value above `MaxInt64` is refused) |
 | `float32`, `float64` | `FLOAT` (NaN and ±Inf included) |
 | `string` | `STRING` (an interior NUL is kept) |
-| slice or array (`[]byte` included) | `LIST` |
+| `[]byte` | `BINARY` byte array (ADR-0915) |
+| other slice or array | `LIST` |
 | `map[string]T` (string keys) | `MAP`, keys sorted before binding |
 | `Date`, `LocalTime`, `Time`, `LocalDateTime`, `DateTime`, `Duration` | the matching temporal kind, from components — never ISO text |
 | `Point` | `POINT` (z crosses only when `Dimension` is 3) |
@@ -245,6 +257,11 @@ alive:
   other value as an ABI contract violation. EXPLAIN and PROFILE report the
   wrapped statement's type without executing it, so `EXPLAIN CREATE (n)`
   reports `QueryTypeWrite` and creates nothing.
+- `Result.WriteRouted` (`bool`) — conservative write-routing flag (ADR-0937):
+  `true` whenever the statement routes through the write engine, including
+  constant-false dead writes and read-only `LOAD CSV` statements whose
+  `QueryType` is `QueryTypeRead`. Check alongside `QueryType` when enforcing
+  read-only gates.
 - `Result.Namespace` — the statement's *resolved* namespace (ADR-0117 §7)
   as the typed `Namespace` vocabulary: exactly `NamespaceNeo4j`
   (`"neo4j"`) or `NamespaceSystem` (`"system"`); the decoder refuses
@@ -328,7 +345,7 @@ map; the lifecycle and error-channel rules are `QueryParams`'s.
 
 See [`examples/classify.go`](examples/classify.go).
 
-**Byte arrays (ADR-0327).** The engine's statement-scoped byte array enters only through Bolt or a Rust `Value::Bytes` parameter, never through this surface's own parameters. A result value holding one renders as a list of integers 0–255 (the `value_to_cypher` crossing) and its column stamps `BINARY`; byte arrays cannot be stored as properties.
+**Byte arrays (ADR-0915).** A `[]byte` parameter binds the engine's byte array (`relate_params_put_bytes`); a result holding one is a `[]byte` (copied out of the result) and its column stamps `BINARY`. A byte array stores as a node or relationship property; a list holding one is refused with a type error.
 
 Namespaces (ADR-0117) are the fixed set `neo4j` and `system`, matched
 case-insensitively; the namespace is the session default for statements

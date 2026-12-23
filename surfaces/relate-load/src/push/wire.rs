@@ -171,6 +171,7 @@ wire_tag_vocabulary! {
     Map => "Map", None,
     Point => "Point", None,
     Uuid => "UUID", Some((TypedRequestVersion::V1_2, "Neo4j 2026.07")),
+    Base64 => "Base64", None,
     Vector => "Vector", Some((TypedRequestVersion::V1_1, "Neo4j 2025.11")),
     Date => "Date", None,
     LocalTime => "LocalTime", None,
@@ -284,15 +285,15 @@ pub(crate) fn encode_value(value: &Value) -> Result<(Json, TypedRequestVersion),
                 }),
             ))
         }
-        Value::Bytes(_) => Err(LoadError::Push(
-            "a byte array property (the engine's byte array is statement-scoped and cannot be pushed as a property)"
-                .to_string(),
+        // Standard padded base64 under the `Base64` tag (ADR-0915).
+        Value::Bytes(b) => Ok(tagged(
+            WireTag::Base64,
+            Json::String(relate::bytes_to_base64(b)),
         )),
         Value::Node(_) | Value::Relationship(_) | Value::Path(_) => Err(LoadError::Push(format!(
             "a graph element in property position (a {:?})",
             value_kind(value)
-        )),
-        ),
+        ))),
     }
 }
 
@@ -426,7 +427,7 @@ pub(crate) fn write_row(
             version = version.max(map_version);
         }
     }
-    let (props, props_version) = enc(&row.props)?;
+    let (props, props_version) = enc(row.props())?;
     body.insert(PROPS_FIELD.into(), props);
     version = version.max(props_version);
     Ok((Json::Object(body), version))
@@ -502,7 +503,7 @@ fn value_kind(value: &Value) -> &'static str {
         Value::Node(_) => "Node",
         Value::Relationship(_) => "Relationship",
         Value::Path(_) => "Path",
-        Value::Bytes(_) => "Base64",
+        Value::Bytes(_) => WireTag::Base64.as_str(),
         Value::Temporal(_) => "Temporal",
         // Every other kind's name is the canonical tag table's.
         Value::Null => WireTag::Null.as_str(),

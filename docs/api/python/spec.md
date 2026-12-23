@@ -9,6 +9,23 @@ conn = relate.connect(":memory:")
 conn.execute("RETURN 1 AS n")
 ```
 
+## Supported platforms
+
+Wheels are `abi3` (CPython 3.9+) and ship for:
+
+| OS | Architectures |
+| --- | --- |
+| Linux, glibc (`manylinux`) | x86_64, aarch64 |
+| macOS | x86_64, arm64 |
+| Windows | x64 |
+
+There are **no `musllinux` wheels**: Alpine and other musl-libc images are
+not a supported platform. `pip install relate-db` there finds no wheel and
+falls back to the sdist, which needs a Rust toolchain and compiles the whole
+engine; with `--only-binary :all:` the install fails instead. Use a
+glibc-based image (`python:3.13-slim` or any Debian/Ubuntu base). `gcompat`
+on Alpine is untested and not supported.
+
 `relate.connect(uri)` and `relate.Database(uri)` open
 `relate::Database`. Pass `read_only=True` (`connect`, `Connection`, and
 `Database`) to load once and refuse writes and checkpoints (ADR-0136) — a
@@ -25,8 +42,8 @@ same grammar as `RELATE_PREVIEW`, unioned once at the open with the
 variable and the store-committed `relate.yaml` `preview:` list (for a
 `.rl` bundle, its in-band copy: a writable open imports a `relate.yaml`
 beside the bundle and renames it `relate.loaded.yaml`; `read_only=True`
-ignores it); a bad name fails the construction with the engine's
-fail-closed error, and the opt-in survives `reset()`. `SHOW SETTINGS` reports the resolved
+ignores it); an unknown preview feature name emits a warning on stderr and is
+ignored while valid names still take effect (ADR-0931), and the opt-in survives `reset()`. `SHOW SETTINGS` reports the resolved
 rows (`relate.preview.<name>`, enabled features only).
 
 Pass `create="if_missing" | "must_exist" | "must_not_exist"` (`connect`,
@@ -144,7 +161,7 @@ with string keys, referenced as `$name` in the query. Value conversion:
 | `relate.Duration` | `DURATION`, losslessly — months, days, seconds and nanoseconds as given (ADR-0502 §1) |
 | `relate.Vector` (as returned by a query) | `VECTOR`, unchanged |
 | `uuid.UUID` | the `UUID` kind, parsed from its canonical text (ADR-0747) — and results return `uuid.UUID` |
-| `bytes`, `bytearray` (incl. the PEP 249 `Binary` constructor) | `LIST<INTEGER>` of byte values 0–255 — the lossless form on this surface (the engine's statement-scoped byte array, ADR-0327, is reached only through Bolt) |
+| `bytes`, `bytearray` (incl. the PEP 249 `Binary` constructor) | the byte array (ADR-0915), storable as a node or relationship property; a Python `bytes` inside a list is refused as a property |
 | `list`, `tuple` | `LIST` (nested values convert recursively) |
 | `dict` | `MAP` — always; see points below |
 | `relate.Point` | `POINT` |
@@ -228,6 +245,14 @@ canonical text, which is the engine's own equality for these kinds (a named
 zone never equals the offset it denotes, while `Z` equals `+00:00` — both
 render `Z`). `Temporal` is a result type: to pass a temporal as a parameter,
 use the stdlib types above.
+
+**Leap seconds.** Python's `datetime` has no second 60, and the engine never
+produces one: `time('23:59:60')`, a `second: 60` component map and a
+`nanosecond` of 1 000 000 000 or more are all rejected, as Neo4j rejects them,
+so a result never carries a leap second. A value that did carry one (chrono's
+encoding: second 59 with a fraction of one second or more) would convert to
+its stdlib type clamped to `23:59:59.999999` when its nanoseconds are a whole
+number of microseconds; this guard is not reachable from a statement.
 
 A `DATE`, `LOCAL_DATETIME` or `DATETIME` whose year lies outside the stdlib's
 `1..=9999` (year 0, negative years, and far years such as `+10000-01-01`, up
@@ -336,6 +361,8 @@ finally:
 ```
 
 ## Statement timeout (ADR-0692)
+
+The budget bounds the whole statement, planning included: a statement still being parsed, bound or planned when the deadline passes (or a host cancel arrives) is stopped the same way and returns the same error, not only one that is executing (ADR-0979).
 
 - `Connection.statement_timeout` — the per-statement budget in seconds
   (`float`, or `None`, the default: no bound — the embedded library applies
@@ -470,6 +497,11 @@ are stamped at the end of execution):
   write with no returned columns), `"rw"` (a write with returned columns)
   or `"s"` (schema), the split per ADR-0332. EXPLAIN and PROFILE report
   the wrapped statement's type without executing it.
+- `QueryResult.write_routed` (`bool`) — conservative write-routing flag
+  (ADR-0937): `True` whenever the statement routes through the write engine,
+  including constant-false dead writes and read-only `LOAD CSV` statements
+  whose `query_type` is `"r"`. Check alongside `query_type` when enforcing
+  read-only gates.
 - `QueryResult.bookmark` (`str | None`) — the statement's bookmark
   (ADR-0502 §7): an auto-commit write's position in the engine's commit
   sequence, spelled `relate:<n>` (ADR-0310), with `n` monotonic per
@@ -488,6 +520,14 @@ are stamped at the end of execution):
   dispatch — or the EXPLAIN plan render for an `EXPLAIN` statement. Their
   sum never exceeds `elapsed_ms` (the inter-stage gaps stay in the total
   alone); the total keeps its ADR-0221 meaning.
+- `QueryResult.plan_cache` (`str`) — the statement's plan-cache outcome
+  (LABS-1120): which ADR-0503 stage served the plan — `"hit-template"`
+  (stage 2 parameterized template match), `"hit-raw-fastpath"` (stage 1 exact
+  statement match), `"replan"` (an invalidation epoch moved or value statistics
+  changed, so the entry replanned before serving), `"miss"` (no entry matched;
+  original compile), or `"bypassed"` (cache not consulted: statement bypassed,
+  reserved parameter prefix used, or uncacheable statement). Explains a hit's
+  near-zero `parse_ms`.
 - `QueryResult.column_types` (`list[str]`) — the engine-reported per-column
   type names (ADR-0224): one of the 18 canonical names (`STRING`, `INTEGER`,
   `FLOAT`, `BOOLEAN`, `NODE`, `RELATIONSHIP`, `PATH`, `LIST`, `MAP`, `POINT`,
@@ -495,7 +535,7 @@ are stamped at the end of execution):
   same length and order as `columns`, derived from the FIRST row; a column
   whose first-row value is `Null`, or a result with no rows, stamps `ANY`.
   The name describes the first row only — Cypher columns are heterogeneous.
-  **Byte arrays (ADR-0327).** The engine's statement-scoped byte array enters only through Bolt or a Rust `Value::Bytes` parameter, never through this surface's own parameters. A result value holding one comes back as a `list` of `int` 0–255 (the `value_to_cypher` crossing) and its column stamps `BINARY`; byte arrays cannot be stored as properties.
+  **Byte arrays (ADR-0915).** A byte array crosses as a Python `bytes` in both directions: `bytes`/`bytearray` parameters bind it and a result value holding one comes back as `bytes` (before ADR-0915 it was a `list` of `int` 0–255). Its column stamps `BINARY`; it stores as a node or relationship property, and a list holding one is the typed `TypeError`.
 - `QueryResult.notifications` (`list[dict]`) — the query notifications
   derived with the plan tree (ADR-0363): `EXPLAIN` and `PROFILE` populate
   the list, a plain run leaves it empty except a schema statement that
@@ -537,8 +577,14 @@ are stamped at the end of execution):
   declined; `filter_first` counts the sweeps the filter-first pre-filter
   served — the exact sweep's fused arm or the companion's survivor-mask
   arm, ADR-0892/ADR-0893/ADR-0894; the packed matrix was deleted, ADR-0786),
-  `fulltext_scan` (`{postings_read, docs_scored, corpus_warm, corpus_built}`,
-  ADR-0897), `combine` (on a `COMBINE` operator: `{fused_entries,
+  `fulltext_scan` (`{postings_read, docs_scored, corpus_warm, corpus_built, corpus_cold,
+  corpus_rebuilt, corpus_statement_built, corpus_delta, corpus_documents, build_enumerate_ms,
+  build_read_tokenize_ms, build_assemble_ms}`, ADR-0897, ADR-0930: how the
+  corpus was served — warm, built cold in the shared cache, rebuilt there after
+  a write, or built by the statement (`corpus_built` is their derived sum), or
+  `corpus_delta`: an exact-term hit ranked from the stale cached corpus plus the
+  documents edited since it was built, no build (ADR-0973) — plus the documents those builds
+  processed and their phase times in milliseconds, `0` when no build ran), `combine` (on a `COMBINE` operator: `{fused_entries,
   fused_bytes, sources}` where each `sources` entry is `{source, kind, index,
   candidates}` plus `vector_scan` for a vector source or `fulltext_scan` for a
   fulltext one — `source` is the dot-joined 0-based ordinal path, a nested
@@ -694,7 +740,9 @@ See [`examples/result_graph.py`](examples/result_graph.py).
 `.stats`, with Neo4j's counting, ADR-0309: labels per node, one
 `properties_set` per property write, schema DDL in the index and
 constraint counters), `namespace` (resolved, ADR-0285), `query_type` (`r`/`w`/`rw`/`s`),
-`elapsed_ms` — the engine-reported wall-clock milliseconds for the
+`write_routed` (`bool`, ADR-0937: conservative write-routing flag, `True` for writes, schema statements, constant-false dead writes, and read-only `LOAD CSV`),
+`plan_cache` (LABS-1120: `"hit-template"`, `"hit-raw-fastpath"`, `"replan"`,
+`"miss"`, or `"bypassed"`), `elapsed_ms` — the engine-reported wall-clock milliseconds for the
 statement (ADR-0221): parse, plan and run, stamped once in the engine and
 excluding client-side row handling — with its phase split
 `parse_ms`/`plan_ms`/`execute_ms` (ADR-0491: the PARSE / PLAN / EXECUTE
@@ -831,6 +879,15 @@ except relate.ProgrammingError as e:
     e.retryable   # False
 ```
 
+## Query input limits (ADR-0257)
+
+Every statement passed to `Connection.execute` or `Cursor.execute` is subject to two hard input limits, enforced in the engine's parser before planning or execution:
+
+- **Query text size: 4 MiB (4 194 304 bytes).** The cap counts the UTF-8 bytes of one statement's text and is checked before lexing: a text of exactly 4 194 304 bytes is accepted, 4 194 305 bytes is refused.
+- **Nesting depth: 500.** Parser nesting (parenthesized expressions, list and map literals, `NOT` and unary-minus chains, function arguments, `CASE`, subqueries and similar) is capped at 500 levels; the front-end lowering boundary enforces the same cap again. The enclosing clause occupies levels of the 500, so the deepest nesting that is accepted depends on the construct and on the clauses around it (between 497 and 501 of the construct itself, for example 499 nested parentheses in `RETURN`), and one level more is refused.
+
+A refused statement raises `relate.ProgrammingError` (the DB-API class for a syntax error) with `neo4j_code` `Neo.ClientError.Statement.SyntaxError`, `gql_status` `42N06`, `stage` `"compile"` and a message that names the exceeded limit. The process never aborts and the connection stays usable.
+
 ## Error mapping for namespace errors
 
 The fixed-namespace error kinds map onto the DB-API tree as follows
@@ -847,8 +904,9 @@ The binding-level thread-affinity refusal carries `kind = "WrongThread"` (no
 TCK class) and maps to `ProgrammingError`.
 
 The capacity family — the `--logical-graph-size-limit` graph cap, the
-per-allocation expression cap (ADR-0463), and the per-record 64 MiB WAL
-payload cap (ADR-0494) — carries `kind = "MemoryLimitExceeded"` and
+per-allocation expression cap (ADR-0463), and the per-record WAL
+payload cap (256 MiB by default, `RELATE_WAL_PAYLOAD_LIMIT`, ADR-0494,
+ADR-0650) — carries `kind = "MemoryLimitExceeded"` and
 `tck_class = "ArgumentError"` and maps to `DataError`, the same DB-API
 class for every capacity refusal. The WAL payload cap moved from the
 `StorageError` kind to this memory-limit kind in ADR-0494, while no

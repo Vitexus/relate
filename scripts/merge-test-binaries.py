@@ -48,6 +48,10 @@ class Rule:
 
     pattern: re.Pattern[str]
     reads_comments: bool
+    # What an author does when this rule keeps their file out of the shared
+    # binary; required like `reads_comments`, so no row inherits a remedy
+    # that does not fit it. Printed by the layout test.
+    fix: str
 
 
 # A file is kept separate when its text matches any of these. Each key is a
@@ -57,17 +61,18 @@ ISOLATION_PATTERNS = {
     # `RELATE_PREVIEW` is read once at open and `set_preview_once` sets it
     # for the whole process (a permanent `Once`, never restored), so a
     # sibling test would see the gate open — or, for a closed-gate fixture,
-    # see it open and stop failing closed. The helper names are the ones a
-    # caller spells instead of the knob: the enabling constructor and the
-    # closed-side assertion / expected-text helpers.
-    "it reads or sets the process-wide preview opt-in": Rule(
-        re.compile(
-            r"\bRELATE_PREVIEW\b|\bset_preview_once\b|\bpreview_ontology\b"
-            r"|\bassert_preview_closed\b|\bassert_preview_unset\b"
-            r"|\bshow_variants_connection\b|\bgated_off_error\b"
-            r"|\bpreview_feature_disabled_text\b"
-        ),
-        reads_comments=True,
+    # see it open and stop failing closed. Only a file that SETS the opt-in
+    # is kept separate: with every setter out of the shared binary, its
+    # process never carries the variable, so closed-gate fixtures and
+    # per-connection opt-ins (`OpenOptions.preview`, `gated_connection`)
+    # share it safely. The helper names are the ones a caller spells instead
+    # of the knob; a direct `set_var` is the environment rule below.
+    "it sets the process-wide preview opt-in": Rule(
+        re.compile(r"\bset_preview_once\b|\bpreview_ontology\b"),
+        reads_comments=False,
+        fix="open the connection with the per-connection opt-in (`OpenOptions.preview`, "
+        "`gated_connection`) instead of the process-wide helper; if the file must set the "
+        "process-wide opt-in, keep it its own binary directly under tests/ per docs/testing/test-binaries.md",
     ),
     # `BatchEnv` is the bulk-batch window pinner (`RELATE_BULK_BATCH_*`); it
     # holds the env seam, but a sibling test that opens a `Database` directly
@@ -76,18 +81,30 @@ ISOLATION_PATTERNS = {
     "it mutates the process environment": Rule(
         re.compile(
             r"\bset_var\b|\bremove_var\b|\bopen_with_engine\b|\bfor_each_engine\b"
-            r"|\bEnvRestore\b|\bBatchEnv\b"
+            r"|\bEnvRestore\b|\bBatchEnv\b|\bEnvSeamWindow\b"
         ),
         reads_comments=False,
+        fix="go through the shared env seam (`common::env_seam`) instead of pinning the "
+        "process environment; if the file must pin it, keep it its own binary directly under tests/ per docs/testing/test-binaries.md",
     ),
     "it samples process-wide memory": Rule(
-        re.compile(r"\brss\b|\bRSS\b|global_allocator"), reads_comments=False
+        re.compile(r"\brss\b|\bRSS\b|global_allocator"),
+        reads_comments=False,
+        fix="a test that samples process-wide memory must not share a process: keep it its own binary directly under tests/ per docs/testing/test-binaries.md",
     ),
     "it re-executes its own binary": Rule(
-        re.compile(r"current_exe\(\)"), reads_comments=False
+        re.compile(r"current_exe\(\)"),
+        reads_comments=False,
+        fix="a test that re-executes its own binary must be that binary: keep it its own binary directly under tests/ per docs/testing/test-binaries.md",
     ),
     "it owns the test crate root": Rule(
-        re.compile(r"\bcrate::|#\[path\s*="), reads_comments=False
+        re.compile(r"\bcrate::|#\[path\s*="),
+        reads_comments=False,
+        fix="import the helper module bare (`use crate::support;`) and refer to "
+        "`support::item`; only that bare form is allowed (GENERATED_USE), so "
+        "`use crate::support::{x}` keeps the file separate. If the file really "
+        "must own the crate root, keep it its own binary per "
+        "docs/testing/test-binaries.md",
     ),
 }
 
@@ -101,11 +118,6 @@ KEEP_ALWAYS = {
     "relate/relate": {
         "golden_stores": "copied into an old release checkout and compiled "
         "standalone there (testdata/stores/README.md)",
-        "vortex_store_open": "the negative control depends on the process-global "
-        "preview Once staying unset for its process (RELATE_PREVIEW is read once "
-        "per open and other tests in the shared binary set it) — a reason no "
-        "text scan can see, the preview-Once rule in "
-        "docs/testing/test-binaries.md",
         "folder_codec_provider": "installs the process-wide folder codec "
         "provider, set once per process, which would resolve the codec a "
         "sibling's folder store names — a reason no text scan can see",
@@ -191,12 +203,35 @@ def fold_file(text: str, shared: list[str]) -> str:
     return text
 
 
-def isolation_reason(text: str) -> str | None:
+@dataclass(frozen=True)
+class Isolation:
+    """Why a file is kept separate: the rule, and the first line that matched."""
+
+    reason: str
+    rule: Rule
+    line_number: int
+    line: str
+
+
+def isolation(text: str) -> Isolation | None:
     code = strip_comment_lines(text)
     for reason, rule in ISOLATION_PATTERNS.items():
-        if rule.pattern.search(text if rule.reads_comments else code):
-            return reason
+        found = rule.pattern.search(text if rule.reads_comments else code)
+        if found:
+            # The scan ran on text with comments cut: find the first line
+            # whose own code (cut the same way) holds the match, so the
+            # number never points at a comment.
+            for number, line in enumerate(text.splitlines(), 1):
+                shown = strip_comment_lines(line) if not rule.reads_comments else line
+                if found.group(0) in shown:
+                    return Isolation(reason, rule, number, line.strip())
+            raise AssertionError(f"the matched {found.group(0)!r} lies on no single line")
     return None
+
+
+def isolation_reason(text: str) -> str | None:
+    found = isolation(text)
+    return found.reason if found else None
 
 
 def render_main(*, modules: list[str], shared: list[str]) -> str:

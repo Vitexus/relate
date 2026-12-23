@@ -7,10 +7,11 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use relate_ir::{Direction, Expr, NodePattern, PathPattern, RelPattern};
-use relate_names::NamedToken;
+use relate_names::{LabelId, NamedToken, RelTypeId};
 
 use crate::stats::{DegreeDir, DirectionalDegreeStats, PatternStats, TwoHopShape};
 
+mod cross_clause;
 #[cfg(test)]
 mod degree_stats_tests;
 mod estimate;
@@ -28,26 +29,33 @@ mod wcoj_cost;
 #[cfg(test)]
 mod wcoj_tests;
 
+pub use cross_clause::{
+    cross_clause_anchor_var, cross_clause_eligible, evaluate_cross_clause_cost, AnchorRows,
+    CrossClauseCost, CrossClauseSearchEnd,
+};
 pub use estimate::{
-    best_seek, crossover_scan_rows, endpoint_estimate, plain_limit_declines_mixed_union,
-    plan_value_buckets, range_seek_gated, where_conjuncts_of, Basis, Bound, Estimate, SeekPick,
+    best_priced_seek, best_seek, crossover_scan_rows, endpoint_estimate,
+    plain_limit_declines_mixed_union, plan_value_buckets, range_seek_gated, where_conjuncts_of,
+    Basis, Bound, Estimate, PricedSeek, SeekPick,
 };
 use estimate::{endpoint_bound, RANK_BARE};
 pub use junction::{
     can_reverse_varlen_leg, detect_junction_split, junction_legs_have_cross_inline_refs,
     reverse_varlen_leg, split_junction_legs, JunctionSplitPoint,
 };
-pub use reverse::{can_reverse_path, patterns_have_cross_inline_refs, reverse_path};
+pub use reverse::{
+    can_reverse_path, pattern_has_external_inline_refs, patterns_have_cross_inline_refs,
+    reverse_path,
+};
 use reverse::{
     compact_hops, element_hops, has_reversible_quantified_elements, inline_refs_need_peer,
     path_endpoints, pattern_inline_refs, pattern_own_vars, reversal_safe,
 };
 pub use selectivity::SelectivityBucket;
-pub use strategy::{
-    evaluate_cross_clause_cost, CrossClauseCost, CrossClauseSearchEnd, MatchStrategy,
-    HASH_JOIN_MIN_SIDE_ROWS,
+pub(crate) use strategy::{
+    plan_clause_strategies, plan_part_match_strategies, ClausePlan, WithErasurePosition,
 };
-pub(crate) use strategy::{plan_clause_strategies, plan_match_strategies, ClausePlan};
+pub use strategy::{MatchStrategy, HASH_JOIN_MIN_SIDE_ROWS};
 pub use walk_cost::{apply_degree, apply_hop_bound, apply_path_degree, seed_rows, walk_cost, Hop};
 use walk_cost::{scale_rate, score_multi_hop_work, score_output_walk, RelTypes, WalkCost};
 pub use wcoj::{
@@ -145,8 +153,8 @@ pub struct HopExtension {
 /// the node, picks the tightest (minimum-rate) bound, mirroring `label_hits`
 /// and `degree_tail`.
 pub(super) fn directional_stats_for_labels(
-    labels: &[NamedToken],
-    rel_type: &NamedToken,
+    labels: &[NamedToken<LabelId>],
+    rel_type: &NamedToken<RelTypeId>,
     dir: TraversalDir,
     stats: &dyn PatternStats,
 ) -> Option<DirectionalDegreeStats> {
@@ -171,10 +179,10 @@ pub(super) fn directional_stats_for_labels(
 }
 
 fn two_hop_for_single_label(
-    mid_label: Option<&NamedToken>,
-    t1: &NamedToken,
+    mid_label: Option<&NamedToken<LabelId>>,
+    t1: &NamedToken<RelTypeId>,
     dir1_at_mid: TraversalDir,
-    t2: &NamedToken,
+    t2: &NamedToken<RelTypeId>,
     dir2_at_mid: TraversalDir,
     stats: &dyn PatternStats,
 ) -> Option<u128> {
@@ -216,10 +224,10 @@ fn two_hop_for_single_label(
 /// Returns `two_hop_count(shape, mid_label, t1, t2) / edges(m, t1, dir1_at_mid)`,
 /// or `None` when the two-hop table or edge denominator is unavailable.
 pub(super) fn conditional_two_hop_fanout(
-    mid_labels: &[NamedToken],
-    t1: &NamedToken,
+    mid_labels: &[NamedToken<LabelId>],
+    t1: &NamedToken<RelTypeId>,
     dir1_at_mid: TraversalDir,
-    t2: &NamedToken,
+    t2: &NamedToken<RelTypeId>,
     dir2_at_mid: TraversalDir,
     stats: &dyn PatternStats,
 ) -> Option<f64> {
@@ -479,25 +487,55 @@ impl PendingPattern {
         relate_ir::path_pattern_vars(&self.path).any(|var| var.with_str(|text| bound(text)))
             || self.inline_refs.iter().any(|var| bound(var.as_str()))
     }
+
+    /// Whether `peer` binds an endpoint variable of this `shortestPath()` /
+    /// `allShortestPaths()` pattern that is not yet bound. Waiting for such
+    /// non-shortest peers ensures comma-separated endpoint patterns (e.g.
+    /// `MATCH (a:Person {id: 1}), (b:Person {id: 2}), p = shortestPath((a)-[:KNOWS*]-(b))`)
+    /// bind both endpoints before the shortest-path search runs — preserving
+    /// point-to-point search and preventing premature 51N23
+    /// `ShortestPathCommonEndNodes` rejections on pairs the peer pattern would
+    /// have excluded.
+    fn endpoint_needs_peer(&self, peer_vars: &HashSet<String>, bound: Bound<'_>) -> bool {
+        let Some((start, end)) = self
+            .path
+            .boundary_nodes()
+            .or_else(|| self.path.nodes.first().zip(self.path.nodes.last()))
+        else {
+            return false;
+        };
+        [start.variable.as_ref(), end.variable.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|var| var.with_str(|name| !bound(name) && peer_vars.contains(name)))
+    }
+
+    fn shares_unbound_var(&self, other: &PendingPattern, bound: Bound<'_>) -> bool {
+        self.own_vars
+            .iter()
+            .any(|v| !bound(v) && other.own_vars.contains(v))
+    }
+
+    fn waits_for_peer(&self, peer: &PendingPattern, bound: Bound<'_>) -> bool {
+        inline_refs_need_peer(&self.inline_refs, &self.own_vars, &peer.own_vars, bound)
+            || (self.path.is_shortest_path_function
+                && !peer.path.is_shortest_path_function
+                && self.endpoint_needs_peer(&peer.own_vars, bound))
+    }
 }
 
-/// Indices in `pending` whose inline predicates do not depend on an unbound
-/// variable introduced by another pending pattern. Falls back to every pending
-/// index only on a cyclic cross-pattern inline reference (invalid Cypher; the
-/// executor reports `UndefinedVariable`).
+/// Indices in `pending` that are ready to be scheduled next: neither their
+/// inline predicates nor (for selective path patterns) their unbound endpoints
+/// depend on another pending peer pattern. Falls back to every pending index
+/// only on a cyclic cross-pattern reference.
 fn ready_pending_indices(pending: &[PendingPattern], bound: Bound<'_>) -> Vec<usize> {
     let ready: Vec<usize> = (0..pending.len())
         .filter(|&i| {
             let item = &pending[i];
-            !pending.iter().enumerate().any(|(j, peer)| {
-                j != i
-                    && inline_refs_need_peer(
-                        &item.inline_refs,
-                        &item.own_vars,
-                        &peer.own_vars,
-                        bound,
-                    )
-            })
+            !pending
+                .iter()
+                .enumerate()
+                .any(|(j, peer)| j != i && item.waits_for_peer(peer, bound))
         })
         .collect();
     if ready.is_empty() {
@@ -557,10 +595,28 @@ pub(crate) fn order_patterns(
                 .filter(|&idx| pending[idx].touches(&bound_view))
                 .collect()
         };
-        let candidates = if connected.is_empty() {
-            &ready
+        // Also admit ready "far-end anchor" peers — patterns that do not yet
+        // touch `bound`, but share an unbound variable with at least one
+        // pattern in `connected` (e.g. `(b:Person {id: 2})` or
+        // `(b:Person WHERE b.id = 2)` beside a QPP, path-mode, or var-length
+        // expansion). Pricing them alongside `connected` lets the cost model
+        // bind a selective far endpoint before an expensive expansion, while
+        // keeping unselective scans behind cheap fixed-hop extensions and
+        // excluding unrelated disconnected components.
+        let candidates: Vec<usize> = if connected.is_empty() {
+            ready
         } else {
-            &connected
+            let mut cands = connected.clone();
+            for &idx in &ready {
+                if !connected.contains(&idx)
+                    && connected
+                        .iter()
+                        .any(|&c_idx| pending[idx].shares_unbound_var(&pending[c_idx], &bound_view))
+                {
+                    cands.push(idx);
+                }
+            }
+            cands
         };
         let (index, (reversed, _)) = candidates
             .iter()

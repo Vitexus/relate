@@ -2,6 +2,7 @@ use super::*;
 
 mod admin;
 mod annotations;
+mod ast_forms;
 mod braces;
 mod case_keyword_operand;
 mod case_operand;
@@ -9,6 +10,9 @@ mod comprehension_where;
 mod conditionals;
 mod cypher_prefix;
 mod expressions;
+mod fsm_comprehension_where_model;
+mod fsm_hop_param_model;
+mod fsm_interp_model;
 mod gql_for;
 mod gql_value;
 mod graph_types;
@@ -19,6 +23,7 @@ mod insert;
 mod keyword_aliases;
 mod keyword_label_names;
 mod keyword_map_keys;
+mod keyword_not_distinct;
 mod keyword_variables;
 mod keyword_variables_probes;
 mod label_expressions;
@@ -30,8 +35,10 @@ mod next;
 mod pattern_comprehension;
 mod patterns;
 mod qpp;
+mod recursion_inventory;
 mod schema;
 mod spans;
+mod stack_budget;
 mod statements;
 mod strings;
 mod subqueries;
@@ -244,6 +251,22 @@ fn match_clause(s: &Statement) -> &MatchClause {
     match &s.clauses[0] {
         Clause::Match(m) => m,
         other => panic!("expected MATCH, got {other:?}"),
+    }
+}
+
+/// The single or trailing RETURN clause.
+fn return_clause(s: &Statement) -> &ReturnClause {
+    match s.clauses.last() {
+        Some(Clause::Return(r)) => r,
+        other => panic!("expected RETURN, got {other:?}"),
+    }
+}
+
+/// The first WITH clause.
+fn with_clause(s: &Statement) -> &WithClause {
+    match &s.clauses[0] {
+        Clause::With(w) => w,
+        other => panic!("expected WITH, got {other:?}"),
     }
 }
 

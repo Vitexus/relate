@@ -140,7 +140,7 @@ pub(super) fn early_predicates<'c>(
     // path patterns, scenario 8) — so no conjunct may prune the walk: an
     // early evaluation that removed a candidate would change which path
     // the selector picks. Every conjunct stays a post-filter.
-    if path.selector.is_some() {
+    if path.has_selective_selector() {
         return EarlyPredicates {
             specs: Vec::new(),
             deferred: RefCell::new(HashSet::new()),
@@ -160,7 +160,7 @@ pub(super) fn early_predicates<'c>(
                     // A var-length or quantified rel's variable is a group
                     // list (rebound per iteration, completed at the end);
                     // only a plain rel's variable binds once.
-                    if !rel.var_length && !rel.quantified {
+                    if rel.quantification.is_plain_single() {
                         bind_once.insert(name.to_string());
                     } else {
                         rebinding.insert(name.to_string());

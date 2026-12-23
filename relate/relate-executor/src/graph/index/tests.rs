@@ -60,7 +60,7 @@ fn prop_index_gc_removes_normalized_dead_keys() {
         .unwrap();
     g.commit_write();
     g.begin_write().unwrap();
-    g.set_property_node(id, "x", Value::Float(2.0));
+    g.set_property_node(id, "x", Value::Float(2.0)).unwrap();
     g.commit_write();
     g.gc_versions();
     // The old Int(1) bucket no longer points at the node...
@@ -168,8 +168,8 @@ fn equality_postings_len_matches_the_bucket_without_cloning_it() {
 }
 
 /// Plan-time schema reads: the catalog knows labels/rel types from the
-/// first write, and a property-key miss is a true miss while labels and
-/// types share the interner (ADR-0363 decision 5).
+/// first write, and a property-key miss is a true miss (ADR-0363
+/// decision 5).
 #[test]
 fn schema_presence_reads_never_false_positive_an_absent_name() {
     let g = Graph::default();
@@ -190,8 +190,8 @@ fn schema_presence_reads_never_false_positive_an_absent_name() {
 
     assert!(g.has_label("N"));
     assert!(g.has_rel_type("T"));
-    // A key written by CREATE is known; the label/type share the interner,
-    // but the one thing the warning needs is the miss direction below.
+    // A key written by CREATE is known; the one thing the warning needs is
+    // the miss direction below.
     assert!(g.has_property_key("k"));
     assert!(!g.has_property_key("never_written"));
     assert!(!g.has_label("Never"));
@@ -199,8 +199,8 @@ fn schema_presence_reads_never_false_positive_an_absent_name() {
 
     // SET and MERGE-style writes intern their keys too.
     g.begin_write().unwrap();
-    g.set_property_node(a, "set_key", Value::Int(2));
-    g.set_property_node(b, "merge_key", Value::Int(3));
+    g.set_property_node(a, "set_key", Value::Int(2)).unwrap();
+    g.set_property_node(b, "merge_key", Value::Int(3)).unwrap();
     g.commit_write();
     assert!(g.has_property_key("set_key"));
     assert!(g.has_property_key("merge_key"));

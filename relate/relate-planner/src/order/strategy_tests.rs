@@ -1,9 +1,10 @@
 //! Unit tests for planner-owned cost-based `MatchStrategy` selection (ADR-0737).
 
+use relate_names::RelTypeId;
 use std::collections::HashMap;
 
 use relate_ir::Expr;
-use relate_names::NamedToken;
+use relate_names::{NamedToken, PropKeyId};
 
 use crate::{plan_with_stats, ContainsCount, MatchStrategy, NoPatternStats, PatternStats};
 
@@ -48,14 +49,14 @@ impl StubStats {
 }
 
 impl PatternStats for StubStats {
-    fn label_rows(&self, (name, _): &NamedToken) -> Option<u64> {
+    fn label_rows(&self, (name, _): &NamedToken<relate_names::LabelId>) -> Option<u64> {
         name.with_str(|s| self.labels.get(s).copied())
     }
 
     fn equality_rows(
         &self,
-        (label, _): &NamedToken,
-        (prop, _): &NamedToken,
+        (label, _): &NamedToken<relate_names::LabelId>,
+        (prop, _): &NamedToken<PropKeyId>,
         _value: &Expr,
     ) -> Option<u64> {
         self.eq_hits
@@ -65,18 +66,22 @@ impl PatternStats for StubStats {
 
     fn contains_rows(
         &self,
-        _label: &NamedToken,
-        _property: &NamedToken,
+        _label: &NamedToken<relate_names::LabelId>,
+        _property: &NamedToken<PropKeyId>,
         _needle: &Expr,
     ) -> Option<ContainsCount> {
         None
     }
 
-    fn rel_type_rows(&self, (name, _): &NamedToken) -> Option<u64> {
+    fn rel_type_rows(&self, (name, _): &NamedToken<RelTypeId>) -> Option<u64> {
         name.with_str(|s| self.rels.get(s).copied())
     }
 
-    fn degree_tail(&self, (label, _): &NamedToken, (rel, _): &NamedToken) -> Option<u64> {
+    fn degree_tail(
+        &self,
+        (label, _): &NamedToken<relate_names::LabelId>,
+        (rel, _): &NamedToken<RelTypeId>,
+    ) -> Option<u64> {
         self.degree_tails
             .get(&(label.to_string(), rel.to_string()))
             .copied()
@@ -91,6 +96,7 @@ pub(super) fn plan_strategy(
     let query = relate_front::parse_and_lower(cypher).expect("valid cypher");
     let plan = plan_with_stats(query, &mut |_| false, stats).expect("valid plan");
     plan.match_strategy(0, clause_idx)
+        .cloned()
         .expect("MATCH clause has a strategy")
 }
 
@@ -178,6 +184,51 @@ fn cross_clause_hash_join_vs_morsel_flips_in_both_directions() {
     assert_eq!(
         plan_strategy(q_b, 2, &shape_b),
         MatchStrategy::MorselPipeline
+    );
+}
+
+#[test]
+fn cross_clause_inline_property_referencing_incoming_var_declines() {
+    let shape_a = StubStats::new()
+        .label("Person", 500)
+        .label("Interest", 50)
+        .rel("HAS_INTEREST", 2_000)
+        .eq("Interest", "name", 1)
+        .tail("Person", "HAS_INTEREST", 4);
+
+    let q_inline_var = "MATCH (p:Person) WITH p, p.id AS want \
+                        MATCH (p)-[:HAS_INTEREST]->(i:Interest {name: want}) \
+                        RETURN count(p) AS c";
+    assert_eq!(
+        plan_strategy(q_inline_var, 2, &shape_a),
+        MatchStrategy::MorselPipeline
+    );
+
+    let q_inline_lit = "MATCH (p:Person) WITH p \
+                        MATCH (p)-[:HAS_INTEREST]->(i:Interest {name: 'Rust'}) \
+                        RETURN count(p) AS c";
+    assert_eq!(
+        plan_strategy(q_inline_lit, 2, &shape_a),
+        MatchStrategy::HashJoinCrossClause
+    );
+}
+
+#[test]
+fn junction_split_var_leg_inline_property_referencing_incoming_var_declines() {
+    let shape_a = StubStats::new()
+        .label("Person", 500)
+        .label("Interest", 50)
+        .rel("KNOWS", 5_000)
+        .rel("HAS_INTEREST", 500)
+        .eq("Interest", "name", 1)
+        .tail("Person", "KNOWS", 16);
+
+    let q_var_inline = "UNWIND [1, 2] AS want \
+                        MATCH (p:Person {id: want})-[:KNOWS*1..2]->(f:Person)-[:HAS_INTEREST]->(i:Interest {name: 'Rust'}) \
+                        RETURN p, i";
+    assert_ne!(
+        plan_strategy(q_var_inline, 1, &shape_a),
+        MatchStrategy::HashJoinJunctionSplit
     );
 }
 
@@ -294,9 +345,8 @@ fn wcoj_intersect_selected_on_cyclic_patterns_and_declined_on_acyclic_or_guarded
         "MATCH (a:Person)-[:KNOWS]->(b:Person) MATCH (b)-[:KNOWS]->(c:Person) MATCH (c)-[:KNOWS]->(a) MATCH (x:Country) RETURN a, b, c, x",
     ];
     for q in cyclic {
-        assert_eq!(
-            plan_strategy(q, 0, &stats),
-            MatchStrategy::WcojIntersect,
+        assert!(
+            matches!(plan_strategy(q, 0, &stats), MatchStrategy::WcojIntersect(_)),
             "expected WcojIntersect for: {q}"
         );
     }
@@ -316,9 +366,8 @@ fn wcoj_intersect_selected_on_cyclic_patterns_and_declined_on_acyclic_or_guarded
         "MATCH (a)-[:T1&T2]->(b)-[:T1]->(c)-[:T2]->(a) RETURN count(*)",
     ];
     for q in non_wcoj {
-        assert_ne!(
-            plan_strategy(q, 0, &stats),
-            MatchStrategy::WcojIntersect,
+        assert!(
+            !matches!(plan_strategy(q, 0, &stats), MatchStrategy::WcojIntersect(_)),
             "expected non-WcojIntersect for: {q}"
         );
     }

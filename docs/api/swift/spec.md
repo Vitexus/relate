@@ -88,6 +88,7 @@ public struct QueryResult: Sendable {
                                                  // nil for a read, an empty write pipeline, EXPLAIN, a statement
                                                  // inside an explicit transaction, or an error result
     public let queryType: QueryType              // ADR-0162: .read "r" | .write "w" | .readWrite "rw" | .schema "s"
+    public let writeRouted: Bool                 // ADR-0937: true when write-routed (writes, schema, dead writes, read-only LOAD CSV)
     public let namespace: DatabaseNamespace      // ADR-0117: .neo4j | .system (USE target, else session)
     public let stats: QueryStats                 // ADR-0216: the canonical 11 counters
     public let notifications: [QueryNotification] // ADR-0363: [] on a plain run
@@ -232,7 +233,7 @@ log lines (CWE-117).
 Strings and map keys carry a byte length, so interior NULs cross whole
 (`'a\u0000b'` is `.string("a\u{0}b")`); a present key holding `null`
 (`.map(["a": .null])`) is distinct from an absent key. A UUID crosses as
-`.uuid(Foundation.UUID)` (ADR-0747); byte arrays as `LIST` of `INT`.
+`.uuid(Foundation.UUID)` (ADR-0747); byte arrays as `.bytes(Data)` (ADR-0915).
 
 ## Managed asynchronous access
 
@@ -811,6 +812,17 @@ tests provoke each from the engine, so they track the engine's table. `stage ==
 .internal` means a boundary failure (a NULL or poisoned handle, a caught
 panic, an argument that failed to decode): do not retry on it — release the
 handle and open a new one.
+
+## Query input limits (ADR-0257)
+
+Every statement passed to `Connection.query` and `Connection.classify` is subject to two hard input limits, enforced in the engine's parser before planning or execution:
+
+- **Query text size: 4 MiB (4 194 304 bytes).** The cap counts the UTF-8 bytes of one statement's text and is checked before lexing: a text of exactly 4 194 304 bytes is accepted, 4 194 305 bytes is refused.
+- **Nesting depth: 500.** Parser nesting (parenthesized expressions, list and map literals, `NOT` and unary-minus chains, function arguments, `CASE`, subqueries and similar) is capped at 500 levels; the front-end lowering boundary enforces the same cap again. The enclosing clause occupies levels of the 500, so the deepest nesting that is accepted depends on the construct and on the clauses around it (between 497 and 501 of the construct itself, for example 499 nested parentheses in `RETURN`), and one level more is refused.
+
+A refused statement throws `RelateError.engine(EngineError)` with `code` `Neo.ClientError.Statement.SyntaxError`, `gqlStatus` `42N06`, `stage` `.compile`, `kind` `"SyntaxError"`, `retryable` `false` and a `message` that names the exceeded limit; `isSyntaxError` is true. The process never aborts and the connection stays usable.
+
+The client enforces no size or depth cap of its own: the statement text goes to the C ABI unchanged and the engine's limits are the only ones.
 
 ## Lifecycle and concurrency
 

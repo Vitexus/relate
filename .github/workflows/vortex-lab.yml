@@ -40,7 +40,11 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - name: Run the product's vortex-store suites
         id: product
         continue-on-error: true
@@ -48,11 +52,12 @@ jobs:
         # one binary per file, and linking all of them in debug exhausts a
         # hosted runner's disk (a linker bus error, seen on this job's
         # first run). The feature suites live in the libs; the open-wiring
-        # test is the one integration target the feature owns.
+        # test is the one module of the shared `integration` binary the
+        # feature owns (one link of the engine, filtered by module name).
         run: |
           cargo test --locked -p relate-executor --features vortex-store --lib
           cargo test --locked -p relate-storage --features vortex-store --lib
-          cargo test --locked -p relate --features vortex-store --test vortex_store_open
+          cargo test --locked -p relate --features vortex-store --test integration -- vortex_store_open
       - name: Report the job outcome
         if: always()
         run: |
@@ -72,6 +77,8 @@ jobs:
       OUT: ${{ github.workspace }}/vortex-lab-out
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # The excluded lab keeps its own target dir under
       # testing/relate-vortex-lab/target; the repo root's target serves the
@@ -79,6 +86,7 @@ jobs:
       # survives between runs.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
           workspaces: |
             testing/relate-vortex-lab
             .

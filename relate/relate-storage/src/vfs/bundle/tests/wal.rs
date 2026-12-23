@@ -4,6 +4,10 @@ use super::{
 };
 
 #[test]
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
 fn bundle_wal_cow_faults_keep_selected_prefix_and_fence_failed_handle() {
     for (failure, during_append, expected) in [
         ("copy_read", true, 1),
@@ -27,12 +31,13 @@ fn bundle_wal_cow_faults_keep_selected_prefix_and_fence_failed_handle() {
         let (old_page, old_bytes, catalog_page, catalog_bytes) = {
             let b = vfs.lock();
             let page = b.inodes["wal/00000001.log"].extents[0].page;
-            let mut host = b.io.host().try_clone().unwrap();
+            let mut host = b.access.host().try_clone().unwrap();
+            let catalog_root = b.catalog.unwrap().root();
             (
                 page,
                 raw_read_page(&mut host, page),
-                b.catalog_root,
-                raw_read_page(&mut host, b.catalog_root),
+                catalog_root,
+                raw_read_page(&mut host, catalog_root),
             )
         };
         {
@@ -49,7 +54,7 @@ fn bundle_wal_cow_faults_keep_selected_prefix_and_fence_failed_handle() {
             assert!(err.to_string().contains(failure), "{failure}: {err}");
         }
         let b = vfs.lock();
-        assert!(b.publication_failed, "{failure}");
+        assert!(b.access.is_publication_failed(), "{failure}");
         assert!(
             b.freelist
                 .iter()
@@ -79,6 +84,10 @@ fn bundle_wal_cow_faults_keep_selected_prefix_and_fence_failed_handle() {
 }
 
 #[test]
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
 fn bundle_wal_cow_read_failure_never_replaces_selected_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal-read-error.rl");
@@ -86,9 +95,12 @@ fn bundle_wal_cow_read_failure_never_replaces_selected_bytes() {
     let mut wal = crate::wal::Wal::open(vfs.clone(), "wal", 0).unwrap();
     wal.append_commit(1, &[]).unwrap();
     let before = host_bytes(&vfs);
-    vfs.lock().io = BundleIo::Host(OpenOptions::new().write(true).open(&path).unwrap());
+    vfs.lock()
+        .access
+        .replace_writable_file(OpenOptions::new().write(true).open(&path).unwrap())
+        .unwrap();
     assert!(wal.append_record(2, &[]).is_err());
-    assert!(vfs.lock().publication_failed);
+    assert!(vfs.lock().access.is_publication_failed());
     assert_eq!(std::fs::read(&path).unwrap(), before);
     drop((wal, vfs));
     let reopened = Arc::new(BundleVfs::open_or_create(&path).unwrap());
@@ -103,6 +115,10 @@ fn bundle_wal_cow_read_failure_never_replaces_selected_bytes() {
 }
 
 #[test]
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
 fn bundle_wal_cow_counts_and_reuses_retired_pages() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal-count.rl");
@@ -148,6 +164,10 @@ fn bundle_wal_cow_counts_and_reuses_retired_pages() {
 }
 
 #[test]
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
 fn bundle_wal_remaps_middle_page_and_crosses_boundary_after_rotation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal-boundary.rl");
@@ -166,7 +186,13 @@ fn bundle_wal_remaps_middle_page_and_crosses_boundary_after_rotation() {
         assert_eq!(extents.len(), 3);
         assert_eq!((extents[0].page, extents[0].count), (old - 1, 1));
         assert_eq!((extents[2].page, extents[2].count), (old + 1, 1));
-        assert!(b.retired.iter().any(|e| e.page == old));
+        let BundleAccess::Writable(access) = &b.access else {
+            panic!("expected a Writable bundle");
+        };
+        let WritePhase::Live(w) = &access.phase else {
+            panic!("expected a live Writable bundle");
+        };
+        assert!(w.retired.iter().any(|e| e.page == old));
     }
     assert_eq!(host_page(&vfs, old), [b'M'; PAGE]);
     middle.sync_all().unwrap();
@@ -192,6 +218,10 @@ fn bundle_wal_remaps_middle_page_and_crosses_boundary_after_rotation() {
 }
 
 #[test]
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
 fn bundle_v1_stale_catalog_wal_length_reopens_and_cows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("legacy-tail.rl");
@@ -200,7 +230,10 @@ fn bundle_v1_stale_catalog_wal_length_reopens_and_cows() {
     wal.append_commit(1, &[]).unwrap();
     let (catalog_page, old_page) = {
         let b = vfs.lock();
-        (b.catalog_root, b.inodes["wal/00000001.log"].extents[0].page)
+        (
+            b.catalog.unwrap().root(),
+            b.inodes["wal/00000001.log"].extents[0].page,
+        )
     };
     drop((wal, vfs));
 

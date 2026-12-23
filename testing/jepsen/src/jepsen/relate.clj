@@ -62,6 +62,13 @@
     non-negativity). Both lanes optionally run under the kill cycle
     (--nemesis kill).
 
+  - write-skew: the G2 probe — two concurrent transactions per round
+    read BOTH of a doctor pair, meet at a barrier, and each writes only
+    its own doctor (disjoint write sets, so first-committer-wins aborts
+    neither). The history must pass the snapshot-isolation models, must
+    FAIL [:serializable] with :G2-item, and at least one round must
+    really skew; see write_skew.clj.
+
   - compare (LABS-657): the Neo4j-differential workload — a random
     graph and op generator over the shared openCypher floor, executed
     against BOTH Relate and a real-Neo4j reference container, each
@@ -109,11 +116,13 @@
                                [checker :as cc]
                                [compare :as cmp]
                                [counter :as counter]
+                               [follow :as follow]
                                [db :as cdb]
                                [nemesis :as cnem]
                                [schedule :as schedule]
                                [set :as set]
-                               [workload :as w]]))
+                               [workload :as w]
+                               [write-skew :as write-skew]]))
 
 (def ^:const default-nemesis-interval
   "Seconds of calm before each fault-cycle step (fault or recovery)."
@@ -221,10 +230,20 @@
    [nil "--fault-fifo PATH" "The lazyfs fault FIFO's path inside the DB container (poweroff nemesis only — config/default.toml's fifo_path)"
     :default "/tmp/faults.fifo"]
    ;; Workload selection and the Elle lanes' pools.
-   [nil "--workload NAME" "set (the crash-durability family, default), counter or bank (the Elle lanes), or compare (the Neo4j differential, on demand only)"
+   [nil "--workload NAME" "set (the crash-durability family, default), counter or bank (the Elle lanes), write-skew (the G2 probe: write skew must be admitted), follow (the follower lane, ADR-1008), or compare (the Neo4j differential, on demand only)"
     :parse-fn keyword
     :default :set
-    :validate [#{:set :counter :bank :compare} "Must be set, counter, bank, or compare"]]
+    :validate [#{:set :counter :bank :write-skew :follow :compare} "Must be set, counter, bank, write-skew, follow, or compare"]]
+   [nil "--follower-containers NAMES" "follow workload: comma-separated follower containers (compose container_name)"
+    :default ["relate-jepsen-db-f1" "relate-jepsen-db-f2"]
+    :parse-fn #(vec (str/split % #","))]
+   [nil "--follower-uris URIS" "follow workload: comma-separated Bolt URIs of the followers, in container order"
+    :default ["bolt://follower1:7687" "bolt://follower2:7687"]
+    :parse-fn #(vec (str/split % #","))]
+   [nil "--follow-rig RIG" "follow workload: volume (followers are containers on the shared volume, writer kill -9) or lazyfs (followers run inside the lazyfs container, power-off faults)"
+    :default :volume :parse-fn keyword :validate [#{:volume :lazyfs} "Must be volume or lazyfs"]]
+   [nil "--no-pin-known-defect" "follow workload: do NOT pin REL8-4098 as an expected failure (a violation then fails the run)"
+    :id :no-pin-known-defect :default false]
    [nil "--counters N" "counter lane: distinct :Counter keys (the lane design's 4-8 pool)"
     :parse-fn parse-long
     :default 4
@@ -323,7 +342,7 @@
       ;; any other validated word is a schedule row's key
       {:schedule (schedule/row nemesis)})
 
-    (:counter :bank)
+    (:counter :bank :write-skew)
     (case nemesis
       nil   {:fault-cycle nil}
       :none {:fault-cycle nil}
@@ -480,6 +499,34 @@
            :db (cdb/docker-db (assoc base :workload-setup (:setup pieces)))
            :nemesis (cnem/container-nemesis base))))
 
+(defn- follow-lane
+  "The follower lane (follow.clj). Rig :volume: the mid-checkpoint
+  schedule's DB opts, followers as containers on the shared volume,
+  writer kill -9. Rig :lazyfs: the lazyfs container, followers as
+  processes inside it, power-off faults (clear-cache before each kill),
+  the container's durability mode named by --lane."
+  [opts]
+  (let [lazyfs? (= :lazyfs (:follow-rig opts))
+        row     (schedule/row :mid-checkpoint)
+        base    (merge (assoc opts
+                              :store (if lazyfs? :lazyfs :volume)
+                              :uri (:bolt-uri opts)
+                              :impl (cdb/surface-impl :bolt)
+                              :poweroff? lazyfs?
+                              :pin-known-defect? (not (:no-pin-known-defect opts)))
+                       (dissoc row :checkpoint-evidence?)
+                       (when-not lazyfs? (select-keys row [:checkpoint-evidence?])))
+        base    (assoc base :followers
+                       (if lazyfs?
+                         (follow/exec-followers (assoc base
+                                                       :store-path "/mnt/lazyfs/graph"
+                                                       :follower-count 2))
+                         (follow/container-followers base)))
+        pieces  (follow/workload base)]
+    (assoc pieces
+           :db (cdb/docker-db base)
+           :test-opts {})))
+
 (defn- lane
   "Builds the chosen workload's piece map — everything the test map
   merges except the shared topology. The set family is built here
@@ -489,7 +536,9 @@
   (case (:workload opts)
     :set     (set-lane opts)
     :counter (elle-lane opts counter/workload)
-    :bank    (elle-lane opts bank/workload)))
+    :bank    (elle-lane opts bank/workload)
+    :write-skew (elle-lane opts write-skew/workload)
+    :follow (follow-lane opts)))
 
 (defn relate-test
   "Dispatches on --workload: the compare lane is self-contained
@@ -530,6 +579,7 @@
     clojure -M:run test --nemesis poweroff --test-count 5   # lazyfs lane
     clojure -M:run test --workload counter --concurrency 5 --time-limit 330
     clojure -M:run test --workload bank    --concurrency 5 --time-limit 330
+    clojure -M:run test --workload write-skew --concurrency 5 --time-limit 60
     clojure -M:run test --workload compare --ops 300 --seed 7
 
   Exit codes are jepsen's: 0 all checks passed, 1 a check failed,

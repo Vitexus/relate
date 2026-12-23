@@ -22,11 +22,11 @@ use std::collections::HashSet;
 
 use relate_ir::{
     clause_patterns, clause_read_var_names, pattern_anchor_variables, Clause, Expr, MatchMode,
-    PathPattern,
+    PassThrough, PathPattern,
 };
 use relate_names::SmallName;
 
-use crate::order::{plan_clause_strategies, MatchStrategy};
+use crate::order::{plan_clause_strategies, MatchStrategy, WithErasurePosition};
 use crate::rewrite::{is_plain_fixed_compact_pattern, plain_unhinted_match};
 use crate::stats::{has_measured_stats, PatternStats};
 
@@ -84,14 +84,9 @@ fn passthrough_with_vars(clause: &Clause) -> Option<HashSet<SmallName>> {
     }
     let mut kept = HashSet::with_capacity(items.len());
     for item in items {
-        let Expr::Variable(v) = &item.expr else {
+        let Some(PassThrough::Variable(v)) = item.pass_through() else {
             return None;
         };
-        if let Some(alias) = &item.alias {
-            if alias != v {
-                return None;
-            }
-        }
         kept.insert(v.clone());
     }
     Some(kept)
@@ -157,20 +152,11 @@ fn downstream_blocks_erasure(clauses: &[Clause], i: usize, dropped: &HashSet<Sma
 /// preserves planned WCOJ, two-pattern hash-join, and cross-clause hash-join
 /// strategies.
 fn preserves_planned_strategies(
-    first: Option<MatchStrategy>,
-    second: Option<MatchStrategy>,
+    first: Option<&MatchStrategy>,
+    second: Option<&MatchStrategy>,
 ) -> bool {
-    !matches!(
-        first,
-        Some(MatchStrategy::WcojIntersect | MatchStrategy::HashJoinTwoPattern)
-    ) && !matches!(
-        second,
-        Some(
-            MatchStrategy::HashJoinCrossClause
-                | MatchStrategy::WcojIntersect
-                | MatchStrategy::HashJoinTwoPattern
-        )
-    )
+    first.is_none_or(|s| s.survives_with_erasure(WithErasurePosition::First))
+        && second.is_none_or(|s| s.survives_with_erasure(WithErasurePosition::Second))
 }
 
 /// Check whether `clauses[i]` (`MATCH`), `clauses[i + 1]` (`WITH`), and
@@ -179,8 +165,8 @@ fn preserves_planned_strategies(
 fn between_matches_erasable(
     clauses: &[Clause],
     i: usize,
-    first_strategy: Option<MatchStrategy>,
-    second_strategy: Option<MatchStrategy>,
+    first_strategy: Option<&MatchStrategy>,
+    second_strategy: Option<&MatchStrategy>,
     stats: &dyn PatternStats,
 ) -> bool {
     if !preserves_planned_strategies(first_strategy, second_strategy) {
@@ -209,6 +195,14 @@ fn between_matches_erasable(
     if !kept.is_disjoint(&scope.non_node_vars) {
         return false;
     }
+
+    // Note on fallible `WHERE` safety (`REL8-3720`): merging `clauses[i + 2]`
+    // into `clauses[i]` preserves completion deferral for any fallible predicate
+    // on `clauses[i + 2]` (single-`MATCH` execution defers fallible predicates
+    // until all merged patterns complete, `REL8-3651`), and re-running
+    // `rewrite_part` afterwards will not push a fallible predicate further back
+    // into any clause before `i`. `clauses[i]`'s own `WHERE` (such as
+    // `toLower(...)` in `REL8-2351`'s SNW Q5) intentionally remains erasable.
 
     let dropped: HashSet<SmallName> = scope.in_scope.difference(&kept).cloned().collect();
     if m2
@@ -239,8 +233,8 @@ pub(crate) fn erase_passthrough_with_between_matches(
         if !between_matches_erasable(
             clauses,
             i,
-            planned[i].strategy,
-            planned[i + 2].strategy,
+            planned[i].strategy.as_ref(),
+            planned[i + 2].strategy.as_ref(),
             stats,
         ) {
             i += 1;

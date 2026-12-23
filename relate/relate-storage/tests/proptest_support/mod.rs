@@ -70,13 +70,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use proptest::prelude::*;
-use proptest::test_runner::Config;
+use proptest::test_runner::{Config, RngSeed};
 use relate_core::temporal::parse_iso;
 use relate_core::{uuid_hyphenated, PointValue, Value, VectorCoordKind};
-use relate_executor::{Graph, RedoOp};
+use relate_executor::RedoOp;
 use relate_model::VectorCoords;
 use relate_storage::SnapshotCodecKind;
-use serde_json::{json, Value as JsonValue};
 
 /// File name of the single WAL segment within the store's WAL directory.
 ///
@@ -125,12 +124,26 @@ pub fn encode_ops(ops: &[RedoOp]) -> Vec<u8> {
 /// document the knobs. Do **not** pin `cases` explicitly: naming it would
 /// shadow `PROPTEST_CASES` and stop a scheduled job from scaling the load.
 ///
+/// Without `PROPTEST_RNG_SEED` the seed is pinned (`PINNED_SEED`), so a
+/// pull-request run is deterministic; the scheduled lane rotates it.
+///
 /// Use from a `proptest!` block with
 /// `#![proptest_config(proptest_support::config())]` so the whole suite runs
 /// under one configuration.
+#[allow(dead_code)]
 pub fn config() -> Config {
-    Config::default()
+    let mut config = Config::default();
+    // A pull-request run draws the same cases every time, so a red suite
+    // reproduces and a green one stays green; `PROPTEST_RNG_SEED` (the
+    // nightly sets it per run) replaces the pinned seed with a rotating one.
+    if matches!(config.rng_seed, RngSeed::Random) {
+        config.rng_seed = RngSeed::Fixed(PINNED_SEED);
+    }
+    config
 }
+
+/// The seed every suite draws from when `PROPTEST_RNG_SEED` is unset.
+const PINNED_SEED: u64 = 0x5eed_0268;
 
 /// The upper bound on a generated op sequence's length. Small enough to keep a
 /// single case cheap, long enough for a replay to exercise multi-commit state.
@@ -250,55 +263,15 @@ impl ModelGraph {
     }
 }
 
-/// Canonical fingerprint of the observable graph state — live nodes and
-/// relationships (with their tagged property maps), the commit timestamp, and
-/// the allocation counters — in the engine's own tagged value encoding
-/// ([`Value::to_json_tagged`]).
-///
-/// This is the single state representation for both suites. The tagged value
-/// encoding is the stronger of the two historical forms: it renders every
-/// [`Value`] canonically (normalising `NaN`, ±Infinity, signed zero) so values
-/// the WAL/checkpoint codecs legitimately normalise still compare by
-/// representation, whereas a `Debug` string depends on the value types'
-/// `Debug` impls.
+/// The canonical graph-state fingerprint, defined in `state_support` so the
+/// crash-model suite can use it without this module's strategy alphabet.
 ///
 /// Used by the WAL and recovery suites only; dead in the state-machine suite.
-#[allow(dead_code)]
-pub fn state_json(graph: &Graph) -> JsonValue {
-    let nodes: Vec<JsonValue> = graph
-        .all_node_ids()
-        .into_iter()
-        .map(|id| graph.node(id).expect("listed node is live"))
-        .map(|n| {
-            json!({
-                "id": n.id,
-                "labels": n.labels(),
-                "props": Value::map((*n.properties()).clone()).to_json_tagged(),
-            })
-        })
-        .collect();
-    let rels: Vec<JsonValue> = graph
-        .all_rel_ids()
-        .into_iter()
-        .map(|id| graph.rel(id).expect("listed relationship is live"))
-        .map(|r| {
-            json!({
-                "id": r.id,
-                "start": r.start,
-                "end": r.end,
-                "type": r.rel_type(),
-                "props": Value::map((*r.properties()).clone()).to_json_tagged(),
-            })
-        })
-        .collect();
-    json!({
-        "commit_ts": graph.commit_ts(),
-        "next_node_id": graph.next_node_id(),
-        "next_rel_id": graph.next_rel_id(),
-        "nodes": nodes,
-        "rels": rels,
-    })
-}
+#[allow(dead_code, unused_imports)]
+#[path = "../state_support/mod.rs"]
+mod state_support;
+#[allow(unused_imports)]
+pub use state_support::state_json;
 
 /// A `RedoOp` sequence of bounded length drawn from the graph-mutation
 /// alphabet described in the [module docs](self). This is the input a WAL

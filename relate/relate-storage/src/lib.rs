@@ -43,6 +43,7 @@ pub use codec::folder::{
 pub use codec::markdown::recorded_body_properties;
 pub use codec::markdown::MarkdownBodyProperties;
 pub use codec::open_config::CodecOpenConfig;
+pub(crate) use codec::target_codec::TargetCodec;
 pub use codec::vortex::shard_object_name;
 /// The Vortex shard codec's install hook (ADR-0665), compiled only behind
 /// the `vortex-store` feature (ADR-0703).
@@ -102,6 +103,8 @@ pub use vfs::{
     VfsEntryKind, VfsFile, VfsMeta, VfsOpen, BUNDLE_EXTENSION, LEGACY_BUNDLE_EXTENSION,
 };
 #[doc(hidden)]
+pub use wal::wal_data_bytes;
+#[doc(hidden)]
 pub use wal::ONTOLOGY_MAGIC;
 #[doc(hidden)]
 pub use wal::{check_payload_cap, MAGIC, MAX_RECORD_PAYLOAD};
@@ -118,16 +121,15 @@ pub struct StoreTarget {
     wal_prefix: String,
     pub(crate) native_root: Option<PathBuf>,
     wal_native: Option<PathBuf>,
-    pub(crate) codec: SnapshotCodecKind,
-    /// A folder store's one folder open (ADR-0834 §1, ADR-0877) — the
-    /// supplied codec's, or a markdown vault's over the built-in codec
-    /// ([`StoreTarget::settle_codec`]); `None` for every other store.
-    pub(crate) folder_open: Option<FolderOpen>,
+    pub(crate) codec: TargetCodec,
 }
 
 /// The destination-already-exists storage error (ADR-0161): the typed
 /// [`Error::DestinationExists`] refusal, whose one body rendering lives
 /// with the variant in `relate_core` (`destination_exists_text`).
+// The wasm32 build's bundle opens have no destination-exists admission
+// (no host paths), so the helper's native callers are the only ones.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn destination_exists(path: &Path) -> Error {
     Error::DestinationExists {
         verb: None,
@@ -139,6 +141,7 @@ pub(crate) fn destination_exists(path: &Path) -> Error {
 /// [`Error::StoreNotFound`] an existing-only open raises for a store
 /// that is not there — the twin of [`destination_exists`], whose one
 /// body rendering likewise lives with the variant in `relate_core`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn store_not_found(path: &Path) -> Error {
     Error::StoreNotFound {
         detail: Some(path.display().to_string()),
@@ -149,6 +152,7 @@ pub(crate) fn store_not_found(path: &Path) -> Error {
 /// `database not found: <path>` refusal the read-only bundle open, the
 /// cold store-info read and the bundle host's existing-entry admits
 /// share.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn missing_database(path: &Path) -> Error {
     Error::storage(format!("database not found: {}", path.display()))
 }
@@ -172,6 +176,14 @@ pub(crate) fn map_message(error: Error, f: impl FnOnce(String) -> String) -> Err
 /// message ([`map_message`]).
 pub(crate) fn storage_context(error: Error, context: impl std::fmt::Display) -> Error {
     map_message(error, |message| format!("{context}: {message}"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn join_or_resume<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    match handle.join() {
+        Ok(outcome) => outcome,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 /// How a filesystem URI opens its destination (ADR-0136 read-only,
@@ -331,6 +343,19 @@ pub fn parse_bundle_bytes_with_vfs(
     open_uri::bundle_store_target(vfs, requested, config)
 }
 
+/// The export destination of a `.rl` publish (ADR-0935): `publish` writes
+/// into a fresh writable in-memory bundle VFS — no host file, no lock —
+/// and the answer is that bundle's exact `.rl` container image, taken
+/// back out of the owned destination by move (the buffer the publish
+/// wrote, not a re-read copy). The one seam `Database::export_bundle`
+/// crosses, hidden like [`bundle_bytes_vfs`]: a public in-memory
+/// constructor and image accessor would name backings (a host file, the
+/// read-only bytes form) the export destination can never be.
+#[doc(hidden)]
+pub fn export_bundle_image(publish: impl FnOnce(Arc<BundleVfs>) -> Result<()>) -> Result<Vec<u8>> {
+    BundleVfs::export_bundle_image(publish)
+}
+
 /// The one mode-typed open entry: every [`OpenMode`] construction —
 /// the adopt-or-create, read-only, exclusive-create and ADR-0890
 /// existing-only opens — resolves here, beside a codec-specific
@@ -474,17 +499,14 @@ pub(crate) fn assemble_target(backing: StoreBacking, codec: SnapshotCodecKind) -
         native_root,
         wal_native,
     } = backing;
-    let mut target = StoreTarget {
+    StoreTarget {
         vfs,
         wal_vfs,
         wal_prefix,
         native_root,
         wal_native,
-        codec,
-        folder_open: None,
-    };
-    target.settle_codec(codec);
-    target
+        codec: TargetCodec::from_kind(codec),
+    }
 }
 
 /// Construct a read-only [`StoreTarget`] over `vfs` for `codec`: when the
@@ -561,7 +583,7 @@ pub fn adopt_native_default_wal(root: &Path) -> Result<()> {
 impl std::fmt::Debug for StoreTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoreTarget")
-            .field("codec", &self.codec)
+            .field("codec", &self.codec.kind())
             .field("native_root", &self.native_root)
             .finish()
     }
@@ -683,11 +705,11 @@ impl StoreTarget {
     /// The directory holding engine state — the codec's
     /// one typed layout fact ([`SnapshotCodecKind::engine_dir`]).
     pub fn engine_dir(&self) -> Option<&'static str> {
-        self.codec.engine_dir()
+        self.codec.kind().engine_dir()
     }
 
     pub fn snapshot_codec(&self) -> SnapshotCodecKind {
-        self.codec
+        self.codec.kind()
     }
 }
 

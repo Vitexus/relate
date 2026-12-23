@@ -242,7 +242,7 @@ fn profile_attributes_each_source_to_its_own_kind() {
     assert_eq!(facts.docs_scored, 5);
     assert!(facts.postings_read >= 5, "{facts:?}");
     assert_eq!(
-        facts.corpus_warm + facts.corpus_built,
+        facts.corpus_warm + facts.corpus_builds(),
         1,
         "one corpus resolve"
     );
@@ -449,24 +449,27 @@ fn the_wire_carries_the_records_and_the_decoder_reads_them() {
 
     // The typed decode, through the producer's own value form.
     let wire_value = relate_core::value_to_cypher(&node.to_value());
-    let decoded = plan_node_wire(&wire_value)
-        .metrics
-        .expect("a PROFILE node")
-        .combine;
+    let wire = plan_node_wire(&wire_value);
+    let decoded = &wire.metrics().expect("a PROFILE node").combine;
     assert_eq!(decoded.sources.len(), 2);
     assert_eq!(decoded.sources[0].source, "0");
-    assert_eq!(decoded.sources[0].index.as_deref(), Some("idx_exact"));
+    assert_eq!(decoded.sources[0].scan.index(), Some("idx_exact"));
     assert_eq!(decoded.sources[0].candidates, 1);
     assert_eq!(
         decoded.sources[0].scan,
-        PlanCombineSourceScan::Vector(PlanVectorScanWire {
-            value_scan: 1,
-            companion: 0,
-            filter_first: 1,
-        })
+        PlanCombineSourceScan::Vector {
+            index: "idx_exact".to_string(),
+            scan: PlanVectorScanWire {
+                value_scan: 1,
+                companion: 0,
+                filter_first: 1,
+            },
+        }
     );
-    let PlanCombineSourceScan::Fulltext(PlanFulltextScanWire { docs_scored, .. }) =
-        decoded.sources[1].scan
+    let PlanCombineSourceScan::Fulltext {
+        scan: PlanFulltextScanWire { docs_scored, .. },
+        ..
+    } = decoded.sources[1].scan
     else {
         panic!("the second source is the fulltext one");
     };
@@ -502,7 +505,7 @@ fn a_plain_fulltext_search_reports_its_work_facts() {
     .collect();
     assert_eq!(scans.len(), 1);
     assert_eq!(scans[0].docs_scored, 5);
-    assert_eq!(scans[0].corpus_warm + scans[0].corpus_built, 1);
+    assert_eq!(scans[0].corpus_warm + scans[0].corpus_builds(), 1);
     let combine = common::plan::find_node_where(common::plan::plan(&result), |node| {
         common::plan::metrics(node).is_some_and(|m| m.combine.ran())
     });

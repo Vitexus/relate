@@ -16,6 +16,7 @@ mod agent_vars;
 #[cfg(feature = "staging")]
 mod atomic_file;
 mod clone_cmd;
+mod colon;
 // The config directory (ADR-0079 §3's resolution): shared by telemetry's
 // state walk, the feedback consent record (ADR-0588), the extension
 // registry's discovery (ADR-0429 §6) and the eggs' first-run banner marker
@@ -31,6 +32,7 @@ mod exec_query;
 // The per-user base reads (`$HOME`, `%USERPROFILE%`, the absolute rule):
 // shared by the config directory (itself in every build) and the agent
 // catalog's `~` expansion.
+mod history;
 mod home_dir;
 // The usage(2)/runtime(1) exit split, stated once for every typed error
 // carrier (round 4, F-2-12): `--load`'s errors and the extension install
@@ -63,6 +65,7 @@ mod extensions;
 // they carry no feature and compile in every bundle; `main` gates each to
 // its mode.
 mod agent_feedback_cmd;
+mod agent_feedback_hint;
 mod feedback_cmd;
 mod lifecycle;
 // The feedback grant ask (ADR-0588 §3 as revised): one module for both ask
@@ -82,6 +85,7 @@ mod help;
 mod import_cmd;
 #[cfg(feature = "info")]
 mod info_cmd;
+mod param_cmd;
 mod params;
 mod parse_error;
 // The ADR-0199 statement-progress report: Position and Progress, the
@@ -177,39 +181,55 @@ const LICENSE: &str = "Apache 2.0 (binary)";
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // Parse once; the access slot's one resolution (ADR-0480) — the
-    // memory turn-into's mode implication included (LABS-903, ADR-0500) —
-    // is taken before the destructure moves the fields.
-    let flags = flags::parse(&args);
+    let flags::ParsedCli { agent, invocation } = flags::parse(&args);
 
-    // The product-rename guard (ADR-0517): a still-set CYPHERLITE_* name
-    // fails closed before any env-reading surface (telemetry, agent mode,
-    // the open path) can resolve it as unset.
     if let Err(e) = relate::reject_cypherlite_env() {
         print_error(format!("Error: {e}"));
         std::process::exit(1);
     }
     #[cfg(feature = "extensions")]
     relate_codec_host::register(flags::reserved_word);
+
+    let mut telemetry = telemetry::Telemetry::new();
+    let stdout_is_tty = io::stdout().is_terminal();
+
+    let agent_mode_resolved = agent_mode::effective_agent_mode_from_env(agent, stdout_is_tty);
+    let feedback_surface = match &agent_mode_resolved {
+        Ok(mode) => agent_mode::FeedbackSurface::of(*mode),
+        Err(_) => agent_mode::FeedbackSurface::Human,
+    };
+    if matches!(feedback_surface, agent_mode::FeedbackSurface::Agent) {
+        agent_feedback_hint::arm();
+    }
+
+    let flags = match invocation {
+        flags::Invocation::Help => {
+            exit_help(&mut telemetry, &help::top_level(feedback_surface));
+        }
+        flags::Invocation::Version { mode } => {
+            telemetry.deliver_backlog_at_exit();
+            telemetry.emit(telemetry::Event::Startup {
+                kind: telemetry::StartupKind::Version,
+            });
+            println!("{}", version_output(mode.as_ref()));
+            exit_flushed(&mut telemetry, 0);
+        }
+        flags::Invocation::Lifecycle(command) => {
+            lifecycle::run_lifecycle_command(*command, &mut telemetry, feedback_surface);
+        }
+        flags::Invocation::Session(flags) => *flags,
+    };
+
     let open_mode = flags.open_mode();
-    // The store target's one resolution, taken before the destructure
-    // moves the fields — `open_mode`'s own precedent: the absent slot is
-    // the in-memory default, stated once in `flags` (REL8-2959 keeps the
-    // slot an `Option` so "given" and "absent" stay distinct for the
-    // rider conflict).
     let db_path = flags.db_target().to_string();
-    let flags::Flags {
+    let flags::SessionFlags {
         db_path: _,
         access: _,
-        query,
-        explicit_query,
+        input,
         mode,
         no_header,
         pretty,
         timings,
-        show_version,
-        show_help,
-        lifecycle,
         assignments,
         snapshot_format,
         markdown_body_properties,
@@ -219,7 +239,6 @@ fn main() {
         vortex_store,
         preview,
         max_rows,
-        agent,
         width,
         timeout,
         load_csv_dir,
@@ -228,79 +247,12 @@ fn main() {
         namespace,
         load,
         classify,
+        history,
     } = flags;
 
-    // Telemetry handle (ADR-0079): resolves the opt-out layers; when
-    // disabled it touches nothing (no state file, no thread, no network).
-    // Constructed after argument parsing, so usage-error exits above need
-    // no telemetry; every exit path below flushes before exiting.
-    let mut telemetry = telemetry::Telemetry::new();
-
-    // stdout's terminal-ness is read once per run, before the decisions
-    // that need it (the feedback surface's mode resolution, then the
-    // agent-mode ladder's gate, the output mode and the pretty default) —
-    // one fact, one moment (the stdin classification below reads its own
-    // once, for the same reason).
-    let stdout_is_tty = io::stdout().is_terminal();
-
-    // The feedback surface this run has (ADR-0588 §3): the person's while
-    // agent mode is off, the agent's while it is on. The ladder resolves
-    // once, here — one read, one triage: the surface derives from the same
-    // Result the statement path later exits on. A bad RELATE_AGENT_MODE
-    // reads as the human surface here (help and the other no-side-effect
-    // exits never fail on it); the statement path's `resolve_or_exit`
-    // below is the one that fails loud (exit 2).
-    let agent_mode_resolved = agent_mode::effective_agent_mode_from_env(agent, stdout_is_tty);
-    let feedback_surface = match &agent_mode_resolved {
-        Ok(mode) => agent_mode::FeedbackSurface::of(*mode),
-        Err(_) => agent_mode::FeedbackSurface::Human,
-    };
-    // LABS-1736: the once-per-run feedback pointer reads this one fact, set
-    // from the one surface resolution so it can never disagree with the
-    // dispatch gates below.
-    agent_feedback_cmd::set_agent_run(matches!(
-        feedback_surface,
-        agent_mode::FeedbackSurface::Agent
-    ));
-
-    // Help wins over --version when both are set: `-h` breaks out of the
-    // parse loop the moment it is seen, exactly like the old mid-parse exit.
-    if show_help {
-        exit_help(&mut telemetry, &help::top_level(feedback_surface));
-    }
-
-    if show_version {
-        // A non-query exit (ADR-0615): its exit joins the drain, bounded,
-        // instead of killing it mid-POST — `--version` is also the
-        // installer's verification step, and a fresh install's first
-        // delivery window.
-        telemetry.deliver_backlog_at_exit();
-        telemetry.emit(telemetry::Event::Startup {
-            kind: telemetry::StartupKind::Version,
-        });
-        println!("{}", version_output(mode.as_ref()));
-        exit_flushed(&mut telemetry, 0);
-    }
-
-    // A rider riding a lifecycle command line — a query, a pre-verb
-    // access flag, or a pre-verb store flag — has already exited inside
-    // the lifecycle parse, between the help pre-scan and the sub-parser;
-    // see `rider_conflict`'s doc for the ADR-0306 §6 + REL8-2959 policy.
-    if let Some(cmd) = lifecycle {
-        lifecycle::run_lifecycle_command(cmd, &mut telemetry, feedback_surface);
-    }
-
-    // Stdin terminal-ness is read once per run so the classification below
-    // decides on one fact, read at one moment.
     let stdin_is_tty = is_terminal();
 
-    // The invocation is classified exactly once, here (ADR-0231): a bare
-    // form on piped or redirected stdin prints help and exits, so a
-    // scripted or harness-driven bare invocation never blocks; every other
-    // shape is the `Session` `run_relate` dispatches on. The telemetry
-    // `QuerySource` label is derived from that same `Session`, so the
-    // dispatch and the label can never disagree.
-    let session = match classify_session(query.as_deref(), explicit_query, stdin_is_tty) {
+    let session = match classify_session(&input, stdin_is_tty) {
         Some(session) => session,
         None => exit_help(&mut telemetry, &help::top_level(feedback_surface)),
     };
@@ -389,10 +341,7 @@ fn main() {
     // ADR-0703: the experimental store's opt-in (the flag exists
     // only in feature builds; `false` carries nothing).
     open.vortex_store = vortex_store;
-    // ADR-0719: the typed preview opt-in — the validated
-    // `--preview` list, unioned at the open with the variable
-    // and the store's `relate.yaml` declaration.
-    open.preview = preview;
+    open.preview = preview.features();
     knobs.apply(&mut open);
     let db_path = resolve_store(
         &db_path,
@@ -421,7 +370,7 @@ fn main() {
         mode.unwrap_or_else(|| default_mode(stdout_is_tty, agent_mode.is_on()));
     // The hint's prefill fact: a statement run's failures name the query
     // surface, the one visible command a statement run is.
-    agent_feedback_cmd::set_run_command("query");
+    agent_feedback_hint::set_run_command("query");
     run_relate(RunOpts {
         db_path: &db_path,
         session,
@@ -443,7 +392,10 @@ fn main() {
         timeout,
         // ADR-0773: the `query` verb's plan-only classification run.
         classify,
+        // ADR-0945: the flag, else RELATE_HISTORY, else the location rule.
+        history: history::HistorySetting::resolve(history),
         open,
+        preview: &preview,
         namespace,
         telemetry: &mut telemetry,
         query_ctx: QueryContext {
@@ -489,16 +441,14 @@ fn is_terminal() -> bool {
 /// `query` with no STATEMENT runs; a statement (positional or `-c`) is a
 /// oneshot either way. Pure so the decision table is unit-testable without
 /// a PTY.
-fn classify_session(
-    query: Option<&str>,
-    explicit_query: bool,
-    stdin_is_tty: bool,
-) -> Option<Session<'_>> {
-    match (query, explicit_query, stdin_is_tty) {
-        (Some(q), _, _) => Some(Session::Oneshot(q)),
-        (None, _, true) => Some(Session::Repl),
-        (None, true, false) => Some(Session::Stdin),
-        (None, false, false) => None,
+fn classify_session(input: &flags::SessionInput, stdin_is_tty: bool) -> Option<Session<'_>> {
+    match (input, stdin_is_tty) {
+        (flags::SessionInput::Statement(q), _) => Some(Session::Oneshot(q)),
+        (flags::SessionInput::Bare | flags::SessionInput::ExplicitQuery, true) => {
+            Some(Session::Repl)
+        }
+        (flags::SessionInput::ExplicitQuery, false) => Some(Session::Stdin),
+        (flags::SessionInput::Bare, false) => None,
     }
 }
 
@@ -645,7 +595,7 @@ pub(crate) fn print_error(msg: impl std::fmt::Display) {
     // call owns its gate and latch (see `agent_feedback_cmd`). This sink
     // holds no classified code, so the prefill carries the run's command
     // word alone; the classified report paths pass their own code.
-    agent_feedback_cmd::write_hint(&mut io::stderr(), None);
+    agent_feedback_hint::write_hint(&mut io::stderr(), None);
 }
 
 /// The sanitized stderr line for a success or notice announcement —
@@ -665,6 +615,23 @@ pub(crate) fn print_advisory_note(note: Option<&str>) {
     if let Some(note) = note {
         print_notice(note);
     }
+}
+
+pub(crate) fn open_cli_database(
+    uri: &str,
+    options: relate::OpenOptions,
+    parsed_preview: Option<&relate::ParsedPreview>,
+) -> relate::Result<relate::Database> {
+    let db = relate::Database::open_with(uri, options)?;
+    if let Some(parsed) = parsed_preview {
+        for warning in parsed.warnings() {
+            print_notice(warning);
+        }
+    }
+    for warning in db.preview_warnings() {
+        print_notice(warning);
+    }
+    Ok(db)
 }
 
 /// [`print_error`]'s writer form: the one sanitized rendering of a

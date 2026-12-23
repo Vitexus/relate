@@ -22,7 +22,8 @@ fn used_bytes_matches_live_walk_after_mutate_and_delete() {
     assert!(g.used_bytes() > 0);
 
     g.begin_write().unwrap();
-    g.set_property_node(a, "name", Value::String("x".into()));
+    g.set_property_node(a, "name", Value::String("x".into()))
+        .unwrap();
     g.commit_write();
     assert_eq!(g.used_bytes(), g.accounted_bytes());
 
@@ -32,10 +33,36 @@ fn used_bytes_matches_live_walk_after_mutate_and_delete() {
     assert_eq!(g.used_bytes(), g.accounted_bytes());
 }
 
-/// A relationship stored as `Other` stays in property vectors when a later
-/// `SET` makes the map look like `{id, amount, ts}`. `RelPayload` never
-/// demotes `Other` to `Triple`, so the estimate and the incremental charge
-/// have to keep those vectors or `used_bytes` falls behind the live walk.
+/// A node's property record is charged at its byte length: the account of a
+/// node is the same node's bare account plus the record, whose handle sits
+/// inside the version stride.
+#[test]
+fn a_node_record_is_charged_at_its_record_length() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let bare = g.create_node(vec!["P".into()], BTreeMap::new()).unwrap();
+    let props = BTreeMap::from([
+        ("name".into(), Value::String("abcdefghij".into())),
+        ("n".into(), Value::Int(7)),
+    ]);
+    let full = g.create_node(vec!["P".into()], props).unwrap();
+    g.commit_write();
+
+    let charge = crate::memory::IndexCharge::default();
+    let account = |id| {
+        let chain = g.nodes.get(&id).unwrap();
+        let live = chain.last().live;
+        crate::memory::live_node_account_live(live, &g.interner, &charge)
+    };
+    let record_len = g.nodes.get(&full).unwrap().last().live.props.record_len();
+    assert!(record_len > 0);
+    assert_eq!(account(full), account(bare) + record_len);
+    assert_eq!(g.used_bytes(), g.accounted_bytes());
+}
+
+/// A relationship created with partial keys and updated via `SET` to hold
+/// `{id, amount, ts}` (and another created directly with `{id, amount, ts}`)
+/// must both estimate and charge the exact packed-record delta (ADR-1007).
 #[test]
 fn other_rel_that_gains_triple_keys_stays_on_the_floor() {
     let g = Graph::default();
@@ -68,6 +95,7 @@ fn other_rel_that_gains_triple_keys_stays_on_the_floor() {
     assert_eq!(g.used_bytes(), g.accounted_bytes());
     assert_eq!(g.used_bytes() as i64 - before as i64, estimate);
 
+    let _pin = g.pin_now().unwrap();
     let before = g.used_bytes();
     let set_again = vec![RedoOp::SetRelProp {
         id: 1,
@@ -101,14 +129,15 @@ fn other_rel_that_gains_triple_keys_stays_on_the_floor() {
 }
 
 /// The once-per-walk seeded-mate protocol, stated once for every
-/// dense-span family: the crossing estimate advances the seed, the mate
-/// estimated from that advance pays no rung the walk reserved, the mate
-/// still pays its own record, and no estimate ever moves the seed. A test
-/// supplies only the ops — which family's rung they cross is its business —
-/// and asserts the megabyte-scale gap on the returned totals. (Every
-/// message stays value-free: CodeQL's cleartext-logging heuristic reads the
-/// `*_account` accounting helpers as sensitive, and an interpolated byte
-/// count is the one sink that trips it.)
+/// paged-span family: the crossing estimate advances the seed, the mate
+/// estimated from that advance pays no page or directory rung the walk
+/// reserved, the mate still pays its own record, and no estimate ever
+/// moves the seed. A test supplies only the ops — which family's rung
+/// they cross is its business — and asserts the page-scale gap on the
+/// returned totals. (Every message stays value-free: CodeQL's
+/// cleartext-logging heuristic reads the `*_account` accounting helpers
+/// as sensitive, and an interpolated byte count is the one sink that
+/// trips it.)
 fn seeded_mate_gain(g: &Graph, crossing: &[RedoOp], mate: &[RedoOp]) -> (i64, i64) {
     let seed = g.dense_spans();
     // Each estimate derives its own ADR-0439 term — the walk's own
@@ -140,12 +169,12 @@ fn seeded_mate_gain(g: &Graph, crossing: &[RedoOp], mate: &[RedoOp]) -> (i64, i6
     (seeded.total, fresh.total)
 }
 
-/// A dense growth rung is charged once per admission walk, never once per
+/// A paged growth rung is charged once per admission walk, never once per
 /// estimate: the walk's advanced spans seed the next estimate, so a create
-/// placing an id inside the rung an earlier create of the same walk already
-/// reserved prices no span growth — where a fresh estimate from the
-/// committed span, which cannot advance mid-walk, re-charges the whole
-/// rung (megabyte-scale at these ids).
+/// placing an id inside the page rung an earlier create of the same walk
+/// already reserved prices no span growth — where a fresh estimate from the
+/// committed span, which cannot advance mid-walk, re-charges the directory
+/// and page rung (page-scale at these ids, ADR-1024).
 #[test]
 fn seeded_spans_price_a_mate_inside_the_reserved_rung() {
     let g = Graph::default();
@@ -164,19 +193,19 @@ fn seeded_spans_price_a_mate_inside_the_reserved_rung() {
     };
     let (seeded, fresh) = seeded_mate_gain(&g, &rel(60_000), &rel(60_001));
     assert!(
-        fresh - seeded > 1024 * 1024,
-        "the re-charged chain rung is megabyte-scale"
+        fresh - seeded > 16 * 1024,
+        "the re-charged chain page rung is multi-kilobyte"
     );
 }
 
-/// The adjacency tier's dense rungs follow the same one-charge-per-walk
-/// protocol: a rel create placing an endpoint inside the adjacency rung an
-/// earlier create of the same walk reserved prices no adjacency growth —
-/// where a fresh estimate from the committed span, which cannot advance
-/// mid-walk, re-charges the whole rung (the endpoints sit at ids no
-/// committed adjacency entry covers, so only the adjacency term differs
-/// between the two estimates; the rel ids stay low so the chain spans do
-/// not).
+/// The adjacency tier's paged rungs follow the same one-charge-per-walk
+/// protocol: a rel create placing an endpoint inside the adjacency page
+/// rung an earlier create of the same walk reserved prices no adjacency
+/// growth — where a fresh estimate from the committed span, which cannot
+/// advance mid-walk, re-charges the directory and page rung (the endpoints
+/// sit at ids no committed adjacency entry covers, so only the adjacency
+/// term differs between the two estimates; the rel ids stay low so the
+/// chain spans do not).
 #[test]
 fn seeded_adjacency_spans_price_a_mate_inside_the_reserved_rung() {
     let g = Graph::default();
@@ -194,8 +223,8 @@ fn seeded_adjacency_spans_price_a_mate_inside_the_reserved_rung() {
     };
     let (seeded, fresh) = seeded_mate_gain(&g, &rel(1, 60_000), &rel(2, 60_001));
     assert!(
-        fresh - seeded > 1024 * 1024,
-        "the re-charged adjacency rung is megabyte-scale"
+        fresh - seeded > 16 * 1024,
+        "the re-charged adjacency page rung is multi-kilobyte"
     );
 }
 
@@ -347,6 +376,7 @@ fn estimate_redo_delta_is_exact_for_ddl_mixed_with_writes() {
             properties: relate_core::PropertyMap::share(title("Middlemarch")),
         },
     ];
+    let _pin = g.pin_now().unwrap();
     let estimate = g.estimate_redo_delta(&ops).total;
     g.apply_redo(ops, g.commit_ts() + 1).unwrap();
     assert_eq!(g.used_bytes(), g.accounted_bytes());
@@ -443,17 +473,12 @@ fn floor_reserves_node_ring_edge_and_dense_node() {
     let node = g.nodes.get(&hub).unwrap();
     assert!(node.is_inline());
     let live = node.last().live;
-    assert_eq!(live.labels.len(), 1);
-    assert_eq!(live.labels.capacity(), crate::memory::reserved_len(1));
+    // The record holds a 4-byte set id; the set's own ids live once in the
+    // interner's table (ADR-0900 decision 7), charged there, not per node.
+    let live_labels = live.label_ids(&g.interner);
+    assert_eq!(live_labels.len(), 1);
+    assert_eq!(g.interner.label_name(live_labels[0]), "Dense");
     assert_eq!(live.props.len(), 1);
-    assert_eq!(
-        live.props.key_capacity(),
-        crate::memory::reserved_len(live.props.len())
-    );
-    assert_eq!(
-        live.props.val_capacity(),
-        crate::memory::reserved_len(live.props.len())
-    );
 
     let ring = g.out_side().delta().get(&ring_a).unwrap();
     assert_eq!(ring.chunks.len(), 1);
@@ -645,4 +670,24 @@ fn wholesale_build_clamps_at_the_span_length_wall() {
     let before = g.out_side().sealed().arena_bytes();
     g.out_side().sealed().compact();
     assert_eq!(g.out_side().sealed().arena_bytes(), before);
+}
+
+/// ADR-0929 on a packed record: a node created from a 10-property map holds
+/// an exactly sized record, and the incremental account stays on the live
+/// walk through a later `SET`.
+#[test]
+fn a_created_node_holds_an_exact_record_and_the_account_follows() {
+    let g = Graph::default();
+    let props: BTreeMap<String, Value> =
+        (0..10).map(|i| (format!("p{i}"), Value::Int(i))).collect();
+    g.begin_write().unwrap();
+    let a = g.create_node(vec!["N".into()], props).unwrap();
+    g.commit_write();
+    assert_eq!(g.used_bytes(), g.accounted_bytes());
+    assert_eq!(g.nodes.get(&a).unwrap().last().live.props.len(), 10);
+
+    g.begin_write().unwrap();
+    g.set_property_node(a, "p10", Value::Int(10)).unwrap();
+    g.commit_write();
+    assert_eq!(g.used_bytes(), g.accounted_bytes());
 }

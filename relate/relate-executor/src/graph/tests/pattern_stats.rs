@@ -165,7 +165,9 @@ fn sampled_contains_extrapolates_the_fraction_within_a_band() {
     g.commit_write();
     let rows = match g.pattern_contains_rows("Half", "name", "Copernicus") {
         ContainsCount::SampleScan { rows, .. } => rows,
-        other => panic!("expected the sampled estimate, got {other:?}"),
+        other @ ContainsCount::TextIndex(_) => {
+            panic!("expected the sampled estimate, got {other:?}")
+        }
     };
     // The sample's match share extrapolates to total/2; a bound-sized
     // sample's noise is orders of magnitude inside [total/4, 3*total/4].
@@ -822,12 +824,16 @@ fn any_degree_tail_is_the_highest_tail_across_labels_and_types() {
     g.commit_write();
 
     // Per type: the highest label's tail (Big's 16, not Small's 1).
-    assert_eq!(g.pattern_type_degree_tail("R"), Some(16));
-    assert_eq!(g.pattern_type_degree_tail("S"), Some(2));
+    let id = |name: &str| g.interner.rel_type_id(name).unwrap();
+    assert_eq!(g.pattern_type_degree_tail_by_id(id("R")), Some(16));
+    assert_eq!(g.pattern_type_degree_tail_by_id(id("S")), Some(2));
     // Any type: the per-type maxima summed (floors on the same scale).
     assert_eq!(g.pattern_any_degree_tail(), Some(18));
-    // A type never written answers None, not zero.
-    assert_eq!(g.pattern_type_degree_tail("NEVER"), None);
+    // A type never written holds no histogram entry: None, not zero.
+    assert_eq!(
+        g.pattern_type_degree_tail_by_id(g.interner.intern_rel_type("NEVER")),
+        None
+    );
     // No histogram at all: None.
     assert_eq!(Graph::default().pattern_any_degree_tail(), None);
 }
@@ -857,12 +863,13 @@ fn degree_moments_sum_the_selected_histograms() {
             .unwrap();
     }
     g.commit_write();
-    let id = |name: &str| g.interner.get_id(name).unwrap();
+    let label = |name: &str| g.interner.label_id(name).unwrap();
+    let id = |name: &str| g.interner.rel_type_id(name).unwrap();
     let moments = |sum, sum_sq| DegreeMoments { sum, sum_sq };
 
     // (Big, R): one node in [16, 31]: mean 23, mean square (256 + 496 + 961) / 3.
     assert_eq!(
-        g.pattern_degree_moments(Some(id("Big")), Some(&[id("R")])),
+        g.pattern_degree_moments(Some(label("Big")), Some(&[id("R")])),
         moments(23, 571)
     );
     // Every label of R adds Small's degree-1 node.
@@ -873,7 +880,7 @@ fn degree_moments_sum_the_selected_histograms() {
     // Untyped: Big's S bucket joins (one node in [2, 3]: 2, (4 + 6 + 9) / 3)
     // and the one node's two types cross: (23 + 2)^2 - 23^2 - 2^2 = 92.
     assert_eq!(
-        g.pattern_degree_moments(Some(id("Big")), None),
+        g.pattern_degree_moments(Some(label("Big")), None),
         moments(25, 577 + 92)
     );
     // No histogram entry: zero moments.
@@ -905,19 +912,20 @@ fn in_degree_sum_reads_the_pair_counts_end_side() {
     g.create_rel(hub, bare, "R".into(), BTreeMap::new())
         .unwrap();
     g.commit_write();
-    let id = |name: &str| g.interner.get_id(name).unwrap();
+    let label = |name: &str| g.interner.label_id(name).unwrap();
+    let id = |name: &str| g.interner.rel_type_id(name).unwrap();
 
     assert_eq!(
-        g.pattern_in_degree_sum(Some(id("Leaf")), Some(&[id("R")])),
+        g.pattern_in_degree_sum(Some(label("Leaf")), Some(&[id("R")])),
         4
     );
     assert_eq!(
-        g.pattern_in_degree_sum(Some(id("Leaf")), Some(&[id("S")])),
+        g.pattern_in_degree_sum(Some(label("Leaf")), Some(&[id("S")])),
         1
     );
-    assert_eq!(g.pattern_in_degree_sum(Some(id("Leaf")), None), 5);
+    assert_eq!(g.pattern_in_degree_sum(Some(label("Leaf")), None), 5);
     assert_eq!(g.pattern_in_degree_sum(None, Some(&[id("R")])), 4);
     // The source side has none: the pair counts' end is the hub's never.
-    assert_eq!(g.pattern_in_degree_sum(Some(id("Hub")), None), 0);
+    assert_eq!(g.pattern_in_degree_sum(Some(label("Hub")), None), 0);
     assert_eq!(Graph::default().pattern_in_degree_sum(None, None), 0);
 }

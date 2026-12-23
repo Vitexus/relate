@@ -13,8 +13,9 @@ name: Release notes
 #     runs after Create Release has published the GitHub release and its
 #     assets. Called runs always publish (`publish: true`) and never post to
 #     Slack inline (`slack: false`, ADR-0465): the payload is uploaded as the
-#     release-notes-slack-payload artifact for the release run's final
-#     slack-announce job. The chaining is explicit because release.yml
+#     versioned `release-notes-slack-payload-v<version>` artifact for the
+#     standalone `slack-announce.yml` workflow. The chaining is explicit
+#     because release.yml
 #     publishes via softprops/action-gh-release
 #     with the default GITHUB_TOKEN, and GitHub suppresses downstream workflow
 #     runs for GITHUB_TOKEN-triggered events — a `release: [published]`
@@ -37,8 +38,8 @@ name: Release notes
 #   post needs `publish=true` AND `slack=true`: the `workflow_call` chain
 #   from release.yml passes `publish: true, slack: false` (ADR-0465) — it
 #   posts nothing inline, uploading slack-payload.json as the
-#   release-notes-slack-payload artifact for the release run's final
-#   slack-announce job — while a `publish=true` dispatch posts inline unless
+#   `release-notes-slack-payload-v<version>` artifact for `slack-announce.yml`
+#   — while a `publish=true` dispatch posts inline unless
 #   the operator sets `slack: false`.
 #
 # Contract: ADR-0124, amended by ADR-0618 (the harvested corpus input,
@@ -112,10 +113,10 @@ permissions:
 # would duplicate the Slack post and lose one run's body update.
 # Both paths carry the version as bare semver (`0.8.0`) via the `version`
 # input, so the group key normalizes to the `v`-prefixed tag shape through
-# format('v{0}', ...). The release run's final `slack-announce` job (ADR-0465)
-# carries the same group string: every run or job that can POST the
+# format('v{0}', ...). The standalone `slack-announce.yml` workflow
+# carries the same group string: every run that can POST the
 # non-idempotent payload — an inline-posting release-notes run or the
-# deferred announce job — serializes in this one group.
+# deferred announce workflow — serializes in this one group.
 concurrency:
   group: release-notes-${{ format('v{0}', inputs.version) }}
   cancel-in-progress: false
@@ -136,7 +137,13 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
@@ -170,8 +177,8 @@ jobs:
           # publishing standalone run keeps ADR-0124's behavior. The
           # workflow_call chain from release.yml passes `slack: false`
           # (ADR-0465): the generate run posts nothing inline — it uploads
-          # the payload as an artifact and the release pipeline's final
-          # slack-announce job posts it after the whole pipeline is green.
+          # the payload as a versioned artifact and `slack-announce.yml`
+          # posts it after `relate-web` deploys `releases.json`.
           SLACK="${INPUT_SLACK:-true}"
           echo "SLACK=${SLACK}" >> "$GITHUB_ENV"
           echo "[release-notes] SLACK=${SLACK}"
@@ -228,6 +235,21 @@ jobs:
           .github/scripts/release-notes-corpus.sh \
             "${PREV_TAG}" "${RELEASE_TAG}" target/release-notes/corpus.md
           echo "[release-notes] usage corpus: $(wc -l < target/release-notes/corpus.md) lines"
+
+      - name: Build the reporter thank-you block
+        # Deterministic, no model: the people whose issues were closed as
+        # completed in the tag range, by handle and issue number
+        # (release-notes-thanks.sh). Built here in the trusted zone, into
+        # RUNNER_TEMP — outside target/release-notes/, the one directory
+        # the agent may write — and appended to the notes at the prepend
+        # step, so the agent can neither edit it nor see it, and no issue
+        # title reaches the release body.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          .github/scripts/release-notes-thanks.sh \
+            "${PREV_TAG}" "${RELEASE_TAG}" "${RUNNER_TEMP}/thanks.md"
+          cat "${RUNNER_TEMP}/thanks.md"
 
       - name: Verify Fireworks API key
         env:
@@ -310,12 +332,11 @@ jobs:
           fi
           # Hard-fail when this run is the announce leg's producer
           # (ADR-0465): PUBLISH=true with slack=false uploads the payload
-          # for the release run's final slack-announce job, whose POST is
-          # the pipeline's last step — a missing or empty payload would
-          # surface only there, after the whole tail went green, with no
-          # regenerate step behind it. Existence only: the JSON-shape
+          # for `slack-announce.yml`, whose POST runs after `relate-web`
+          # deploys — a missing or empty payload would surface only there,
+          # with no regenerate step behind it. Existence only: the JSON-shape
           # validation stays in release-notes-slack.sh, which the announce
-          # job runs — not duplicated here. Every other path keeps the
+          # workflow runs — not duplicated here. Every other path keeps the
           # tolerant handling: a dry run (publish=false) only prints, and a
           # manual inline post (publish=true, slack=true) is fail-closed by
           # the script's own active-leg check.
@@ -399,8 +420,8 @@ jobs:
       - name: Post to Slack
         # Inline post only on a run that both publishes and posts inline: the
         # workflow_call chain from release.yml passes `slack: false` (the
-        # release pipeline's final slack-announce job posts the uploaded
-        # artifact after the whole pipeline is green, ADR-0465), and a dry run
+        # standalone slack-announce.yml workflow posts the uploaded versioned
+        # artifact after relate-web deploys), and a dry run
         # (publish=false) never posts. The script's own PUBLISH check below
         # stays as the second gate on the same decision.
         if: env.PUBLISH == 'true' && env.SLACK == 'true'
@@ -422,14 +443,21 @@ jobs:
           # text policy: body file + notes file in, merged body file out. The
           # workflow keeps the gh release view/edit orchestration.
           gh release view "${RELEASE_TAG}" --json body -q '.body' > /tmp/current-body.md
-          .github/scripts/release-notes-prepend.sh /tmp/current-body.md target/release-notes/notes.md /tmp/release-body.md
+          # The reporter thank-you block (possibly empty) closes the
+          # generated notes; the prepend script sees one notes file.
+          cp target/release-notes/notes.md /tmp/notes-with-thanks.md
+          if [ -s "${RUNNER_TEMP}/thanks.md" ]; then
+            printf '\n' >> /tmp/notes-with-thanks.md
+            cat "${RUNNER_TEMP}/thanks.md" >> /tmp/notes-with-thanks.md
+          fi
+          .github/scripts/release-notes-prepend.sh /tmp/current-body.md /tmp/notes-with-thanks.md /tmp/release-body.md
           gh release edit "${RELEASE_TAG}" --notes-file /tmp/release-body.md
           echo "[release-notes] GitHub release ${RELEASE_TAG} updated"
 
-      - name: Upload Slack payload for the announce job
+      - name: Upload Slack payload for the announce workflow
         # The exact complement of the inline post above: a run that does not
-        # post inline hands the payload to the release pipeline's final
-        # slack-announce job (ADR-0465) as a workflow artifact. The chained
+        # post inline hands the payload to the standalone slack-announce.yml
+        # workflow as a versioned workflow artifact. The chained
         # release.yml call (publish=true, slack=false) always lands here, and
         # so does every dry run — whose payload is then inspectable from the
         # run page without re-running the agent. upload-artifact's default
@@ -438,5 +466,5 @@ jobs:
         if: env.PUBLISH != 'true' || env.SLACK != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-notes-slack-payload
+          name: release-notes-slack-payload-v${{ env.RELEASE_VERSION }}
           path: target/release-notes/slack-payload.json

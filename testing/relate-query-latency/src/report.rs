@@ -11,6 +11,10 @@ use crate::load::LoadReport;
 use crate::run::{QueryOutcome, Status};
 use crate::Result;
 
+mod host_probe;
+
+pub use host_probe::detect_cpu_model;
+
 /// Bumped when a field changes meaning or disappears.
 pub const SCHEMA: u32 = 1;
 
@@ -33,7 +37,7 @@ pub struct Report {
     /// The process's peak RSS, or `null` when no sample was available
     /// (unsupported platform, or the platform query failed).
     pub peak_rss_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_model: Option<String>,
     pub queries: Vec<QueryOutcome>,
 }
@@ -139,7 +143,7 @@ pub(crate) fn build_kind() -> &'static str {
 /// Write `value` as pretty JSON with a trailing newline, creating the
 /// report's parent directories — the one writer every report delegates
 /// to.
-pub(crate) fn write_pretty_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
+pub fn write_pretty_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("creating {}: {e}", parent.display()))?;
@@ -164,49 +168,6 @@ pub fn git_state() -> Git {
         commit: run(&["rev-parse", "HEAD"]),
         dirty: run(&["status", "--porcelain", "--untracked-files=no"]).map(|s| !s.is_empty()),
     }
-}
-
-/// Normalize raw CPU model text by stripping and collapsing whitespace.
-pub fn normalize_cpu_model(raw: &str) -> Option<String> {
-    let trimmed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
-}
-
-/// Detect the host CPU model name, trimmed and whitespace-collapsed.
-pub fn detect_cpu_model() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(content) = std::fs::read_to_string("/proc/cpuinfo") {
-            for line in content.lines() {
-                if line.starts_with("model name") {
-                    if let Some((_, model)) = line.split_once(':') {
-                        if let Some(norm) = normalize_cpu_model(model) {
-                            return Some(norm);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(output) = std::process::Command::new("sysctl")
-            .args(["-n", "machdep.cpu.brand_string"])
-            .output()
-        {
-            if output.status.success() {
-                let s = String::from_utf8_lossy(&output.stdout);
-                if let Some(norm) = normalize_cpu_model(&s) {
-                    return Some(norm);
-                }
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -288,16 +249,6 @@ mod tests {
         );
         assert!(v["queries"][0].get("detail").is_none());
         assert!(v.get("cpu_model").is_none());
-    }
-
-    #[test]
-    fn normalize_cpu_model_collapses_whitespace_and_rejects_empty() {
-        assert_eq!(normalize_cpu_model("   "), None);
-        assert_eq!(normalize_cpu_model(""), None);
-        assert_eq!(
-            normalize_cpu_model("  AMD   EPYC  7763 \n 64-Core   Processor  "),
-            Some("AMD EPYC 7763 64-Core Processor".into())
-        );
     }
 
     #[test]

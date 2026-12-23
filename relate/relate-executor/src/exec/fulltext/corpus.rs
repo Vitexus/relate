@@ -5,16 +5,17 @@
 //! the graph cache declines an older snapshot. The corpus builder lives in the
 //! sibling `corpus_build` module (ADR-0832).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use super::corpus_build::build_corpus;
+use super::corpus_build::{build_corpus, BuildWork};
 use super::Analyzer;
 use crate::exec::kernels::memo::MemoLedger;
 use crate::fulltext_corpus::{Corpus, FulltextCorpusKey};
 #[cfg(test)]
 use crate::fulltext_corpus::{CorpusField, FieldStats, TermPostings};
+use crate::graph::{CacheBuild, CacheServe};
 use crate::metrics::MemoCounters;
 use crate::overlay::ExecGraph;
 use crate::recency::RecencySlots;
@@ -107,18 +108,9 @@ impl CorpusMemo {
     ) -> relate_core::Result<Arc<Corpus>> {
         let key = FulltextCorpusKey::from_detail(detail, index);
         let (corpus, source) = self.resolve(graph, detail, index, key)?;
-        // The one PROFILE fact (ADR-0897 §9) of this resolve, from the
-        // typed provenance the resolver returned.
-        crate::exec::count_fulltext_scan(|| match source {
-            CorpusSource::Warm => crate::metrics::FulltextScanCounters {
-                corpus_warm: 1,
-                ..Default::default()
-            },
-            CorpusSource::Built => crate::metrics::FulltextScanCounters {
-                corpus_built: 1,
-                ..Default::default()
-            },
-        });
+        // The one PROFILE fact (ADR-0897 §9, ADR-0930) of this resolve,
+        // from the typed provenance the resolver returned.
+        crate::exec::count_fulltext_scan(|| source.counters());
         Ok(corpus)
     }
 
@@ -130,18 +122,14 @@ impl CorpusMemo {
         key: FulltextCorpusKey,
     ) -> relate_core::Result<(Arc<Corpus>, CorpusSource)> {
         if graph.has_no_pending_writes() {
-            // Whether the graph cache's build closure ran: local to this
-            // call, read once the cache answers.
-            let built = Cell::new(false);
-            if let Some(corpus) =
+            if let Some((corpus, served)) =
                 graph
                     .base()
                     .cached_fulltext_corpus(&key, graph.snapshot_ts(), || {
-                        built.set(true);
                         build_corpus(graph, detail, index)
                     })?
             {
-                return Ok((corpus, CorpusSource::of_build(built.get())));
+                return Ok((corpus, CorpusSource::of_cache(served)));
             }
         }
         self.statement_corpus(graph, detail, index, key)
@@ -168,12 +156,13 @@ impl CorpusMemo {
         // rides back uncached and unmeasured; a kept slot settles both
         // meters by the one comparison — the new corpus against the
         // evicted refund.
-        let corpus = Arc::new(build_corpus(graph, detail, index)?);
+        let (corpus, work) = build_corpus(graph, detail, index)?;
+        let corpus = Arc::new(corpus);
         if !state
             .ledger
             .admits(state.ledger.charged(), state.ledger.table_ceiling())
         {
-            return Ok((corpus, CorpusSource::Built));
+            return Ok((corpus, CorpusSource::Statement(work)));
         }
         let bytes = corpus.heap_bytes() as u64;
         let refund = state
@@ -187,25 +176,53 @@ impl CorpusMemo {
         // The one settle (`MemoLedger::settle`): both meters move by the
         // net of the new corpus over the evicted refund.
         state.ledger.settle(graph, bytes, refund);
-        Ok((corpus, CorpusSource::Built))
+        Ok((corpus, CorpusSource::Statement(work)))
     }
 }
 
-/// How one corpus resolve was served: from a cache or memo (`Warm`) or by
-/// building the corpus (`Built`) — the provenance PROFILE counts
-/// (ADR-0897 §9).
+/// How one corpus resolve was served: from a cache or memo (`Warm`), or by
+/// a build — in the shared graph cache from an empty slot (`Cold`), in it
+/// after a write outdated the slot (`Rebuilt`), or by the statement
+/// itself (`Statement`) — the provenance PROFILE counts (ADR-0897 §9,
+/// ADR-0930). A build carries the work it did.
 #[derive(Clone, Copy)]
 enum CorpusSource {
     Warm,
-    Built,
+    Cold(BuildWork),
+    Rebuilt(BuildWork),
+    Statement(BuildWork),
 }
 
 impl CorpusSource {
-    fn of_build(built: bool) -> Self {
-        if built {
-            Self::Built
-        } else {
-            Self::Warm
+    /// The provenance of a graph-cache answer.
+    fn of_cache(served: CacheServe<BuildWork>) -> Self {
+        match served {
+            CacheServe::Hit => Self::Warm,
+            CacheServe::Built(CacheBuild::Cold, work) => Self::Cold(work),
+            CacheServe::Built(CacheBuild::Rebuild, work) => Self::Rebuilt(work),
+        }
+    }
+
+    /// The one-resolve delta this provenance adds to the PROFILE group.
+    fn counters(self) -> crate::metrics::FulltextScanCounters {
+        use crate::metrics::FulltextScanCounters as C;
+        match self {
+            Self::Warm => C {
+                corpus_warm: 1,
+                ..C::default()
+            },
+            Self::Cold(work) => work.fold_into(C {
+                corpus_cold: 1,
+                ..C::default()
+            }),
+            Self::Rebuilt(work) => work.fold_into(C {
+                corpus_rebuilt: 1,
+                ..C::default()
+            }),
+            Self::Statement(work) => work.fold_into(C {
+                corpus_statement_built: 1,
+                ..C::default()
+            }),
         }
     }
 }
@@ -245,6 +262,68 @@ mod tests {
             .iter()
             .map(|slot| slot.charged)
             .sum()
+    }
+
+    /// ADR-0930: each provenance adds exactly its own counter plus the
+    /// build's work, and a warm serve adds no build work.
+    #[test]
+    fn each_corpus_provenance_counts_its_own_outcome() {
+        use crate::metrics::FulltextScanCounters as C;
+        let work = BuildWork {
+            documents: 7,
+            enumerate_ns: 1,
+            read_tokenize_ns: 2,
+            assemble_ns: 3,
+        };
+        let built = |counts: C| C {
+            corpus_documents: 7,
+            build_enumerate_ns: 1,
+            build_read_tokenize_ns: 2,
+            build_assemble_ns: 3,
+            ..counts
+        };
+        assert_eq!(
+            CorpusSource::Warm.counters(),
+            C {
+                corpus_warm: 1,
+                ..C::default()
+            }
+        );
+        assert_eq!(
+            CorpusSource::Cold(work).counters(),
+            built(C {
+                corpus_cold: 1,
+                ..C::default()
+            })
+        );
+        assert_eq!(
+            CorpusSource::Rebuilt(work).counters(),
+            built(C {
+                corpus_rebuilt: 1,
+                ..C::default()
+            })
+        );
+        assert_eq!(
+            CorpusSource::Statement(work).counters(),
+            built(C {
+                corpus_statement_built: 1,
+                ..C::default()
+            })
+        );
+    }
+
+    /// ADR-0930: a disarmed resolve records nothing — the counting entry
+    /// never evaluates the provenance's counters.
+    #[test]
+    fn a_disarmed_resolve_records_no_corpus_facts() {
+        crate::exec::disarm_store_profiling();
+        let before = crate::exec::fulltext_scan_counters();
+        with_fallback_memo(|graph, memo| {
+            memo.corpus(graph, &detail("a"), Analyzer::Standard)
+                .unwrap();
+        });
+        assert_eq!(crate::exec::fulltext_scan_counters(), before);
+        crate::exec::arm_store_profiling();
     }
 
     #[test]
@@ -416,18 +495,21 @@ mod tests {
             tp.push_doc(0, [0]);
             Corpus {
                 docs: vec![1],
-                fields: vec![CorpusField {
-                    property: Arc::from(property),
-                    stats: FieldStats {
+                fields: vec![CorpusField::new(
+                    Arc::from(property),
+                    FieldStats {
                         docs: 1,
                         total_len: 1,
                         lengths: vec![1],
+                        element_starts: Vec::new(),
                         postings: HashMap::from([(token.to_string(), tp)]),
                     },
-                }],
+                )],
             }
         };
-        let texts = "lampa".len() + "name".len();
+        // The token is retained twice: in the dictionary and in the (charged-up-front)
+        // prefix directory.
+        let texts = 2 * "lampa".len() + "name".len();
         assert_eq!(
             corpus("name", "lampa").heap_bytes() - corpus("", "").heap_bytes(),
             texts
@@ -438,6 +520,55 @@ mod tests {
     /// capacity pins.
     fn live_slots(memo: &CorpusMemo) -> usize {
         memo.state.borrow().slots.len()
+    }
+
+    /// The prefix directory is charged with the corpus, before it is built
+    /// and by exactly what the build allocates: the figure an insert
+    /// charges neither moves when the lazy directory initialises nor misses
+    /// the directory's retained bytes.
+    #[test]
+    fn the_lazy_prefix_directory_is_charged_with_the_corpus() {
+        let build = |terms: &[&str]| {
+            let postings = terms
+                .iter()
+                .map(|term| {
+                    let mut tp = TermPostings::default();
+                    tp.push_doc(0, [0]);
+                    ((*term).to_string(), tp)
+                })
+                .collect();
+            Corpus {
+                docs: vec![1],
+                fields: vec![CorpusField::new(
+                    Arc::from("name"),
+                    FieldStats {
+                        docs: 1,
+                        total_len: 1,
+                        lengths: vec![1],
+                        element_starts: Vec::new(),
+                        postings,
+                    },
+                )],
+            }
+        };
+        let corpus = build(&["lampa", "lampb", "lampc", "other"]);
+        let field = &corpus.fields[0];
+        let charged = corpus.heap_bytes();
+        let without_directory = corpus.docs.capacity() * 8
+            + std::mem::size_of::<CorpusField>() * corpus.fields.capacity()
+            + field.property.len()
+            + field.stats.heap_bytes();
+        assert!(!field.directory_built());
+        assert!(
+            charged > without_directory,
+            "an unbuilt directory is charged"
+        );
+        assert_eq!(field.prefix_postings("lamp").count(), 3);
+        assert!(field.directory_built());
+        // What the build retains is inside the figure charged before it.
+        let built = field.built_directory_bytes().unwrap();
+        assert_eq!(charged - without_directory, built);
+        assert_eq!(corpus.heap_bytes(), charged);
     }
 
     /// The running charged-bytes total, read through the private state

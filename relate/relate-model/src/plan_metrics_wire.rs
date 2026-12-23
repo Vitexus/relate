@@ -37,14 +37,16 @@ impl KernelRungWire {
     pub const SHORTEST_ROUTE: &'static str = "shortest-route";
     /// The per-row walker's wire name.
     pub const WALKER: &'static str = "walker";
+    /// The three payload-free rungs, in vocabulary order.
+    const PAYLOAD_FREE: [Self; 3] = [Self::FrontierNfa, Self::ShortestRoute, Self::Walker];
     /// Every rung name, in vocabulary order — the wire table's one
     /// spelling. `plan_keys::KERNEL_RUNGS` is this list; the executor's
     /// `KernelRung::as_str` reads the same constants.
     pub const NAMES: [&'static str; 4] = [
         Self::CHAIN,
-        Self::FRONTIER_NFA,
-        Self::SHORTEST_ROUTE,
-        Self::WALKER,
+        Self::PAYLOAD_FREE[0].as_str(),
+        Self::PAYLOAD_FREE[1].as_str(),
+        Self::PAYLOAD_FREE[2].as_str(),
     ];
 
     /// The rung's wire name (`const` so the table derives from this match
@@ -67,14 +69,23 @@ impl KernelRungWire {
             | KernelRungWire::Walker => None,
         }
     }
+
+    /// Decode a payload-free rung from its wire name (`None` for `chain` or unknown).
+    pub(crate) fn payload_free_from_name(name: &str) -> Option<Self> {
+        Self::PAYLOAD_FREE
+            .into_iter()
+            .find(|rung| rung.as_str() == name)
+    }
 }
 
 /// Which planner ladder level produced a node's `EstimatedRows`
 /// (ADR-0708): one variant per planner `Estimate` variant, so the
 /// reader can tell a measurement from a default. [`Self::as_str`] is the
 /// vocabulary's one spelling; [`Self::NAMES`] is derived
-/// from it. Not the key statistics' own trust label.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// from it. Not the key statistics' own trust label. The derived order is
+/// trust order, most trusted first: a larger variant is the weaker
+/// provenance, so `a.max(b)` is the weaker of two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EstimateProvenance {
     /// A count the store measured: a bound variable, an index equality
     /// or window, label rows.
@@ -220,6 +231,15 @@ pub struct PlanHashJoinWire {
 }
 
 impl PlanHashJoinWire {
+    pub(crate) fn from_group(ints: [i64; 3]) -> Self {
+        let [build_rows, probe_rows, semi_mask_rejected] = ints.map(super::plan_args::metric_u64);
+        Self {
+            build_rows,
+            probe_rows,
+            semi_mask_rejected,
+        }
+    }
+
     /// Whether a HashJoin or SemiMasker ran on the operator — the group's
     /// one presence rule, the gate the executor counts and the wire emits
     /// by (`build_rows > 0`): absence is the whole "no join" fact.
@@ -243,6 +263,16 @@ pub struct PlanVectorScanWire {
 }
 
 impl PlanVectorScanWire {
+    /// Decode the vector-scan group from its three wire integers in `VECTOR_SCAN_GROUP_KEYS` order.
+    pub(crate) fn from_group(ints: [i64; 3]) -> Self {
+        let [value_scan, companion, filter_first] = ints.map(super::plan_args::metric_u64);
+        Self {
+            value_scan,
+            companion,
+            filter_first,
+        }
+    }
+
     /// Whether a vector scan ran on the operator — the group's one
     /// presence rule (the executor twin is `VectorScanCounters::ran`): the
     /// wire emits the `VectorScan*` group together only when one did, so a
@@ -255,24 +285,67 @@ impl PlanVectorScanWire {
 }
 
 /// The fulltext scans a PROFILE node ran, by their work facts (ADR-0897
-/// §9): the posting entries the scan read, the documents it scored, and
-/// its corpus resolves by outcome (served warm from the shared cache or
-/// the clause memo, or built fresh).
+/// §9, ADR-0930): the posting entries the scan read, the documents it
+/// scored, its corpus resolves by outcome (served warm, or built cold,
+/// rebuilt after a write, or built by the statement) and the work the
+/// builds did (documents processed, nanoseconds per build phase).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlanFulltextScanWire {
     pub postings_read: u64,
     pub docs_scored: u64,
     pub corpus_warm: u64,
-    pub corpus_built: u64,
+    pub corpus_cold: u64,
+    pub corpus_rebuilt: u64,
+    pub corpus_statement_built: u64,
+    pub corpus_delta: u64,
+    pub corpus_documents: u64,
+    pub build_enumerate_ns: u64,
+    pub build_read_tokenize_ns: u64,
+    pub build_assemble_ns: u64,
 }
 
 impl PlanFulltextScanWire {
+    /// The group read back from its twelve wire integers, in
+    /// `plan_keys::FULLTEXT_SCAN_GROUP_KEYS` order — the one decode the
+    /// node-level group and a COMBINE source entry share. The derived
+    /// `FulltextScanCorpusBuilt` slot is skipped: `corpus_builds()` is its
+    /// one source.
+    pub(crate) fn from_group(ints: [i64; 12]) -> Self {
+        let [postings_read, docs_scored, corpus_warm, _corpus_built, corpus_cold, corpus_rebuilt, corpus_statement_built, corpus_delta, corpus_documents, build_enumerate_ns, build_read_tokenize_ns, build_assemble_ns] =
+            ints.map(super::plan_args::metric_u64);
+        Self {
+            postings_read,
+            docs_scored,
+            corpus_warm,
+            corpus_cold,
+            corpus_rebuilt,
+            corpus_statement_built,
+            corpus_delta,
+            corpus_documents,
+            build_enumerate_ns,
+            build_read_tokenize_ns,
+            build_assemble_ns,
+        }
+    }
+
     /// Whether a fulltext scan ran on the operator — the group's one
     /// presence rule (the executor twin is `FulltextScanCounters::ran`):
     /// the wire emits the `FulltextScan*` group together only when it
-    /// holds.
+    /// holds. Documents and phase times accompany a build, so they never
+    /// lead.
     pub(crate) fn ran(&self) -> bool {
-        self.postings_read + self.docs_scored + self.corpus_warm + self.corpus_built > 0
+        self.postings_read
+            + self.docs_scored
+            + self.corpus_warm
+            + self.corpus_delta
+            + self.corpus_builds()
+            > 0
+    }
+
+    /// Corpus resolves that built, of any kind (the executor twin's
+    /// `FulltextScanCounters::corpus_builds`).
+    pub fn corpus_builds(&self) -> u64 {
+        self.corpus_cold + self.corpus_rebuilt + self.corpus_statement_built
     }
 }
 
@@ -285,6 +358,11 @@ pub struct PlanExpandIntoWire {
 }
 
 impl PlanExpandIntoWire {
+    pub(crate) fn from_group(ints: [i64; 2]) -> Self {
+        let [probes, reversed] = ints.map(super::plan_args::metric_u64);
+        Self { probes, reversed }
+    }
+
     /// Whether an ExpandInto probe ran on the operator — the group's one
     /// presence rule, the gate the executor counts and the wire emits by
     /// (`probes > 0`): absence is the whole "no probe" fact.
@@ -354,6 +432,20 @@ pub struct PlanInTxWire {
 }
 
 impl PlanInTxWire {
+    pub(crate) fn from_group(
+        [batches, committed, rolled_back, peak_input_rows_bytes, peak_output_rows_bytes, peak_scratch_bytes, peak_wal_bytes]: [i64; 7],
+    ) -> Self {
+        Self {
+            batches,
+            committed,
+            rolled_back,
+            peak_input_rows_bytes,
+            peak_output_rows_bytes,
+            peak_scratch_bytes,
+            peak_wal_bytes,
+        }
+    }
+
     /// Whether the arm ran any batch — the group's one presence rule (the
     /// executor twin is `relate_executor::InTxBatches::ran`): the wire
     /// emits the seven keys only when it holds, so their absence is the

@@ -69,25 +69,31 @@ fn push_missing_imports(items: &mut Vec<Projection>, imported: &[String]) {
 /// module already owns the import/export name computation.
 pub fn query_with_persistent_imports(query: &Query, imported: &[String]) -> Query {
     let mut query = query.clone();
+    push_imports_through_query(&mut query, imported, false);
+    query
+}
+
+fn push_imports_through_query(query: &mut Query, imported: &[String], exports_tail: bool) {
     // The NEXT-stage rule is a property of the query, not of each part:
     // decide it once outside the part walk.
-    let has_next = query.next.is_some();
+    let exports_stage = query.next.is_some() || exports_tail;
     for part in &mut query.parts {
-        push_imports_through_stage(part, imported, has_next);
+        push_imports_through_stage(part, imported, exports_stage);
     }
     if let Some(next) = &mut query.next {
-        **next = query_with_persistent_imports(next, imported);
+        push_imports_through_query(next, imported, exports_tail);
     }
-    query
 }
 
 /// Push the imported names through one stage's projections: every `WITH`
 /// keeps them (so a later clause still reads an import), and — when the
 /// stage feeds a `NEXT` — its terminal projection exports them so the next
 /// stage's seed carries them. A stage's terminal projection may be a
-/// conditional part rather than a `RETURN` (CIP-135), so the export side
-/// recurses into each branch body's own stage (REL8-2028: `EXISTS { WHEN …
-/// THEN … NEXT RETURN <import> … }`).
+/// conditional part rather than a `RETURN`, so the walk always recurses
+/// into each branch body's full `NEXT` chain (preserving imports across
+/// internal `WITH`/`NEXT` stages while exporting them from the branch's
+/// final stage only when the conditional itself feeds a following clause
+/// or `NEXT`).
 fn push_imports_through_stage(part: &mut SingleQuery, imported: &[String], exports: bool) {
     let last_idx = part.clauses.len().saturating_sub(1);
     for (idx, clause) in part.clauses.iter_mut().enumerate() {
@@ -96,15 +102,14 @@ fn push_imports_through_stage(part: &mut SingleQuery, imported: &[String], expor
             Clause::Conditional {
                 branches,
                 else_query,
-            } if idx < last_idx || exports => {
+            } => {
+                let exports_branch = idx < last_idx || exports;
                 let bodies = branches
                     .iter_mut()
                     .map(|(_, body)| body)
                     .chain(else_query.iter_mut().map(|body| &mut **body));
                 for body in bodies {
-                    for part in &mut body.parts {
-                        push_imports_through_stage(part, imported, true);
-                    }
+                    push_imports_through_query(body, imported, exports_branch);
                 }
             }
             _ => {}
@@ -121,8 +126,9 @@ fn push_imports_through_stage(part: &mut SingleQuery, imported: &[String], expor
 /// The `excluded_imports` argument of a stage with no CIP-218 star
 /// exclusion: a plain stage, a planned statement's output names, a
 /// projection-shadowing probe. The one spelling of the empty set.
-pub(crate) fn no_excluded_imports() -> HashSet<String> {
-    HashSet::new()
+pub(crate) fn no_excluded_imports() -> &'static HashSet<String> {
+    static EMPTY: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(HashSet::new)
 }
 
 /// Output names of a single query stage (its `parts`, ignoring `next`).
@@ -226,6 +232,15 @@ pub(crate) fn part_output_names(
             }
             Clause::Conditional { branches, .. } => {
                 names = conditional_output_names(branches, names, excluded_imports)?;
+            }
+            Clause::CallSubquery {
+                query,
+                scope,
+                origin,
+                ..
+            } if matches!(origin, relate_ir::CallOrigin::BracedBlock) => {
+                names = call_subquery_export_columns(query, scope, origin, &names)?;
+                trailing_call_added = names.clone();
             }
             Clause::Finish => return Ok(Vec::new()),
             other => {
@@ -337,7 +352,7 @@ pub(crate) fn terminal_query_return_items<'a>(
 /// whole clause, so a `RETURN *` expands only what the arm itself
 /// introduces, never the enclosing scope the branch shares.
 pub fn branch_arm_declared_columns(clauses: &[Clause]) -> Result<Vec<String>> {
-    part_output_names(clauses, Vec::new(), &no_excluded_imports())
+    part_output_names(clauses, Vec::new(), no_excluded_imports())
 }
 
 /// Running scope names at the end of `clauses` (stopping before any
@@ -372,8 +387,12 @@ pub fn scope_names_before_return(
 pub fn call_subquery_export_columns(
     query: &Query,
     scope: &relate_ir::CallScope,
+    origin: &relate_ir::CallOrigin,
     visible: &[String],
 ) -> Result<Vec<String>> {
+    if matches!(origin, relate_ir::CallOrigin::BracedBlock) {
+        return query_output_names_with_seed(query, visible.to_vec(), no_excluded_imports());
+    }
     let incoming = scope.body_incoming_names(&query.parts, visible);
     let excluded_imports: HashSet<String> = call_import_exclusions(scope, &incoming)
         .into_iter()
@@ -436,7 +455,7 @@ fn shallow_clause_bindings(clause: &Clause, push: &mut impl FnMut(String)) {
             // A `<search clause>`'s `SCORE AS` variable is bound by
             // this MATCH like its pattern variables are (the same binding
             // `validate/clause.rs` and `rewrite.rs` record).
-            if let Some(score_var) = search.as_ref().and_then(|search| search.score_var.as_ref()) {
+            for score_var in search.iter().flat_map(|search| search.score_vars()) {
                 push(score_var.to_string());
             }
         }
@@ -509,8 +528,19 @@ pub(crate) fn clause_bindings(
     incoming: impl FnOnce() -> Vec<String>,
 ) -> Result<Vec<String>> {
     let mut introduced = Vec::new();
-    if let Clause::CallSubquery { query, scope, .. } = clause {
-        introduced.extend(call_subquery_export_columns(query, scope, &incoming())?);
+    if let Clause::CallSubquery {
+        query,
+        scope,
+        origin,
+        ..
+    } = clause
+    {
+        introduced.extend(call_subquery_export_columns(
+            query,
+            scope,
+            origin,
+            &incoming(),
+        )?);
     }
     shallow_clause_bindings(clause, &mut |name| introduced.push(name));
     Ok(introduced)
@@ -591,6 +621,87 @@ pub(crate) fn catalog_output_names(command: &relate_parser::Clause) -> Vec<Strin
 fn pattern_names(path: &PathPattern, push: &mut impl FnMut(String)) {
     for name in relate_ir::pattern_anchor_variables(path) {
         push(name.to_string());
+    }
+}
+
+/// Ordered scope and live [`relate_ir::BindingKinds`] walked together across a
+/// clause sequence. Always advances `live_kinds` before updating `scope` so
+/// `OPTIONAL MATCH` distinguishes freshly introduced bindings from pre-bound
+/// ones.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScopeWalk {
+    scope: Vec<String>,
+    live_kinds: relate_ir::BindingKinds,
+}
+
+impl ScopeWalk {
+    pub(crate) fn empty() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn new(outer_scope: &[String]) -> Self {
+        Self {
+            scope: outer_scope.to_vec(),
+            live_kinds: relate_ir::BindingKinds::new(),
+        }
+    }
+
+    pub(crate) fn advance(&mut self, clause: &Clause) -> Vec<String> {
+        let names = bindings_of(clause, &self.scope);
+        self.live_kinds
+            .advance_clause(clause, |name| self.scope.iter().any(|s| s == name));
+        match clause {
+            Clause::With { items, .. } => {
+                self.scope = projected_scope(items, std::mem::take(&mut self.scope));
+            }
+            _ => {
+                for name in &names {
+                    push_name(&mut self.scope, name.clone());
+                }
+            }
+        }
+        names
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.scope.iter().any(|s| s == name)
+    }
+
+    pub(crate) fn live_kinds(&self) -> &relate_ir::BindingKinds {
+        &self.live_kinds
+    }
+}
+
+/// One clause's introductions, read through the canonical enumerator —
+/// bind already validated the query, so its error is an invariant here.
+/// The lazy scope is the pass's ordered running scope: the subquery arm
+/// seeds on it in declaration order.
+pub(crate) fn bindings_of(clause: &Clause, scope: &[String]) -> Vec<String> {
+    clause_bindings(clause, || scope.to_vec()).expect("bind validated the query")
+}
+
+/// Advance a `(scope, bound)` pair past one clause from its recorded
+/// introductions — the one fold shared by passes that maintain an explicit
+/// `HashSet<String>` index alongside declaration order. `WITH` replaces both
+/// through the canonical projection fold.
+pub(crate) fn advance_scope(
+    scope: &mut Vec<String>,
+    bound: &mut HashSet<String>,
+    clause: &Clause,
+    introduced: &[String],
+) {
+    match clause {
+        Clause::With { items, .. } => {
+            *scope = projected_scope(items, std::mem::take(scope));
+            *bound = scope.iter().cloned().collect();
+        }
+        _ => {
+            for name in introduced {
+                if bound.insert(name.clone()) {
+                    scope.push(name.clone());
+                }
+            }
+        }
     }
 }
 

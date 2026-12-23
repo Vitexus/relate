@@ -40,18 +40,19 @@ a later backfill), no Slack announcement, no self-update canary. Use it
 while the website and announcement channels are being stood up; a later
 non-offline release-notes dispatch can still announce the tag.
 
-**Registry publishes are not chained by default**: the `registries` input
-defaults to `false` — a plain release dispatch runs the full pipeline
-(website poke, Slack, canary) but does not touch any registry. Opting in
-publishes npm and crates.io through the `publish-registries.yml` call
-(both registered for the chained OIDC identity) and PyPI through the
-release's own inline `publish-pypi` job — PyPI's Trusted Publishing does
-not support reusable workflows, so that leg cannot ride the call
-(ADR-0710) — and `Relate.Net` to NuGet through the inline `publish-nuget`
-job, whose nuget.org policy names `release.yml` (ADR-0785). A direct `publish-registries.yml` dispatch against the tag
-remains the recovery arm for every registry, PyPI included (see
-[Registry publishing](#registry-publishing)); the one-time registrations
-live in [docs/PUBLISHING.md](docs/PUBLISHING.md).
+**Registry publishes are enabled by default**: the `registries` input
+defaults to `true` — a plain release dispatch publishes npm, crates.io, and
+Chocolatey through the `publish-registries.yml` call (npm and crates.io are
+registered for the chained OIDC identity), PyPI through the release's own
+inline `publish-pypi` job — PyPI's Trusted Publishing does not support
+reusable workflows, so that leg cannot ride the call (ADR-0710) — and
+`Relate.Net` to NuGet through the inline `publish-nuget` job, whose
+nuget.org policy names `release.yml` (ADR-0785). Pass `-f registries=false`
+to skip those registries while still running the website poke, Slack,
+canary, and Maven Central. A direct `publish-registries.yml` dispatch
+against the tag remains the recovery arm for every registry, PyPI included
+(see [Registry publishing](#registry-publishing)); the one-time
+registrations live in [docs/PUBLISHING.md](docs/PUBLISHING.md).
 
 The version is derived from the existing `v*` git tags plus the chosen bump,
 not from the workspace version. The first ever run (no `v*` tags yet)
@@ -120,30 +121,29 @@ from this repository; the old repository’s tags never came across.
    live release list after the release notes have been prepended to the
    release body, attaches it and `install.sh` to the release's assets, and
    pokes the `relate-web` repository with a `repository_dispatch`
-   (`{kind: cli, tag}`) to pull and serve them at
+   (`{kind: cli, tag, announce: true}`) to pull and serve them at
    `https://relatedb.ai/...` ([ADR-0546](docs/adr/0546-release-discovery-via-relate-web.md)).
    The poke skips with a notice while `relate-web` is not ready (no
    `RELATE_WEB_DISPATCH_TOKEN` secret, or the repository does not answer);
    a manual run of the **Publish releases.json** workflow re-attaches the
-   files and re-fires the poke — use that to backfill after a release
-   published outside this pipeline (e.g. a hand-cut `gh release create`).
-8. **Self-update smoke** — the `self-update-smoke` job runs
-   [`.github/scripts/self-update-smoke.sh`](.github/scripts/self-update-smoke.sh):
-   it downloads the previous stable release's `relate-linux-amd64`
-   binary plus the release's `SHA256SUMS` manifest, checksum-verifies the
-   binary against the manifest entry before executing it, runs
-   `relate upgrade` on that isolated copy, and asserts the
-   upgraded copy reports the new version — the live self-update path a real
-   user rides (`releases.json`, release asset, upgrade), proven end to end.
-   The inner upgrade reads the live `releases.json`, which the relate-web
-   deploy must already serve with the new version as latest; while the
-   site lags the release list the smoke skips with a stated reason
-   (the live-site currency gate). Two more cases skip the same way: no
-   previous stable release (the expected release is the first stable
-   release ever), and a previous release older than the `v0.12.6` floor
-   (the first release carrying the API-fallback route), which cannot
-   self-update while the repository is internal
-   ([ADR-0358](docs/adr/0358-upgrade-download-route.md)).
+   files and re-fires the poke with `announce: false` so manual backfills
+   never trigger a duplicate Slack announcement — use that to backfill after
+   a release published outside this pipeline (e.g. a hand-cut
+   `gh release create`).
+8. **Self-update smoke and Slack announcement (decoupled)** — once
+   `relate-web` finishes deploying the updated `releases.json` to Cloudflare
+   Pages, it dispatches `.github/workflows/slack-announce.yml` with the
+   bare semver `version` (also available as a manual `workflow_dispatch`
+   retry path, with an optional `force=true` input to bypass the duplicate
+   announcement guard). That workflow polls `https://relatedb.ai/releases.json`
+   until `.latest.tag == "v<version>"`, runs
+   [`.github/scripts/self-update-smoke.sh`](.github/scripts/self-update-smoke.sh)
+   to verify `relate upgrade` end to end against the live site
+   ([ADR-0358](docs/adr/0358-upgrade-download-route.md)), downloads the
+   versioned `release-notes-slack-payload-v<version>` artifact uploaded by
+   `release-notes.yml`, and posts it through
+   [`.github/scripts/release-notes-slack.sh`](.github/scripts/release-notes-slack.sh)
+   ([ADR-0928](docs/adr/0928-decouple-slack-announce-workflow.md)).
 9. **Server image** — the `build-image` job builds the `relate-bolt`
    image from the release commit (`make docker`) and runs the docker smoke;
    it has no AWS access. The `publish-image` job then pushes it as `X.Y.Z`
@@ -159,12 +159,10 @@ from this repository; the old repository’s tags never came across.
     installer URL is the tagged `relate-windows-amd64.exe` release asset and
     its sha256 is the manifest's own entry for it, so the package carries
     the published hash ([ADR-0659](docs/adr/0659-package-manager-distribution-channels.md) §4) —
-    and validates them with `winget validate`. Unless the dispatch set
-    `winget_dry_run` (which stops after validation and prints the submission
-    it would make), the job then submits the version bump to
-    `microsoft/winget-pkgs` through wingetcreate, using the `WINGET_TOKEN`
-    secret; while that secret is unset the submission skips with a notice,
-    like the relate-web poke. Offline releases skip the job.
+    and validates them with `winget validate`. The job then submits the
+    version bump to `microsoft/winget-pkgs` through wingetcreate, using the
+    `WINGET_TOKEN` secret; while that secret is unset the submission skips
+    with a notice, like the relate-web poke. Offline releases skip the job.
 
 ## Third-party licenses
 
@@ -249,7 +247,7 @@ npm (ADR-0278), PyPI, and crates.io (ADR-0560) publish from one workflow,
 [`.github/workflows/publish-registries.yml`](.github/workflows/publish-registries.yml),
 run by direct dispatch against a release tag — the recovery arm for a
 partial publish. The release run chains the npm and crates.io legs
-(`registries=true`, off by default; skipped by `offline=true`); PyPI
+(`registries`, on by default; skipped by `offline=true`); PyPI
 publishes inline in `release.yml` instead, because its Trusted Publishing
 does not support reusable workflows (ADR-0710). All three use OIDC
 trusted publishing — no API tokens in CI.
@@ -290,13 +288,14 @@ gh workflow run release-extensions.yml -f package=<name>
 The table of first-party packages is
 [`distribution/extension-packages.json`](distribution/extension-packages.json)
 (each row names the package, the crate directory that builds its
-executable, and its `extension.json` manifest). Its four current rows:
+executable, and its `extension.json` manifest). Its five current rows:
 
 ```sh
 gh workflow run release-extensions.yml -f package=git-to-graph
 gh workflow run release-extensions.yml -f package=fs-to-graph
 gh workflow run release-extensions.yml -f package=dungeon
 gh workflow run release-extensions.yml -f package=ideas
+gh workflow run release-extensions.yml -f package=storage-codec-structured
 ```
 
 Each dispatch builds the package for the four channel platforms, signs and
@@ -306,6 +305,11 @@ signed-index publish — the signed `extensions.json` pair rides the
 extension release's assets and relate-web is poked to pull it
 ([ADR-0546](docs/adr/0546-release-discovery-via-relate-web.md)) — see
 [the channel and its publisher](docs/api/extensions/spec.md#the-channel-and-its-publisher).
+
+A package's `hidden` flag is set in its `extension.json`, not in the
+publisher: the index row carries the newest published version's value
+(false when the manifest has no `hidden` key), so hiding a package from
+`extension list --available` is a manifest change plus a package release.
 
 **A CLI release that ships extension-system or importer changes must
 dispatch a package release for every first-party row.** The channel lists
@@ -860,15 +864,15 @@ skips — a direct dispatch still proves packaging and installation.
 ## Failure recovery
 
 - **A registry-publish failure (Maven Central, npm, PyPI, NuGet,
-  crates.io, Chocolatey):** the registry-touching step goes orange and
-  the release run stays green (ADR-0827) — the release itself is
-  complete, nothing in the run depends on the publish steps, and the
-  provenance and CA-compromise checks before them still fail red.
-  Recover with the `publish-registries.yml` dispatch against the tag,
-  enabling the registries that are outstanding; a registry rejects an
-  already-published version harmlessly. For a Central tag whose jars
-  are already published and only the AAR is missing, the AAR-only arm
-  applies (ADR-0828).
+  crates.io, Chocolatey):** the failed publish job and the release run fail
+  red (ADR-0932) so missing registry artifacts are immediately visible.
+  Nothing downstream in `release.yml` depends on the registry-publish jobs,
+  so the GitHub release, release notes, `releases.json`, server image, and
+  announcements still complete normally. Recover with the
+  `publish-registries.yml` dispatch against the tag, enabling the
+  registries that are outstanding; a registry rejects an already-published
+  version harmlessly. For a Central tag whose jars are already published
+  and only the AAR is missing, the AAR-only arm applies (ADR-0828).
 - **Failed before the tag was pushed:** safe to re-dispatch the same bump.
   No tag exists to clean up. The version-bump commit may already be on
   `main`, but the version is recomputed from git tags, so a tagless rerun

@@ -114,6 +114,21 @@ impl Binding {
         !matches!(self, Binding::Node | Binding::Value)
     }
 
+    /// The one "statically non-entity" classification, the write-target
+    /// sibling of [`Self::is_statically_non_node`]: a binding no entity can
+    /// be — the non-entity values ([`Self::is_non_entity`]) and a path — so
+    /// a `SET v = map` / `SET v += map` target is judged by one named test.
+    /// A [`Binding::Element`] is the deliberate exception: its pin is
+    /// value-decided and coarse (a mixed-kind list pins like a uniform
+    /// one, and the reference admits a mixed element where it refuses a
+    /// uniform one), so the map-write and node-reuse gates leave it to the
+    /// runtime rather than reject what the reference admits (the
+    /// label-write gate's [`Self::is_statically_non_node`] keeps its own,
+    /// probed policy).
+    pub(crate) fn is_statically_non_entity(self) -> bool {
+        self.is_non_entity() || self == Binding::Path
+    }
+
     /// The plain kind this binding pins: an UNWIND/FOR element answers as
     /// the kind its payload carries, every other binding is itself. The
     /// one accessor for policies that classify by shape (the var-length
@@ -197,6 +212,17 @@ impl Binding {
             return Binding::Value;
         };
         Self::of_list_elements(&items)
+    }
+
+    /// Binding kind of a relationship pattern: a variable-length relationship
+    /// (`RelQuantification::is_var_length`) binds a list (`Group`), while a
+    /// single fixed hop binds a relationship entity (`Rel`).
+    pub(crate) fn of_rel(rel: &relate_ir::RelPattern) -> Binding {
+        if rel.quantification.is_var_length() {
+            Binding::Group
+        } else {
+            Binding::Rel
+        }
     }
 
     /// The element binding of one resolved list's items: all spell one
@@ -422,10 +448,17 @@ pub(crate) fn bind(
     kind: Binding,
     shadowable: &std::collections::HashSet<String>,
 ) -> Result<()> {
+    // A path variable (`p = ...` or subpath `(p = ...)`) is always a fresh
+    // declaration, never a reuse or shadow of an already-bound variable —
+    // not even a non-entity or group variable imported into an expression
+    // subquery (`MATCH (a)-[p]->+(b) WHERE EXISTS { ANY (p = ...) }`).
+    if kind == Binding::Path && env.get_name(name).is_some() {
+        return Err(name.with_str(Error::duplicate_variable));
+    }
     // A shadowable non-entity import is a fresh binding inside this scope
     // ([`effectively_bound`]'s answer): the pattern's own declaration
-    // replaces it, whichever entity kind it is (a node, a relationship, or
-    // a named path). An unbound name is fresh for the same reason.
+    // replaces it for node/relationship variables. An unbound name is fresh
+    // for the same reason.
     if !effectively_bound(env, shadowable, name) {
         env.insert_name(name.clone(), kind);
         return Ok(());
@@ -434,11 +467,6 @@ pub(crate) fn bind(
         .get_name(name)
         .copied()
         .expect("effectively_bound is true only for a bound name");
-    // A path may not rebind an existing name at all (a path is never the
-    // reuse shape: its element variables were bound moments ago).
-    if kind == Binding::Path {
-        return Err(name.with_str(Error::duplicate_variable));
-    }
     match prev {
         prev if prev == kind => Ok(()),
         // A pre-bound list is the reuse shape of a var-length relationship
@@ -492,64 +520,45 @@ pub(crate) fn pattern_local_bindings(p: &PathPattern) -> Vec<(&SmallName, Bindin
     }
     for r in &p.rels {
         if let Some(v) = &r.variable {
-            out.push((
-                v,
-                if r.var_length {
-                    Binding::Group
-                } else {
-                    Binding::Rel
-                },
-            ));
+            out.push((v, Binding::of_rel(r)));
         }
     }
     if p.nodes.is_empty() && p.rels.is_empty() {
-        collect_element_bindings(&p.elements, false, &mut out);
+        out.extend(collect_element_bindings(&p.elements));
     }
     out
 }
 
 /// The `elements` half of [`pattern_local_bindings`]: a node or
-/// relationship inside a quantified path (`grouped`) binds a list, and a
+/// relationship inside a quantified path binds a list, and a
 /// quantified subpath's own variable is a list.
-fn collect_element_bindings<'a>(
-    elements: &'a [PatternElement],
-    grouped: bool,
-    out: &mut Vec<(&'a SmallName, Binding)>,
-) {
+fn collect_element_bindings(elements: &[PatternElement]) -> Vec<(&SmallName, Binding)> {
+    let mut out = Vec::new();
     for element in elements {
         match element {
             PatternElement::Node(node) => {
                 if let Some(name) = &node.variable {
-                    out.push((
-                        name,
-                        if grouped {
-                            Binding::Group
-                        } else {
-                            Binding::Node
-                        },
-                    ));
+                    out.push((name, Binding::Node));
                 }
             }
             PatternElement::Relationship(rel) => {
                 if let Some(name) = &rel.variable {
-                    out.push((
-                        name,
-                        if grouped || rel.var_length {
-                            Binding::Group
-                        } else {
-                            Binding::Rel
-                        },
-                    ));
+                    out.push((name, Binding::of_rel(rel)));
                 }
             }
             PatternElement::Quantified(qpp) => {
-                collect_element_bindings(&qpp.elements, true, out);
+                out.extend(
+                    collect_element_bindings(&qpp.elements)
+                        .into_iter()
+                        .map(|(name, _)| (name, Binding::Group)),
+                );
                 if let Some(name) = &qpp.subpath_variable {
                     out.push((name, Binding::Group));
                 }
             }
         }
     }
+    out
 }
 
 /// Declare one CREATE-introduced binding. A shadowable name — one an
@@ -568,11 +577,21 @@ fn declare(
         env.insert_name(name.clone(), kind);
         return Ok(());
     }
-    if env.contains_name(name) {
-        if may_reuse {
-            return Ok(());
+    if let Some(prev) = env.get_name(name).copied() {
+        if !may_reuse {
+            return Err(name.with_str(Error::duplicate_variable));
         }
-        return Err(name.with_str(Error::duplicate_variable));
+        // A reuse keeps the binding as it was, but a node slot over a name
+        // statically known not to be a node (a projected scalar, list or
+        // map, a relationship, a path) is the reference's compile-time
+        // `defined with conflicting type`; a value-decided UNWIND element
+        // pin is left to the runtime ([`Binding::is_statically_non_entity`]).
+        // A relationship is not a node either; both are non-entity-or-rel
+        // kinds the text decides.
+        if kind == Binding::Node && (prev.is_statically_non_entity() || prev == Binding::Rel) {
+            return Err(variable_type_conflict(name));
+        }
+        return Ok(());
     }
     env.insert_name(name.clone(), kind);
     Ok(())

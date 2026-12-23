@@ -30,11 +30,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
 use relate_catalog::ConstraintDef;
-use relate_core::{NodeId, Result, Value};
+use relate_core::{NodeId, Result};
 use relate_model::{Constraint, ConstraintType};
+use relate_names::PropKeyId;
 
 use crate::group_key::GroupKey;
-use crate::store::{Interner, LiveNode, LiveRel, PayloadKeyIds};
+use crate::store::{Interner, LiveNode, LiveRel, ValueRef};
 
 use super::{EntityId, Graph};
 
@@ -55,10 +56,10 @@ pub(crate) type KeyTuple = Box<[GroupKey]>;
 /// (ADR-0439's One scope rule).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ConstraintKeyScope {
-    pub(super) node_labels: HashSet<u32>,
-    pub(super) rel_types: HashSet<u32>,
-    pub(super) node_keys: HashSet<u32>,
-    pub(super) rel_keys: HashSet<u32>,
+    pub(super) node_labels: HashSet<relate_names::LabelId>,
+    pub(super) rel_types: HashSet<relate_names::RelTypeId>,
+    pub(super) node_keys: HashSet<PropKeyId>,
+    pub(super) rel_keys: HashSet<PropKeyId>,
 }
 
 impl ConstraintKeyScope {
@@ -90,27 +91,36 @@ impl ConstraintKeyScope {
     /// constrained tuple. Conservative: a constrained label alone qualifies
     /// even when the node lacks a key property — it is in a constraint's
     /// domain, so the apply seam must still read its tuple.
-    pub(super) fn touches_node(&self, labels: &[u32], keys: impl IntoIterator<Item = u32>) -> bool {
+    pub(super) fn touches_node(
+        &self,
+        labels: &[relate_names::LabelId],
+        keys: impl IntoIterator<Item = PropKeyId>,
+    ) -> bool {
         self.touches_node_labels(labels) || keys.into_iter().any(|id| self.node_keys.contains(&id))
     }
 
     /// Whether any of `labels` is constrained — the set predicate every
     /// label seam asks (the single-id form was only ever looped).
-    pub(super) fn touches_node_labels(&self, labels: &[u32]) -> bool {
+    pub(super) fn touches_node_labels(&self, labels: &[relate_names::LabelId]) -> bool {
         labels.iter().any(|id| self.node_labels.contains(id))
     }
 
-    /// Whether a relationship of `type_id` carrying `key_ids` could change a
+    /// Whether a relationship of `type_id` carrying `keys` could change a
     /// constrained tuple: its type or one of its key ids is constrained.
-    pub(super) fn touches_rel(&self, type_id: u32, key_ids: &PayloadKeyIds<'_>) -> bool {
-        self.rel_types.contains(&type_id) || key_ids.any(|kid| self.rel_keys.contains(&kid))
+    pub(super) fn touches_rel(
+        &self,
+        type_id: relate_names::RelTypeId,
+        keys: impl IntoIterator<Item = PropKeyId>,
+    ) -> bool {
+        self.rel_types.contains(&type_id)
+            || keys.into_iter().any(|kid| self.rel_keys.contains(&kid))
     }
 
-    pub(super) fn touches_node_key(&self, key_id: u32) -> bool {
+    pub(super) fn touches_node_key(&self, key_id: PropKeyId) -> bool {
         self.node_keys.contains(&key_id)
     }
 
-    pub(super) fn touches_rel_key(&self, key_id: u32) -> bool {
+    pub(super) fn touches_rel_key(&self, key_id: PropKeyId) -> bool {
         self.rel_keys.contains(&key_id)
     }
 }
@@ -119,8 +129,8 @@ impl ConstraintKeyScope {
 /// relationship type. Structural, so a spec cannot carry the wrong kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpecSide {
-    Node { label_id: u32 },
-    Rel { type_id: u32 },
+    Node { label_id: relate_names::LabelId },
+    Rel { type_id: relate_names::RelTypeId },
 }
 
 /// One uniqueness constraint's identity and the interned ids its
@@ -134,7 +144,7 @@ pub(crate) enum SpecSide {
 pub(crate) struct KeySpec {
     pub(crate) name: String,
     pub(crate) side: SpecSide,
-    pub(crate) property_ids: Box<[u32]>,
+    pub(crate) property_ids: Box<[PropKeyId]>,
 }
 
 impl KeySpec {
@@ -145,15 +155,18 @@ impl KeySpec {
         label: String,
         properties: Vec<String>,
     ) -> Self {
-        let label_id = interner.intern(&label);
         let side = if relationship {
-            SpecSide::Rel { type_id: label_id }
+            SpecSide::Rel {
+                type_id: interner.intern_rel_type(&label),
+            }
         } else {
-            SpecSide::Node { label_id }
+            SpecSide::Node {
+                label_id: interner.intern_label(&label),
+            }
         };
-        let property_ids: Box<[u32]> = properties
+        let property_ids: Box<[PropKeyId]> = properties
             .iter()
-            .map(|property| interner.intern(property))
+            .map(|property| interner.intern_key(property))
             .collect();
         Self {
             name,
@@ -166,11 +179,11 @@ impl KeySpec {
         matches!(self.side, SpecSide::Rel { .. })
     }
 
-    /// The interned label (node) or relationship-type id.
-    pub(crate) fn label_id(&self) -> u32 {
+    /// The interned node-label id; `None` for a relationship constraint.
+    pub(crate) fn node_label_id(&self) -> Option<relate_names::LabelId> {
         match self.side {
-            SpecSide::Node { label_id } => label_id,
-            SpecSide::Rel { type_id } => type_id,
+            SpecSide::Node { label_id } => Some(label_id),
+            SpecSide::Rel { .. } => None,
         }
     }
 
@@ -179,34 +192,36 @@ impl KeySpec {
     /// null never equals under `unique` (several nulls coexist), a NaN
     /// never equals itself, and a missing `key` property is the
     /// required-property check, not uniqueness.
-    fn live_node_tuple(&self, node: &LiveNode) -> Option<KeyTuple> {
+    fn live_node_tuple(&self, interner: &Interner, node: &LiveNode) -> Option<KeyTuple> {
         let SpecSide::Node { label_id } = self.side else {
             return None;
         };
-        if !node.labels.contains(&label_id) {
+        if !node.has_label(interner, label_id) {
             return None;
         }
-        Self::tuple_of(self.property_ids.iter().map(|&kid| node.props.get(kid)))
+        Self::tuple_of(
+            self.property_ids
+                .iter()
+                .map(|&kid| node.props.view().get(kid)),
+        )
     }
 
     /// The tuple a live relationship carries for this constraint — the
     /// relationship twin of [`KeySpec::live_node_tuple`]. Relationship
     /// constraints have no backing-index postings at all, so this map is
     /// their only exact committed-state probe.
-    fn live_rel_tuple(&self, interner: &Interner, rel: &LiveRel) -> Option<KeyTuple> {
+    fn live_rel_tuple(&self, rel: &LiveRel) -> Option<KeyTuple> {
         let SpecSide::Rel { type_id } = self.side else {
             return None;
         };
         if rel.type_id != type_id {
             return None;
         }
-        let mut values: Vec<Option<Value>> = vec![None; self.property_ids.len()];
-        rel.payload.for_each_key_value(interner, |kid, value| {
-            if let Some(slot) = self.property_ids.iter().position(|&wanted| wanted == kid) {
-                values[slot] = Some(value.clone());
-            }
-        });
-        Self::tuple_of(values.iter().map(Option::as_ref))
+        Self::tuple_of(
+            self.property_ids
+                .iter()
+                .map(|&kid| rel.props.view().get(kid)),
+        )
     }
 
     /// The one equivalence-key derivation every tuple source routes through:
@@ -216,14 +231,16 @@ impl KeySpec {
     /// itself, and a missing `key` component is the required-property check,
     /// not uniqueness. The label/type membership check stays at each call
     /// site; only the values→tuple loop lives here.
-    fn tuple_of<'a>(values: impl ExactSizeIterator<Item = Option<&'a Value>>) -> Option<KeyTuple> {
+    fn tuple_of<'a>(
+        values: impl ExactSizeIterator<Item = Option<ValueRef<'a>>>,
+    ) -> Option<KeyTuple> {
         let mut keys = Vec::with_capacity(values.len());
         for value in values {
-            let value = value?;
+            let value = value?.to_owned();
             if value.is_null() {
                 return None;
             }
-            keys.push(GroupKey::for_property_index(value)?);
+            keys.push(GroupKey::for_property_index(&value)?);
         }
         Some(keys.into_boxed_slice())
     }
@@ -596,7 +613,7 @@ impl Graph {
                 let Some(live) = super::live_version(vers) else {
                     return;
                 };
-                if let Some(tuple) = spec.live_rel_tuple(&self.interner, live.live) {
+                if let Some(tuple) = spec.live_rel_tuple(live.live) {
                     holders.entry(tuple).or_default().push(EntityId::Rel(id));
                 }
             });
@@ -604,7 +621,11 @@ impl Graph {
             let ids: Vec<NodeId> = self
                 .indexes
                 .label_index
-                .get(&spec.label_id())
+                .get(
+                    &spec
+                        .node_label_id()
+                        .expect("a node constraint carries a node label id"),
+                )
                 .map(|set| set.to_sorted_vec())
                 .unwrap_or_default();
             for id in ids {
@@ -614,7 +635,7 @@ impl Graph {
                 let Some(live) = super::live_version(&vers) else {
                     continue;
                 };
-                if let Some(tuple) = spec.live_node_tuple(live.live) {
+                if let Some(tuple) = spec.live_node_tuple(&self.interner, live.live) {
                     holders.entry(tuple).or_default().push(EntityId::Node(id));
                 }
             }

@@ -1,24 +1,25 @@
 //! The exported surface's own pins (Node runner), extracted from
 //! `bindings.rs` so the export surface and its test suite grow in
 //! separate files (the `opfs` module's own split is the precedent): the
-//! failed-reset parking contract, the classify export's ADR-0773
-//! invariants, the explicit-transaction methods' ADR-0775 invariants,
-//! and the bundle-bytes grammars' ADR-0836 pins. REL8-3302's
-//! boundary-rule pins live in the `surrogate` child module. The reset
-//! handle is assembled on a fake-slot OPFS pool — the real JS prepare
-//! is stubbed out of unit tests.
+//! bundle-bytes grammars' ADR-0836 pins, the classify export's ADR-0773
+//! invariants, and the explicit-transaction methods' ADR-0775 invariants.
+//! Reset and handle-state pins live in the `reset` child module, and
+//! REL8-3302's boundary-rule pins live in the `surrogate` child module.
 
+mod caps;
+mod reset;
 mod surrogate;
 
 use std::sync::Arc;
 
 use js_sys::JsString;
-use relate::{Database, OpenOptions};
+use relate::OpenOptions;
 use relate_storage::Vfs;
-use wasm_bindgen::JsError;
 use wasm_bindgen_test::wasm_bindgen_test;
 
-use super::{js_error_message, Backing, RelateDb};
+use super::handle::OpenBacking;
+use super::request::OpenRequest;
+use super::{js_error_message, RelateDb};
 use crate::opfs::fake::Pool;
 use crate::opfs::OpfsVfs;
 
@@ -39,17 +40,55 @@ const FIXTURE_TAIL: &[u8] = include_bytes!("../../../../testdata/bundles/tracked
 /// target, so browser-bound bundles publish in the JSON format.
 const FIXTURE_PARQUET: &[u8] = include_bytes!("../../../../testdata/bundles/tracked-parquet.rl");
 
-/// An in-memory handle with `options` — the one assembly every
-/// memory-backed test shares, so the handle's `options` field is the
-/// open's own value, spelled once.
+fn live_handle(backing: OpenBacking<'_>, options: OpenOptions) -> RelateDb {
+    RelateDb::open_request(OpenRequest::from_options(options), backing).unwrap()
+}
+
+fn clone_into_prepared(bytes: &[u8], vfs: Arc<OpfsVfs>) -> Result<RelateDb, wasm_bindgen::JsValue> {
+    RelateDb::open_request(
+        OpenRequest::from_options(OpenOptions::default()),
+        OpenBacking::CloneBundle { bytes, vfs },
+    )
+}
+
 fn memory_handle(options: OpenOptions) -> RelateDb {
-    let (conn, db) = super::memory_db(options.clone()).unwrap();
-    RelateDb {
-        conn,
-        db,
-        backing: Backing::Memory,
-        options,
-    }
+    live_handle(OpenBacking::Memory, options)
+}
+
+/// A handle on a fake-slot OPFS pool, parked by a failed reset — the one
+/// OPFS assembly the export and reset tests share: the open, the failing
+/// wipe and the refused reset are spelled once, so the tests differ only
+/// in what they assert about the parked handle.
+fn parked_opfs_handle(pool: &Pool) -> RelateDb {
+    let vfs = Arc::new(pool.open());
+    let handle = live_handle(OpenBacking::Opfs(vfs), OpenOptions::default());
+    // The wipe fails: an untouched slot's flush refuses.
+    pool.fail_wipe();
+    assert!(handle.reset().is_err(), "the refused flush fails the reset");
+    handle
+}
+
+fn assert_depth_survives_reset(handle: &mut RelateDb) {
+    let deep = envelope_of(&handle.execute(
+        JsString::from("MATCH (a)-[*1..700]->(b) RETURN count(*) AS c"),
+        None,
+        None,
+    ));
+    assert!(deep["error"].is_null(), "raised depth survived: {deep}");
+}
+
+fn assert_statement_times_out(handle: &mut RelateDb) {
+    handle.execute(
+        JsString::from("UNWIND range(1, 300) AS i CREATE (:N {i: i})"),
+        None,
+        None,
+    );
+    let slow = handle.execute(
+        JsString::from("MATCH (a:N), (b:N), (c:N), (d:N) RETURN count(*) AS n"),
+        None,
+        None,
+    );
+    assert!(slow.contains("timed out"), "bounded statement: {slow}");
 }
 
 /// Parse an envelope the surface returned — the FFI classify test's
@@ -72,7 +111,7 @@ fn envelope_error(envelope: &serde_json::Value) -> &str {
 /// authored refusals (ADR-0028 §2/§4/§5): the call refuses, crossing
 /// as a thrown JS error whose message names the engine's text — the
 /// `semantic error: …` rendering the page sees on `err.message`.
-fn refusal_names<T>(result: Result<T, JsError>, needle: &str) {
+fn refusal_names<T, E: Into<wasm_bindgen::JsValue>>(result: Result<T, E>, needle: &str) {
     let refusal = result.err().expect("the refusal crosses as a thrown error");
     assert_names(&js_error_message(refusal), &[needle]);
 }
@@ -94,7 +133,7 @@ fn assert_names(text: &str, needles: &[&str]) {
 /// own emptiness text.
 #[wasm_bindgen_test]
 fn an_open_bundle_handle_is_read_only_and_serves_the_bundle() {
-    let mut handle = RelateDb::open_bundle(FIXTURE, None, None).expect("the fixture opens");
+    let handle = RelateDb::open_bundle(FIXTURE, None, None).expect("the fixture opens");
     let found = handle.execute(
         JsString::from("MATCH (n:Tracked) RETURN count(n) AS c"),
         None,
@@ -123,8 +162,7 @@ fn an_open_bundle_handle_is_read_only_and_serves_the_bundle() {
 /// native parity pin in `bundle_bytes.rs`.
 #[wasm_bindgen_test]
 fn an_open_bundle_handle_replays_commits_past_the_last_checkpoint() {
-    let mut handle =
-        RelateDb::open_bundle(FIXTURE_TAIL, None, None).expect("the tail fixture opens");
+    let handle = RelateDb::open_bundle(FIXTURE_TAIL, None, None).expect("the tail fixture opens");
     let tracked = handle.execute(
         JsString::from("MATCH (n:Tracked) RETURN count(n) AS c"),
         None,
@@ -153,7 +191,7 @@ fn an_open_bundle_handle_replays_commits_past_the_last_checkpoint() {
 /// yet).
 const PARQUET_REFUSAL: &str = "storage error: parquet snapshot codec is not compiled into this build (the browser (wasm32) build reads JSON or Markdown checkpoints only — republish the bundle with `relate clone --to-snapshot-format json SOURCE DEST.rl`)";
 
-fn parquet_refusal_message(result: Result<RelateDb, JsError>) -> String {
+fn parquet_refusal_message<E: Into<wasm_bindgen::JsValue>>(result: Result<RelateDb, E>) -> String {
     js_error_message(result.err().expect("the parquet checkpoint refuses"))
 }
 
@@ -170,11 +208,7 @@ fn a_parquet_checkpoint_bundle_refuses_the_clone_with_the_codec_error() {
     let pool = Pool::new(8);
     let vfs = Arc::new(pool.open());
     assert_eq!(
-        parquet_refusal_message(RelateDb::clone_into_prepared(
-            FIXTURE_PARQUET,
-            &vfs,
-            OpenOptions::default()
-        )),
+        parquet_refusal_message(clone_into_prepared(FIXTURE_PARQUET, Arc::clone(&vfs))),
         PARQUET_REFUSAL,
     );
     assert!(
@@ -191,8 +225,7 @@ fn a_parquet_checkpoint_bundle_refuses_the_clone_with_the_codec_error() {
 fn a_clone_bundle_materializes_a_writable_store_and_refuses_an_occupied_pool() {
     let pool = Pool::new(8);
     let vfs = Arc::new(pool.open());
-    let mut handle = RelateDb::clone_into_prepared(FIXTURE, &vfs, OpenOptions::default())
-        .expect("the clone lands");
+    let handle = clone_into_prepared(FIXTURE, Arc::clone(&vfs)).expect("the clone lands");
     let found = handle.execute(
         JsString::from("MATCH (n:Tracked) RETURN count(n) AS c"),
         None,
@@ -213,7 +246,7 @@ fn a_clone_bundle_materializes_a_writable_store_and_refuses_an_occupied_pool() {
         "the cloned store is writable: {kept}"
     );
     refusal_names(
-        RelateDb::clone_into_prepared(FIXTURE, &vfs, OpenOptions::default()),
+        clone_into_prepared(FIXTURE, vfs),
         "clone destination already exists",
     );
 }
@@ -230,7 +263,7 @@ fn a_failed_clone_empties_the_pool_it_was_creating() {
     let vfs = Arc::new(pool.open());
     pool.fail_all_flushes();
     refusal_names(
-        RelateDb::clone_into_prepared(FIXTURE, &vfs, OpenOptions::default()),
+        clone_into_prepared(FIXTURE, Arc::clone(&vfs)),
         "flush failed",
     );
     assert!(
@@ -238,58 +271,118 @@ fn a_failed_clone_empties_the_pool_it_was_creating() {
         "the failure emptied the pool"
     );
     pool.heal_all_flushes();
-    RelateDb::clone_into_prepared(FIXTURE, &vfs, OpenOptions::default())
-        .expect("the emptied pool is reusable");
+    clone_into_prepared(FIXTURE, vfs).expect("the emptied pool is reusable");
 }
 
+/// ADR-0935's export grammar on the wasm surface: a handle's committed
+/// state comes back as `.rl` container bytes — the container magic, not
+/// an ad-hoc encoding — this build's own `openBundle` decodes, so a page
+/// saves and reloads its store without a host filesystem.
 #[wasm_bindgen_test]
-fn a_failed_reset_parks_the_handle_where_writes_fail_closed() {
-    // A failed OPFS reset must not leave the handle on a writable
-    // memory database: every later write would land in a store the
-    // caller cannot see. The handle parks READ-ONLY instead, so the
-    // write fails closed with the engine's authored read-only
-    // refusal, and the backing state names what happened.
-    let pool = Pool::new(8);
-    let vfs: Arc<OpfsVfs> = Arc::new(pool.open());
-    let db = Database::open_vfs(Arc::clone(&vfs) as Arc<dyn Vfs>, OpenOptions::default()).unwrap();
-    let conn = db.connect().unwrap();
-    let mut handle = RelateDb {
-        conn,
-        db,
-        backing: Backing::Opfs(Arc::clone(&vfs)),
-        options: OpenOptions::default(),
+fn an_exported_memory_store_reopens_through_open_bundle() {
+    let handle = memory_handle(OpenOptions::default());
+    handle.execute(
+        JsString::from(
+            "CREATE (:Note {name: 'retry'})-[:USES]->(:Decision {name: 'retry'}), \
+             (:Note {name: 'outbox'})-[:USES]->(:Decision {name: 'outbox'})",
+        ),
+        None,
+        None,
+    );
+    let bytes = handle.export_bundle().expect("the memory store exports");
+    assert_eq!(&bytes[..8], b"MDBCLB01", "the bytes are a .rl container");
+
+    let view = RelateDb::open_bundle(&bytes, None, None).expect("the export opens");
+    let rows = envelope_of(&view.execute(
+        JsString::from("MATCH (n:Note)-[:USES]->(d:Decision) RETURN n.name AS name ORDER BY name"),
+        None,
+        None,
+    ));
+    assert_eq!(
+        rows["rows"],
+        serde_json::json!([{ "name": "outbox" }, { "name": "retry" }]),
+        "the reopened view serves the exported graph"
+    );
+}
+
+/// The cut's transaction contract through the surface (ADR-0935): an
+/// open explicit transaction neither refuses the export nor leaks its
+/// staged writes into the image, and the handle keeps its transaction.
+#[wasm_bindgen_test]
+fn an_export_excludes_an_open_transaction_and_does_not_refuse() {
+    let handle = memory_handle(OpenOptions::default());
+    handle.execute(JsString::from("CREATE (:Committed)"), None, None);
+    handle.begin().unwrap();
+    handle.execute(JsString::from("CREATE (:Pending)"), None, None);
+    let bytes = handle
+        .export_bundle()
+        .expect("the open transaction does not refuse the export");
+    handle.rollback().unwrap();
+
+    let count = |handle: &mut RelateDb, label: &str| {
+        let envelope = envelope_of(&handle.execute(
+            JsString::from(format!("MATCH (n:{label}) RETURN count(n) AS c")),
+            None,
+            None,
+        ));
+        envelope["rows"][0]["c"].clone()
     };
-    // The wipe fails: an untouched slot's flush refuses.
-    pool.fail_wipe();
-    assert!(handle.reset().is_err(), "the refused flush fails the reset");
-
-    // A subsequent write fails closed with the typed refusal — it
-    // never silently lands in the invisible parked memory store.
-    let envelope = handle.execute(JsString::from("CREATE (:NeverLanded)"), None, None);
-    assert!(
-        envelope.contains("in read-only mode on this Neo4j instance"),
-        "the write fails closed, envelope: {envelope}"
+    let mut view = RelateDb::open_bundle(&bytes, None, None).expect("the export opens");
+    assert_eq!(count(&mut view, "Committed"), 1, "the last committed state");
+    assert_eq!(
+        count(&mut view, "Pending"),
+        0,
+        "the staged write is excluded"
     );
 }
 
+/// Export reads and never writes (ADR-0935): the ephemeral read-only
+/// `openBundle` view exports its own store, even though every write and
+/// `reset` on it refuse.
 #[wasm_bindgen_test]
-fn a_memory_database_reset_returns_a_fresh_writable_memory_database() {
-    // The Memory arm of the same branch: a reset on an in-memory
-    // handle replaces it with a fresh writable one, opened before
-    // the old one drops.
-    let mut handle = memory_handle(OpenOptions::default());
-    handle.reset().unwrap();
-    let envelope = handle.execute(JsString::from("CREATE (:Landed)"), None, None);
+fn a_read_only_bundle_view_exports_its_own_bytes() {
+    let view = RelateDb::open_bundle(FIXTURE, None, None).expect("the fixture opens");
+    let bytes = view
+        .export_bundle()
+        .expect("export reads, so the read-only view exports");
+    let again = RelateDb::open_bundle(&bytes, None, None).expect("the re-export opens");
+    let found = again.execute(
+        JsString::from("MATCH (n:Tracked) RETURN count(n) AS c"),
+        None,
+        None,
+    );
     assert!(
-        !envelope.contains("in read-only mode on this Neo4j instance"),
-        "the fresh memory database is writable, envelope: {envelope}"
+        found.contains("\"c\":1"),
+        "the re-exported bundle serves the fixture's node: {found}"
     );
-    let found = handle.execute(
-        JsString::from("MATCH (n:Landed) RETURN count(n) AS c"),
+}
+
+/// A reset handle exports its fresh store: the reset's own next state,
+/// never the rows it replaced.
+#[wasm_bindgen_test]
+fn a_reset_handle_exports_its_fresh_store() {
+    let handle = memory_handle(OpenOptions::default());
+    handle.execute(JsString::from("CREATE (:Gone)"), None, None);
+    handle.reset().unwrap();
+    let bytes = handle.export_bundle().expect("the reset handle exports");
+    let view = RelateDb::open_bundle(&bytes, None, None).expect("the export opens");
+    let count = envelope_of(&view.execute(
+        JsString::from("MATCH (n:Gone) RETURN count(n) AS c"),
         None,
         None,
-    );
-    assert!(found.contains("\"c\""), "the write landed: {found}");
+    ));
+    assert_eq!(count["rows"][0]["c"], 0, "the pre-reset row is gone");
+}
+
+/// A failed reset parks the handle on a throwaway read-only sink
+/// (`reset`'s pin above); exporting that would hand the caller an empty
+/// image that looks like their store, so the export refuses with the
+/// shared read-only refusal.
+#[wasm_bindgen_test]
+fn a_parked_failed_reset_handle_refuses_the_export() {
+    let pool = Pool::new(8);
+    let handle = parked_opfs_handle(&pool);
+    refusal_names(handle.export_bundle(), "read-only");
 }
 
 /// ADR-0815: a bounded statement ends with the timeout error, the
@@ -297,18 +390,8 @@ fn a_memory_database_reset_returns_a_fresh_writable_memory_database() {
 #[wasm_bindgen_test]
 fn a_statement_timeout_ends_the_statement_and_leaves_the_handle_usable() {
     let mut handle = memory_handle(OpenOptions::default());
-    handle.execute(
-        JsString::from("UNWIND range(1, 300) AS i CREATE (:N {i: i})"),
-        None,
-        None,
-    );
     handle.set_statement_timeout(Some(50.0)).unwrap();
-    let slow = handle.execute(
-        JsString::from("MATCH (a:N), (b:N), (c:N), (d:N) RETURN count(*) AS n"),
-        None,
-        None,
-    );
-    assert!(slow.contains("timed out"), "bounded statement: {slow}");
+    assert_statement_times_out(&mut handle);
     handle.set_statement_timeout(None).unwrap();
     let count = handle.execute(
         JsString::from("MATCH (n:N) RETURN count(n) AS c"),
@@ -321,32 +404,14 @@ fn a_statement_timeout_ends_the_statement_and_leaves_the_handle_usable() {
     refusal_names(handle.set_statement_timeout(Some(1e300)), "non-negative");
 }
 
-/// A reset's fresh connection keeps the bound the page set.
-#[wasm_bindgen_test]
-fn a_reset_keeps_the_statement_timeout() {
-    let mut handle = memory_handle(OpenOptions::default());
-    handle.set_statement_timeout(Some(50.0)).unwrap();
-    handle.reset().unwrap();
-    handle.execute(
-        JsString::from("UNWIND range(1, 300) AS i CREATE (:N {i: i})"),
-        None,
-        None,
-    );
-    let slow = handle.execute(
-        JsString::from("MATCH (a:N), (b:N), (c:N), (d:N) RETURN count(*) AS n"),
-        None,
-        None,
-    );
-    assert!(slow.contains("timed out"), "still bounded: {slow}");
-}
-
 #[wasm_bindgen_test]
 fn classify_answers_the_type_as_sent_and_executes_nothing() {
     // ADR-0773's first invariant on the wasm surface: a PROFILE-wrapped
     // write classifies `w` and leaves the graph untouched.
-    let mut handle = memory_handle(OpenOptions::default());
+    let handle = memory_handle(OpenOptions::default());
     let envelope = envelope_of(&handle.classify(JsString::from("PROFILE CREATE (n:Person)"), None));
     assert_eq!(envelope["queryType"], "w");
+    assert_eq!(envelope["writeRouted"], true);
     assert!(envelope["plan"].is_object(), "the plan rides: {envelope}");
     assert!(envelope["rows"]
         .as_array()
@@ -358,6 +423,21 @@ fn classify_answers_the_type_as_sent_and_executes_nothing() {
         None,
     );
     assert!(count.contains("\"c\":0"), "nothing executed: {count}");
+    // ADR-0937: dead writes and read-only LOAD CSV report queryType "r" with
+    // writeRouted true, while a pure read has writeRouted false.
+    let dead =
+        envelope_of(&handle.classify(JsString::from("MATCH (n) WHERE false CREATE (:Zed)"), None));
+    assert_eq!(dead["queryType"], "r");
+    assert_eq!(dead["writeRouted"], true);
+    let load_csv = envelope_of(&handle.classify(
+        JsString::from("LOAD CSV FROM 'file:///x.csv' AS r RETURN r"),
+        None,
+    ));
+    assert_eq!(load_csv["queryType"], "r");
+    assert_eq!(load_csv["writeRouted"], true);
+    let read = envelope_of(&handle.classify(JsString::from("MATCH (n) RETURN n"), None));
+    assert_eq!(read["queryType"], "r");
+    assert_eq!(read["writeRouted"], false);
 }
 
 #[wasm_bindgen_test]
@@ -365,7 +445,7 @@ fn classify_echoes_a_syntax_error_as_sent_and_binds_parameters() {
     // ADR-0773's second and third invariants: the caller's own echo
     // (no injected EXPLAIN prefix, byte-identical to the run's
     // report), and parameters bound so the plan is the run's.
-    let mut handle = memory_handle(OpenOptions::default());
+    let handle = memory_handle(OpenOptions::default());
     let classified = envelope_of(&handle.classify(JsString::from("MATCH (n RETURN n"), None));
     let ran = envelope_of(&handle.execute(JsString::from("MATCH (n RETURN n"), None, None));
     let classified = envelope_error(&classified);
@@ -386,7 +466,7 @@ fn a_rollback_discards_the_writes_the_page_read_in_between() {
     // The what-if ADR-0775 exists for: set a value, read it back,
     // put it back — one transaction, no compensating write
     // (ADR-0028 §3: the connection sees its own uncommitted writes).
-    let mut handle = memory_handle(OpenOptions::default());
+    let handle = memory_handle(OpenOptions::default());
     handle.execute(
         JsString::from("CREATE (:I {id: 1, closed: false})"),
         None,
@@ -424,7 +504,7 @@ fn a_commit_returns_the_bookmark_and_keeps_the_writes() {
     // ADR-0502 §7: the committed transaction's bookmark is the
     // `relate:<n>` commit sequence, and an empty transaction
     // fabricates none.
-    let mut handle = memory_handle(OpenOptions::default());
+    let handle = memory_handle(OpenOptions::default());
     handle.begin().unwrap();
     handle.execute(JsString::from("CREATE (:Kept)"), None, None);
     let bookmark = handle.commit().unwrap().expect("the transaction wrote");
@@ -453,31 +533,11 @@ fn the_transaction_refusals_cross_as_thrown_errors() {
     // surface's non-envelope failure channel is the thrown JS
     // error, so each pin reads the message the page would see on
     // `err.message` — the engine's `semantic error: …` rendering.
-    let mut handle = memory_handle(OpenOptions::default());
+    let handle = memory_handle(OpenOptions::default());
     refusal_names(handle.commit(), "no transaction");
     refusal_names(handle.rollback(), "no transaction");
     handle.begin().unwrap();
     refusal_names(handle.begin(), "already in a transaction");
-}
-
-#[wasm_bindgen_test]
-fn a_reset_discards_an_open_transaction() {
-    // Connection drop is the implicit rollback (ADR-0028 §5), and
-    // reset() drops the connection: the open transaction's writes
-    // never reach the fresh store.
-    let mut handle = memory_handle(OpenOptions::default());
-    handle.begin().unwrap();
-    handle.execute(JsString::from("CREATE (:Gone)"), None, None);
-    handle.reset().unwrap();
-    let count = envelope_of(&handle.execute(
-        JsString::from("MATCH (n:Gone) RETURN count(n) AS c"),
-        None,
-        None,
-    ));
-    assert_eq!(
-        count["rows"][0]["c"], 0,
-        "the transaction died with the connection"
-    );
 }
 
 #[wasm_bindgen_test]
@@ -487,7 +547,7 @@ fn an_execute_script_runs_inside_the_open_transaction() {
     // no-transaction path, not a second commit channel. The
     // envelopes are asserted first, so the pin cannot pass by the
     // script never having run.
-    let mut handle = memory_handle(OpenOptions::default());
+    let handle = memory_handle(OpenOptions::default());
     handle.begin().unwrap();
     let envelopes = handle.execute_script(JsString::from("CREATE (:A); CREATE (:B)"), None);
     assert_eq!(envelopes.len(), 2, "both statements ran");

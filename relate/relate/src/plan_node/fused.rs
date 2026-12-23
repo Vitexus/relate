@@ -133,11 +133,13 @@ pub(super) fn build_children(
     // One construction for every step kind: the operator, the details, the
     // estimate and the step's own measured pair (the seek's, never a
     // hop's) are the only facts the kinds differ in.
+    let modelled = breakdown.seek.modelled;
     let mut step = |operator: &str, details: String, rows: Option<u64>, metrics| {
-        // The seek's count is a measurement, and the hop steps chain off
-        // it (ADR-0708): every fused step's provenance is the start's.
+        // The hop steps chain off the seek's count (ADR-0708): every fused
+        // step's provenance is the start's — a measurement, or a complete
+        // key's modelled count (ADR-1012).
         let mut node = PlanNode::new(operator, details, Vec::new(), Vec::new())
-            .with_estimate_of(rows.map(super::estimate::PlanEstimate::measured))
+            .with_estimate_of(rows.map(|rows| super::estimate::PlanEstimate::seek(rows, modelled)))
             .with_fused(parent_id, metrics);
         node.id = cursor.take_id();
         node
@@ -193,7 +195,10 @@ mod tests {
                 node(Some("m"), &["User"]),
                 node(None, &[]),
             ],
-            vec![rel(&["LINKS"], 1, None), rel(&["KNOWS"], 1, None)],
+            vec![
+                rel(&["LINKS"], relate_ir::RelQuantification::SingleFixed),
+                rel(&["KNOWS"], relate_ir::RelQuantification::SingleFixed),
+            ],
         )];
         let where_age = age_window("n");
         let seek = index_seek(&patterns, Some(&where_age), &stats).expect("the start seeks");
@@ -230,6 +235,34 @@ mod tests {
         assert!(hop1.metrics.is_none(), "a hop step carries no metrics");
     }
 
+    /// A complete key's modelled count (ADR-1012) anchors the chain like an
+    /// index count does, but every step stamps the statistic provenance:
+    /// the hops keep their estimates and never claim a measurement.
+    #[test]
+    fn a_modelled_seek_count_keeps_the_chain_estimated_as_a_statistic() {
+        use relate_model::wire::EstimateProvenance;
+        let stats = seeking(&[("User", 10)], &[], &[("User", "age", 5)], BTreeMap::new());
+        let patterns = [compact(
+            vec![node(Some("n"), &["User"]), node(Some("m"), &[])],
+            vec![rel(&["LINKS"], relate_ir::RelQuantification::SingleFixed)],
+        )];
+        let where_age = age_window("n");
+        let mut seek = index_seek(&patterns, Some(&where_age), &stats).expect("the start seeks");
+        seek.modelled = true;
+        let breakdown = breakdown(&patterns[0], &seek, &stats).expect("a hop chain breaks down");
+        let children = build_children(breakdown, &mut cursor_at(2), 1, None);
+        assert_eq!(children.len(), 2);
+        for child in &children {
+            assert_eq!(child.estimated_rows(), Some(5), "{}", child.details);
+            assert_eq!(
+                child.estimate.map(|e| e.provenance),
+                Some(EstimateProvenance::Statistic),
+                "{}",
+                child.details
+            );
+        }
+    }
+
     /// The seek step's metrics are the clause's own seek phase and node
     /// reads — a real counter's numbers, never the parent's rows, time
     /// or memory.
@@ -238,7 +271,7 @@ mod tests {
         let stats = seeking(&[("User", 10)], &[], &[("User", "age", 5)], BTreeMap::new());
         let patterns = [compact(
             vec![node(Some("n"), &["User"]), node(Some("m"), &[])],
-            vec![rel(&["LINKS"], 1, None)],
+            vec![rel(&["LINKS"], relate_ir::RelQuantification::SingleFixed)],
         )];
         let where_age = age_window("n");
         let seek = index_seek(&patterns, Some(&where_age), &stats).expect("the start seeks");
@@ -305,7 +338,7 @@ mod tests {
             super::super::fixtures::comparison("m", "id", BinaryOp::Eq, row_bound("o", "id"));
         let hopping = [compact(
             vec![node(Some("m"), &["Model"]), node(Some("x"), &[])],
-            vec![rel(&["LINKS"], 1, None)],
+            vec![rel(&["LINKS"], relate_ir::RelQuantification::SingleFixed)],
         )];
         let seek = index_seek(&hopping, Some(&where_eq), &keyed_stats).expect("the keyed seek");
         let breakdown = breakdown(&hopping[0], &seek, &keyed_stats).expect("the hop breaks down");

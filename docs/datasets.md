@@ -558,6 +558,14 @@ Report JSON: schema 3 — `config.durability_mode`, `config.commit_timing`,
 `config.sample_dir`, and a per-entry `commit_timing` string (omitted when
 `--commit-timing` is off).
 
+Answer audit (ADR-1010): after each (op, size) measurement, outside every
+timed statement, the final repetition's graph is checked against what the op
+is defined to produce (`create`: `size` nodes; `merge-with-constraint`:
+`size` nodes with `size` distinct ids; `update`: every age one higher;
+`delete`: no nodes). A wrong graph marks that entry failed (its `error`
+names the check and both values), and any failed entry makes the run exit 1
+after the report is written.
+
 The `bulk-loadtest` workflow dispatch (Actions tab) runs the ladder
 across all three durability modes in the pinned ADR-0070 Docker
 environment on the loadtest runner class and uploads the per-mode
@@ -570,6 +578,33 @@ real disk: the Docker recipe mounts `/tmp` as tmpfs, where a WAL
 barrier is a memory write — a local `make bulk-loadtest` with the
 default `--dir /tmp/...` therefore measures **no real fsync cost**;
 point `--dir` at a disk-backed path when the barrier is the question.
+
+## Import load test with point columns
+
+`import-point-loadtest` measures `relate import` itself (ADR-0972), so the
+loading goes through the import path, not Cypher `CREATE`. It generates one
+CSV per shape with the same row count and times the import of each into a
+fresh store: `scalar` (the coordinates as plain `float` columns, the
+parse-cost floor) and `point` (per row a 2D `point`, a 3D
+`point{crs:wgs-84-3d}` and a two-element `point[]`). After each timed import
+the store is reopened and audited outside the timed region (ADR-1010): the
+node count, and for `point` the stored point count (four per row), must match
+what was generated. A wrong answer marks the entry failed and the run exits 1
+after the report is written. Generation and audit are never timed.
+
+```bash
+cargo run -p relate-datasets --release --bin import-point-loadtest -- --rows 200000 --reps 3
+```
+
+| Flag                  | Default                                  | Meaning                                                                          |
+| --------------------- | ---------------------------------------- | -------------------------------------------------------------------------------- |
+| `--rows <N>`          | `200000`                                 | Rows per generated CSV                                                           |
+| `--shapes <LIST>`     | `scalar,point`                           | Comma-separated shapes to measure: `scalar`, `point`                             |
+| `--reps <N>`          | `1`                                      | Measured repetitions per shape; each re-generates its CSV and store, untimed     |
+| `--dir <PATH>`        | `target/import-point-loadtest-data`      | Directory for the generated CSVs and the imported stores                         |
+| `--out <PATH>`        | `target/import-point-loadtest.json`      | Report JSON path (`schema_version` 1: one entry per shape and rep with `duration_ms`, `rows_per_sec`, `peak_rss_bytes`, `error`) |
+
+The binary reads no environment variables of its own.
 
 ## Benchmark harness: topology bytes + expansion throughput
 
@@ -1058,6 +1093,7 @@ Env vars:
 | `RELATE_GRAPH_EXAMPLES_CONCURRENCY` | `4` | datasets pulled/run in parallel; the default assumes a release build (the nightly workflow builds `--release`) — consider lowering for debug builds, where slower ingest under 4-way dataset concurrency can stall a pull's read loop past the server's read-stall window (~400-500 s) |
 | `RELATE_GRAPH_EXAMPLES_PULL_TIMEOUT_SECS` | `900` | per-dataset `relate pull` budget; a slower pull is killed and recorded as a failure |
 | `RELATE_GRAPH_EXAMPLES_QUERY_TIMEOUT_SECS` | `20` | per-statement budget on both engines; a slower reference statement is inconclusive (its abandoned transaction is terminated best-effort), a slower relate statement is a named `DIFF` via query cancellation |
+| `RELATE_GRAPH_EXAMPLES_REFERENCE_MAX_MB` | `256` | buffered-row budget for one reference answer, in serialized JSON MiB (ADR-1023); an answer over it is inconclusive and its stream is dropped, so an unbounded full-set query costs the budget, not the runner's memory |
 
 ### Pull scaling bench (LABS-155)
 
@@ -1406,9 +1442,9 @@ graph-benchmark-ldbc lane in `testing/relate-query-latency/workloads/`:
   changeoverStations (two-leg NEXT quantified pattern), r03 15 hops and
   the 16-station Brighton main line list (ANY SHORTEST over LINK) — both
   `ok` with machine-readable rows oracles in
-  `workloads/ukrailway/oracle.json`. r02 is minutes-scale (213.8 s
-  measured in the lane, release), so the lane's default per-entry
-  timeout (`Lane::default_timeout`) is its own 600 s, never the
+  `workloads/ukrailway/oracle.json`. r02 ran 213.8 s when the lane landed and
+  about 0.65 s since the GPM walk refactor, so the lane's default per-entry
+  timeout (`Lane::default_timeout`) is its own flat 30 s, never the
   scale-factor-scaled default the graph-benchmark-ldbc-store lanes carry.
 - **agg-stress** — five IN-HOUSE aggregation-stress queries over the
   SAME pinned graph-benchmark-ldbc store (LABS-733, landed 2026-11-02): bounded `knows`
@@ -1530,7 +1566,7 @@ Flags every workload takes:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--timeout <SECS>` | `10` s at SF0.1 and `20` s at SF1 for pathdb and snb-bi, `10` s for fraud-qpp, `600` s for ukrailway, `60` s for agg-stress, `30` s for equi-join, `60` s for nested-bodies | Per-entry timeout; a timed-out `ok` entry fails the run (the ratchet), a timeout of anything else is a recorded outcome. ukrailway's r02 entry is minutes-scale (~3.5 min measured), agg-stress's slowest entry is tens-of-seconds (a02, 15.3 s) and equi-join's headline is product-dominated and machine-sensitive (e03, 7.2 s measured, the same shape's next bound at 59.6 s), so their lane defaults are their own |
+| `--timeout <SECS>` | `10` s at SF0.1 and `20` s at SF1 for pathdb and snb-bi, `10` s for fraud-qpp, `30` s for ukrailway, `60` s for agg-stress, `30` s for equi-join, `60` s for nested-bodies | Per-entry timeout; a timed-out `ok` entry fails the run (the ratchet), a timeout of anything else is a recorded outcome. ukrailway's r02 entry runs in about 0.65 s (it was ~3.5 min before the GPM walk refactor), agg-stress's slowest entry is tens-of-seconds (a02, 15.3 s) and equi-join's headline is product-dominated and machine-sensitive (e03, 7.2 s measured, the same shape's next bound at 59.6 s), so their lane defaults are their own |
 | `--repeats <N>` | `2` | Extra timed executions of entries faster than 1.5 s, for the `min_ms`/`med_ms` columns (`0` measures once) |
 | `--out <PATH>` | `target/query-latency/report-corpus-<workload>[-sf<SF>].json` | Report JSON path; the table always prints to stdout |
 
@@ -1552,7 +1588,7 @@ graph-benchmark-ldbc store (`--store`); fraud-qpp reads no data set
 (`--data`, `--offline`). Passing a flag to a workload that does not
 serve it fails loudly with clap's usage error.
 
-The report (`schema` 2) records the workload, the lane-scoped facts of
+The report (`schema` 3) records the workload, the lane-scoped facts of
 the lane that ran (a pathdb report carries its scale factor and seed
 policy — and the seed policy's diffs; a snb-bi report carries its scale
 factor but no seed policy, which it does not run; a fraud report
@@ -1560,14 +1596,12 @@ carries neither, only its generator knobs; a ukrailway report carries
 neither — one data size, nothing seeded), the run config, git state, where the graph
 came from, the process's peak RSS, and per
 entry: the `// status:` classification, the outcome `status`
-(`ok`/`wrong`/`error`/`timeout`), `rows` (null for planned-never-executed
-entries), `first_ms` (null for every entry that never completed an
-execution — planned, pinned or failed before measuring; a timed-out
-entry carries the timeout itself as its bound, not a measurement), the repeat
-statistics (`min_ms`/`med_ms` over the timed repeats, and
-`failed_repeats` when a repeat errored or timed out, so a degraded
-median is visible rather than silently smaller), the statement's sha256,
-and the diff, error or plan note as `detail`.
+(`ok`/`wrong`/`error`/`timeout`), `rows` and `first_ms` (omitted when
+the entry did not complete an execution), `timeout_ms` (present only
+when timed out, naming the timeout bound separately from measured
+latency), the repeat statistics (`min_ms`/`med_ms`/`failed_repeats`,
+omitted when repeats did not run), the statement's sha256, and the diff,
+error or plan note as `detail` (omitted when none).
 
 | Env | Meaning |
 | --- | --- |

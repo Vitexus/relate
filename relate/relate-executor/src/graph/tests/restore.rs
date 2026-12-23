@@ -64,7 +64,7 @@ fn a_restore_builds_the_durable_folded_shape() {
     let floor = crate::adjacency::RESTORE_SEAL_HOPS;
     let restored = restored_graph(floor as RelId);
     restored.finish_restore();
-    let type_id = restored.interner.get_id("T").unwrap();
+    let type_id = restored.interner.rel_type_id("T").unwrap();
 
     // Both endpoints carry a floor-sized `:T` chunk here (node 0's out
     // side, node 1's in side), so the build folds both.
@@ -282,6 +282,7 @@ fn restore_during_an_open_write_is_a_storage_error() {
     g.load_checkpoint_node(restored_node(0, "N", "n")).unwrap();
     g.set_commit_ts(1);
     g.finish_restore();
+    let _pin = g.pin_now().unwrap();
     g.begin_write().unwrap();
     let written = g.create_node(vec!["W".into()], BTreeMap::new()).unwrap();
 
@@ -337,8 +338,10 @@ fn restore_over_a_committed_write_is_a_storage_error() {
         .unwrap();
     g.set_commit_ts(1);
     g.finish_restore();
+    let _pin = g.pin_now().unwrap();
     g.begin_write().unwrap();
-    g.set_property_node(0, "name", Value::String("second".into()));
+    g.set_property_node(0, "name", Value::String("second".into()))
+        .unwrap();
     g.commit_write();
     assert_eq!(g.nodes.get(&0).unwrap().len(), 2);
 
@@ -486,7 +489,7 @@ fn compaction_restore_roundtrip_rebuilds_the_durable_shape() {
     // The checkpoint's GC pass folds the checkpointed delta; the rows it
     // dumped carry none of it.
     writer.gc_versions();
-    let type_id = writer.interner.get_id("T").unwrap();
+    let type_id = writer.interner.rel_type_id("T").unwrap();
     assert_eq!(
         crate::graph::test_support::sealed_chunk_len(&writer.out_side(), 0, type_id),
         floor
@@ -539,7 +542,7 @@ fn compaction_restore_roundtrip_rebuilds_the_durable_shape() {
     // chunks folded, as the writer's checkpoint GC left them — the
     // replayed delete then records its tombstone against the folded chunk
     // the way it did on the writer.
-    let type_id = opened.interner.get_id("T").unwrap();
+    let type_id = opened.interner.rel_type_id("T").unwrap();
     assert_eq!(
         crate::graph::test_support::sealed_chunk_len(&opened.out_side(), 0, type_id),
         floor,
@@ -607,7 +610,7 @@ fn restore_seals_multi_hop_chunks_and_leaves_short_ones_delta() {
 
     // (delta hops, sealed hops) of `node`'s `rel_type` chunk in one direction.
     let lens = |node: NodeId, rel_type: &str, out: bool| -> (usize, usize) {
-        let type_id = opened.interner.get_id(rel_type).unwrap();
+        let type_id = opened.interner.rel_type_id(rel_type).unwrap();
         let side = if out {
             opened.out_side()
         } else {
@@ -686,12 +689,13 @@ fn install_graph_type_refuses_an_empty_or_unparseable_spec() {
     assert!(graph.named_constraints().is_empty());
 }
 
-/// The physical census reads real capacity: a restored node holds exactly
-/// its properties, a live-created one the reserved ladder, and the node
-/// record account reads that same capacity (ADR-0908).
+/// The physical census reads the packed records: a restored node and a
+/// live-created one with the same properties hold byte-identical records
+/// (exact by construction, no reserved ladder), and the node record account
+/// reads that same length (ADR-0908, ADR-0909).
 #[cfg(feature = "research")]
 #[test]
-fn restored_node_prop_vectors_are_exact_fit_in_the_physical_census() {
+fn restored_and_live_node_property_records_are_identical_in_the_physical_census() {
     use crate::test_support::{ladder_probe_props as props, LADDER_PROBE_COUNTS as COUNTS};
     let restored = Graph::default();
     let live = Graph::default();
@@ -713,28 +717,11 @@ fn restored_node_prop_vectors_are_exact_fit_in_the_physical_census() {
     }
     live.commit_write();
 
-    let slot = (4 + std::mem::size_of::<Value>()) as u64;
-    let exact: u64 = COUNTS.iter().map(|&n| n as u64 * slot).sum();
-    let reserved: u64 = COUNTS
-        .iter()
-        .map(|&n| crate::memory::reserved_len(n) as u64 * slot)
-        .sum();
     let (r, l) = (restored.heap_census(), live.heap_census());
-    assert_eq!(r.node_prop_heap_bytes, exact);
-    assert_eq!(l.node_prop_heap_bytes, reserved);
-    assert!(reserved > exact, "the COUNTS include non-powers of two");
-    assert_eq!(
-        l.node_prop_heap_bytes - r.node_prop_heap_bytes,
-        COUNTS
-            .iter()
-            .map(|&n| (crate::memory::reserved_len(n) - n) as u64 * slot)
-            .sum::<u64>()
-    );
-    // The account follows the same capacity (ADR-0908): the restored
-    // records are charged what they hold, and the census record sum moves
-    // with the property-vector reading by the one slack.
-    let slack = l.node_prop_heap_bytes - r.node_prop_heap_bytes;
-    assert_eq!(l.node_record_bytes - r.node_record_bytes, slack);
+    // Was: restored == sum(n * slot), live == sum(reserved_len(n) * slot).
+    assert!(r.node_prop_heap_bytes > 0);
+    assert_eq!(l.node_prop_heap_bytes, r.node_prop_heap_bytes);
+    assert_eq!(l.node_record_bytes, r.node_record_bytes);
     assert_eq!(r.node_props, l.node_props);
 }
 
@@ -753,8 +740,9 @@ fn writing_a_restored_exact_fit_node_keeps_its_properties() {
     .unwrap();
     g.set_commit_ts(1);
     g.finish_restore();
+    let _pin = g.pin_now().unwrap();
     g.begin_write().unwrap();
-    g.set_property_node(0, "extra", Value::Int(99));
+    g.set_property_node(0, "extra", Value::Int(99)).unwrap();
     g.commit_write();
     let mut want = props;
     want.insert("extra".into(), Value::Int(99));

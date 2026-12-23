@@ -158,3 +158,13 @@ the posting layout.
   (a second unescaped `:`) is now rejected instead of silently split.
 - No on-disk store format changes: fulltext corpora are built in memory from
   stored properties.
+
+## Later references
+
+- [ADR-0927](./0927-fulltext-grouping-parentheses-and-clause-modifiers.md) adds
+  grouping parentheses (`(...)`, `(a OR b)^B`), field groups (`field:(...)`),
+  and `+`/`-`/`!` clause modifiers on top of the strict query scanner and
+  streaming k-way merge, keeping ranges, regular expressions, phrase slop, and
+  malformed/empty groups refused.
+- Stop-word gaps can equal the list-element gap: an `english` phrase with 100 removed stop words spans the same 101 positions as two adjacent list elements. Element boundaries are therefore tracked explicitly per field, and a phrase occurrence that spans one is not counted; the gap constant alone no longer separates elements. The cached corpus carries one `(document, position)` pair per non-first, non-empty list element.
+- [ADR-0938](./0938-fulltext-position-overflow-is-a-capacity-refusal.md) replaces the panic on a field past `u32::MAX` token positions with a typed capacity refusal (`CapacityKind::FulltextPositions`).

@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use relate_core::{Node, NodeId, PropertyMap, RelId, Relationship, Result, Value};
 use relate_ir::Direction;
+use relate_names::{LabelId, LabelSetId, PropKeyId, RelTypeId};
 
 /// Other endpoint of `rid` given `current` and direction.
 pub(crate) fn hop_other(
@@ -36,48 +37,63 @@ pub(crate) fn hop_other(
 /// cache cannot go stale.
 #[derive(Default)]
 pub(crate) struct NameCache {
-    names: HashMap<Box<str>, (u32, Arc<str>)>,
-    /// The other direction, for a walk that reads ids: id-indexed, filled
-    /// by [`NameCache::warm`].
-    by_id: Vec<Option<Arc<str>>>,
+    /// Property-key names seen by this slice. A separate map from
+    /// [`Self::labels`] and [`Self::rel_types`]: key ids are a dictionary of
+    /// their own (ADR-0900), numerically independent of the other two, so
+    /// the three never mix.
+    names: HashMap<Box<str>, (PropKeyId, Arc<str>)>,
+    /// Label names seen by this slice. Its own map and its own id space
+    /// (ADR-0900), never mixed with [`Self::names`] or [`Self::rel_types`].
+    labels: HashMap<Box<str>, LabelId>,
+    /// Relationship-type names seen by this slice. Its own map and its own
+    /// id space (ADR-0900), never shared with [`Self::names`] or
+    /// [`Self::labels`].
+    rel_types: HashMap<Box<str>, RelTypeId>,
 }
 
 impl NameCache {
-    /// `name`'s id and shared spelling, interning it on first sight.
-    pub(crate) fn shared(&mut self, interner: &Interner, name: &str) -> (u32, Arc<str>) {
+    /// `name`'s property-key id and shared spelling, interning it in the
+    /// key dictionary on first sight.
+    pub(crate) fn shared(&mut self, interner: &Interner, name: &str) -> (PropKeyId, Arc<str>) {
         if let Some((id, spelling)) = self.names.get(name) {
             return (*id, Arc::clone(spelling));
         }
-        let id = interner.intern(name);
-        let spelling = interner.get(id);
+        let id = interner.intern_key(name);
+        let spelling = interner.key_name_arc(id);
         self.names.insert(name.into(), (id, Arc::clone(&spelling)));
         (id, spelling)
     }
 
-    /// Resolve `id`'s spelling once, so [`NameCache::name`] can read it
-    /// without the interner (and without bumping its shared refcount).
-    pub(crate) fn warm(&mut self, interner: &Interner, id: u32) {
-        let idx = id as usize;
-        if self.by_id.len() <= idx {
-            self.by_id.resize(idx + 1, None);
-        }
-        self.by_id[idx].get_or_insert_with(|| interner.get(id));
-    }
-
-    /// A warmed id's spelling.
-    pub(crate) fn name(&self, id: u32) -> &str {
-        self.by_id
-            .get(id as usize)
-            .and_then(Option::as_deref)
-            .expect("an id is warmed before it is read")
-    }
-
-    /// `name`'s id, interning it on first sight.
-    pub(crate) fn id(&mut self, interner: &Interner, name: &str) -> u32 {
+    /// `name`'s property-key id, interning it on first sight.
+    pub(crate) fn id(&mut self, interner: &Interner, name: &str) -> PropKeyId {
         if let Some((id, _)) = self.names.get(name) {
             return *id;
         }
         self.shared(interner, name).0
+    }
+
+    /// `name`'s label id, interning it in the label dictionary on first
+    /// sight. Never consults [`Self::names`]: that map carries the
+    /// property-key id space, whose ids are not label ids.
+    pub(crate) fn label_id(&mut self, interner: &Interner, name: &str) -> LabelId {
+        if let Some(id) = self.labels.get(name) {
+            return *id;
+        }
+        let id = interner.intern_label(name);
+        self.labels.insert(name.into(), id);
+        id
+    }
+
+    /// `name`'s rel-type id, interning it in the rel-type dictionary on
+    /// first sight. Never consults [`Self::names`]: that map carries the
+    /// property-key id space, whose ids are not rel-type ids.
+    pub(crate) fn rel_type_id(&mut self, interner: &Interner, name: &str) -> RelTypeId {
+        if let Some(id) = self.rel_types.get(name) {
+            return *id;
+        }
+        let id = interner.intern_rel_type(name);
+        self.rel_types.insert(name.into(), id);
+        id
     }
 }
 /// The empty property map every node and relationship stub shares.
@@ -87,32 +103,36 @@ pub(crate) fn empty_properties() -> Arc<relate_core::PropertyMap> {
 }
 mod compact_props;
 mod interner;
-mod payload;
+pub(crate) mod label_sets;
+mod record;
 mod rel_types;
+mod segmented;
+pub(crate) mod token_dict;
 
 #[cfg(test)]
 pub(crate) use self::interner::take_get_id_calls;
 pub(crate) use self::interner::Interner;
 
-pub(crate) use self::payload::{
-    triple_shapes, Payload, PayloadForm, PayloadKeyIds, RelPayload, TRIPLE_KEYS,
-};
 pub(crate) use self::rel_types::RelTypes;
 
 use self::compact_props::add_bytes;
-pub(crate) use self::compact_props::CompactProps;
+pub(crate) use self::compact_props::{CompactProps, PropsView};
+pub(crate) use self::record::{
+    gather, utf8_char_range, Fixed, Gathered, Slot, StrBlock, StrConst, StrRef, ValueRef, STR_BLOCK,
+};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct LiveNode {
-    pub labels: Vec<u32>,
+    /// The node's label set (ADR-0900 decision 7): a 4-byte hash-consed id,
+    /// set 0 the empty set. Reads resolve through the interner's table.
+    pub labels: LabelSetId,
     pub props: CompactProps,
 }
 
 impl LiveNode {
-    /// The one constructor both spellings feed: the interned label ids and
-    /// the compact property record, with the label buffer fitted.
-    fn with(mut labels: Vec<u32>, props: CompactProps) -> Self {
-        crate::memory::fit_reserved(&mut labels);
+    /// The one constructor both spellings feed: the interned label set and
+    /// the compact property record.
+    fn with(labels: LabelSetId, props: CompactProps) -> Self {
         Self { labels, props }
     }
 
@@ -121,8 +141,11 @@ impl LiveNode {
         labels: Vec<String>,
         properties: BTreeMap<String, Value>,
     ) -> Self {
-        let label_ids = labels.iter().map(|l| interner.intern(l)).collect();
-        Self::with(label_ids, CompactProps::from_map(interner, properties))
+        let label_ids: Vec<LabelId> = labels.iter().map(|l| interner.intern_label(l)).collect();
+        Self::with(
+            interner.intern_label_set(&label_ids),
+            CompactProps::from_map(interner, properties),
+        )
     }
 
     /// [`Self::from_parts`] over a restore slice's [`NameCache`] and a row
@@ -135,55 +158,79 @@ impl LiveNode {
         labels: &[String],
         properties: &PropertyMap,
     ) -> Self {
-        let label_ids = labels.iter().map(|l| names.id(interner, l)).collect();
+        let label_ids: Vec<LabelId> = labels.iter().map(|l| names.label_id(interner, l)).collect();
         Self::with(
-            label_ids,
-            CompactProps::from_map_ref_exact(interner, names, properties),
+            interner.intern_label_set(&label_ids),
+            CompactProps::from_map_ref(interner, names, properties),
         )
     }
 
+    /// The node's interned label ids, sorted and unique — the one read of
+    /// the label field. The ids live in the interner's set table, so every
+    /// reader passes the interner it belongs to.
+    pub(crate) fn label_ids<'a>(&self, interner: &'a Interner) -> &'a [LabelId] {
+        interner.label_set_ids(self.labels)
+    }
+
+    /// The materialized node with the set's shared label list: the result
+    /// path. Every node of the same set shares one `Arc`.
     pub(crate) fn to_node(&self, id: NodeId, interner: &Interner) -> Node {
+        self.to_node_with(id, interner.label_set_strings(self.labels), interner)
+    }
+
+    /// [`Self::to_node`] with a fresh, unshared label list — the redo
+    /// estimate's shape. The estimate is a pure read: building the set's
+    /// shared list would charge the interner's byte account mid-measurement,
+    /// inflating the batch delta it just computed.
+    pub(crate) fn to_node_uncached(&self, id: NodeId, interner: &Interner) -> Node {
+        let labels = interner.label_strings(self.label_ids(interner));
+        self.to_node_with(id, Arc::new(labels), interner)
+    }
+
+    fn to_node_with(&self, id: NodeId, labels: Arc<Vec<String>>, interner: &Interner) -> Node {
         Node::new(
             id,
-            Arc::new(self.label_strings(interner)),
-            relate_core::PropertyMap::share(self.props.to_map(interner)),
+            labels,
+            relate_core::PropertyMap::share(self.props.to_property_map(interner)),
         )
     }
 
-    pub(crate) fn has_label(&self, label: u32) -> bool {
-        self.labels.contains(&label)
+    /// Whether the set carries `label` — a binary search: the ids are
+    /// sorted by the table's canonical spelling.
+    pub(crate) fn has_label(&self, interner: &Interner, label: LabelId) -> bool {
+        self.label_ids(interner).binary_search(&label).is_ok()
     }
 
     /// Every id in `lids` present — the containment half of
     /// `Graph::node_matches` at the id level, so a raw-version re-check
     /// (the index seek's `finish_ids`) rides the same predicate the
     /// materialized check spells, never a second `iter().all` copy.
-    pub(crate) fn has_labels(&self, lids: &[u32]) -> bool {
-        lids.iter().all(|lid| self.has_label(*lid))
-    }
-
-    pub(crate) fn label_strings(&self, interner: &Interner) -> Vec<String> {
-        interner.label_strings(&self.labels)
+    pub(crate) fn has_labels(&self, interner: &Interner, lids: &[LabelId]) -> bool {
+        lids.iter().all(|lid| self.has_label(interner, *lid))
     }
 
     /// The property under interned key id `kid` — a plan-resolved token
     /// reads the interned key, not the name (ADR-0541).
-    pub(crate) fn prop_by_id(&self, kid: u32) -> Option<Value> {
-        self.props.get(kid).cloned()
+    pub(crate) fn prop_by_id(&self, kid: PropKeyId) -> Option<Value> {
+        self.props.view().get_owned(kid)
     }
 
     /// Label bytes plus tagged property JSON. The Parquet codec adds the
     /// fixed width of its Int64 columns.
     pub(crate) fn checkpoint_bytes(&self, interner: &Interner) -> Result<u64> {
         let mut bytes = 0u64;
-        for label in &self.labels {
-            bytes = add_bytes(bytes, interner.get(*label).len() as u64)?;
+        for label in self.label_ids(interner) {
+            bytes = add_bytes(bytes, interner.label_name(*label).len() as u64)?;
         }
         add_bytes(bytes, self.props.tagged_json_len(interner)?)
     }
 
     pub(crate) fn stub(&self, id: NodeId, interner: &Interner) -> Node {
-        Node::new(id, interner.cached_labels(&self.labels), empty_properties())
+        Node::new(
+            id,
+            interner.label_set_strings(self.labels),
+            empty_properties(),
+        )
     }
 }
 
@@ -191,27 +238,19 @@ impl LiveNode {
 pub(crate) struct LiveRel {
     pub start: NodeId,
     pub end: NodeId,
-    pub type_id: u32,
-    type_name: Arc<str>,
-    pub payload: RelPayload,
+    pub type_id: RelTypeId,
+    pub props: CompactProps,
 }
 
 impl LiveRel {
-    /// The one constructor both spellings feed: the interned type id and
-    /// its shared spelling beside the payload.
-    fn with(
-        start: NodeId,
-        end: NodeId,
-        type_id: u32,
-        type_name: Arc<str>,
-        payload: RelPayload,
-    ) -> Self {
+    /// The one constructor both spellings feed: the interned type id beside
+    /// the compact property record (ADR-1007).
+    fn with(start: NodeId, end: NodeId, type_id: RelTypeId, props: CompactProps) -> Self {
         Self {
             start,
             end,
             type_id,
-            type_name,
-            payload,
+            props,
         }
     }
 
@@ -222,13 +261,12 @@ impl LiveRel {
         rel_type: &str,
         properties: BTreeMap<String, Value>,
     ) -> Self {
-        let type_id = interner.intern(rel_type);
+        let type_id = interner.intern_rel_type(rel_type);
         Self::with(
             start,
             end,
             type_id,
-            interner.get(type_id),
-            RelPayload::from_map(interner, properties),
+            CompactProps::from_map(interner, properties),
         )
     }
 
@@ -244,13 +282,12 @@ impl LiveRel {
         rel_type: &str,
         properties: &PropertyMap,
     ) -> Self {
-        let (type_id, type_name) = names.shared(interner, rel_type);
+        let type_id = names.rel_type_id(interner, rel_type);
         Self::with(
             start,
             end,
             type_id,
-            type_name,
-            RelPayload::from_map_ref(interner, names, properties),
+            CompactProps::from_map_ref(interner, names, properties),
         )
     }
 
@@ -259,23 +296,23 @@ impl LiveRel {
             id,
             self.start,
             self.end,
-            String::from(&*self.type_name),
-            relate_core::PropertyMap::share(self.payload.to_map(interner)),
+            String::from(interner.rel_type_name(self.type_id)),
+            relate_core::PropertyMap::share(self.props.to_property_map(interner)),
         )
     }
 
     /// The type's interned name, shared — one refcount bump (the
     /// overlay's shared type read's base half).
-    pub(crate) fn type_name_shared(&self) -> Arc<str> {
-        Arc::clone(&self.type_name)
+    pub(crate) fn type_name_shared(&self, interner: &Interner) -> Arc<str> {
+        interner.rel_type_name_arc(self.type_id)
     }
 
-    pub(crate) fn stub(&self, id: RelId) -> Relationship {
+    pub(crate) fn stub(&self, id: RelId, interner: &Interner) -> Relationship {
         Relationship::new(
             id,
             self.start,
             self.end,
-            String::from(&*self.type_name),
+            String::from(interner.rel_type_name(self.type_id)),
             empty_properties(),
         )
     }
@@ -284,8 +321,8 @@ impl LiveRel {
     /// fixed width of its Int64 columns.
     pub(crate) fn checkpoint_bytes(&self, interner: &Interner) -> Result<u64> {
         add_bytes(
-            self.type_name.len() as u64,
-            self.payload.tagged_json_len(interner)?,
+            interner.rel_type_name(self.type_id).len() as u64,
+            self.props.tagged_json_len(interner)?,
         )
     }
 }
@@ -294,36 +331,110 @@ impl LiveRel {
 mod tests {
     use super::*;
 
+    /// The result seam shares one label list per distinct label set: two
+    /// live nodes carrying the same labels materialize into `Node`s that
+    /// point at the same `Arc`, so a returned row clones a handle instead of
+    /// rebuilding the strings.
     #[test]
-    fn triple_payload_preserves_int_amount() {
+    fn nodes_with_the_same_label_set_share_one_label_arc() {
         let i = Interner::default();
-        let mut m = BTreeMap::new();
-        m.insert("id".into(), Value::String("tx-1".into()));
-        m.insert("amount".into(), Value::Int(10));
-        m.insert("ts".into(), Value::Int(99));
-        let p = RelPayload::from_map(&i, m);
-        assert!(matches!(
-            p,
-            RelPayload::Triple {
-                amount: Value::Int(10),
-                ts: 99,
-                ..
-            }
-        ));
-        let out = p.to_map(&i);
-        assert_eq!(out.get("amount"), Some(&Value::Int(10)));
+        let mut props = BTreeMap::new();
+        props.insert("age".to_string(), Value::Int(1));
+        let a = LiveNode::from_parts(&i, vec!["Person".into(), "User".into()], props);
+        let b = LiveNode::from_parts(&i, vec!["Person".into(), "User".into()], BTreeMap::new());
+        let na = a.to_node(1, &i);
+        let nb = b.to_node(2, &i);
+        assert_eq!(na.labels(), nb.labels());
+        assert!(
+            Arc::ptr_eq(na.labels_arc(), nb.labels_arc()),
+            "the same label set must share one cached Arc"
+        );
+        // A different set is a different `Arc`.
+        let c = LiveNode::from_parts(&i, vec!["Person".into()], BTreeMap::new());
+        let nc = c.to_node(3, &i);
+        assert!(!Arc::ptr_eq(na.labels_arc(), nc.labels_arc()));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn live_rel_fits_in_40_bytes() {
+        assert_eq!(std::mem::size_of::<LiveRel>(), 40);
     }
 
     #[test]
-    fn triple_promotes_on_extra_key() {
+    fn triple_shaped_rel_interns_keys_and_preserves_int_and_float_amount() {
+        for amount in [Value::Int(5), Value::Float(12.5)] {
+            // `from_parts`
+            let i = Interner::default();
+            let m = BTreeMap::from([
+                ("id".into(), Value::String("tx-1".into())),
+                ("amount".into(), amount.clone()),
+                ("ts".into(), Value::Int(1)),
+            ]);
+            let r = LiveRel::from_parts(&i, 1, 2, "PAID", m);
+            for k in ["id", "amount", "ts"] {
+                assert!(
+                    i.key_id(k).is_some(),
+                    "`{k}` must be interned by from_parts"
+                );
+            }
+            assert_eq!(r.props.get(&i, "id"), Some(Value::String("tx-1".into())));
+            assert_eq!(r.props.get(&i, "amount"), Some(amount.clone()));
+            assert_eq!(r.props.get(&i, "ts"), Some(Value::Int(1)));
+            assert_eq!(r.props.ts(&i), Some(1));
+            let rel = r.to_rel(10, &i);
+            assert_eq!(rel.rel_type(), "PAID");
+            assert_eq!(rel.properties().get("amount"), Some(&amount));
+
+            // `from_parts_cached`
+            let i2 = Interner::default();
+            let mut names = NameCache::default();
+            let pmap = PropertyMap::from(BTreeMap::from([
+                ("id".into(), Value::String("tx-1".into())),
+                ("amount".into(), amount.clone()),
+                ("ts".into(), Value::Int(1)),
+            ]));
+            let r2 = LiveRel::from_parts_cached(&i2, &mut names, 1, 2, "PAID", &pmap);
+            for k in ["id", "amount", "ts"] {
+                assert!(
+                    i2.key_id(k).is_some(),
+                    "`{k}` must be interned by from_parts_cached"
+                );
+            }
+            assert_eq!(r2.props.get(&i2, "amount"), Some(amount.clone()));
+            assert_eq!(r2.props.ts(&i2), Some(1));
+            assert_eq!(r2.to_rel(10, &i2).properties().get("amount"), Some(&amount));
+        }
+    }
+
+    #[test]
+    fn ts_returns_some_only_for_integer_ts() {
         let i = Interner::default();
-        let mut m = BTreeMap::new();
-        m.insert("id".into(), Value::String("tx-1".into()));
-        m.insert("amount".into(), Value::Float(1.5));
-        m.insert("ts".into(), Value::Int(1));
-        let mut p = RelPayload::from_map(&i, m);
-        p.set(&i, "note", Value::String("x".into()));
-        assert!(matches!(p, RelPayload::Other(_)));
-        assert_eq!(p.to_map(&i).get("note"), Some(&Value::String("x".into())));
+        let int_ts = CompactProps::from_map(&i, BTreeMap::from([("ts".into(), Value::Int(42))]));
+        assert_eq!(int_ts.ts(&i), Some(42));
+
+        let str_ts = CompactProps::from_map(
+            &i,
+            BTreeMap::from([("ts".into(), Value::String("42".into()))]),
+        );
+        assert_eq!(str_ts.ts(&i), None);
+
+        let float_ts =
+            CompactProps::from_map(&i, BTreeMap::from([("ts".into(), Value::Float(42.0))]));
+        assert_eq!(float_ts.ts(&i), None);
+
+        let missing = CompactProps::from_map(&i, BTreeMap::from([("other".into(), Value::Int(1))]));
+        assert_eq!(missing.ts(&i), None);
+    }
+
+    #[test]
+    fn propertyless_rel_allocates_zero_property_heap_bytes() {
+        let i = Interner::default();
+        i.intern_rel_type("KNOWS");
+        let (r, allocs, bytes) = crate::test_support::allocations(|| {
+            LiveRel::from_parts(&i, 1, 2, "KNOWS", BTreeMap::new())
+        });
+        assert_eq!(r.props.record_len(), 0);
+        assert_eq!((allocs, bytes), (0, 0));
     }
 }

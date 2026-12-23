@@ -11,6 +11,7 @@ use std::ops::ControlFlow;
 
 use relate_core::tokens::{WorkspaceCharge, CHARGE_QUANTUM_BYTES};
 use relate_core::{NodeId, Result};
+use relate_names::PropKeyId;
 
 use crate::ctx::ExecCtx;
 use crate::eval::bytecode::{SelectionMask, BATCH_ROWS};
@@ -48,16 +49,21 @@ pub(super) fn into_partial(sink: AggregateSink<'_>) -> PartialSink {
     }
 }
 
-pub(super) fn merge_partial_sink(
+#[must_use]
+pub(super) enum MergeOutcome {
+    Merged,
+    VariantsDiffer,
+}
+
+pub(super) fn try_merge_partial_sink(
     dst_sink: &mut AggregateSink<'_>,
     partial: PartialSink,
-) -> Result<()> {
+) -> Result<MergeOutcome> {
     let PartialSink {
         storage: src_storage,
         _group_charge,
         bindings,
     } = partial;
-    dst_sink.bindings = dst_sink.bindings.saturating_add(bindings);
     let graph = dst_sink.graph;
     let agg_count = dst_sink.agg_specs.len();
     let retained = &mut dst_sink.group_retained;
@@ -123,14 +129,21 @@ pub(super) fn merge_partial_sink(
                 }
             }
         }
-        _ => unreachable!("merge_partial_sink called on mismatched SinkStorage variants"),
+        _ => return Ok(MergeOutcome::VariantsDiffer),
     }
-    // `src_storage` has been drained and dropped; release the worker's
-    // WorkspaceCharge before resizing the coordinator's charge so moved
-    // groups are never double-charged under a tight pool.
+    dst_sink.bindings = dst_sink.bindings.saturating_add(bindings);
     drop(_group_charge);
     sync_group_charge(retained, charge)?;
-    Ok(())
+    Ok(MergeOutcome::Merged)
+}
+
+fn merge_partial_sink(dst_sink: &mut AggregateSink<'_>, partial: PartialSink) -> Result<()> {
+    match try_merge_partial_sink(dst_sink, partial)? {
+        MergeOutcome::Merged => Ok(()),
+        MergeOutcome::VariantsDiffer => {
+            unreachable!("merge_partial_sink called on mismatched SinkStorage variants")
+        }
+    }
 }
 
 /// Outcome of filtering one morsel of 1-hop anchors through
@@ -156,7 +169,7 @@ pub(super) fn for_each_admitted_anchor_degree(
     filter: &mut PreparedNodeFilter<'_>,
     proven: &ProvenHop,
     tallies: &WalkTallies,
-    require_non_null: Option<&relate_names::NamedToken>,
+    require_non_null: Option<&relate_names::NamedToken<PropKeyId>>,
     mut on_degree: impl FnMut(NodeId, u64),
 ) -> Result<AnchorBatchOutcome> {
     ctx.graph.cancel_tick()?;
@@ -401,6 +414,7 @@ pub(super) fn run_starts_ladder<'a>(
 /// per-batch helper on the coordinator stream when serial or when
 /// `run_stream_parallel` declines. Returns `Ok(true)` if the consistency proof
 /// stayed valid, or `Ok(false)` if a concurrent write invalidated it.
+#[expect(clippy::large_stack_arrays, reason = "fixed buffer by design")]
 fn run_morsel_agg_degree_plan_on_stream(
     ctx: ExecCtx<'_>,
     chain: &Chain<'_>,

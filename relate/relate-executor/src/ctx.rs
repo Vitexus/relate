@@ -9,13 +9,23 @@ use std::collections::BTreeMap;
 use std::thread::LocalKey;
 
 use relate_core::{Result, Value};
-use relate_planner::{CachedWcojPlan, LogicalPlan, MatchStrategy, MatchStrategyMap, WcojPlanMap};
+use relate_planner::{CachedWcojPlan, LogicalPlan, MatchStrategy, PlanPart};
 use web_time::Instant;
 
 use crate::metrics::PhaseTimes;
 use crate::overlay::ExecGraph;
 use crate::redo::RedoOp;
 use crate::row::Row;
+
+/// The fallback no-op query progress used when no live tracker is attached.
+static NOOP_PROGRESS: relate_engine_api::LiveQueryProgress =
+    relate_engine_api::LiveQueryProgress::new();
+
+fn progress_or_noop(
+    p: Option<&std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
+) -> &relate_engine_api::LiveQueryProgress {
+    p.map(std::sync::Arc::as_ref).unwrap_or(&NOOP_PROGRESS)
+}
 
 /// Statement-level context threaded through clause execution: the
 /// statement's source text (which feeds `SHOW TRANSACTIONS`'
@@ -34,6 +44,8 @@ pub(crate) struct QueryCtx<'a> {
     /// everywhere else (tests, nested execution, explicit transactions),
     /// where batching keeps the accumulate-in-scratch semantics.
     pub batch_commit: Option<&'a dyn BatchCommit>,
+    pub tx_registry: Option<&'a dyn relate_engine_api::TransactionRegistry>,
+    pub query_progress: Option<&'a std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
 }
 
 // The PROFILE phase clocks (LABS-448) — the thread-locals behind
@@ -195,6 +207,8 @@ impl<'a> QueryCtx<'a> {
             query_text,
             principal: None,
             batch_commit: None,
+            tx_registry: None,
+            query_progress: None,
         }
     }
 
@@ -209,42 +223,106 @@ impl<'a> QueryCtx<'a> {
         self.batch_commit = sink;
         self
     }
+
+    pub(crate) fn with_tx_registry(
+        mut self,
+        registry: Option<&'a dyn relate_engine_api::TransactionRegistry>,
+    ) -> Self {
+        self.tx_registry = registry;
+        self
+    }
+
+    pub(crate) fn with_query_progress(
+        mut self,
+        progress: Option<&'a std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
+    ) -> Self {
+        self.query_progress = progress;
+        self
+    }
+
+    pub(crate) fn progress(&self) -> &relate_engine_api::LiveQueryProgress {
+        progress_or_noop(self.query_progress)
+    }
+
+    /// Build a thread-shareable worker context by exhaustively destructuring `self`,
+    /// dropping the `!Sync` `batch_commit` sink.
+    pub(crate) fn for_worker(&self) -> WorkerQueryCtx<'a> {
+        let QueryCtx {
+            query_text,
+            principal,
+            batch_commit: _,
+            tx_registry,
+            query_progress,
+        } = *self;
+        WorkerQueryCtx {
+            query_text,
+            principal,
+            tx_registry,
+            query_progress,
+        }
+    }
 }
 
-/// Per-part view of the planner's `MatchStrategy` table for one stage part (ADR-0737).
+/// The `Sync` subset of [`QueryCtx`] safe to hand across worker threads
+/// in parallel union arms (ADR-0737).
+///
+/// Dropped fields:
+/// - `batch_commit`: the `&dyn BatchCommit` trait object is `!Sync` and
+///   carries write-scratch transaction commit state; parallel arms run only
+///   read-only stages (`arms_run_parallel`), so no batch commit can occur.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerQueryCtx<'a> {
+    pub query_text: &'a str,
+    pub principal: Option<&'a str>,
+    pub tx_registry: Option<&'a dyn relate_engine_api::TransactionRegistry>,
+    pub query_progress: Option<&'a std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
+}
+
+impl<'a> WorkerQueryCtx<'a> {
+    pub(crate) fn into_query_ctx(self) -> QueryCtx<'a> {
+        QueryCtx {
+            query_text: self.query_text,
+            principal: self.principal,
+            batch_commit: None,
+            tx_registry: self.tx_registry,
+            query_progress: self.query_progress,
+        }
+    }
+}
+
+/// Per-part view of the planner's `PlanPart` strategies for one stage part (ADR-0737).
 #[derive(Clone, Copy)]
 pub(crate) struct PartStrategies<'p> {
-    map: &'p MatchStrategyMap,
-    wcoj_plans: &'p WcojPlanMap,
-    part_idx: usize,
-    clause_offset: usize,
+    part: &'p PlanPart,
+    offset: usize,
 }
 
 impl<'p> PartStrategies<'p> {
     pub(crate) fn for_part(plan: &'p LogicalPlan, part_idx: usize) -> Self {
         Self {
-            map: &plan.match_strategies,
-            wcoj_plans: &plan.wcoj_plans,
-            part_idx,
-            clause_offset: 0,
+            part: &plan.parts[part_idx],
+            offset: 0,
         }
     }
 
-    pub(crate) fn get(self, clause_idx: usize) -> Option<MatchStrategy> {
-        self.map
-            .get(&(self.part_idx, self.clause_offset + clause_idx))
-            .copied()
+    pub(crate) fn get(self, clause_idx: usize) -> Option<&'p MatchStrategy> {
+        self.part.match_strategy(self.offset + clause_idx)
     }
 
     pub(crate) fn wcoj_plan(self, clause_idx: usize) -> Option<&'p CachedWcojPlan> {
-        self.wcoj_plans
-            .get(&(self.part_idx, self.clause_offset + clause_idx))
+        self.get(clause_idx).and_then(MatchStrategy::wcoj_plan)
     }
 
     pub(crate) fn at_clause_offset(self, offset: usize) -> Self {
+        let next = self.offset + offset;
+        assert!(
+            next <= self.part.clauses.len(),
+            "clause offset {next} exceeds part length {}",
+            self.part.clauses.len()
+        );
         Self {
-            clause_offset: self.clause_offset + offset,
-            ..self
+            part: self.part,
+            offset: next,
         }
     }
 }
@@ -266,6 +344,7 @@ pub(crate) struct ExecCtx<'a> {
     /// every admission question the same), so the field carries the
     /// row, never a nullable mode.
     pub scope_consts: &'a Row,
+    pub query_progress: Option<&'a std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
     strategies: Option<PartStrategies<'a>>,
 }
 
@@ -290,6 +369,7 @@ impl<'a> ExecCtx<'a> {
             principal: None,
             scope_consts: empty_row(),
             strategies: None,
+            query_progress: None,
         }
     }
 
@@ -311,6 +391,18 @@ impl<'a> ExecCtx<'a> {
         self
     }
 
+    pub(crate) fn with_query_progress(
+        mut self,
+        progress: Option<&'a std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
+    ) -> Self {
+        self.query_progress = progress;
+        self
+    }
+
+    pub(crate) fn progress(&self) -> &relate_engine_api::LiveQueryProgress {
+        progress_or_noop(self.query_progress)
+    }
+
     /// The context a VALUE-scoped entry runs under: the scope-constant
     /// row a [`ValueScope`](crate::eval::ValueScope) carries, the empty
     /// row for none — the one derivation the count folds' entry and the
@@ -328,6 +420,8 @@ impl<'a> ExecCtx<'a> {
     /// exhaustive destructure below names every other field — a field a
     /// later change adds fails to compile here until it rides, never
     /// silently defaulting in a worker.
+    // The parallel workers exist on native only; wasm32 runs serially.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn for_worker(self) -> WorkerCtx<'a> {
         let ExecCtx {
             graph: _,
@@ -335,12 +429,14 @@ impl<'a> ExecCtx<'a> {
             principal,
             scope_consts,
             strategies,
+            query_progress,
         } = self;
         WorkerCtx {
             params,
             principal,
             scope_consts,
             strategies,
+            query_progress,
         }
     }
 
@@ -380,7 +476,7 @@ impl<'a> ExecCtx<'a> {
 
     /// Planner-selected `MatchStrategy` for `clause_idx` relative to this
     /// context's clause base, if planned.
-    pub(crate) fn strategy(self, clause_idx: usize) -> Option<MatchStrategy> {
+    pub(crate) fn strategy(self, clause_idx: usize) -> Option<&'a MatchStrategy> {
         self.strategies.and_then(|s| s.get(clause_idx))
     }
 
@@ -401,13 +497,16 @@ impl<'a> ExecCtx<'a> {
 /// minus that view, kept whole by [`ExecCtx::for_worker`]'s exhaustive
 /// destructure.
 #[derive(Clone, Copy)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct WorkerCtx<'a> {
     params: &'a BTreeMap<String, Value>,
     principal: Option<&'a str>,
     scope_consts: &'a Row,
     strategies: Option<PartStrategies<'a>>,
+    query_progress: Option<&'a std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl<'a> WorkerCtx<'a> {
     /// The worker's context: the inherited fields over the worker's own
     /// graph view — the one rebase constructor, riding the same builder
@@ -420,6 +519,7 @@ impl<'a> WorkerCtx<'a> {
             .with_principal(self.principal)
             .with_scope_consts(self.scope_consts)
             .with_strategies(self.strategies)
+            .with_query_progress(self.query_progress)
     }
 }
 

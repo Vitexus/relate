@@ -12,44 +12,29 @@
 use super::*;
 use relate_names::SmallName;
 
-/// ADR-0191's `exception_rows` for the alias and reference groups (all 30
-/// are reference rows): the 14 rows whose existing meaning wins and so stay
-/// syntax errors (`NOT` and `DISTINCT` spellings) plus the 16
-/// over-acceptance rows (literal and set-quantifier spellings Relate
-/// accepts where Neo4j rejects). Each exception row keeps the `relate`
-/// outcome recorded in `probe.tsv`; every other row of the two groups with
+/// ADR-0191's `exception_rows` for the alias and reference groups: the 16
+/// over-acceptance rows (literal and set-quantifier spellings Relate accepts
+/// where Neo4j rejects; ADR-0792 retired the 4 `ALL` rows and ADR-1005
+/// retired the 14 `NOT`/`DISTINCT` rows). Each keeps the `relate` outcome
+/// recorded in `probe.tsv`; every other row of the two groups with
 /// `neo4j=accepted` parses.
-const EXCEPTION_IDS: [&str; 30] = [
-    "ref-aggregate-arg/NOT",
+const EXCEPTION_IDS: [&str; 16] = [
     "ref-arithmetic/FALSE",
     "ref-arithmetic/TRUE",
-    "ref-comparison/DISTINCT",
-    "ref-comparison/NOT",
     "ref-function-arg/ALL",
     "ref-function-arg/DISTINCT",
     "ref-function-arg/FALSE",
-    "ref-function-arg/NOT",
     "ref-function-arg/TRUE",
-    "ref-list-element/NOT",
-    "ref-order-by/NOT",
-    "ref-property-base/DISTINCT",
     "ref-property-base/FALSE",
     "ref-property-base/INF",
     "ref-property-base/INFINITY",
     "ref-property-base/NAN",
-    "ref-property-base/NOT",
     "ref-property-base/TRUE",
-    "ref-return-bare/DISTINCT",
-    "ref-return-bare/NOT",
     "ref-subscript-base/FALSE",
     "ref-subscript-base/INF",
     "ref-subscript-base/INFINITY",
     "ref-subscript-base/NAN",
     "ref-subscript-base/TRUE",
-    "ref-where/NOT",
-    "ref-with-after-comma/NOT",
-    "ref-with-first/DISTINCT",
-    "ref-with-first/NOT",
 ];
 
 /// The first item of a statement's (single) RETURN clause.
@@ -57,22 +42,6 @@ fn return_item(s: &Statement) -> &ReturnItem {
     match s.clauses.last() {
         Some(Clause::Return(r)) if r.items.len() == 1 => &r.items[0],
         other => panic!("expected a one-item RETURN, got {other:?}"),
-    }
-}
-
-/// The single RETURN clause.
-fn return_clause(s: &Statement) -> &ReturnClause {
-    match s.clauses.last() {
-        Some(Clause::Return(r)) => r,
-        other => panic!("expected RETURN, got {other:?}"),
-    }
-}
-
-/// The first WITH clause.
-fn with_clause(s: &Statement) -> &WithClause {
-    match &s.clauses[0] {
-        Clause::With(w) => w,
-        other => panic!("expected WITH, got {other:?}"),
     }
 }
 
@@ -107,7 +76,7 @@ fn yield_alias(s: &Statement) -> SmallName {
         other => panic!("expected CALL/SHOW YIELD, got {other:?}"),
     };
     yields
-        .items
+        .items()
         .first()
         .and_then(|item| item.alias.clone())
         .expect("YIELD alias")
@@ -155,7 +124,7 @@ fn probe_alias_and_reference_rows_parse_as_decided() {
             );
         }
     }
-    assert_eq!(accepted_checked, 1161, "neo4j-accepted non-exception rows");
+    assert_eq!(accepted_checked, 1175, "neo4j-accepted non-exception rows");
     assert_eq!(exception_checked, EXCEPTION_IDS.len(), "exception rows");
 }
 
@@ -307,15 +276,9 @@ fn keyword_reference_existing_meanings_keep_priority() {
         other => panic!("expected 1 + 2, got {other:?}"),
     }
 
-    // The resolutions rows that keep a syntax error.
-    for query in [
-        "RETURN distinct",
-        "WITH distinct RETURN 1",
-        "RETURN count(distinct)",
-        "RETURN not",
-    ] {
-        assert!(parse(query).is_err(), "{query:?} must stay a syntax error");
-    }
+    // The resolutions rows that keep a syntax error (ADR-1005 retired
+    // RETURN distinct, WITH distinct, and RETURN not).
+    assert!(parse("RETURN count(distinct)").is_err());
 
     // ADR-0191 pins the operator spelling `RETURN NOT + 1` as a syntax
     // error (KeywordSymbolicNames [34]); a unary plus directly after NOT
@@ -471,13 +434,10 @@ fn remove_clause_of(s: &Statement) -> &RemoveClause {
 }
 
 /// The variable a SET/REMOVE item's `.prop` target navigates from.
-fn property_target_variable(item_property: &Option<PropertyAccess>, query: &str) -> SmallName {
-    match item_property {
-        Some(pa) => match &pa.expr.kind {
-            ExprKind::Variable(v) => v.clone(),
-            other => panic!("{query}: expected a variable base, got {other:?}"),
-        },
-        None => panic!("{query}: expected a property target"),
+fn property_target_variable(pa: &PropertyAccess, query: &str) -> SmallName {
+    match &pa.expr.kind {
+        ExprKind::Variable(v) => v.clone(),
+        other => panic!("{query}: expected a variable base, got {other:?}"),
     }
 }
 
@@ -561,29 +521,39 @@ fn keyword_set_target_variable() {
     for kw in CLAUSE_KEYWORD_SPELLINGS {
         let query = format!("MATCH (`{kw}`:Doc) SET {kw}.prop = 1 RETURN 1");
         let stmt = parse_ok(&query);
-        let item = &set_clause_of(&stmt).items[0];
-        assert_eq!(
-            property_target_variable(&item.property, &query),
-            kw,
-            "{query}"
-        );
+        let SetItemKind::Property { target, .. } = &set_clause_of(&stmt).items[0].kind else {
+            panic!("{query}: expected SET property target");
+        };
+        assert_eq!(property_target_variable(target, &query), kw, "{query}");
     }
 
     // The label, whole-variable and `+=` forms too.
     let stmt = parse_ok("MATCH (`match`:Doc) SET match:Label RETURN 1");
-    let item = &set_clause_of(&stmt).items[0];
-    assert_eq!(item.variable.as_ref(), Some(&SmallName::from_name("match")));
-    assert_eq!(item.labels.len(), 1);
+    match &set_clause_of(&stmt).items[0].kind {
+        SetItemKind::Labels(set) => {
+            assert_eq!(set.variable, SmallName::from_name("match"));
+            assert_eq!(set.labels.len(), 1);
+        }
+        other => panic!("expected SET labels, got {other:?}"),
+    }
     let stmt = parse_ok("MATCH (`match`:Doc) SET match = 1 RETURN 1");
-    assert_eq!(
-        set_clause_of(&stmt).items[0].variable.as_ref(),
-        Some(&SmallName::from_name("match"))
-    );
+    assert!(matches!(
+        &set_clause_of(&stmt).items[0].kind,
+        SetItemKind::Variable {
+            variable,
+            op: VariableSetOp::Assign,
+            ..
+        } if variable == "match"
+    ));
     let stmt = parse_ok("MATCH (`match`:Doc) SET match += {p: 1} RETURN 1");
-    assert_eq!(
-        set_clause_of(&stmt).items[0].variable.as_ref(),
-        Some(&SmallName::from_name("match"))
-    );
+    assert!(matches!(
+        &set_clause_of(&stmt).items[0].kind,
+        SetItemKind::Variable {
+            variable,
+            op: VariableSetOp::Merge,
+            ..
+        } if variable == "match"
+    ));
 
     // A non-name target is still rejected.
     assert!(parse("MATCH (n:Doc) SET 5.prop = 1 RETURN 1").is_err());
@@ -597,20 +567,18 @@ fn keyword_remove_target_variable() {
     for kw in CLAUSE_KEYWORD_SPELLINGS {
         let query = format!("MATCH (`{kw}`:Doc) REMOVE {kw}.prop RETURN 1");
         let stmt = parse_ok(&query);
-        let item = &remove_clause_of(&stmt).items[0];
-        assert_eq!(
-            property_target_variable(&item.property, &query),
-            kw,
-            "{query}"
-        );
+        let RemoveItemKind::Property(target) = &remove_clause_of(&stmt).items[0].kind else {
+            panic!("{query}: expected REMOVE property target");
+        };
+        assert_eq!(property_target_variable(target, &query), kw, "{query}");
     }
 
     // The label form too.
     let stmt = parse_ok("MATCH (`match`:Doc) REMOVE match:Label RETURN 1");
-    assert_eq!(
-        remove_clause_of(&stmt).items[0].variable.as_ref(),
-        Some(&SmallName::from_name("match"))
-    );
+    assert!(matches!(
+        &remove_clause_of(&stmt).items[0].kind,
+        RemoveItemKind::Labels(LabelSet { variable, .. }) if variable == "match"
+    ));
 
     // A non-name target is still rejected.
     assert!(parse("MATCH (n:Doc) REMOVE 5.prop RETURN 1").is_err());

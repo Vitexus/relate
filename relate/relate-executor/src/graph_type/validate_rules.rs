@@ -53,6 +53,39 @@ impl<'a> ElementTables<'a> {
     }
 }
 
+/// Every label, relationship type and property key the body spells —
+/// element types, their properties, in-situ endpoint and constraint-target
+/// labels, and constraint properties — passes [`check_token_name`].
+pub(super) fn check_token_names(body: &GraphTypeBody) -> Result<(), EngineError> {
+    let element_ref = |r: &GraphTypeElementRef| match r {
+        GraphTypeElementRef::InSitu { label, .. } => check_token_name(label),
+        // Only an in-situ reference spells a token; `Any` and an alias
+        // reference spell none (the alias names a declared type whose own
+        // tokens are checked with the types above).
+        GraphTypeElementRef::Any | GraphTypeElementRef::AliasRef(_) => Ok(()),
+    };
+    for nt in &body.node_types {
+        check_token_name(&nt.identifying_label)?;
+        nt.implied_labels.iter().try_for_each(check_token_name)?;
+        nt.properties
+            .iter()
+            .try_for_each(|p| check_token_name(&p.name))?;
+    }
+    for et in &body.edge_types {
+        check_token_name(&et.identifying_label)?;
+        et.properties
+            .iter()
+            .try_for_each(|p| check_token_name(&p.name))?;
+        element_ref(&et.source)?;
+        element_ref(&et.target)?;
+    }
+    for c in &body.constraints {
+        element_ref(&c.target)?;
+        c.properties.iter().try_for_each(check_token_name)?;
+    }
+    Ok(())
+}
+
 /// Rule 5/6: node and edge types each have their own identifying-label
 /// namespace — a set collapsing two types of one kind is a duplicate.
 pub(super) fn check_identifying_labels(
@@ -99,7 +132,7 @@ pub(super) fn check_alias_namespace(
     // `ADD` body, and `(n:Label => ...)` with `CONSTRAINT c5 FOR (n:A)` in
     // one `SET` body -- a constraint alias is a schema variable, a namespace
     // separate from the element-type aliases.
-    if scope == GraphTypeScope::Declaration {
+    if scope.checks_constraint_alias_collision() {
         for c in &body.constraints {
             if let GraphTypeElementRef::InSitu {
                 alias: Some(a),
@@ -292,10 +325,15 @@ pub(super) fn check_edge_endpoints(
 
 /// An ineffectual single-label edge type. Skipped for CIP-180's
 /// canonicalizer input, which is exactly this shape.
-pub(super) fn check_ineffectual_edge_types(body: &GraphTypeBody) -> Result<(), EngineError> {
+pub(super) fn check_ineffectual_edge_types(
+    body: &GraphTypeBody,
+    scope: GraphTypeScope,
+) -> Result<(), EngineError> {
+    if !scope.requires_valid_declaration() {
+        return Ok(());
+    }
     // Rule 9: an ineffectual single-label edge type (empty props, any
-    // source, any destination). CIP-180's canonicalizer input is exactly
-    // this shape (see the function's `canonicalizer_input`).
+    // source, any destination).
     for et in &body.edge_types {
         if et.properties.is_empty()
             && matches!(et.source, GraphTypeElementRef::Any)
@@ -391,7 +429,7 @@ pub(super) fn check_constraint_arity_and_names(body: &GraphTypeBody) -> Result<(
 pub(super) fn check_constraint_keys(
     body: &GraphTypeBody,
     tables: &ElementTables<'_>,
-    canonicalizer_input: bool,
+    scope: GraphTypeScope,
 ) -> Result<(), EngineError> {
     // Rule 14: duplicate constraint key -- same (entity, resolved label,
     // properties, kind).
@@ -418,8 +456,8 @@ pub(super) fn check_constraint_keys(
             seen_keys.push(key);
             // CIP-180 scenario [8] pins the KEY/UNIQUE/NOT NULL/IS :: rank
             // by putting all four kinds on one subject; a declaration cannot
-            // (22N66), so the canonicalizer-input spelling skips this clash.
-            if !canonicalizer_input
+            // (22N66), so the canonicalizer-input scope skips this clash.
+            if scope.requires_valid_declaration()
                 && matches!(
                     c.kind,
                     GraphTypeConstraintVerb::Key | GraphTypeConstraintVerb::Unique

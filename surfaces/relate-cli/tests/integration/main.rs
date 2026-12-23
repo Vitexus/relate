@@ -2,10 +2,10 @@
 //! share a process with its siblings, compiled and linked once instead
 //! of once per file.
 //! A file stays a binary of its own directly under `tests/` when sharing a
-//! process would change what it tests: it reads or sets the process-wide
-//! preview opt-in; it mutates the process environment; it samples process-wide
-//! memory; it re-executes its own binary; it owns the test crate root; or it is
-//! listed in KEEP_ALWAYS (scripts/merge-test-binaries.py, the one table).
+//! process would change what it tests: it sets the process-wide preview opt-in;
+//! it mutates the process environment; it samples process-wide memory; it
+//! re-executes its own binary; it owns the test crate root; or it is listed in
+//! KEEP_ALWAYS (scripts/merge-test-binaries.py, the one table).
 //! Add a new shareable test file here as a `mod` line; the
 //! `every_file_is_declared` test fails on a file left out.
 
@@ -16,10 +16,13 @@ mod e2e_agent_context;
 mod e2e_agent_mode;
 mod e2e_bom;
 mod e2e_bundles;
+mod e2e_cap_boundary;
+mod e2e_cap_boundary_serve;
 mod e2e_classify;
 mod e2e_cli;
 mod e2e_clone;
 mod e2e_cold_start;
+mod e2e_colon_commands;
 mod e2e_command_suggestion;
 mod e2e_commit_cap;
 mod e2e_durability;
@@ -43,7 +46,9 @@ mod e2e_folder_codecs;
 mod e2e_fs_to_graph;
 mod e2e_git_to_graph;
 mod e2e_help;
+mod e2e_history;
 mod e2e_import;
+mod e2e_import_point;
 mod e2e_importers_catalog;
 mod e2e_info;
 mod e2e_jsonl;
@@ -51,8 +56,11 @@ mod e2e_lab_retired;
 mod e2e_load;
 mod e2e_load_csv;
 mod e2e_load_csv_remote;
+mod e2e_namespace;
 mod e2e_notifications;
+mod e2e_ontology_preview;
 mod e2e_output_safety;
+mod e2e_param_cmd;
 mod e2e_preverb_riders;
 mod e2e_profile_memo;
 mod e2e_pull;
@@ -78,7 +86,9 @@ mod e2e_unbootstrapped_vault;
 mod e2e_upgrade;
 mod e2e_upgrade_route;
 mod e2e_value_rendering;
+mod e2e_version;
 mod e2e_walkthrough;
+mod e2e_zero_effect_writes;
 mod params;
 mod wire_golden;
 

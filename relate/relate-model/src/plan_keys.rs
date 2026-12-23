@@ -79,6 +79,8 @@ pub const PEAK_WORKING_SET_BYTES: &str = "PeakWorkingSetBytes";
 pub const HOPS: &str = "Hops";
 pub const NEIGHBOR_WALKS: &str = "NeighborWalks";
 pub const NODE_READS: &str = "NodeReads";
+/// The read-kind keys in canonical wire order.
+pub const READ_KIND_KEYS: [&str; 3] = [HOPS, NEIGHBOR_WALKS, NODE_READS];
 /// The phase times the read kinds' store work spent (LABS-448): the
 /// seek (candidate resolution and admission — the `Nodes` kind's
 /// work) and the walk (relationship traversal — the `Rels`/`Degree`
@@ -87,6 +89,16 @@ pub const NODE_READS: &str = "NodeReads";
 pub const SEEK_TIME_NS: &str = "SeekTimeNs";
 /// See [`SEEK_TIME_NS`].
 pub const WALK_TIME_NS: &str = "WalkTimeNs";
+/// The phase-time keys in canonical wire order.
+pub const PHASE_KEYS: [&str; 2] = [SEEK_TIME_NS, WALK_TIME_NS];
+/// The phase-time and read-kind keys together, derived from [`PHASE_KEYS`] and [`READ_KIND_KEYS`].
+pub const PHASES_AND_READS_KEYS: [&str; 5] = [
+    PHASE_KEYS[0],
+    PHASE_KEYS[1],
+    READ_KIND_KEYS[0],
+    READ_KIND_KEYS[1],
+    READ_KIND_KEYS[2],
+];
 /// The walk's chosen start (LABS-369): the pattern element index, its
 /// direction, and the reason class (`bound-pivot`, `cheapest`,
 /// `seek-anchored`, `index-0`) — the fact an opaque `Expand` hid.
@@ -167,15 +179,52 @@ pub const FULLTEXT_SCAN_POSTINGS_READ: &str = "FulltextScanPostingsRead";
 pub const FULLTEXT_SCAN_DOCS_SCORED: &str = "FulltextScanDocsScored";
 /// Fulltext corpus resolves a cache or memo hit served (no build ran).
 pub const FULLTEXT_SCAN_CORPUS_WARM: &str = "FulltextScanCorpusWarm";
-/// Fulltext corpus resolves that built the corpus.
+/// Corpus resolves that built, of any kind: the derived sum of
+/// `FulltextScanCorpusCold`, `FulltextScanCorpusRebuilt` and
+/// `FulltextScanCorpusStatementBuilt` (ADR-0930). Emitted beside them, never
+/// stored as a counter and never read back by the decoder.
 pub const FULLTEXT_SCAN_CORPUS_BUILT: &str = "FulltextScanCorpusBuilt";
+/// Corpus resolves that built the corpus in the shared graph cache from
+/// an empty slot (a first build of that index, ADR-0930).
+pub const FULLTEXT_SCAN_CORPUS_COLD: &str = "FulltextScanCorpusCold";
+/// Corpus resolves that rebuilt a shared-cache corpus a write had
+/// outdated (ADR-0930).
+pub const FULLTEXT_SCAN_CORPUS_REBUILT: &str = "FulltextScanCorpusRebuilt";
+/// Corpus resolves the graph cache did not serve, so the statement built
+/// its own corpus (an uncommitted write overlay, an older snapshot, an
+/// at-ceiling memo's uncached build; ADR-0930).
+pub const FULLTEXT_SCAN_CORPUS_STATEMENT_BUILT: &str = "FulltextScanCorpusStatementBuilt";
+/// Corpus resolves a stale cached corpus served with an overlay of the
+/// documents edited since it was built, so no build ran (ADR-0973). Counted
+/// beside warm and built; the answer is the one a rebuild gives.
+pub const FULLTEXT_SCAN_CORPUS_DELTA: &str = "FulltextScanCorpusDelta";
+/// Documents the builds of the three build outcomes processed (ADR-0930).
+pub const FULLTEXT_SCAN_CORPUS_DOCUMENTS: &str = "FulltextScanCorpusDocuments";
+/// Nanoseconds the builds spent enumerating the indexed population
+/// (ADR-0930). `0` is "no build ran"; a build that ran never reports `0`.
+pub const FULLTEXT_SCAN_BUILD_ENUMERATE_NS: &str = "FulltextScanBuildEnumerateNs";
+/// Nanoseconds the builds spent reading the indexed properties and
+/// tokenizing them, across the build pool's chunks (ADR-0930).
+pub const FULLTEXT_SCAN_BUILD_READ_TOKENIZE_NS: &str = "FulltextScanBuildReadTokenizeNs";
+/// Nanoseconds the builds spent assembling the corpus from the chunks
+/// (ADR-0930).
+pub const FULLTEXT_SCAN_BUILD_ASSEMBLE_NS: &str = "FulltextScanBuildAssembleNs";
 /// The fulltext-scan group keys, in canonical wire order (postings read,
-/// docs scored, corpus warm, corpus built).
-pub const FULLTEXT_SCAN_GROUP_KEYS: [&str; 4] = [
+/// docs scored, corpus warm / built (derived) / cold / rebuilt /
+/// statement-built, delta, documents, the three build phase times).
+pub const FULLTEXT_SCAN_GROUP_KEYS: [&str; 12] = [
     FULLTEXT_SCAN_POSTINGS_READ,
     FULLTEXT_SCAN_DOCS_SCORED,
     FULLTEXT_SCAN_CORPUS_WARM,
     FULLTEXT_SCAN_CORPUS_BUILT,
+    FULLTEXT_SCAN_CORPUS_COLD,
+    FULLTEXT_SCAN_CORPUS_REBUILT,
+    FULLTEXT_SCAN_CORPUS_STATEMENT_BUILT,
+    FULLTEXT_SCAN_CORPUS_DELTA,
+    FULLTEXT_SCAN_CORPUS_DOCUMENTS,
+    FULLTEXT_SCAN_BUILD_ENUMERATE_NS,
+    FULLTEXT_SCAN_BUILD_READ_TOKENIZE_NS,
+    FULLTEXT_SCAN_BUILD_ASSEMBLE_NS,
 ];
 /// The fused stage's set size of a `COMBINE` clause (ADR-0897 §9), summed
 /// over the clause's input rows. Emitted with `CombineSources`.
@@ -412,6 +461,24 @@ pub const VERSION: &str = "version";
 /// See [`PLANNER_IMPL`]: Neo4j's `Memory` arg — the root mirrors this
 /// engine's row-materialization bytes under it (ADR-0357).
 pub const MEMORY: &str = "Memory";
+
+/// Profile-only ride-along key groups emitted exclusively on profiled executed nodes.
+pub const PROFILE_ONLY_GROUPS: &[&[&str]] = &[
+    &[START_ELEMENT, START_BACKWARD, START_REASON],
+    &[KERNEL_RUNG, KERNEL_HOPS],
+    &[BATCHED, ZONE_SKIPS, PEAK_WORKING_SET_BYTES],
+    &EXPAND_INTO_GROUP_KEYS,
+    &HASH_JOIN_GROUP_KEYS,
+    &VECTOR_SCAN_GROUP_KEYS,
+    &FULLTEXT_SCAN_GROUP_KEYS,
+    &COMBINE_FUSED_GROUP_KEYS,
+    &[COMBINE_SOURCES],
+    &FRONTIER_GROUP_KEYS,
+    &[FRONTIER_BUDGET_FRACTION, FRONTIER_DECLINE_REASON],
+    &MEMO_GROUP_KEYS,
+    &[MEMO_KINDS],
+    &IN_TX_GROUP_KEYS,
+];
 
 #[cfg(test)]
 mod tests {

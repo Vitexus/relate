@@ -2,7 +2,8 @@
 
 use relate_core::Value;
 use relate_ir::{Direction, NodePattern, PatternElement, RelPattern};
-use relate_names::NamedToken;
+use relate_names::RelTypeId;
+use relate_names::{NamedToken, PropKeyId};
 use relate_planner::{ContainsCount, DegreeMoments, PatternStats};
 
 use super::frontier_cost::{
@@ -60,28 +61,41 @@ impl Uniform {
 }
 
 impl PatternStats for Uniform {
-    fn label_rows(&self, _: &NamedToken) -> Option<u64> {
+    fn label_rows(&self, _: &NamedToken<relate_names::LabelId>) -> Option<u64> {
         Some(self.nodes)
     }
-    fn equality_rows(&self, _: &NamedToken, _: &NamedToken, _: &relate_ir::Expr) -> Option<u64> {
+    fn equality_rows(
+        &self,
+        _: &NamedToken<relate_names::LabelId>,
+        _: &NamedToken<PropKeyId>,
+        _: &relate_ir::Expr,
+    ) -> Option<u64> {
         None
     }
     fn contains_rows(
         &self,
-        _: &NamedToken,
-        _: &NamedToken,
+        _: &NamedToken<relate_names::LabelId>,
+        _: &NamedToken<PropKeyId>,
         _: &relate_ir::Expr,
     ) -> Option<ContainsCount> {
         None
     }
-    fn rel_type_rows(&self, _: &NamedToken) -> Option<u64> {
+    fn rel_type_rows(&self, _: &NamedToken<RelTypeId>) -> Option<u64> {
         None
     }
-    fn degree_moments(&self, _: &[NamedToken], _: &[NamedToken]) -> Option<DegreeMoments> {
+    fn degree_moments(
+        &self,
+        _: &[NamedToken<relate_names::LabelId>],
+        _: &[NamedToken<RelTypeId>],
+    ) -> Option<DegreeMoments> {
         self.consults.set(self.consults.get() + 1);
         self.moments
     }
-    fn in_degree_sum(&self, _: &[NamedToken], _: &[NamedToken]) -> Option<u128> {
+    fn in_degree_sum(
+        &self,
+        _: &[NamedToken<relate_names::LabelId>],
+        _: &[NamedToken<RelTypeId>],
+    ) -> Option<u128> {
         self.in_sum
     }
 }

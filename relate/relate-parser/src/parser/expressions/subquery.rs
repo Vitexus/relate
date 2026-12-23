@@ -15,7 +15,7 @@ impl<'a> Parser<'a> {
         Statement {
             clauses: vec![Clause::Match(Spanned::synthetic(MatchClause {
                 optional: false,
-                match_mode: MatchMode::DifferentRelationships,
+                match_mode: MatchMode::default(),
                 pattern,
                 using_scan: Vec::new(),
                 using_index: Vec::new(),
@@ -45,31 +45,56 @@ impl<'a> Parser<'a> {
         result.map(|expr| self.respan(expr, start))
     }
 
+    /// True when the cursor inside `EXISTS { ... }` or `COUNT { ... }` begins
+    /// a bare-pattern shorthand (`Pattern [WHERE expr]`) rather than a full
+    /// query: a node or parenthesized subpath `(`, a named-path prefix
+    /// `p = ...`, a path selector/mode prefix (`ALL`, `ANY`, `SHORTEST`,
+    /// `WALK`, `TRAIL`, `ACYCLIC`, `SIMPLE`), or the `shortestPath(` /
+    /// `allShortestPaths(` function form (which `validate_path_modes` then
+    /// refuses with `InvalidShortestPathInSubquery`). None of these can begin
+    /// a Cypher clause.
+    fn peek_is_bare_pattern_start(&self) -> bool {
+        self.peek_type() == TokenType::LeftParen
+            || self.peek_named_path_prefix(0)
+            || self.peek_is_path_prefix_start()
+            || self.peek_is_shortest_path_function_start()
+    }
+
+    /// Parses the bare-pattern shorthand shared by `EXISTS { ... }` and
+    /// `COUNT { ... }`: `Pattern [WHERE expr] }`, validated with the same
+    /// path-mode battery as a `MATCH` clause under `PatternPosition::BareSubquery`.
+    fn parse_bare_pattern_subquery_statement(&mut self) -> ParseResult<Statement> {
+        let pattern = self.parse_pattern()?;
+        self.validate_path_modes(
+            &pattern,
+            MatchMode::default(),
+            false,
+            crate::parser::clauses::PatternPosition::BareSubquery,
+        )?;
+        let where_expr = if self.peek_type() == TokenType::WHERE {
+            self.next_token();
+            Some(self.parse_expression()?)
+        } else {
+            None
+        };
+        self.expect(TokenType::RightBrace)?;
+        Ok(Self::bare_pattern_match_statement(pattern, where_expr))
+    }
+
     /// The body of [`Parser::parse_exists_subquery`] (the `{` consumed and
     /// the existence-probe depth already counted).
     fn parse_exists_subquery_body(&mut self) -> ParseResult<Expr> {
-        let peek = self.peek().clone();
-        if peek.ty == TokenType::LeftParen {
-            // Simple pattern: EXISTS { pattern }
-            let pattern = self.parse_pattern()?;
-            let where_expr = if self.peek_type() == TokenType::WHERE {
-                self.next_token();
-                Some(self.parse_expression()?)
-            } else {
-                None
-            };
-            self.expect(TokenType::RightBrace)?;
-            let stmt = Self::bare_pattern_match_statement(pattern, where_expr);
+        if self.peek_is_bare_pattern_start() {
+            let stmt = self.parse_bare_pattern_subquery_statement()?;
             return Ok(Expr::unspanned(ExprKind::ExistsSubquery(Box::new(
                 ExistsSubqueryExpr { statement: stmt },
             ))));
         }
         let stmt = self.parse_statement_block()?;
         self.expect(TokenType::RightBrace)?;
-        // CIP-63: unlike COUNT, a distinct UNION inside EXISTS
-        // may omit RETURN in every branch -- its arms are never
-        // judged by the allowed-conclusion list (COUNT's own check
-        // below is the one that judges).
+        // Unlike COUNT, a distinct UNION inside EXISTS may omit RETURN in
+        // every branch -- its arms are never judged by the allowed-conclusion
+        // list (COUNT's own check below is the one that judges).
         self.check_subquery_union_consistency(&stmt)?;
         Ok(Expr::unspanned(ExprKind::ExistsSubquery(Box::new(
             ExistsSubqueryExpr { statement: stmt },
@@ -102,17 +127,8 @@ impl<'a> Parser<'a> {
                 self.error("InvalidCountExpression: COUNT {} must contain a pattern or a query")
             );
         }
-        let peek = self.peek().clone();
-        if peek.ty == TokenType::LeftParen {
-            let pattern = self.parse_pattern()?;
-            let where_expr = if self.peek_type() == TokenType::WHERE {
-                self.next_token();
-                Some(self.parse_expression()?)
-            } else {
-                None
-            };
-            self.expect(TokenType::RightBrace)?;
-            let stmt = Self::bare_pattern_match_statement(pattern, where_expr);
+        if self.peek_is_bare_pattern_start() {
+            let stmt = self.parse_bare_pattern_subquery_statement()?;
             return Ok(Expr::unspanned(ExprKind::CountSubquery(Box::new(
                 CountSubqueryExpr { statement: stmt },
             ))));
@@ -278,22 +294,31 @@ impl<'a> Parser<'a> {
         ))))
     }
 
-    /// Checks that `stmt` and every UNION-chained branch after it ends in a
-    /// `RETURN` clause with exactly one item and that the item isn't `*`.
+    /// Checks that the final stage of `stmt` — every `UNION` arm, every
+    /// `WHEN`/`ELSE` conditional branch, and every braced composite arm —
+    /// ends in a `RETURN` clause with exactly one non-`*` item.
     pub(in crate::parser) fn check_collect_return_shape(
         &self,
         stmt: &Statement,
     ) -> ParseResult<()> {
         let bad_shape = || self.error("A COLLECT subquery must end with a single return column");
-        let mut current = stmt;
+        let mut current = stmt.tail_stage();
         loop {
-            // CIP-213: the "must end with a single return column" rule
-            // applies to this arm's *true* terminal stage -- see
-            // [`Statement::tail_stage`].
-            let tail = current.tail_stage();
-            match tail.clauses.last() {
-                Some(Clause::Return(rc)) if rc.items.len() == 1 && !rc.items[0].all => {}
-                _ => return Err(bad_shape()),
+            if let Some(inner) = Self::composite_union_arm_inner(current) {
+                self.check_collect_return_shape(inner)?;
+            } else {
+                match current.clauses.as_slice() {
+                    [.., Clause::Return(rc)] if rc.items.len() == 1 && !rc.items[0].all => {}
+                    [.., Clause::Conditional(cc)] => {
+                        for branch in &cc.branches {
+                            self.check_collect_return_shape(&branch.body)?;
+                        }
+                        if let Some(else_body) = &cc.else_body {
+                            self.check_collect_return_shape(else_body)?;
+                        }
+                    }
+                    _ => return Err(bad_shape()),
+                }
             }
             match &current.union {
                 Some(next) => current = &next.statement,

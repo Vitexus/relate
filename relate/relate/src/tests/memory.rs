@@ -50,7 +50,7 @@ fn logical_graph_size_limit_rejects_growing_writes_reads_ok() {
         matches!(
             err,
             Error::Capacity {
-                used: 258,
+                used: 434,
                 limit: 1,
                 ..
             }
@@ -61,8 +61,9 @@ fn logical_graph_size_limit_rejects_growing_writes_reads_ok() {
     assert_eq!(r.rows[0][0], Value::Int(1));
     let (used, limit) = db.memory_usage().unwrap();
     // Two namespace graphs (ADR-0229 dropped the `system_ontologies`
-    // slot), each interning "*" and "".
-    assert_eq!(used, 258);
+    // slot), each interning "*" and "" plus the label-set table's
+    // pre-seeded empty set (ADR-0900 decision 7).
+    assert_eq!(used, 434);
     assert_eq!(limit, Some(1));
 }
 
@@ -98,6 +99,47 @@ fn logical_graph_size_limit_refusal_names_the_requested_bytes_and_the_flag() {
     );
 }
 
+fn assert_graph_cap_refusal(
+    result: &crate::Result<crate::QueryResult>,
+    limit_bytes: u64,
+    context: &str,
+) -> u64 {
+    match result {
+        Err(Error::Capacity {
+            used,
+            limit,
+            kind: relate_core::CapacityKind::Graph { .. },
+            ..
+        }) => {
+            assert_eq!(*limit, limit_bytes, "{context}: limit mismatch");
+            *used
+        }
+        other => panic!("{context}: expected graph cap ({limit_bytes} B), got {other:?}"),
+    }
+}
+
+fn fill_to_cap(limit_bytes: u64, index: Option<&str>) -> (Database, u32) {
+    let db = open_limited(limit_bytes);
+    let mut c = db.connect().unwrap();
+    if let Some(index) = index {
+        c.query(index).unwrap();
+    }
+    let mut created = 0u32;
+    loop {
+        let res = c.query("CREATE (n:Person {name: 'xxxxxxxx'})");
+        match res {
+            Ok(_) => created += 1,
+            Err(_) => {
+                let used = assert_graph_cap_refusal(&res, limit_bytes, "fill_to_cap");
+                assert!(used <= limit_bytes, "used={used} limit={limit_bytes}");
+                break;
+            }
+        }
+        assert!(created < 400, "should hit the cap");
+    }
+    (db, created)
+}
+
 /// Fill until the cap, delete every node, then create one more. `index` is
 /// run first when set, so the fill charges the indexed path. `expected_nodes`
 /// is how many creates succeed before `Error::Capacity`; a change in the
@@ -107,32 +149,34 @@ fn logical_graph_size_limit_delete_then_create_recovers_with(
     index: Option<&str>,
     expected_nodes: u32,
 ) {
-    let db = open_limited(limit_bytes);
-    let mut c = db.connect().unwrap();
-    if let Some(index) = index {
-        c.query(index).unwrap();
-    }
-    let mut created = 0u32;
-    loop {
-        match c.query("CREATE (n:Person {name: 'xxxxxxxx'})") {
-            Ok(_) => created += 1,
-            Err(Error::Capacity { used, limit, .. }) => {
-                assert!(used <= limit, "used={used} limit={limit}");
-                break;
-            }
-            Err(e) => panic!("{e}"),
-        }
-        assert!(created < 200, "should hit the cap");
-    }
+    let (db, created) = fill_to_cap(limit_bytes, index);
     assert_eq!(created, expected_nodes, "used bytes per node changed");
+    let mut c = db.connect().unwrap();
     c.query("MATCH (n:Person) RETURN count(n) AS n").unwrap();
     c.query("MATCH (n:Person) DETACH DELETE n").unwrap();
-    // Tombstones stay in the floor until checkpoint GC.
+    db.checkpoint().unwrap();
+    c.query("CREATE (n:Person {name: 'ok'})").unwrap();
+    let (used, limit) = db.memory_usage().unwrap();
+    assert_eq!(limit, Some(limit_bytes));
+    assert!(used > 0 && used <= limit_bytes, "used={used}");
+}
+
+#[test]
+fn logical_graph_size_limit_pinned_delete_holds_floor_until_unpinned_gc() {
+    let limit_bytes = 5_000;
+    let (db, _) = fill_to_cap(limit_bytes, None);
+    let mut c = db.connect().unwrap();
+    let mut reader = db.connect().unwrap();
+    reader.begin().unwrap();
+    reader.query("MATCH (n:Person) RETURN count(n)").unwrap();
+    c.query("MATCH (n:Person) DETACH DELETE n").unwrap();
     let held = c.query("CREATE (n:Person {name: 'xxxxxxxx'})");
-    assert!(
-        matches!(held, Err(Error::Capacity { .. })),
-        "delete must not free the floor before GC: {held:?}"
+    assert_graph_cap_refusal(
+        &held,
+        limit_bytes,
+        "pinned delete must not free the floor before GC",
     );
+    reader.rollback().unwrap();
     db.checkpoint().unwrap();
     c.query("CREATE (n:Person {name: 'ok'})").unwrap();
     let (used, limit) = db.memory_usage().unwrap();
@@ -142,27 +186,36 @@ fn logical_graph_size_limit_delete_then_create_recovers_with(
 
 #[test]
 fn logical_graph_size_limit_delete_then_create_recovers() {
-    // Seventeen unindexed string nodes fit in 5_000; the eighteenth does
-    // not. The shared :Person label vector is counted once. A
+    // Thirty-two unindexed string nodes fit in 5_000; the thirty-third does
+    // not (seventeen when each node's property vectors were charged beside
+    // the version: a packed record, ADR-0909, charges only its few bytes).
+    // The shared :Person label vector is counted once. A
     // never-updated node is an inline slot in the id array (ADR-0529,
     // ADR-0532), and the array's ladder reservation (ADR-0617) holds the
-    // seventeenth node on its 17-slot rung before the next crosses to 26.
-    logical_graph_size_limit_delete_then_create_recovers_with(5_000, None, 17);
+    // nodes on its rungs.
+    logical_graph_size_limit_delete_then_create_recovers_with(5_000, None, 32);
 }
 
 #[test]
 fn logical_graph_size_limit_delete_then_create_recovers_text_index() {
-    // Width-3 postings on `xxxxxxxx` (6 trigrams): 171 fit in 50_000, the
-    // 172nd does not — the 32-byte `Value` (ADR-0904) shrinks the per-node
-    // property slot, so the count rose from 158. The first :Person create
-    // charges its LABEL_COUNT_ENTRY_BYTES entry. Past 128 nodes the id
-    // array's ladder reservation (ADR-0617) holds 139 slots, and that
-    // smaller spare — the old doubling held 256 — is why the count rose
-    // from the old 140.
+    // Width-3 postings on `xxxxxxxx` (6 trigrams): 196 fit in 50_000, the
+    // 197th does not — the 32-byte `Value` (ADR-0904) shrinks the per-node
+    // property slot, so the count rose from 158, and the label-set table's
+    // pre-seeded empty set (ADR-0900 decision 7) shifted it by one. The
+    // first :Person create charges its LABEL_COUNT_ENTRY_BYTES entry. Past
+    // 128 nodes the id array's ladder reservation (ADR-0617) holds 139
+    // slots, and that smaller spare — the old doubling held 256 — is why
+    // the count rose from the old 140. Storing a node's labels as a 4-byte
+    // set id (ADR-0900 decisions 7-9) then removed the 24-byte label-`Vec`
+    // header from the node slot and the label-id heap from the record
+    // account, so the same ceiling holds 26 more nodes; the set's own ids
+    // are charged once, in the interner, not per node. Packed property
+    // records (ADR-0909) then drop the per-node vector heap, so the count
+    // is re-measured.
     logical_graph_size_limit_delete_then_create_recovers_with(
         50_000,
         Some("CREATE TEXT INDEX person_name FOR (n:Person) ON (n.name)"),
-        171,
+        276,
     );
 }
 
@@ -296,19 +349,24 @@ fn invalid_replicated_ids_are_refused_under_a_size_limit() {
     }
 }
 
-/// ADR-0908: a store restored from a checkpoint is charged what it holds
-/// (exactly sized property vectors), so a ceiling the same data built live
-/// would already exceed still admits a write after the restore.
+/// ADR-0908 / ADR-0909: a store restored from a checkpoint is charged what it
+/// holds. Node property heap is the packed record's exact length however the
+/// store was built, so the restored figure equals the live-built one (it once
+/// read below it, by the reserved-ladder slack), and a ceiling with room for
+/// exactly one more node admits that write after the restore.
 #[test]
 fn a_restored_store_is_admitted_at_its_real_footprint_under_a_ceiling() {
     const NODES: usize = 12;
-    // Nine properties: a power-of-two ladder reserves sixteen slots.
     let create = "CREATE (:N {a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9})";
-    let seed = |path: &str| {
+    // The same nine properties set one by one: a packed record is exactly
+    // sized however it was built (ADR-0909), so both seeds charge the same.
+    let grown = "CREATE (n:N) SET n.a = 1, n.b = 2, n.c = 3, n.d = 4, n.e = 5, \
+                 n.f = 6, n.g = 7, n.h = 8, n.i = 9";
+    let seed = |path: &str, statement: &str| {
         let db = Database::open(path).unwrap();
         let mut c = db.connect().unwrap();
         for _ in 0..NODES {
-            c.query(create).unwrap();
+            c.query(statement).unwrap();
         }
         db
     };
@@ -323,25 +381,33 @@ fn a_restored_store_is_admitted_at_its_real_footprint_under_a_ceiling() {
         .unwrap()
     };
 
-    // Built live (the reserved ladder): measured through the same session.
+    // Built live: measured through the same session.
     let live_used = {
         let dir = tempfile::tempdir().unwrap();
-        let db = seed(dir.path().to_str().unwrap());
+        let db = seed(dir.path().to_str().unwrap(), grown);
         db.memory_usage().unwrap().0
     };
-    // Restored from a checkpoint (exact fit).
+    // Restored from a checkpoint.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_str().unwrap();
-    seed(path).checkpoint().unwrap();
+    seed(path, create).checkpoint().unwrap();
     let restored_used = reopen(path, None).memory_usage().unwrap().0;
-    assert!(
-        restored_used < live_used,
-        "a restored store must read below the live-built one"
-    );
+    // Was `restored_used < live_used` (the Vec ladder's slack, ADR-0908).
+    assert_eq!(restored_used, live_used);
 
-    // A ceiling halfway through the gap: the restored store admits one more
-    // node, the live-built figure would already be over it.
-    let limit = restored_used + (live_used - restored_used) / 2;
+    // What one more node costs, measured on an unlimited reopen of a copy
+    // (the write persists, so it must not touch the store under test).
+    let node_cost = {
+        let copy = tempfile::tempdir().unwrap();
+        let copy_path = copy.path().to_str().unwrap();
+        seed(copy_path, create).checkpoint().unwrap();
+        let db = reopen(copy_path, None);
+        let before = db.memory_usage().unwrap().0;
+        db.connect().unwrap().query(create).unwrap();
+        db.memory_usage().unwrap().0 - before
+    };
+    // A ceiling with room for exactly that node admits it.
+    let limit = restored_used + node_cost;
     let db = reopen(path, Some(limit));
     let before = db.memory_usage().unwrap().0;
     assert_eq!(before, restored_used);
@@ -349,8 +415,336 @@ fn a_restored_store_is_admitted_at_its_real_footprint_under_a_ceiling() {
     c.query(create).expect("admitted at the restored footprint");
     let after = db.memory_usage().unwrap().0;
     assert!(after <= limit, "the admitted write stays under the ceiling");
+}
+
+/// GitHub #2409 / REL8-4089: repeated committed property updates and node/edge
+/// replacements on a fixed-size in-memory graph stay flat in logical graph
+/// bytes, dense ID spans, and in-memory WAL size.
+#[test]
+fn in_memory_repeated_committed_writes_stay_bounded() {
+    use std::collections::BTreeMap;
+
+    const SAMPLE_AT: i64 = 500;
+    const WRITES: i64 = 2_000;
+
+    for mode in ["update", "replace"] {
+        let db = Database::open_with(
+            ":memory:",
+            OpenOptions {
+                checkpoint_interval: Some(Duration::ZERO),
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        let mut c = db.connect().unwrap();
+        c.query("CREATE (:Belief {t: 0})-[:WAS]->(:Revision {seq: 0})")
+            .unwrap();
+        let query = match mode {
+            "update" => "MATCH (b:Belief) SET b.t = $i",
+            "replace" => {
+                "MATCH (b:Belief)-[:WAS]->(r:Revision) DETACH DELETE r CREATE (b)-[:WAS]->(:Revision {seq: $i})"
+            }
+            _ => unreachable!(),
+        };
+        let run_step = |c: &mut crate::Connection, i: i64| {
+            let mut params = BTreeMap::new();
+            params.insert("i".to_string(), Value::Int(i));
+            c.query_with_params(query, params).unwrap();
+        };
+        for i in 1..=SAMPLE_AT {
+            run_step(&mut c, i);
+        }
+        let used_at_500 = db.memory_usage().unwrap().0;
+        for i in (SAMPLE_AT + 1)..=WRITES {
+            run_step(&mut c, i);
+        }
+        let used_at_2000 = db.memory_usage().unwrap().0;
+        let wal_at_2000 = relate_storage::wal_data_bytes(&db.shared().store).unwrap();
+        assert!(
+            used_at_2000 <= used_at_500 + 64,
+            "mode={mode}: logical graph bytes grew from {used_at_500} at 500 to {used_at_2000} at 2000"
+        );
+        assert!(
+            wal_at_2000 <= 256 * 1024,
+            "mode={mode}: in-memory WAL exceeded cap ({wal_at_2000} B)"
+        );
+        let counts = c
+            .query(
+                "MATCH (n) WITH count(n) AS nodes MATCH ()-[e]->() RETURN nodes, count(e) AS edges",
+            )
+            .unwrap();
+        assert_eq!(counts.rows[0][0], Value::Int(2));
+        assert_eq!(counts.rows[0][1], Value::Int(1));
+        let readback = c
+            .query("MATCH (b:Belief)-[:WAS]->(r:Revision) RETURN b.t AS t, r.seq AS seq")
+            .unwrap();
+        assert_eq!(
+            readback.rows[0][0],
+            Value::Int(if mode == "update" { 2_000 } else { 0 })
+        );
+        assert_eq!(
+            readback.rows[0][1],
+            Value::Int(if mode == "replace" { 2_000 } else { 0 })
+        );
+    }
+}
+
+/// GitHub #2525 / REL8-4197 / ADR-1024: a durable rolling-window event journal
+/// that checkpoints before deleting older batches advances monotonic IDs
+/// without ID reuse, yet paged `IdVec` reclamation keeps both live and
+/// reopened memory bounded to the live window rather than total IDs issued.
+#[test]
+fn durable_rolling_window_churn_and_reopen_stay_bounded() {
+    use std::collections::BTreeMap;
+
+    const BATCH: i64 = 1_024;
+    const ROUNDS: i64 = 12;
+
+    // 1. Node-only event journal (exact GitHub #2525 workload): every round
+    //    issues one full 1,024-slot page, checkpoints (raising the ID reuse
+    //    floor), and deletes the previous round. Only the 32 B/page directory
+    //    grows across rounds (~384 B total), both live and after reopen.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+
+        let baseline = {
+            let db = Database::open(path).unwrap();
+            let mut c = db.connect().unwrap();
+            let mut baseline = None;
+
+            for r in 0..ROUNDS {
+                let mut create_params = BTreeMap::new();
+                create_params.insert("r".to_string(), Value::Int(r));
+                create_params.insert("max".to_string(), Value::Int(BATCH - 1));
+                c.query_with_params(
+                    "UNWIND range(0, $max) AS i CREATE (:Event {round: $r, seq: i})",
+                    create_params,
+                )
+                .unwrap();
+
+                db.checkpoint().unwrap();
+
+                if r > 0 {
+                    let mut del_params = BTreeMap::new();
+                    del_params.insert("prev".to_string(), Value::Int(r - 1));
+                    c.query_with_params("MATCH (n:Event {round: $prev}) DELETE n", del_params)
+                        .unwrap();
+                    if r == 1 {
+                        baseline = Some(db.memory_usage().unwrap().0);
+                    }
+                }
+            }
+
+            let baseline = baseline.expect("baseline recorded after first rolling delete");
+            let live_after = db.memory_usage().unwrap().0;
+
+            let stats = c
+                .query("MATCH (n:Event) RETURN count(n) AS cnt, min(id(n)) AS min_id")
+                .unwrap();
+            assert_eq!(stats.rows[0][0], Value::Int(BATCH));
+            let Value::Int(min_id) = stats.rows[0][1] else {
+                panic!("expected integer min(id(n))");
+            };
+            assert!(
+                min_id >= (ROUNDS - 1) * BATCH,
+                "IDs must stay monotonic without reuse across checkpoints (min_id={min_id})"
+            );
+            assert!(
+                live_after <= baseline + 4 * 1024,
+                "node-only rolling-window bytes grew from {baseline} to {live_after} across {ROUNDS} checkpoints"
+            );
+            assert_eq!(
+                db.shared().graph.used_bytes(),
+                db.shared().graph.accounted_bytes(),
+                "live graph accounting must stay exact after empty-page drops"
+            );
+
+            db.checkpoint().unwrap();
+            baseline
+        };
+
+        let db = Database::open(path).unwrap();
+        let reopened = db.memory_usage().unwrap().0;
+        assert!(
+            reopened <= baseline + 4 * 1024,
+            "reopened sparse node store allocated {reopened} B vs {baseline} B rolling baseline"
+        );
+        assert_eq!(
+            db.shared().graph.used_bytes(),
+            db.shared().graph.accounted_bytes(),
+            "reopened graph accounting must stay exact"
+        );
+        let mut c = db.connect().unwrap();
+        let stats = c
+            .query("MATCH (n:Event) RETURN count(n) AS cnt, min(id(n)) AS min_id")
+            .unwrap();
+        assert_eq!(stats.rows[0][0], Value::Int(BATCH));
+        let Value::Int(min_id) = stats.rows[0][1] else {
+            panic!("expected integer min(id(n)) after reopen");
+        };
+        assert!(min_id >= (ROUNDS - 1) * BATCH);
+    }
+
+    // 2. Nodes + relationships rolling window: exercises all four paged IdVec
+    //    stores (nodes, rels, out_adj.delta, in_adj.delta) across checkpoints
+    //    and reopen. Total growth is bounded to sealed SpanTable's 12 B/node-ID
+    //    flat table (ADR-1024 §Consequences), never the multi-MiB flat IdVec
+    //    arrays (~4+ MiB for 24,576 nodes + 12,288 rels).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+
+        let baseline = {
+            let db = Database::open(path).unwrap();
+            let mut c = db.connect().unwrap();
+            let mut baseline = None;
+
+            for r in 0..ROUNDS {
+                let mut create_params = BTreeMap::new();
+                create_params.insert("r".to_string(), Value::Int(r));
+                create_params.insert("max".to_string(), Value::Int(BATCH - 1));
+                c.query_with_params(
+                    "UNWIND range(0, $max) AS i CREATE (:Event {round: $r, seq: i})-[:HAS_DETAIL]->(:Detail {round: $r, seq: i})",
+                    create_params,
+                )
+                .unwrap();
+
+                db.checkpoint().unwrap();
+
+                if r > 0 {
+                    let mut del_params = BTreeMap::new();
+                    del_params.insert("prev".to_string(), Value::Int(r - 1));
+                    c.query_with_params("MATCH (n {round: $prev}) DETACH DELETE n", del_params)
+                        .unwrap();
+                    if r == 1 {
+                        baseline = Some(db.memory_usage().unwrap().0);
+                    }
+                }
+            }
+
+            let baseline = baseline.expect("baseline recorded after first rolling delete");
+            let live_after = db.memory_usage().unwrap().0;
+
+            let stats = c
+                .query("MATCH (n) RETURN count(n) AS cnt, min(id(n)) AS min_id")
+                .unwrap();
+            assert_eq!(stats.rows[0][0], Value::Int(2 * BATCH));
+            let Value::Int(min_id) = stats.rows[0][1] else {
+                panic!("expected integer min(id(n))");
+            };
+            assert!(min_id >= (ROUNDS - 1) * 2 * BATCH);
+            let rel_count = c.query("MATCH ()-[e]->() RETURN count(e)").unwrap();
+            assert_eq!(rel_count.rows[0][0], Value::Int(BATCH));
+
+            assert!(
+                live_after <= baseline + 512 * 1024,
+                "rel rolling-window bytes grew from {baseline} to {live_after} across {ROUNDS} checkpoints"
+            );
+            assert_eq!(
+                db.shared().graph.used_bytes(),
+                db.shared().graph.accounted_bytes(),
+                "live rel graph accounting must stay exact after empty-page drops"
+            );
+
+            db.checkpoint().unwrap();
+            baseline
+        };
+
+        let db = Database::open(path).unwrap();
+        let reopened = db.memory_usage().unwrap().0;
+        assert!(
+            reopened <= baseline + 512 * 1024,
+            "reopened sparse rel store allocated {reopened} B vs {baseline} B rolling baseline"
+        );
+        assert_eq!(
+            db.shared().graph.used_bytes(),
+            db.shared().graph.accounted_bytes(),
+            "reopened rel graph accounting must stay exact"
+        );
+        let mut c = db.connect().unwrap();
+        let rel_count = c.query("MATCH ()-[e]->() RETURN count(e)").unwrap();
+        assert_eq!(rel_count.rows[0][0], Value::Int(BATCH));
+    }
+}
+
+/// GitHub #2525 / REL8-4197 / ADR-1024: an on-disk rolling-window event
+/// journal that creates nodes, checkpoints, and deletes older contiguous nodes
+/// keeps memory proportional to live nodes (not monotonic IDs ever issued),
+/// both while running and after reopening the sparse store.
+#[test]
+fn on_disk_rolling_window_and_sparse_reopen_stay_proportional_to_live_nodes() {
+    const WINDOW_SIZE: i64 = 1_500;
+    const WINDOWS: i64 = 8;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+
+    let run_window = |db: &Database, window: i64| {
+        let mut c = db.connect().unwrap();
+        let start = window * WINDOW_SIZE;
+        let end = start + WINDOW_SIZE - 1;
+        c.query(&format!(
+            "UNWIND range({start}, {end}) AS seq CREATE (:Event {{seq: seq}})"
+        ))
+        .unwrap();
+        // Publishing a checkpoint advances `checkpoint_node_floor`, so IDs
+        // deleted in the next step are never reused (the exact #2525 pattern).
+        db.checkpoint().unwrap();
+        if window > 0 {
+            c.query(&format!("MATCH (e:Event) WHERE e.seq < {start} DELETE e"))
+                .unwrap();
+            db.checkpoint().unwrap();
+        }
+    };
+
+    let (used_after_second, used_after_last) = {
+        let db = Database::open(path).unwrap();
+        run_window(&db, 0);
+        run_window(&db, 1);
+        let used_after_second = db.memory_usage().unwrap().0;
+        for w in 2..WINDOWS {
+            run_window(&db, w);
+        }
+        let used_after_last = db.memory_usage().unwrap().0;
+        assert_eq!(
+            db.shared().graph.used_bytes(),
+            db.shared().graph.accounted_bytes()
+        );
+        // All 12,000 IDs were minted monotonically (no reuse past checkpoint floor).
+        assert!(
+            db.shared().graph.next_node_id() >= WINDOWS * WINDOW_SIZE,
+            "IDs must stay monotonic across checkpointed windows"
+        );
+        (used_after_second, used_after_last)
+    };
+
+    // With flat IdVec, 12,000 monotonic IDs would grow node array bytes by
+    // > 1 MiB past window 1. With paged IdVec, emptied 1,024-slot pages are
+    // freed immediately so only the tiny page directory (~32 B / 1,024 IDs)
+    // and at most one partial-page boundary delta remain.
     assert!(
-        live_used + (after - before) > limit,
-        "the live-built figure plus the same write exceeds the ceiling"
+        used_after_last <= used_after_second + 96 * 1024,
+        "rolling window memory grew with issued IDs: after_second={used_after_second}, after_last={used_after_last}"
     );
+
+    // Reopen the sparse store (1,500 live nodes at IDs 10,500..12,000): only
+    // the occupied pages are allocated, so memory stays bounded on reopen too.
+    let reopened = Database::open(path).unwrap();
+    let used_reopened = reopened.memory_usage().unwrap().0;
+    assert_eq!(
+        reopened.shared().graph.used_bytes(),
+        reopened.shared().graph.accounted_bytes()
+    );
+    assert!(
+        used_reopened <= used_after_last + 16 * 1024,
+        "reopened sparse store allocated empty pages: live={used_after_last}, reopened={used_reopened}"
+    );
+    let mut c = reopened.connect().unwrap();
+    let check = c
+        .query("MATCH (e:Event) RETURN count(e) AS n, min(e.seq) AS lo, max(e.seq) AS hi")
+        .unwrap();
+    assert_eq!(check.rows[0][0], Value::Int(WINDOW_SIZE));
+    assert_eq!(check.rows[0][1], Value::Int((WINDOWS - 1) * WINDOW_SIZE));
+    assert_eq!(check.rows[0][2], Value::Int(WINDOWS * WINDOW_SIZE - 1));
 }

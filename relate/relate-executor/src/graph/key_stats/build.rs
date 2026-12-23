@@ -4,11 +4,13 @@
 use std::collections::HashMap;
 
 use relate_core::Value;
+use relate_names::{LabelId, PropKeyId};
 use relate_planner::KeyStats;
 
 use super::accum::Accum;
-use super::gate::{gated, KeyClass};
-use super::{Phase, STALE_DIVISOR};
+use super::gate::{admission, KeyClass};
+use super::sketch::{IdentityHash, PROCESS_HASH};
+use super::STALE_DIVISOR;
 use crate::graph::Graph;
 use crate::hash_seed::FxBuildHasher;
 
@@ -25,10 +27,12 @@ const MAX_SCAN_KEYS: usize = 2048;
 
 /// The per-key accumulators of one label's scan.
 pub(super) struct LabelScan {
-    accums: HashMap<u32, Accum, FxBuildHasher>,
-    declined: HashMap<u32, u64, FxBuildHasher>,
+    accums: HashMap<PropKeyId, Accum, FxBuildHasher>,
+    declined: HashMap<PropKeyId, u64, FxBuildHasher>,
     max_keys: usize,
     rows: u64,
+    /// The identity hash every admitted value goes through.
+    hash: IdentityHash,
 }
 
 impl LabelScan {
@@ -37,19 +41,33 @@ impl LabelScan {
     }
 
     pub(super) fn with_cap(max_keys: usize) -> Self {
+        Self::with_hash(max_keys, PROCESS_HASH)
+    }
+
+    /// A scan hashing with `hash`: [`PROCESS_HASH`] in production, a
+    /// fixed-seed hash in the sketch tests. The heavy-value lookup of what it
+    /// publishes must use the same hash (`heavy_count_with`).
+    pub(super) fn with_hash(max_keys: usize, hash: IdentityHash) -> Self {
         Self {
             accums: HashMap::default(),
             declined: HashMap::default(),
             max_keys,
             rows: 0,
+            hash,
         }
     }
 
     /// Read one value of `key`: admitted into the key's accumulator,
     /// counted as declined, or, for a key past the scan's cap, skipped (the
     /// key is never published, so no figure about it exists to be wrong).
-    pub(super) fn observe(&mut self, key: u32, value: &Value) {
-        let Some((class, hash)) = gated(value) else {
+    pub(super) fn observe(&mut self, key: PropKeyId, value: &Value) {
+        // The gate first, so a declined value costs this match and a counter
+        // increment and is never hashed; then the identity hash, which also
+        // declines a NaN anywhere inside the value.
+        let Some((class, hash)) = admission(value)
+            .class()
+            .and_then(|class| Some((class, (self.hash)(value)?)))
+        else {
             *self.declined.entry(key).or_default() += 1;
             return;
         };
@@ -64,11 +82,11 @@ impl LabelScan {
 
     /// The finished statistics, keys that are mostly declined dropped:
     /// figures about a minority of a key's values are worse than none.
-    pub(super) fn finish(self) -> Vec<(u32, KeyClass, KeyStats)> {
+    pub(super) fn finish(self) -> Vec<(PropKeyId, KeyClass, KeyStats)> {
         let Self {
             accums, declined, ..
         } = self;
-        let mut finished: Vec<(u32, KeyClass, KeyStats)> = accums
+        let mut finished: Vec<(PropKeyId, KeyClass, KeyStats)> = accums
             .into_iter()
             .filter_map(|(key, acc)| {
                 let declined = declined.get(&key).copied().unwrap_or(0);
@@ -91,7 +109,7 @@ impl Graph {
     /// scan ran to its publication.
     pub(super) fn build_key_stats_for(
         &self,
-        label: u32,
+        label: LabelId,
         mut keep_going: impl FnMut() -> bool,
     ) -> bool {
         debug_assert_ne!(label, self.indexes.star_label_id, "the star is unsupported");
@@ -106,12 +124,12 @@ impl Graph {
                     continue;
                 };
                 let live = version.live;
-                if !live.has_label(label) {
+                if !live.has_label(&self.interner, label) {
                     continue;
                 }
                 scan.rows += 1;
-                for (key, value) in live.props.iter() {
-                    scan.observe(key, value);
+                for (key, value) in live.props.view().iter() {
+                    scan.observe(key, &value.to_owned());
                 }
             }
             if !keep_going() {
@@ -131,7 +149,7 @@ impl Graph {
     /// writes lands behind the publication. Below the threshold the writes
     /// that landed during the scan stay counted: the scan may have missed
     /// them, so they still count toward the label going stale.
-    fn publish_key_stats(&self, label: u32, scan: LabelScan) {
+    fn publish_key_stats(&self, label: LabelId, scan: LabelScan) {
         let state = &self.indexes.key_stats;
         let rows = scan.rows;
         let finished = scan.finish();
@@ -140,24 +158,15 @@ impl Graph {
             return;
         };
         let stale_after = (rows / STALE_DIVISOR).max(super::MIN_STALE_WRITES);
-        if label_state.writes > stale_after {
-            label_state.writes = 0;
+        if !label_state.finish_build(stale_after) {
+            return;
         }
-        // Lock order: the label's state, then the ledger, then the consult
-        // map. The ledger alone records which keys are published, so an
-        // eviction needs no other label's state.
         let mut ledger = state.ledger.lock().expect("ledger lock");
-        // Whether a consult can now answer differently: an admitted key is
-        // published (evicting another label's keys to make room, if need be).
         let mut changed = false;
         for (key, class, stats) in finished {
             changed |= ledger.publish(&state.published, (label, key), class, stats);
         }
         drop(ledger);
-        label_state.stale_after = stale_after;
-        label_state.phase = Phase::Built;
-        // After the published map changed (the epoch's contract); a label
-        // that published nothing leaves every answer as it was.
         if changed {
             state.bump_epoch();
         }

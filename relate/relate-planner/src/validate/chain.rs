@@ -11,6 +11,7 @@ use relate_ir::{Clause, Expr, Query};
 
 use crate::binding::{next_stage_scope, Env};
 
+use super::safe_mode::{join_prov_envs, ProvEnv};
 use super::subquery::validate_stage_star_rule;
 use super::write::WriteHistory;
 use super::Scope;
@@ -49,39 +50,48 @@ pub(crate) enum ConcludingScope {
     Expression,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScopeClause {
+    None,
+    Declared { excluded_imports: HashSet<String> },
+}
+
+impl ScopeClause {
+    pub(crate) fn from_call_scope(
+        scope: &relate_ir::CallScope,
+        incoming: &[String],
+    ) -> (Self, Vec<String>) {
+        let persistent = crate::names::call_import_exclusions(scope, incoming);
+        let clause = if scope.has_scope_clause() {
+            Self::Declared {
+                excluded_imports: persistent.iter().cloned().collect(),
+            }
+        } else {
+            Self::None
+        };
+        (clause, persistent)
+    }
+
+    pub(crate) fn is_declared(&self) -> bool {
+        matches!(self, Self::Declared { .. })
+    }
+
+    pub(crate) fn excluded_imports(&self) -> &HashSet<String> {
+        match self {
+            Self::None => crate::names::no_excluded_imports(),
+            Self::Declared { excluded_imports } => excluded_imports,
+        }
+    }
+}
+
 /// The seed one whole `NEXT` chain (a planned statement, or a `CALL { … }`
 /// body's own chain) validates from — the one spelling of it, shared by
 /// the planner's entry ([`crate::plan::plan_checked`]) and the validate
-/// layer's chain walk, so the chain facts have no second form:
-///
-/// - `env` is what the chain's first stage may bind, `names` the order its
-///   `RETURN *` expands them in;
-/// - `excluded_imports` is the scope-clause star exclusion — empty for a
-///   planned statement, a scope clause's declared imports for a `CALL`
-///   body (threaded unchanged into every later stage);
-/// - `scope_clause` is the scope-clause fact itself —
-///   `CallScope::has_scope_clause()`'s answer, carried once here instead
-///   of re-derived from the exclusion set's emptiness (a planned
-///   statement is not a scope-clause body);
-/// - `write_history` is the 42I25 fact behind the chain's first stage:
-///   empty for a fresh statement and for a body (a subquery body's chain
-///   starts fresh; an `IN TRANSACTIONS` subquery inside any body is the
-///   nested rejection's, never that rule's);
-/// - `imports` is the chain's aggregation-import set, fixed at the seed
-///   and threaded unchanged through every later stage (empty for a
-///   planned statement, a body's declared or whole-row imports).
-///
-///
-/// Every seed is built by a named constructor — the boundary convention
-/// the sibling `Scope` states — so no call site pairs the facts wrong:
-/// [`Self::statement`] (the planner's entry), [`Self::body`] (a `CALL`
-/// body, deriving the scope-clause fact from the scope itself), and
-/// [`Self::successor`] (the one chain-advance policy).
+/// layer's chain walk, so the chain facts have no second form.
 pub(crate) struct StageSeed {
     pub(crate) scope: Scope,
     pub(crate) names: Vec<String>,
-    pub(crate) excluded_imports: HashSet<String>,
-    pub(crate) scope_clause: bool,
+    pub(crate) scope_clause: ScopeClause,
     pub(crate) write_history: WriteHistory,
 }
 
@@ -89,54 +99,38 @@ impl StageSeed {
     /// A fresh statement's seed: nothing inherited, nothing excluded, no
     /// write behind — the planner's entry, and nothing else.
     pub(crate) fn statement() -> Self {
+        Self::statement_with_safe_mode(false)
+    }
+
+    pub(crate) fn statement_with_safe_mode(safe_mode: bool) -> Self {
         Self {
             scope: Scope::stage(
                 Env::new(),
                 crate::agg::Imports::new(),
-                super::ValueFacts::default(),
+                super::ValueFacts::Unenclosed,
+                safe_mode.then(ProvEnv::new),
             ),
             names: Vec::new(),
-            excluded_imports: crate::names::no_excluded_imports(),
-            scope_clause: false,
+            scope_clause: ScopeClause::None,
             write_history: WriteHistory::empty(),
         }
     }
 
-    /// A `CALL { … }` body's seed: the body's incoming scope (`env`), its
-    /// own `RETURN *` expansion order (`names` — the caller-derived
-    /// incoming names, `CallScope::body_incoming_names`), and the scope
-    /// clause's
-    /// import exclusion — with the scope-clause fact derived from the
-    /// scope itself, the one statement of it. No write history behind: a
-    /// body's chain starts fresh. `env`'s own keys are the body's
-    /// aggregation imports (ADR-0453: every declared import, or the
-    /// whole row for a naked body) — captured once, here, so a later
-    /// `NEXT` stage of the body keeps exactly this set
-    /// ([`Self::successor`]) rather than one re-derived from its own
-    /// larger seed. `enclosing` states whether VALUE definitions enclose
-    /// the body — the importing-`WITH` boundary reads it; the body's own
-    /// VALUE constants start empty here, its VALUE clauses add them as
-    /// they validate.
+    /// A `CALL { … }` body's seed: its [`ScopeClause`] (carrying the star-exclusion
+    /// set iff a scope clause was declared), incoming scope (`env`), `RETURN *`
+    /// expansion order (`names`), and initial [`super::ValueFacts`].
     pub(crate) fn body(
-        scope: &relate_ir::CallScope,
+        scope_clause: ScopeClause,
         env: Env,
         names: Vec<String>,
-        excluded_imports: HashSet<String>,
-        enclosing: bool,
+        value: super::ValueFacts,
+        safe_mode: Option<ProvEnv>,
     ) -> Self {
         let imports = env.keys().cloned().collect();
         Self {
-            scope: Scope::stage(
-                env,
-                imports,
-                super::ValueFacts {
-                    enclosing,
-                    ..super::ValueFacts::default()
-                },
-            ),
+            scope: Scope::stage(env, imports, value, safe_mode),
             names,
-            excluded_imports,
-            scope_clause: scope.has_scope_clause(),
+            scope_clause,
             write_history: WriteHistory::empty(),
         }
     }
@@ -152,9 +146,14 @@ impl StageSeed {
     /// scope's bindings but is a fresh stage, never one of the enclosing
     /// scope's own imports.
     pub(crate) fn branch(outer: &Scope) -> Self {
-        let imports = outer.value.consts.iter().cloned().collect();
+        let imports = outer.value.consts().iter().cloned().collect();
         Self {
-            scope: Scope::stage(outer.env.clone(), imports, outer.value.clone()),
+            scope: Scope::stage(
+                outer.env.clone(),
+                imports,
+                outer.value.clone(),
+                outer.safe_mode.clone(),
+            ),
             ..Self::statement()
         }
     }
@@ -192,10 +191,24 @@ impl StageSeed {
     /// for a statement, a `CALL` body's declared or whole-row imports)
     /// stays exempt from the grouping-key discipline in every later
     /// stage.
-    pub(crate) fn successor(mut self, output_names: &[String], write_behind: WriteHistory) -> Self {
+    pub(crate) fn successor(
+        mut self,
+        output_names: &[String],
+        output_prov: Option<ProvEnv>,
+        write_behind: WriteHistory,
+    ) -> Self {
         let (env, mut names) = next_stage_scope(&self.scope.env, &self.names, output_names);
-        self.scope.advance_projection(env, output_names);
-        names.retain(|name| !self.scope.value.star_excluded.contains(name));
+        let next_prov = self.scope.safe_mode.as_ref().map(|seed_prov| {
+            let mut merged = seed_prov.clone();
+            if let Some(out) = output_prov {
+                for (name, entry) in out {
+                    merged.insert(name, entry);
+                }
+            }
+            merged
+        });
+        self.scope.advance_projection(env, next_prov, output_names);
+        names.retain(|name| !self.scope.value.is_star_excluded(name));
         self.names = names;
         self.write_history = write_behind;
         self
@@ -203,10 +216,12 @@ impl StageSeed {
 }
 
 /// What one validated stage hands its `NEXT` successor: the columns it
-/// exports, and the 42I25 write history behind it — the seed's incoming
-/// fact folded with this stage's own unbatched writes.
+/// exports, their safe-mode provenances (when safe mode is on), and the 42I25
+/// write history behind it — the seed's incoming fact folded with this stage's
+/// own unbatched writes.
 struct StageValidation {
     output_names: Vec<String>,
+    output_prov: Option<ProvEnv>,
     write_behind: WriteHistory,
 }
 
@@ -267,17 +282,22 @@ fn validate_stage_with_env(
         }
     }
     let mut write_behind = WriteHistory::empty();
+    let mut stage_prov: Option<ProvEnv> = seed.scope.safe_mode.as_ref().map(|_| ProvEnv::new());
     for part in &query.parts {
         let mut part_scope = seed.scope.clone();
         if super::validate_value_defs(&part.value_defs, &mut part_scope, is_write_procedure)? {
             super::in_transactions::reject_part_direct_in_transactions(part)?;
         }
-        write_behind = write_behind.union(super::validate_clauses_with_env(
+        let (part_writes, part_prov) = super::validate_clauses_with_env(
             &part.clauses,
             part_scope,
             seed.write_history,
             is_write_procedure,
-        )?);
+        )?;
+        write_behind = write_behind.union(part_writes);
+        if let (Some(acc), Some(p)) = (&mut stage_prov, part_prov) {
+            join_prov_envs(acc, p);
+        }
         if concluding != ConcludingScope::Expression
             && part
                 .clauses
@@ -296,11 +316,12 @@ fn validate_stage_with_env(
     // (and every UNION arm must agree on that shape).
     let output_names = crate::names::parts_output_names(
         &query.parts,
-        seed.names.to_vec(),
-        &seed.excluded_imports,
+        seed.names.clone(),
+        seed.scope_clause.excluded_imports(),
     )?;
     Ok(StageValidation {
         output_names,
+        output_prov: stage_prov,
         write_behind,
     })
 }
@@ -324,19 +345,30 @@ fn validate_stage_with_env(
 /// later stages still see the same imports.
 pub(crate) fn validate_query_with_env(
     query: &Query,
-    mut seed: StageSeed,
+    seed: StageSeed,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
     concluding: ConcludingScope,
 ) -> Result<Vec<String>> {
+    validate_query_with_provenance(query, seed, is_write_procedure, concluding)
+        .map(|(names, _)| names)
+}
+
+pub(crate) fn validate_query_with_provenance(
+    query: &Query,
+    mut seed: StageSeed,
+    is_write_procedure: &mut impl FnMut(&str) -> bool,
+    concluding: ConcludingScope,
+) -> Result<(Vec<String>, Option<ProvEnv>)> {
     if super::validate_value_defs(&query.value_defs, &mut seed.scope, is_write_procedure)? {
         super::in_transactions::reject_direct_in_transactions(query)?;
     }
     let StageValidation {
         output_names,
+        output_prov,
         write_behind,
     } = validate_stage_with_env(query, &seed, is_write_procedure, concluding)?;
-    if seed.scope_clause {
-        validate_stage_star_rule(query, &seed.names, &seed.excluded_imports)?;
+    if let ScopeClause::Declared { excluded_imports } = &seed.scope_clause {
+        validate_stage_star_rule(query, &seed.names, excluded_imports)?;
     }
     match query.next.as_deref() {
         Some(next) => {
@@ -344,10 +376,10 @@ pub(crate) fn validate_query_with_env(
                 query,
                 "NoExpressionAlias: expression in RETURN followed by NEXT must use AS",
             )?;
-            refuse_value_const_rebind_before_next(query, &seed.scope.value.consts)?;
-            validate_query_with_env(
+            refuse_value_const_rebind_before_next(query, seed.scope.value.consts())?;
+            validate_query_with_provenance(
                 next,
-                seed.successor(&output_names, write_behind),
+                seed.successor(&output_names, output_prov, write_behind),
                 is_write_procedure,
                 concluding,
             )
@@ -356,7 +388,7 @@ pub(crate) fn validate_query_with_env(
             if concluding == ConcludingScope::Judged {
                 refuse_concluding_result_subquery(query)?;
             }
-            Ok(output_names)
+            Ok((output_names, output_prov))
         }
     }
 }
@@ -398,4 +430,62 @@ fn refuse_concluding_result_subquery(query: &Query) -> Result<()> {
         return Err(Error::syntax(CONCLUDE_REFUSAL));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relate_ir::CallScope;
+    use relate_names::SmallName;
+
+    #[test]
+    fn scope_clause_from_call_scope_models_presence_and_exclusions() {
+        let incoming = vec!["a".to_string(), "b".to_string()];
+        let (none, none_persistent) = ScopeClause::from_call_scope(&CallScope::None, &incoming);
+        assert_eq!(none, ScopeClause::None);
+        assert!(none.excluded_imports().is_empty());
+        assert!(none_persistent.is_empty());
+
+        let (declared, declared_persistent) = ScopeClause::from_call_scope(
+            &CallScope::Vars(vec![SmallName::from_name("a")]),
+            &incoming,
+        );
+        assert_eq!(
+            declared,
+            ScopeClause::Declared {
+                excluded_imports: incoming.iter().cloned().collect(),
+            }
+        );
+        assert_eq!(declared_persistent, incoming);
+        assert!(declared.excluded_imports().contains("a"));
+
+        let (wildcard, _) = ScopeClause::from_call_scope(&CallScope::Wildcard, &incoming);
+        assert!(matches!(wildcard, ScopeClause::Declared { .. }));
+    }
+
+    #[test]
+    fn stage_seed_statement_and_body_preserve_scope_clause_across_successor() {
+        let stmt = StageSeed::statement();
+        assert_eq!(stmt.scope_clause, ScopeClause::None);
+        assert!(!stmt.scope.value.encloses_clause_list());
+
+        let mut env = Env::new();
+        env.insert("a".to_string(), crate::binding::Binding::Value);
+        let declared = ScopeClause::Declared {
+            excluded_imports: ["a".to_string()].into_iter().collect(),
+        };
+        let body = StageSeed::body(
+            declared.clone(),
+            env,
+            vec!["a".to_string()],
+            crate::validate::ValueFacts::enclosed_empty(),
+            None,
+        );
+        assert_eq!(body.scope_clause, declared);
+        assert!(body.scope.value.encloses_clause_list());
+
+        let next = body.successor(&["x".to_string()], None, WriteHistory::empty());
+        assert_eq!(next.scope_clause, declared);
+        assert!(next.scope.value.encloses_clause_list());
+    }
 }

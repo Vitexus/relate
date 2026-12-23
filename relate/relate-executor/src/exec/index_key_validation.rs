@@ -20,7 +20,7 @@ use super::redo_slice::ValidationSlice;
 /// `DynamicSizeUtil.FIXED_MAX_KEY_VALUE_SIZE_CAP` — the cap the 8192-byte
 /// index page yields after its 17-byte offload header (`9 + 4 + 4`), kept
 /// fixed for larger pages. An entry whose key exceeds it cannot be stored.
-const RANGE_INDEX_KEY_VALUE_SIZE_CAP: usize = 8175;
+const RANGE_INDEX_KEY_VALUE_SIZE_CAP: usize = relate_model::limits::INDEX_KEY_BYTES as usize;
 
 /// The entity-id field every native index key carries, in bytes.
 const ENTITY_ID_SIZE: usize = 8;
@@ -176,6 +176,12 @@ fn key_value_size(value: &Value, level: KeyLevel) -> usize {
         Value::Temporal(temporal) => temporal_key_size(temporal),
         Value::Point(point) => 3 + point_dimensions(point) * 8,
         Value::Uuid(_) => 16,
+        // A byte array is a number array of one-byte elements: the 2-byte
+        // array length, the number-type token and a byte per element
+        // (ADR-0915; the boundary matches Neo4j's, 8163 bytes fit a range
+        // index entry and 8164 do not). A list never holds one, so only
+        // the slot level occurs.
+        Value::Bytes(b) => 3 + b.len(),
         Value::Vector { coord, coords } => match level {
             KeyLevel::Slot => 4 + vector_coordinate_bytes(coord, coords),
             KeyLevel::Element => BIGGEST_STATIC_SIZE,
@@ -202,12 +208,9 @@ fn key_value_size(value: &Value, level: KeyLevel) -> usize {
         // property admission rejects them before storage, so they never
         // reach an index either. Neo4j's own validator prices an unmapped
         // category at its biggest static size.
-        Value::Null
-        | Value::Map(_)
-        | Value::Node(_)
-        | Value::Relationship(_)
-        | Value::Path(_)
-        | Value::Bytes(_) => BIGGEST_STATIC_SIZE,
+        Value::Null | Value::Map(_) | Value::Node(_) | Value::Relationship(_) | Value::Path(_) => {
+            BIGGEST_STATIC_SIZE
+        }
     }
 }
 
@@ -315,6 +318,8 @@ mod tests {
         assert_eq!(element(Value::Float(1.5)), 8);
         assert_eq!(slot(Value::Bool(true)), 1);
         assert_eq!(slot(Value::Uuid(1)), 16);
+        assert_eq!(slot(Value::Bytes(Vec::<u8>::new().into())), 3);
+        assert_eq!(slot(Value::Bytes(vec![0u8; 8164].into())), 8167);
         assert_eq!(
             slot(Value::temporal(Temporal::Duration {
                 months: 1,

@@ -40,10 +40,12 @@
 //! structured keys outrank text keys and evict their entries when the
 //! budget is full. A key that was evicted or never admitted answers `None`.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use relate_core::atomic64::AtomicU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use relate_core::Value;
+use relate_names::{LabelId, PropKeyId};
 
 use super::{CoreMap, Graph};
 
@@ -54,12 +56,16 @@ mod ledger;
 mod sketch;
 
 #[cfg(test)]
+mod model_check;
+#[cfg(test)]
+mod sketch_tests;
+#[cfg(test)]
 mod tests;
 
 use ledger::Ledger;
 
 /// The consult map: every published key's statistics.
-type Published = CoreMap<(u32, u32), Arc<KeyStats>>;
+type Published = CoreMap<(LabelId, PropKeyId), Arc<KeyStats>>;
 
 /// The published statistics' byte budget (about 2,000 keys at the typical
 /// entry size). Outside the ADR-0042 logical charge, like the lazy pairs.
@@ -80,11 +86,22 @@ use relate_planner::{HeavyValue, KeyStats};
 /// are one value). The identity hash is recomputed here, from the stored
 /// representatives, so the published figures carry no parallel hash state.
 pub(crate) fn heavy_count(stats: &KeyStats, value: &Value) -> Option<u64> {
-    let wanted = sketch::identity_hash(value)?;
+    heavy_count_with(stats, value, sketch::PROCESS_HASH)
+}
+
+/// [`heavy_count`] under `hash`, which must be the hash of the scan that
+/// built `stats` (production's is `PROCESS_HASH`). The published `KeyStats`
+/// is the planner's type and carries no hash, so the caller names it here.
+pub(super) fn heavy_count_with(
+    stats: &KeyStats,
+    value: &Value,
+    hash: sketch::IdentityHash,
+) -> Option<u64> {
+    let wanted = hash(value)?;
     stats
         .heavy
         .iter()
-        .find(|h| sketch::identity_hash(&h.value) == Some(wanted))
+        .find(|h| hash(&h.value) == Some(wanted))
         .map(|h| h.count)
 }
 
@@ -109,34 +126,91 @@ fn approx_bytes(stats: &KeyStats) -> usize {
         + held.chain(heavy).map(value_payload_bytes).sum::<usize>()
 }
 
-/// Where a label stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    /// A consult asked for it; the pump has not claimed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LabelState {
     Requested,
-    /// The pump is scanning it.
-    Building,
-    /// Published.
-    Built,
-    /// Built once, then written past the threshold; the next consult
-    /// requests a rebuild.
+    Building { writes: u64 },
+    Built { writes: u64, stale_after: u64 },
     Stale,
 }
 
-#[derive(Debug)]
-struct LabelState {
-    phase: Phase,
-    /// Writes since the build began (or, while built, since it published).
-    writes: u64,
-    /// Writes a built label tolerates before it turns stale.
-    stale_after: u64,
+impl LabelState {
+    fn is_requested(self) -> bool {
+        matches!(self, Self::Requested)
+    }
+
+    fn request(&mut self) -> bool {
+        match *self {
+            Self::Stale => {
+                *self = Self::Requested;
+                true
+            }
+            Self::Requested | Self::Building { .. } | Self::Built { .. } => false,
+        }
+    }
+
+    fn claim(&mut self) -> bool {
+        match *self {
+            Self::Requested => {
+                *self = Self::Building { writes: 0 };
+                true
+            }
+            Self::Building { .. } | Self::Built { .. } | Self::Stale => false,
+        }
+    }
+
+    fn unclaim(&mut self) -> bool {
+        match *self {
+            Self::Building { .. } => {
+                *self = Self::Requested;
+                true
+            }
+            Self::Requested | Self::Built { .. } | Self::Stale => false,
+        }
+    }
+
+    fn note_write(&mut self) -> bool {
+        match self {
+            Self::Built {
+                writes,
+                stale_after,
+            } => {
+                *writes += 1;
+                if *writes > *stale_after {
+                    *self = Self::Stale;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Building { writes } => {
+                *writes += 1;
+                false
+            }
+            Self::Requested | Self::Stale => false,
+        }
+    }
+
+    fn finish_build(&mut self, stale_after: u64) -> bool {
+        match *self {
+            Self::Building { writes } => {
+                let carried = if writes > stale_after { 0 } else { writes };
+                *self = Self::Built {
+                    writes: carried,
+                    stale_after,
+                };
+                true
+            }
+            Self::Requested | Self::Built { .. } | Self::Stale => false,
+        }
+    }
 }
 
 /// All key-statistics state, one bundle in [`super::index::Indexes`].
 #[derive(Debug, Default)]
 pub(super) struct KeyStatsState {
     published: Published,
-    labels: CoreMap<u32, LabelState>,
+    labels: CoreMap<LabelId, LabelState>,
     /// Labels with any state: zero keeps the write-path hook to one load.
     active: AtomicUsize,
     /// Labels waiting for the pump: zero keeps the pump, which every read
@@ -166,7 +240,7 @@ impl KeyStatsState {
 
     /// The consult: one lookup on a hit; on a miss, record a request when
     /// the label has never been asked for, or went stale.
-    fn get(&self, label: u32, key: u32) -> Option<Arc<KeyStats>> {
+    fn get(&self, label: LabelId, key: PropKeyId) -> Option<Arc<KeyStats>> {
         if let Some(found) = self.published.get(&(label, key)) {
             return Some(Arc::clone(&found));
         }
@@ -177,29 +251,21 @@ impl KeyStatsState {
     /// The published statistics of one key without recording a request:
     /// the read for a consumer that benefits from statistics when they
     /// exist but must not make a build happen on their account.
-    fn peek(&self, label: u32, key: u32) -> Option<Arc<KeyStats>> {
+    fn peek(&self, label: LabelId, key: PropKeyId) -> Option<Arc<KeyStats>> {
         self.published
             .get(&(label, key))
             .map(|found| Arc::clone(&found))
     }
 
-    fn request(&self, label: u32) {
+    fn request(&self, label: LabelId) {
         match self.labels.entry(label) {
             dashmap::mapref::entry::Entry::Vacant(slot) => {
-                // The entry's shard stays locked while the counters move, so
-                // `clear` removes an entry and its counts as one step.
-                let _held = slot.insert(LabelState {
-                    phase: Phase::Requested,
-                    writes: 0,
-                    stale_after: MIN_STALE_WRITES,
-                });
+                let _held = slot.insert(LabelState::Requested);
                 self.active.fetch_add(1, Ordering::Relaxed);
                 self.requested.fetch_add(1, Ordering::Relaxed);
             }
             dashmap::mapref::entry::Entry::Occupied(mut slot) => {
-                let state = slot.get_mut();
-                if state.phase == Phase::Stale {
-                    state.phase = Phase::Requested;
+                if slot.get_mut().request() {
                     self.requested.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -207,35 +273,25 @@ impl KeyStatsState {
     }
 
     /// One node write against `label`.
-    fn note_write(&self, label: u32) {
+    fn note_write(&self, label: LabelId) {
         if self.active.load(Ordering::Relaxed) == 0 {
             return;
         }
         let Some(mut state) = self.labels.get_mut(&label) else {
             return;
         };
-        match state.phase {
-            Phase::Built => {
-                state.writes += 1;
-                if state.writes > state.stale_after {
-                    let dropped = self.evict_label(label);
-                    state.phase = Phase::Stale;
-                    // Once per transition, not per write, and only when
-                    // published statistics actually went away.
-                    if dropped {
-                        self.bump_epoch();
-                    }
-                }
+        if state.note_write() {
+            let dropped = self.evict_label(label);
+            if dropped {
+                self.bump_epoch();
             }
-            Phase::Building => state.writes += 1,
-            Phase::Requested | Phase::Stale => {}
         }
     }
 
     /// Drop a label's published entries, whether any were published. The
     /// caller holds the label's state (lock order: labels, then the
     /// ledger, then published).
-    fn evict_label(&self, label: u32) -> bool {
+    fn evict_label(&self, label: LabelId) -> bool {
         self.ledger
             .lock()
             .expect("ledger lock")
@@ -249,37 +305,26 @@ impl KeyStatsState {
     }
 
     /// Claim one requested label for the pump.
-    fn claim_requested(&self) -> Option<u32> {
+    fn claim_requested(&self) -> Option<LabelId> {
         if !self.has_requests() {
             return None;
         }
-        let candidates: Vec<u32> = self
-            .labels
-            .iter()
-            .filter(|e| e.phase == Phase::Requested)
-            .map(|e| *e.key())
-            .collect();
-        candidates.into_iter().find(|label| {
-            self.labels.get_mut(label).is_some_and(|mut s| {
-                let claimed = s.phase == Phase::Requested;
-                if claimed {
-                    s.phase = Phase::Building;
-                    s.writes = 0;
-                    self.requested.fetch_sub(1, Ordering::Relaxed);
-                }
-                claimed
-            })
-        })
+        for mut entry in self.labels.iter_mut() {
+            if entry.value_mut().claim() {
+                self.requested.fetch_sub(1, Ordering::Relaxed);
+                return Some(*entry.key());
+            }
+        }
+        None
     }
 
     /// Give a claimed label back to the queue: its scan was abandoned, so
     /// the next pump serves it again.
-    fn unclaim(&self, label: u32) {
+    fn unclaim(&self, label: LabelId) {
         let Some(mut state) = self.labels.get_mut(&label) else {
             return;
         };
-        if state.phase == Phase::Building {
-            state.phase = Phase::Requested;
+        if state.unclaim() {
             self.requested.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -293,7 +338,7 @@ impl KeyStatsState {
         let (mut removed, mut requested) = (0usize, 0usize);
         self.labels.retain(|_, state| {
             removed += 1;
-            requested += usize::from(state.phase == Phase::Requested);
+            requested += usize::from(state.is_requested());
             false
         });
         self.active.fetch_sub(removed, Ordering::Relaxed);
@@ -310,11 +355,7 @@ impl KeyStatsState {
     /// while no request, claim or clear is in flight.
     #[cfg(test)]
     fn counters_agree(&self) -> bool {
-        let requested = self
-            .labels
-            .iter()
-            .filter(|e| e.phase == Phase::Requested)
-            .count();
+        let requested = self.labels.iter().filter(|e| e.is_requested()).count();
         self.active.load(Ordering::Relaxed) == self.labels.len()
             && self.requested.load(Ordering::Relaxed) == requested
     }
@@ -343,7 +384,7 @@ impl Graph {
     /// declined or evicted. A hit is one map lookup; a miss never blocks
     /// and never waits for a build in flight (a first miss records a build
     /// request for [`Graph::build_pending_key_stats`]).
-    pub(crate) fn key_stats(&self, label: u32, key: u32) -> Option<Arc<KeyStats>> {
+    pub(crate) fn key_stats(&self, label: LabelId, key: PropKeyId) -> Option<Arc<KeyStats>> {
         // The any-label bucket has no per-label writes to age it, so it is
         // unsupported: unmeasured, and no build is requested.
         if label == self.indexes.star_label_id {
@@ -361,7 +402,7 @@ impl Graph {
     /// `None` while the label is unbuilt, stale, or the key was declined.
     /// The unsupported any-label bucket is never in the published map (a
     /// request for it is refused before any build), so it needs no case.
-    pub(super) fn published_distinct(&self, label: u32, key: u32) -> Option<u64> {
+    pub(super) fn published_distinct(&self, label: LabelId, key: PropKeyId) -> Option<u64> {
         self.indexes.key_stats.peek(label, key).map(|s| s.distinct)
     }
 
@@ -370,8 +411,8 @@ impl Graph {
     /// `GraphStats`.
     #[cfg(test)]
     pub(crate) fn key_stats_named(&self, label: &str, property: &str) -> Option<Arc<KeyStats>> {
-        let label = self.interner.get_id(label)?;
-        let key = self.interner.get_id(property)?;
+        let label = self.interner.label_id(label)?;
+        let key = self.interner.key_id(property)?;
         self.key_stats(label, key)
     }
 
@@ -407,7 +448,7 @@ impl Graph {
     }
 
     /// One node write against each of `labels`: the staleness count.
-    pub(super) fn key_stats_note_write(&self, labels: &[u32]) {
+    pub(super) fn key_stats_note_write(&self, labels: &[LabelId]) {
         for &label in labels {
             self.indexes.key_stats.note_write(label);
         }
@@ -427,8 +468,8 @@ impl Graph {
             .map(|entry| {
                 let (label, key) = *entry.key();
                 PublishedKeyStats {
-                    label: self.interner.get(label),
-                    property: self.interner.get(key),
+                    label: Arc::from(self.interner.label_name(label)),
+                    property: self.interner.key_name_arc(key),
                     stats: Arc::clone(entry.value()),
                 }
             })
@@ -442,8 +483,8 @@ impl Graph {
     #[cfg(test)]
     pub(super) fn key_stats_published(
         &self,
-        label: u32,
-    ) -> std::collections::BTreeMap<u32, Arc<KeyStats>> {
+        label: LabelId,
+    ) -> std::collections::BTreeMap<PropKeyId, Arc<KeyStats>> {
         self.indexes
             .key_stats
             .published

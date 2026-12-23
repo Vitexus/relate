@@ -439,6 +439,25 @@ const char *relate_column_name(relate_query_result result, long long col);
 const char *relate_result_query_type(relate_query_result result);
 
 /*
+ * Whether the statement routes through the write engine (ADR-0937): 1 when
+ * it does (including constant-false dead writes and read-only LOAD CSV whose
+ * relate_result_query_type() is "r"), 0 otherwise, on an error result, or
+ * when result is NULL. Use this alongside relate_result_query_type() when
+ * enforcing read-only gates.
+ */
+uint8_t relate_result_is_write_routed(relate_query_result result);
+
+/*
+ * The statement's plan-cache stage (ADR-0503, ADR-0687, ADR-0700): exactly
+ * "hit-template", "hit-raw-fastpath", "replan", "miss" or "bypassed".
+ *
+ * The returned pointer is owned by the result and valid until
+ * relate_destroy_result(); it must NOT be freed (same convention as
+ * relate_column_name). NULL on an error result. NULL result -> NULL.
+ */
+const char *relate_result_plan_cache(relate_query_result result);
+
+/*
  * The statement's resolved namespace (ADR-0117): exactly "neo4j" or
  * "system". This is the namespace the statement ran in -- the
  * USE target when the statement carries a USE clause, otherwise the session
@@ -539,8 +558,8 @@ double relate_result_execute_ms(relate_query_result result);
  * like a node, an entity is NODE / RELATIONSHIP, a nested path is PATH, a
  * Cypher null is a handle of kind NULL (never a NULL handle). TIME and
  * DATETIME carry an offset (and DATETIME possibly a zone id); LOCAL_TIME
- * and LOCAL_DATETIME carry neither. Byte arrays cross as LIST of INT
- * (the engine's byte value is statement-scoped); a UUID carries its own
+ * and LOCAL_DATETIME carry neither. A byte array is BYTES (ADR-0915;
+ * relate_value_bytes reads it); a UUID carries its own
  * kind (ADR-0747) and relate_value_string serves its canonical
  * hyphenated text. A client meeting an enumerator it does not know (a
  * later, additive ABI) treats it as a defined, reportable case.
@@ -581,7 +600,8 @@ enum relate_value_kind {
     RELATE_V_LOCAL_DATETIME = 15,
     RELATE_V_DURATION = 16,
     RELATE_V_VECTOR = 17,
-    RELATE_V_UUID = 18
+    RELATE_V_UUID = 18,
+    RELATE_V_BYTES = 19
 };
 
 /*
@@ -609,6 +629,13 @@ relate_status relate_value_is_inf(relate_value v, uint8_t *out);
  * whole.
  */
 const char *relate_value_string(relate_value v, size_t *len);
+
+/*
+ * BYTES (ADR-0915): *data receives a result-owned pointer to the payload
+ * (non-NULL, also for an empty array) and *len its length. Any other kind,
+ * a NULL handle or a NULL out-param is RELATE_ERROR with both untouched.
+ */
+relate_status relate_value_bytes(relate_value v, const uint8_t **data, size_t *len);
 
 /*
  * Entities (ADR-0502 §6). NODE / RELATIONSHIP: the element id, spelled
@@ -768,6 +795,10 @@ relate_status relate_params_put_float(relate_params p, const char *name, double 
  * zero-length buffer over as NULL (koffi does); NULL with bytes to read
  * refuses. */
 relate_status relate_params_put_string(relate_params p, const char *name, const char *v, size_t len, char **error_json);
+/* BYTES (ADR-0915): len bytes at v, any value (an interior zero crosses
+ * whole). A NULL v with no bytes binds the empty byte array; NULL with
+ * bytes to read refuses. */
+relate_status relate_params_put_bytes(relate_params p, const char *name, const uint8_t *v, size_t len, char **error_json);
 
 /*
  * Temporals from components.

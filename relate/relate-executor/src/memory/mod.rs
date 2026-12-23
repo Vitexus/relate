@@ -20,13 +20,16 @@
 //! quantum above the ladder band ([`hops_reserved_len`], [`vec_heap_hops`]).
 
 mod account;
-
-pub(crate) use account::live_node_account_named;
+mod paged;
 #[cfg(test)]
-pub(crate) use account::prop_vec_heap;
+pub(crate) use paged::ID_MAX_PAGED_IDS;
+pub(crate) use paged::{
+    id_page_coords, PagedPlacement, PagedSpan, PagedSpanTracker, ID_PAGE_MASK, ID_PAGE_SHIFT,
+    ID_PAGE_SIZE,
+};
+
 pub use account::{
-    estimate_redo_delta, live_node_account, live_node_account_live, live_rel_account_live,
-    IndexCharge, RedoDelta,
+    estimate_redo_delta, live_node_account_live, live_rel_account_live, IndexCharge, RedoDelta,
 };
 
 use std::mem::size_of;
@@ -43,7 +46,7 @@ pub const VEC_HEADER: u64 = 24;
 /// sizing-policy module both the execution view and the store services can
 /// consult downward; a configured open option replaces it and `none`/`0`
 /// disables it.
-pub const EXPRESSION_BUDGET_BYTES: u64 = 256 << 20;
+pub const EXPRESSION_BUDGET_BYTES: u64 = relate_model::limits::EXPRESSION_BUDGET_BYTES;
 
 /// The per-statement nested-evaluation budget (ADR-0395; 1 000 000 since
 /// ADR-0670, 100 000 until then): the fixed, no-knob default a store's
@@ -51,7 +54,7 @@ pub const EXPRESSION_BUDGET_BYTES: u64 = 256 << 20;
 /// store layer reads it without reaching up into the execution view;
 /// `crate::overlay::budget` re-exports it as the published
 /// `NESTED_EVAL_BUDGET`.
-pub const NESTED_EVAL_BUDGET: u64 = 1_000_000;
+pub const NESTED_EVAL_BUDGET: u64 = relate_model::limits::NESTED_EVALUATION_PASSES;
 
 /// The default shared memo budget in whole MiB (ADR-0657): the live bytes
 /// every budgeted memo of a statement may hold together. The open-time
@@ -189,6 +192,11 @@ pub(crate) fn id_map_buckets(len: usize) -> usize {
     let needed = len.saturating_mul(8).saturating_add(6) / 7;
     needed.next_power_of_two().max(4)
 }
+
+/// Bucket stride of an `IdMap<i64, f64>` — an entity id keyed to a score:
+/// key + value + hashbrown's one control byte. The one spelling the COMBINE
+/// fused map and its per-source score columns price with ([`id_map_heap`]).
+pub(crate) const ID_SCORE_BUCKET_BYTES: u64 = (size_of::<i64>() + size_of::<f64>() + 1) as u64;
 
 /// Heap of an `IdMap`'s slot array at `len` entries with `bucket`-byte
 /// buckets (key + value + one control byte): the bucket array alone — the
@@ -455,14 +463,14 @@ pub const DENSE_SPAN_CAP_BYTES: u64 = 1 << 30;
 /// one merge into `DenseSpans` happens at the admission entry point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DenseSpans {
-    /// Span the node slot array is reserved through.
-    pub(crate) node: usize,
-    /// Span the relationship slot array is reserved through.
-    pub(crate) rel: usize,
-    /// Span the out-direction adjacency slot array is reserved through.
-    pub(crate) adj_out: usize,
-    /// Span the in-direction adjacency slot array is reserved through.
-    pub(crate) adj_in: usize,
+    /// Paged span of the node slot store.
+    pub(crate) node: PagedSpan,
+    /// Paged span of the relationship slot store.
+    pub(crate) rel: PagedSpan,
+    /// Paged span of the out-direction adjacency slot store.
+    pub(crate) adj_out: PagedSpan,
+    /// Paged span of the in-direction adjacency slot store.
+    pub(crate) adj_in: PagedSpan,
     /// Span the out-direction sealed span table is reserved through.
     pub(crate) sealed_out: usize,
     /// Span the in-direction sealed span table is reserved through.
@@ -478,10 +486,10 @@ pub struct DenseSpans {
 /// advance, only the seed it merges into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChainSpanAdvance {
-    /// Span the node slot array is reserved through.
-    pub(crate) node: usize,
-    /// Span the relationship slot array is reserved through.
-    pub(crate) rel: usize,
+    /// Paged span of the node slot store.
+    pub(crate) node: PagedSpan,
+    /// Paged span of the relationship slot store.
+    pub(crate) rel: PagedSpan,
 }
 
 /// Reserved bytes of a dense id span at the ladder reservation of
@@ -602,15 +610,22 @@ pub fn interned_string_bytes(len: usize) -> u64 {
     2 * OVERHEAD_MAP_ENTRY + 16 + len as u64
 }
 
-/// One stub-label cache entry: the dashmap slot, the label-id key, the
-/// `Vec<String>` header and its reserved `String` slots, and the copied
-/// string heaps. Charged once per distinct label-id list. The interned
-/// originals stay on [`interned_string_bytes`]; these are the cache's own
-/// copies, and the entry is not evicted when the nodes go away.
-pub fn label_vec_cache_bytes(label_count: usize, string_bytes: u64) -> u64 {
-    OVERHEAD_MAP_ENTRY
-        + VEC_HEADER
-        + vec_heap(label_count, size_of::<u32>() as u64)
+/// One label-set table entry (ADR-0900 decision 7): the `string→id` map slot,
+/// the key's `Box<[LabelId]>` header and ids heap, the `id→entry` slot, and
+/// the entry's `Arc` header (strong + weak) plus its own `Box<[LabelId]>`
+/// header and ids heap. The set's lazily built shared strings are charged
+/// separately, once built, on [`label_set_strings_bytes`].
+pub fn label_set_table_bytes(label_count: usize) -> u64 {
+    let ptr = size_of::<usize>() as u64;
+    let ids_heap = vec_heap_exact(label_count, size_of::<u32>() as u64);
+    OVERHEAD_MAP_ENTRY + ptr + (2 * ptr + ids_heap) + ptr + (2 * ptr + 2 * ptr + ids_heap)
+}
+
+/// One label set's lazily built shared strings: the caller's `Arc` slot, the
+/// `Arc<Vec<String>>` header, the `Vec<String>` header and its reserved
+/// `String` slots, and the copied string heaps. Charged once, at first build.
+pub fn label_set_strings_bytes(label_count: usize, string_bytes: u64) -> u64 {
+    2 * size_of::<usize>() as u64
         + VEC_HEADER
         + vec_heap(label_count, size_of::<String>() as u64)
         + string_bytes

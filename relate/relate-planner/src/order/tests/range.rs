@@ -2,10 +2,11 @@
 //! a literal end spans a fraction of `min..max` (values assumed uniform), a
 //! parameter or a key with no numeric extremes falls to the default table.
 
+use relate_names::RelTypeId;
 use std::sync::Arc;
 
 use relate_core::Value;
-use relate_names::NamedToken;
+use relate_names::{NamedToken, PropKeyId};
 
 use super::*;
 use crate::stats::{ContainsCount, KeyStats, PatternStats, Provenance};
@@ -21,16 +22,26 @@ struct AgeStub {
 }
 
 impl PatternStats for AgeStub {
-    fn label_rows(&self, (label, _): &NamedToken) -> Option<u64> {
+    fn label_rows(&self, (label, _): &NamedToken<relate_names::LabelId>) -> Option<u64> {
         label.with_str(|text| rows_of(&[("Person", 10_000), ("Company", 6_000)], text))
     }
-    fn equality_rows(&self, _: &NamedToken, _: &NamedToken, _: &Expr) -> Option<u64> {
+    fn equality_rows(
+        &self,
+        _: &NamedToken<relate_names::LabelId>,
+        _: &NamedToken<PropKeyId>,
+        _: &Expr,
+    ) -> Option<u64> {
         None
     }
-    fn contains_rows(&self, _: &NamedToken, _: &NamedToken, _: &Expr) -> Option<ContainsCount> {
+    fn contains_rows(
+        &self,
+        _: &NamedToken<relate_names::LabelId>,
+        _: &NamedToken<PropKeyId>,
+        _: &Expr,
+    ) -> Option<ContainsCount> {
         None
     }
-    fn rel_type_rows(&self, (rel_type, _): &NamedToken) -> Option<u64> {
+    fn rel_type_rows(&self, (rel_type, _): &NamedToken<RelTypeId>) -> Option<u64> {
         rel_type.with_str(|text| rows_of(&[("R", 60_000)], text))
     }
     fn bound_value(&self, bound: &Expr) -> Option<Value> {
@@ -39,7 +50,11 @@ impl PatternStats for AgeStub {
             .flatten()
             .map(Value::Float)
     }
-    fn key_stats(&self, _: &NamedToken, property: &NamedToken) -> Option<Arc<KeyStats>> {
+    fn key_stats(
+        &self,
+        _: &NamedToken<relate_names::LabelId>,
+        property: &NamedToken<PropKeyId>,
+    ) -> Option<Arc<KeyStats>> {
         let (min, max) = self.extremes.clone().filter(|_| property.0 == "age")?;
         Some(Arc::new(KeyStats {
             provenance: Provenance::Sketched,

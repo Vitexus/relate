@@ -7,6 +7,7 @@
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 mod arity;
+pub mod atomic64;
 mod auto_literal;
 mod byte_order_mark;
 mod cancel;
@@ -33,6 +34,8 @@ pub mod file_identity;
 /// The one path-glob matcher (ADR-0804, ADR-0837).
 pub mod glob;
 pub mod integer_args;
+#[doc(hidden)]
+pub mod invariant;
 mod list_returns;
 mod literal;
 mod load_pool;
@@ -41,6 +44,8 @@ mod namespace;
 mod output_safety;
 mod path_construct;
 mod plan_sample;
+mod planning_poll;
+mod point_construct;
 mod presence_bits;
 mod preview;
 mod query_threads;
@@ -61,7 +66,9 @@ pub use auto_literal::{auto_literal, AutoLiteralGuard};
 pub use byte_order_mark::{strip_leading_bom, UTF8_BOM};
 #[cfg(target_arch = "wasm32")]
 pub use cancel::CancelSignal;
-pub use cancel::{check_cancelled, CancelToken};
+pub use cancel::{
+    check_cancelled, current_memory_guard, CancelToken, MemoryGuardFn, MemoryGuardHandle,
+};
 pub use cancellable_lock::{CancellableGuard, CancellableLock, OnPanic};
 pub use convert::{
     column_type_name, cypher_to_value, plan_value_to_cypher, value_to_cypher, MAX_PLAN_WIRE_DEPTH,
@@ -69,7 +76,8 @@ pub use convert::{
 pub use declared_returns::{declared_return, static_call_return, DeclaredReturn, ListReturn};
 pub use determinism::{is_aggregate_nondeterministic, is_statement_volatile};
 pub use dynamic::{
-    dynamic_label_names, dynamic_property_key, DynamicAccessError, DynamicNameToken,
+    dynamic_label_names, dynamic_property_key, is_valid_token_name, DynamicAccessError,
+    DynamicNameToken,
 };
 pub use env_value::{is_blank_env_value, present_env_value, EnvValueNotUtf8};
 pub use error::{
@@ -108,11 +116,14 @@ pub use path_construct::{
 pub use plan_sample::{
     plan_sample_budget_override, resolve_plan_sample_budget, with_plan_sample_budget,
 };
+pub use planning_poll::{arm_planning_poll, check_planning, planning_pruned, PlanningPollGuard};
+pub use point_construct::{point_from_map, Family, Srid};
 pub use presence_bits::PresenceBits;
 pub use preview::{
-    preview_feature_disabled_text, DetectorKind, GateOwner, GateSite, ParseOption, PreviewFeature,
-    PreviewFeatures, PreviewSource, PreviewSources, ONTOLOGY_JSON_FILE, ONTOLOGY_YAML_FILE,
-    PREVIEW_ENV_VAR, PREVIEW_FEATURES, STORE_CONFIG_FILE,
+    preview_feature_disabled_text, DetectorKind, GateOwner, GateSite, ParseOption, ParsedPreview,
+    PreviewFeature, PreviewFeatures, PreviewSource, PreviewSources, PreviewWarning,
+    ResolvedPreview, ONTOLOGY_JSON_FILE, ONTOLOGY_YAML_FILE, PREVIEW_ENV_VAR, PREVIEW_FEATURES,
+    STORE_CONFIG_FILE,
 };
 pub use query_threads::{resolve_query_threads, with_query_threads, QUERY_THREADS_ENV};
 /// The source span an [`Error::Located`] carries (ADR-0800), and its
@@ -133,11 +144,11 @@ pub use typename::{
     value_type_name,
 };
 pub use value::{
-    bytes_logical_bytes, crosses_uuid, logical_bytes_within, logical_bytes_within_memo, next_depth,
-    pack_decoded_values, point_component, point_to_string_text, str_logical_bytes, tagged_str,
-    uuid_hyphenated, uuid_parse, value_depth_exceeded, ExpansionMemo, Node, Path, PointValue,
-    PropertyMap, Relationship, SharedDepthScope, TaggedStr, Value, ValueMap, VectorCoordKind,
-    MAX_VALUE_DEPTH,
+    bytes_logical_bytes, crosses_bytes, crosses_uuid, logical_bytes_within,
+    logical_bytes_within_memo, next_depth, pack_decoded_values, point_component,
+    point_to_string_text, shared_payload_key, str_logical_bytes, tagged_str, uuid_hyphenated,
+    uuid_parse, value_depth_exceeded, ExpansionMemo, Node, Path, PointValue, PropertyMap,
+    Relationship, SharedDepthScope, TaggedStr, Value, ValueMap, VectorCoordKind, MAX_VALUE_DEPTH,
 };
 
 pub type NodeId = i64;

@@ -327,19 +327,14 @@ impl<'a> Parser<'a> {
     /// a legal alternate to `CREATE`, executed identically, but its label
     /// set specifications may not use the legacy colon-conjunction shorthand
     /// (`:A:B`) -- only `IS`-introduced (optionally `&`-composed) or a
-    /// single bare `:Label` are allowed.
+    /// single bare `:Label` are allowed -- nor a dynamic `$(...)` label or
+    /// relationship type.
     pub(super) fn parse_insert(&mut self) -> ParseResult<Clause> {
         self.next_token(); // consume INSERT
         let pattern = self.parse_pattern()?;
-        // One rule -- only a pattern's own label/type specs carry the
-        // CREATE-only forms (the legacy colon-conjunction and the
-        // parenthesised grouping) -- through one fact: the clause-local
-        // group, which only this clause's own pattern can set (an
-        // earlier clause of the same subquery scope is reset away, and
-        // a subquery expression or comprehension inside the property map
-        // runs isolated -- see `ClauseLocalState`). The property-map and
-        // WHERE expressions run the shared expression grammar, whose
-        // label predicates (`{active: n1:(Movie)}`) keep the forms.
+        // Only this pattern's own label/type specs set the clause-local
+        // CREATE-only forms (see `ClauseLocalState`); property-map label
+        // predicates (`{active: n1:(Movie)}`) keep them legal.
         if let Some(message) = self.side_effects.clause_local.insert_spec_rejection() {
             return Err(self.error(message));
         }
@@ -481,36 +476,33 @@ impl<'a> Parser<'a> {
         })))
     }
 
+    /// Whether an expression item can follow a projection modifier (`DISTINCT`
+    /// or `ALL`) directly after `RETURN`/`WITH` (ADR-0792, ADR-1005). When the
+    /// next token is structural punctuation, an infix-only operator, or ends
+    /// the clause (`group_by_ends_clause`), no item can follow, so the word is
+    /// an ordinary variable being projected (`RETURN all`, `RETURN distinct`).
+    fn projection_modifier_item_follows(&self) -> bool {
+        !(self.group_by_ends_clause(1) || self.peek_at(1).ty.is_structural_non_item())
+    }
+
     /// CIP-199: consumes an optional `ALL` projection modifier directly
     /// after `RETURN`/`WITH` (explicit non-DISTINCT; semantically identical
     /// to omitting it -- `distinct: false` is already the default this is
     /// called from). `ALL` is the modifier only when a return item can
-    /// follow it (ADR-0792): `ALL(` starts the `all(x IN ... WHERE ...)`
-    /// quantifier expression, and when the next token ends the item -- a
-    /// `,`, a member access `.`, an infix-only operator, or the clause-end
-    /// set `group_by_ends_clause` reads (`AS`, a tail or clause keyword, the
-    /// statement end) -- `ALL` is an ordinary variable being projected
-    /// (`WITH 1 AS all RETURN all`), the keyword-priority rule
-    /// [`Self::distinct_is_modifier`] applies to `DISTINCT` before `AS`.
+    /// follow it (ADR-0792).
     /// `RETURN ALL DISTINCT ...` stays a syntax error either way: `DISTINCT`
     /// is neither a return item nor a token that can follow a variable.
     pub(super) fn consume_return_all_modifier(&mut self) {
-        let next = self.peek_at(1).ty;
-        let item_follows = !(self.group_by_ends_clause(1)
-            || matches!(next, TokenType::Comma | TokenType::Dot)
-            || next.is_infix_only_operator());
-        if self.all_is_set_quantifier() && item_follows {
+        if self.all_is_set_quantifier() && self.projection_modifier_item_follows() {
             self.next_token();
         }
     }
 
-    /// `DISTINCT` directly after `RETURN`/`WITH` is the row modifier unless
-    /// the token after it is `AS` — then it is an ordinary variable being
-    /// aliased (`LET DISTINCT = 1 RETURN DISTINCT AS x`, Neo4j
-    /// `LetAcceptance` [17]). Keyword priority: a name usable as an
-    /// expression is read as one when the modifier reading cannot continue.
+    /// `DISTINCT` directly after `RETURN`/`WITH` is the row modifier when a
+    /// return item can follow (ADR-1005). Otherwise it is an ordinary
+    /// variable being projected (`RETURN distinct`, `WITH distinct RETURN 1`).
     fn distinct_is_modifier(&self) -> bool {
-        self.peek_type() == TokenType::DISTINCT && self.peek_at(1).ty != TokenType::AS
+        self.peek_type() == TokenType::DISTINCT && self.projection_modifier_item_follows()
     }
 
     /// The `DISTINCT` / `ALL` modifier after `RETURN` / `WITH`: true for
@@ -611,7 +603,7 @@ impl<'a> Parser<'a> {
         // parenthesized key and never has `)` right after the `(`.
         if self.peek_type() == TokenType::LeftParen
             && self.peek_at(1).ty == TokenType::RightParen
-            && !self.node_pattern_precedes_relationship()
+            && !self.node_pattern_precedes_relationship()?
         {
             self.next_token();
             self.next_token();
@@ -709,10 +701,16 @@ impl<'a> Parser<'a> {
         let list_expr = self.parse_expression()?;
         self.expect(TokenType::Pipe)?;
 
-        let mut clauses = Vec::new();
-        while self.peek_type() != TokenType::RightParen {
-            clauses.push(self.parse_clause()?);
-        }
+        // The body is the FOREACH level's host-stack cost (ADR-0982): the
+        // clause counter itself carries no weight, because every nested body
+        // sits in a clause and would be charged twice.
+        let clauses = self.with_stack_charge(crate::stack_budget::BODY_WEIGHT, |p| {
+            let mut clauses = Vec::new();
+            while p.peek_type() != TokenType::RightParen {
+                clauses.push(p.parse_clause()?);
+            }
+            Ok(clauses)
+        })?;
         self.next_token(); // consume )
 
         Ok(Clause::Foreach(Spanned::synthetic(ForeachClause {
@@ -827,5 +825,6 @@ impl<'a> Parser<'a> {
 mod admin;
 mod call;
 mod match_clause;
+pub(in crate::parser) use match_clause::PatternPosition;
 mod set_remove;
 mod tail;

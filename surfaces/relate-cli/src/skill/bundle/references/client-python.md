@@ -12,6 +12,11 @@ Python 3.9+; a PyO3 extension embedding the engine in-process — it does
 not wrap the C ABI and needs no native library on a path. For an
 unreleased version, build from a checkout with `make install-python`.
 
+Wheels: Linux glibc (`manylinux`) x86_64/aarch64, macOS x86_64/arm64,
+Windows x64. **No musllinux wheel — Alpine is unsupported**: pip falls back
+to a from-source Rust build (or fails under `--only-binary`). Use
+`python:3.x-slim` or another glibc base image.
+
 ## Minimal usage
 
 ```python
@@ -34,8 +39,8 @@ to plain dicts/lists (properties only, like the Neo4j driver); `row.to_dict()`
 is the lossless JSON-ready form (ids, labels, type, endpoint ids, `properties`).
 The cursor adds the Neo4j driver's `single()`,
 `peek()`, `fetch(n)`, `data()`, `consume()` (a `ResultSummary`: counters,
-resolved namespace, query type, bookmark, timings, notifications, plan)
-and `graph()`.
+resolved namespace, query type, `plan_cache` outcome, bookmark, timings,
+notifications, plan) and `graph()`.
 
 `.rl` bundle **bytes** open without a filesystem round-trip (ADR-0835) —
 `relate.Database.open_bytes(data)` (`bytes`/`bytearray`, the exact
@@ -70,8 +75,15 @@ saying which path served it (`value_scan: 1` means the companion declined to the
 exact sweep; `companion: 1` is the binary companion, ADR-0424) and, beside the
 sweep, whether the filter-first pre-filter engaged (`filter_first: 1`, ADR-0894; the exact sweep's arm or the companion's survivor-mask arm, ADR-0893;
 EXPLAIN marks an eligible filtered search `filter-first: eligible`);
-`fulltext_scan` — `{postings_read, docs_scored, corpus_warm, corpus_built}` — is
-the fulltext twin (ADR-0897). A `COMBINE` operator also carries `combine` —
+`fulltext_scan` — `{postings_read, docs_scored, corpus_warm, corpus_built, corpus_cold,
+corpus_rebuilt, corpus_statement_built, corpus_delta, corpus_documents, build_enumerate_ms,
+build_read_tokenize_ms, build_assemble_ms}` — is the fulltext twin (ADR-0897):
+`corpus_built` is the derived sum of the three build outcomes; `corpus_cold` / `corpus_rebuilt` / `corpus_statement_built` say whether the
+corpus was built in the shared cache for the first time, rebuilt after a write,
+or built by the statement, `corpus_delta` counts an exact-term hit ranked from
+the stale cached corpus plus the edited documents (no build, ADR-0973), the
+`build_*_ms` times say where a build went, and all are `0` on a warm serve
+(ADR-0930). A `COMBINE` operator also carries `combine` —
 `{fused_entries, fused_bytes, sources}`, one `{source, kind, index, candidates}`
 entry per source (`source` is the dot-joined 0-based path, `"1.0"` inside a
 nested `COMBINE`) plus that source's own `vector_scan` or `fulltext_scan`, so
@@ -105,6 +117,7 @@ filter-first-eligible vector source `(filter-first: eligible)` inside the
   position also sets `line`, `column` and `offset` (1-based line and
   column, byte offset; `None` otherwise) — read them, never parse the
   message.
+- **Byte arrays are `bytes`** (ADR-0915) — `bytes`/`bytearray`/`relate.Binary` parameters bind the engine's byte array and results hold `bytes` (not a `list` of `int`, as before); it stores as a node or relationship property, a list holding one is refused.
 - **Durations are `relate.Duration`, never `timedelta`** — months,
   days, seconds and nanoseconds as Cypher keeps them, so `PT36H !=
   P1DT12H`; `.to_timedelta()` is the explicit lossy projection. Bind
@@ -157,9 +170,9 @@ filter-first-eligible vector source `(filter-first: eligible)` inside the
 
 Full contract: `docs/api/python/spec.md` (parameters, returned values,
 error classification, bookmarks, threading).
-- **Statement timeout (ADR-0692):** `conn.statement_timeout = seconds` bounds each statement on the connection (`None`/`0` clears; the default is none). A statement past it raises `OperationalError` (`query timed out after …`); the connection stays usable.
+- **Statement timeout (ADR-0692):** `conn.statement_timeout = seconds` bounds each statement on the connection (`None`/`0` clears; the default is none). A statement past it raises `OperationalError` (`query timed out after …`); the connection stays usable. The budget covers parsing and planning as well as execution (ADR-0979).
 - **Cancel (ADR-0906):** `conn.cancel()` ends the running statement and is the one connection method callable from another thread. The statement raises `OperationalError` (`query cancelled`); the connection stays usable. A cancel between statements does nothing, so repeat it until the statement returns; a no-op after `close()`.
 - **Read-only statements and transactions (ADR-0887):** `conn.execute(q, params, read_only=True)` refuses a write for that statement; `conn.begin(read_only=True)` does so for a transaction until `commit()`/`rollback()`. A refused write raises `OperationalError` (`kind == "AccessMode"`, 42N02) at admission and writes nothing; it narrows only and never lifts a `read_only=True` handle. Pair with `statement_timeout` to run untrusted stored queries.
-- **Classification without execution (ADR-0773):** `conn.classify(statement, parameters)` returns a `ResultSummary` (query_type, plan, notifications; no rows) for the statement planned **as sent** and never executed — `classify("PROFILE CREATE (n)")` answers `"w"` and creates nothing; a syntax error raises the same text `execute` reports (no `EXPLAIN` prefix). Never opens a transaction. Native twin: `relate.Database.classify(query, params)`.
+- **Classification without execution (ADR-0773):** `conn.classify(statement, parameters)` returns a `ResultSummary` (`query_type`, `write_routed`, `plan`, `notifications`; no rows) for the statement planned **as sent** and never executed — `classify("PROFILE CREATE (n)")` answers `"w"` and creates nothing; `write_routed` (ADR-0937) is `True` for writes, schema statements, constant-false dead writes and read-only `LOAD CSV` (check alongside `query_type` for read-only gates); a syntax error raises the same text `execute` reports (no `EXPLAIN` prefix). Never opens a transaction. Native twin: `relate.Database.classify(query, params)`.
 - **Memory charge (ADR-0042):** `conn.memory_usage()` returns `relate.MemoryUsage(used, limit)` — the logical graph+index bytes the `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` cap is enforced on (a vector is `16 + 2|4|8·dim`), not RSS; `limit` is `None` when unlimited.
 - **Safety limits (env, read at `connect()`):** there are no kwargs; set `RELATE_EXPRESSION_MEMORY_LIMIT` (default 256 MiB; `none`/`0` = no cap) or `RELATE_MAX_TRAVERSAL_DEPTH` (default 500, 1–10000) in `os.environ` **before** `relate.connect(...)`. Refusals say `--expression-memory-limit` / `--max-traversal-depth` (the CLI spelling) and raise `DataError` / `ProgrammingError`; the 1 000 000-pass nested-evaluation budget raises `OperationalError` and has no setting. An unbounded `*` is exempt from the traversal cap; only an explicit bound above it is refused.

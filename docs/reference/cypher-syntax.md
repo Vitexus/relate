@@ -288,12 +288,12 @@ preview error before anything of it lowers or plans:
 MATCH (n:Movie)
 SEARCH n IN (
   COMBINE (
-    VECTOR INDEX plot_embed FOR $queryVector LIMIT 10 WEIGHT 0.7,
-    FULLTEXT INDEX plot_text FOR $queryText LIMIT 10 WEIGHT 0.3
+    VECTOR INDEX plot_embed FOR $queryVector LIMIT 10 SCORE AS vectorScore WEIGHT 0.7,
+    FULLTEXT INDEX plot_text FOR $queryText LIMIT 10 SCORE AS textScore WEIGHT 0.3
   ) USING WRRF WITH CONSTANT 60
   LIMIT 5
 ) SCORE AS score
-RETURN n.title, score;
+RETURN n.title, score, vectorScore, textScore;
 ```
 
 Rules:
@@ -314,6 +314,20 @@ Rules:
   ordered by fused score descending, ties on entity id ascending
   (implementation-dependent tie-break), then the combined `LIMIT`
   keeps the n highest
+- each source may declare `SCORE AS alias` after its window and before
+  `WEIGHT` (ADR-0953; the example is [Per-source scores in a `COMBINE`](../api/rust/examples/combine_source_scores.md)). A leaf exposes the same FLOAT as standalone index search,
+  including a real `0.0`. A nested `COMBINE` exposes its own fused FLOAT
+  before the parent's weight is applied. The outer alias still exposes
+  the final WRRF score.
+- an alias is `null` when its source did not emit the entity. If a nested
+  `LIMIT` removes an entity returned by a sibling, every alias in that
+  child is `null` for the entity. An unmatched `OPTIONAL MATCH` likewise
+  returns null scores.
+- aliases belong to source occurrences, even when two sources search the
+  same index. They must be distinct from each other, the outer score
+  alias, and other bindings in scope. They are available after the source
+  expressions run, including in the outer `WHERE`; score predicates
+  filter the window's results after it has been selected.
 
 ## Writing clauses
 
@@ -540,13 +554,17 @@ pattern form: `CREATE VECTOR INDEX idx FOR ()-[r:TYPE]-() ON
 
 `WITH [...]` declares the additional properties a vector search may filter
 on (see SEARCH). `CREATE FULLTEXT INDEX` indexes one or more string
-properties for full-text search. The default analyzer does no stemming
-(`deploy` does not match `Deploying`); set the `fulltext.analyzer` index
-config key to stem — `english` drops stop words and Porter-stems, and
-`CALL db.index.fulltext.listAvailableAnalyzers()` lists every admitted name.
-`SHOW INDEXES` reports the index's analyzer in its `options` column
-(`options.indexConfig.\`fulltext.analyzer\``). The query syntax and the
-analyzers' effects are under CALL procedures.
+properties for full-text search. The default analyzer (`standard-no-stop-words`)
+does no stemming (`deploy` does not match `Deploying`); only three analyzers
+differ from it — `english` (English stop words and Porter stemming),
+`standard-folding` (Latin diacritic folding), and `cjk` (overlapping CJK
+bigrams). `CALL db.index.fulltext.listAvailableAnalyzers()` lists all 45
+Neo4j-admitted analyzer names with Neo4j's catalogue descriptions for
+compatibility, but every other name (such as `latvian`, `german`, or
+`swedish`) falls back to `standard-no-stop-words` with no stemming or
+stop-word filtering. `SHOW INDEXES` reports the index's analyzer in its
+`options` column (`options.indexConfig.\`fulltext.analyzer\``). The query
+syntax and the analyzers' effects are under CALL procedures.
 
 ### DROP INDEX
 
@@ -731,18 +749,60 @@ analyzer reader's own error; null is no override). Any other key is
 rejected with an argument error. The `SEARCH` clause
 (see SEARCH) is the current-search replacement and takes the same syntax.
 
+To inspect **one node's BM25 score**, pass the node itself to the read-only
+`db.index.fulltext.explainNode(indexName :: STRING, query :: STRING, node :: NODE)`
+procedure. For example, run these statements in an empty database:
+
+```cypher
+CREATE (:Doc {title:'relate', body:'query'}), (:Doc {title:'query', body:'relate'});
+CREATE FULLTEXT INDEX ft FOR (n:Doc) ON EACH [n.title, n.body];
+MATCH (n:Doc {title:'relate'})
+CALL db.index.fulltext.explainNode('ft', 'title:relate^2 OR body:relate', n)
+YIELD clause, field, term, tf, df, boost, fieldScore, contribution, score
+RETURN clause, field, term, tf, df, boost, fieldScore, contribution, score;
+```
+
+The title matches clause 1. Its field score is about 0.315067 and its
+boost of 2 gives a total of about 0.630134. Selecting the other node
+instead shows clause 2 on the body with boost 1.
+
+Each matching clause and field produces one row, in analyzed clause order
+then index property order. The columns are:
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `clause` | INTEGER | One-based analyzed clause number, counting misses and repeated terms separately |
+| `field`, `term` | STRING | Indexed property and analyzed term |
+| `tf`, `df` | INTEGER | Occurrences in this field of the node, and number of indexed nodes carrying the term in this field |
+| `boost` | FLOAT | Clause multiplier (default 1) |
+| `fieldScore`, `contribution` | FLOAT | Unboosted BM25 addend and that addend times the boost |
+| `score` | FLOAT | Total for this node, repeated on each row. Ranking adds fields before applying each boost, so summing contributions can differ by rounding |
+
+The procedure is specified by [ADR-0949](../adr/0949-fulltext-explain-node-procedure.md)
+and is additive (no existing surface changes). The diagnostic uses the index analyzer. It accepts exact terms, implicit
+or explicit OR, field qualifiers and term boosts. After analysis, groups,
+required or prohibited clauses, multi-term phrases, fuzzy terms and
+wildcards raise an argument error. A null query or node, a node outside
+the current index population, or no matching terms gives no rows.
+Use a node FULLTEXT index; a relationship index or a numeric node ID is
+an error. The score is for this source alone, before other filters or
+ranking windows. A cold call can build the whole index corpus.
+
 Fulltext query syntax (shared by `SEARCH ... FULLTEXT INDEX` and the
 procedures):
 
 | Form | Meaning |
 | --- | --- |
-| `a b` / `a OR b` | either term (implicit OR) |
-| `a AND b`, `NOT a` | both terms / exclusion (uppercase operators only) |
-| `"alpha beta"` | exact phrase: matches the analyzed tokens in order at their exact relative positions within one indexed field (never across different properties or distinct elements of a string-list property). Under the `english` analyzer, dropped stop words leave position gaps (`"cat in the hat"` does not match `"cat hat"`). Composes with `property:` prefixes, `^B` boosts, and boolean operators (`title:"alpha beta"^2 AND NOT "gamma delta"`) |
+| `a b` / `a OR b` | either term (implicit OR; `||` is an alias for `OR`) |
+| `a AND b`, `NOT a` | both terms / exclusion (uppercase operators only; `&&` is an alias for `AND`) |
+| `+a`, `-a`, `!a` | Lucene clause modifiers: `+` requires the clause (`Must`), `-` and `!` prohibit it (`MustNot`). Apply to terms, phrases, wildcards, fuzzy terms, `field:term`, and groups (`+(a OR b)`, `-(a OR b)`, `!(a OR b)`, `+title:"alpha beta"`). Internal `-` and `+` inside words (`GPT-4`, `foo-bar`, `C++`) remain part of the term. When a group has any required clause, `Should` clauses act as optional score boosters without filtering; a query or group with only prohibited clauses matches nothing |
+| `(a OR b) AND c` | grouping parentheses: nested boolean sub-queries (up to 64 levels deep, 1024 clauses/groups total) with optional group boost (`(a OR b)^2`). A non-matching group contributes zero score |
+| `field:(a OR b)` | field group: applies `field:` as the default property for unqualified clauses inside the group (`title:(alpha OR "beta gamma")^2`); inner `other:term`, `other:(...)`, `*:term`, or `*:(...)` overrides it for that subtree |
+| `"alpha beta"` | exact phrase: matches the analyzed tokens in order at their exact relative positions within one indexed field (never across different properties or distinct elements of a string-list property). Under the `english` analyzer, dropped stop words leave position gaps (`"cat in the hat"` does not match `"cat hat"`). Composes with `property:` prefixes, `+`/`-`/`!` modifiers, grouping, `^B` boosts, and boolean operators (`+title:"alpha beta"^2 -body:"gamma delta"`) |
 | `property:term` | restrict the term or phrase to one indexed property (`title:alpha`, `title:"alpha beta"`) |
 | `term~`, `term~N` | fuzzy: every indexed term within N edits (N = 0, 1 or 2; bare `~` is 2; larger integers clamp to 2; `~x` with 0 <= x < 1 is a minimum similarity, `floor((1-x) * length)` edits; `~1.5` is an error). Insert, delete, substitute and an adjacent transposition each cost one edit. Up to 50 terms per field, closest then most frequent; a closer match scores higher |
 | `term*`, `te?m`, `*term` | wildcard: `*` is any run of characters (including none), `?` exactly one; a leading wildcard is allowed. The term is lowercased (and ASCII-folded under a folding analyzer), never stemmed, and matches whole indexed terms; `?` counts one character of the folded token (`stra?e` does not match `strasse`). A matching field scores a constant 1.0 (times any boost) however many terms match; there is no expansion cap. `*` (also `field:*`, `*:*`) matches every entity with a token in the field; a `~N` suffix on a wildcard is ignored. `\*` and `\?` are literal characters, and inside quotes `*` and `?` are plain text |
-| `term^B` | multiply the clause's score by B (a non-negative number); matching is unchanged |
+| `term^B` | multiply the clause's (or group's) score by B (a non-negative number); matching is unchanged |
 | `field:term~N^B` | the forms combine |
 
 Escaping query-syntax characters: backslash (`\`) escapes any syntax character
@@ -764,9 +824,14 @@ drops English stop words and Porter-stems both, so `refunds` finds `refund`
 and `charge` finds `charged` while `the` matches nothing; `cjk` emits
 overlapping bigrams over Han, Hiragana and Katakana runs, so `中文` finds
 `中文搜索引擎` (a one-character run yields no bigram and is not searchable
-under `cjk`); every other
-admitted name keeps the plain tokenizer (no stemming, no stop-word filtering —
-the default analyzer is `standard-no-stop-words`). The tokenizer itself
+under `cjk`); every other admitted name (including language names such as
+`latvian`, `german`, or `swedish`) falls back to the plain tokenizer (no
+stemming, no stop-word filtering — the default analyzer is
+`standard-no-stop-words`). `CALL db.index.fulltext.listAvailableAnalyzers()`
+lists all 45 admitted names with Neo4j's catalogue descriptions for
+compatibility, while its `stopwords` column reflects what Relate actually
+applies (33 English stop words for `english`, empty for every other name). The
+tokenizer itself
 splits the scripts written without spaces between words the way UAX #29
 has it — one term per Han ideograph and per Hiragana character, a whole
 Katakana run as one term — so `搜索` finds `中文搜索引擎` under the default
@@ -777,24 +842,24 @@ stemmed. Fuzzy terms are lowercased only, as in
 Neo4j: `eifrém~0` misses on a folding index. `WITH ANALYZER` changes the query
 side only; `WITH ANALYZER null` is no override.
 
-A malformed suffix (`term^x`, `term^`, `term^-1`, `term~1.5`, a suffix with no term) is a
+A malformed suffix (`term^x`, `term^`, `term^-1`, `term~1.5`, `(a OR b)~1`, a suffix with no term) is a
 syntax error rather than a stray term. So is every Lucene construct this
-query syntax does not implement — grouping parentheses and field groups
-(`(a OR b) AND c`, `body:(a OR b)`), ranges (`[a TO b]`, `{a TO b}`),
-regular expressions (`/re/`, also after a field prefix), the
-`+`/`-`/`!` clause modifiers (also after a field prefix), phrase slop
-(`"alpha beta"~2`), a stray or repeated `:` (`:alpha`, `title:`, `a:b:c`),
+query syntax does not implement — ranges (`[a TO b]`, `{a TO b}`),
+regular expressions (`/re/`, also after a field prefix), phrase slop
+(`"alpha beta"~2`), empty or unbalanced grouping parentheses (`()`, `(a`, `a)`),
+groups nested deeper than 64 levels, doubled or misplaced modifiers (`++a`,
+`--a`, `a +`, `title:+a`), a stray or repeated `:` (`:alpha`, `title:`, `a:b:c`),
 an operator with no term on both sides (`a AND`, `AND a`, `a OR OR b`), and an
 empty query. Every syntax error names the offending character in backticks
-(for example ``unexpected `(` ``, ``a `:` field prefix needs a term after it``)
+(for example ``unexpected `[` ``, ``a `:` field prefix needs a term after it``)
 and points to the `\` escape or quoting path where applicable. Quotes make a
 single analyzed token literal (`"tok1*"` is the term `tok1`, also after a field
 prefix as in `title:"alpha"`, and `"AND"`, `"+alpha"`, `"/re/"` are ordinary
 terms), and when the analyzer produces two or more tokens inside quotes, they
 are matched as an exact phrase.
-Phrase, fuzzy, and boost behaviour follows Lucene's classic query parser and is
-calibrated against Neo4j 2026.09-enterprise (ADR-0578, ADR-0583, ADR-0672,
-ADR-0805).
+Grouping, modifier, phrase, fuzzy, and boost behaviour follows Lucene's classic
+query parser and is calibrated against Neo4j 2026.09-enterprise (ADR-0578,
+ADR-0583, ADR-0672, ADR-0805, ADR-0927).
 
 ```cypher
 CREATE FULLTEXT INDEX relNotes FOR ()-[r:RELATED_TO]-() ON EACH [r.note];
@@ -1446,13 +1511,20 @@ Rules (CIP-231):
   and plain scalar forms (operators, `CASE`, property access, built-in
   non-aggregate functions) expands into the call site, so a call costs about
   what the written expression costs and spends no nested-evaluation budget
-  (ADR-0813). Any other body (a query body, a comprehension, a subquery,
-  an aggregate) and every procedure runs as a nested subquery per call and
+  (ADR-0813). A braced body that is exactly one `RETURN <expr> LIMIT 1`
+  is the same function and takes the same path (ADR-0924), and a call of
+  a local function that is not itself inlinable inside such a body does not
+  stop the expansion: the helper runs as a subquery only where the body
+  reaches it (ADR-0925). Any other body
+  (a query body with further clauses, a comprehension, a subquery, an
+  aggregate) and every procedure runs as a nested subquery per call and
   counts two passes of the per-statement nested-evaluation budget
 - parameter/output/return types are parsed and validated (no `NOT NULL`
   anywhere in a signature type; a literal default must match its parameter
-  type) but not enforced at runtime (this engine has no static expression
-  type checker)
+  type). A declared parameter type is enforced at every call: an argument
+  whose statically-known kind contradicts it is a compile-time error, and
+  every other argument is checked when it is bound to the parameter
+  (ADR-0917); output and return types are not enforced
 - no `USE` inside a callable body; no `CALL { … } IN TRANSACTIONS`
   anywhere in a query that also has a `DEFINE`; no local function in
   `SKIP`/`LIMIT` (already constants-only); no `DISTINCT` with a local

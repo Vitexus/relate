@@ -13,11 +13,12 @@ use std::collections::BTreeMap;
 use relate_core::{Error, Result, Value};
 
 use relate_core::temporal::TemporalKind;
-use relate_names::NamedToken;
+use relate_names::{NamedToken, PropKeyId};
 
-/// The `TypeError` detail for a byte array stored as a property (ADR-0327).
-const BYTES_PROPERTY_DETAIL: &str = "byte array values cannot be stored as node or \
-     relationship properties; they live only inside a statement (parameter to result)";
+/// The `TypeError` detail for a list holding a byte array (ADR-0915): the
+/// text Neo4j answers for a list of arrays.
+const BYTES_PROPERTY_DETAIL: &str =
+    "Collections containing collections can not be stored in properties.";
 
 /// The `TypeError` detail for a point list holding more than one CRS (live
 /// Neo4j 2026.10, Query API probe 2026-11-27: any differing SRID pair —
@@ -27,7 +28,8 @@ const MIXED_POINT_CRS_DETAIL: &str =
 
 /// Why a value cannot be stored as a property.
 pub(crate) enum PropertyInvalidity {
-    /// A byte array (ADR-0327), directly or nested in a list at any depth.
+    /// A list holding a byte array at any depth (ADR-0915); a top-level
+    /// byte array is storable.
     HoldsBytes,
     /// A list of points holding more than one SRID.
     MixedPointCrs,
@@ -36,8 +38,7 @@ pub(crate) enum PropertyInvalidity {
 }
 
 /// Check that `v` can be stored as a property value: `Ok`, the typed
-/// `TypeError` for a byte array (or a list holding one at any depth;
-/// ADR-0327) or for a point list holding more than one CRS, or the
+/// `TypeError` for a list holding a byte array at any depth (ADR-0915) or for a point list holding more than one CRS, or the
 /// `InvalidPropertyType` type error for every other non-storable value.
 /// Null is storable and transparent: each caller applies its own
 /// [`NullPolicy`] at the one map walk, [`admit_props`].
@@ -81,8 +82,7 @@ fn coerce_mixed_numeric_list(v: Value) -> Value {
 }
 
 /// The one property-value walk: `None` when `v` can be stored,
-/// `Some(HoldsBytes)` when a byte array appears anywhere inside it (a list
-/// nested at any depth included), `Some(MixedPointCrs)` when a list of
+/// `Some(HoldsBytes)` when a list holds a byte array at any depth, `Some(MixedPointCrs)` when a list of
 /// points holds more than one SRID, `Some(Other)` for every other
 /// non-storable shape. A list is storable when its items are one level of
 /// homogeneous scalar values; a null item (`[1, null]`), a nested list of
@@ -91,9 +91,13 @@ fn coerce_mixed_numeric_list(v: Value) -> Value {
 pub(crate) fn property_value_invalidity(v: &Value) -> Option<PropertyInvalidity> {
     match v {
         Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) => None,
+        Value::Temporal(_) | Value::Point(_) if !survives_stored_form(v) => {
+            Some(PropertyInvalidity::Other)
+        }
         Value::Temporal(_) | Value::Point(_) | Value::Uuid(_) => None,
-        // Statement-scoped (ADR-0327): a byte array cannot be stored.
-        Value::Bytes(_) => Some(PropertyInvalidity::HoldsBytes),
+        // A byte array is a storable property value (ADR-0915); only a
+        // list holding one is refused.
+        Value::Bytes(_) => None,
         // Any vector value stores; the coordinate kind does not narrow the
         // property-value vocabulary (ADR-0339).
         Value::Vector { .. } => None,
@@ -122,6 +126,9 @@ pub(crate) fn property_value_invalidity(v: &Value) -> Option<PropertyInvalidity>
                 let Some(item_kind) = list_item_kind(item) else {
                     return Some(PropertyInvalidity::Other);
                 };
+                if !survives_stored_form(item) {
+                    return Some(PropertyInvalidity::Other);
+                }
                 let Some(expected) = kind else {
                     kind = Some(item_kind);
                     continue;
@@ -139,6 +146,166 @@ pub(crate) fn property_value_invalidity(v: &Value) -> Option<PropertyInvalidity>
         }
         _ => Some(PropertyInvalidity::Other),
     }
+}
+
+/// Whether `v` reads back from the packed record as the value that was
+/// written. A temporal or a point is stored as its JSON form (ADR-0909); one
+/// the form cannot carry (an out-of-range duration, a local time past the
+/// calendar, a point with a non-finite coordinate) serializes to bytes that
+/// parse as another value or not at all, so it is refused where it is
+/// written, never stored. Every other kind has a lossless record form.
+pub(crate) fn survives_stored_form(v: &Value) -> bool {
+    match v {
+        Value::Temporal(_) | Value::Point(_) => serde_json::to_vec(v).is_ok_and(|json| {
+            serde_json::from_slice::<Value>(&json).is_ok_and(|back| same_as_stored(v, &back))
+        }),
+        Value::List(xs) => xs.iter().all(survives_stored_form),
+        Value::Map(map) => map.values().all(survives_stored_form),
+        _ => true,
+    }
+}
+
+/// Whether `back`, a value read from its stored form, is `written`: equal,
+/// bar one spelling that is the form's own reading, as it is of the WAL and
+/// every other persisted JSON. An offset-only datetime carries no zone name,
+/// so the form drops a zone that only restates the offset (`Z` at zero,
+/// `+01:00` otherwise, as a map-built `timezone: '+01:00'` holds it) and
+/// reads zero back as the zone `Z`; the instant and offset are the same
+/// either way, and the two compare equal and render alike. A named zone, a
+/// value that reads back as another (a civil date inside the calendar as a
+/// date, an instant the form shifts) or not at all (a non-finite point
+/// coordinate) is not stored.
+fn same_as_stored(written: &Value, back: &Value) -> bool {
+    use relate_core::temporal::Temporal;
+    if let (Value::Temporal(written), Value::Temporal(back)) = (written, back) {
+        if let (
+            Temporal::DateTime {
+                utc,
+                offset,
+                zone: written_zone,
+            },
+            Temporal::DateTime {
+                utc: back_utc,
+                offset: back_offset,
+                zone: back_zone,
+            },
+        ) = (&**written, &**back)
+        {
+            let offset_only = |zone: &Option<String>| match zone {
+                None => true,
+                Some(z) => spelled_offset(z) == Some(*offset),
+            };
+            if utc == back_utc && offset == back_offset && offset_only(written_zone) {
+                return offset_only(back_zone)
+                    || (*offset == 0 && back_zone.as_deref() == Some("Z"));
+            }
+        }
+    }
+    written == back
+}
+
+/// The UTC offset, in seconds, a zone text spells as a bare offset: `Z`, or a
+/// signed `hh`, `hhmm`, `hh:mm`, `hhmmss` or `hh:mm:ss`. A named zone (a
+/// region, a `UTC`/`GMT`-prefixed id) is `None`.
+fn spelled_offset(zone: &str) -> Option<i32> {
+    if zone == "Z" {
+        return Some(0);
+    }
+    let (sign, digits) = match zone.as_bytes().first()? {
+        b'+' => (1, &zone[1..]),
+        b'-' => (-1, &zone[1..]),
+        _ => return None,
+    };
+    let compact: String = if digits.contains(':') {
+        let parts: Vec<&str> = digits.split(':').collect();
+        if parts.len() > 3 || parts.iter().any(|p| p.len() != 2) {
+            return None;
+        }
+        parts.concat()
+    } else {
+        digits.to_owned()
+    };
+    if !matches!(compact.len(), 2 | 4 | 6) || !compact.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let field = |i: usize| -> i32 {
+        compact
+            .get(i..i + 2)
+            .map_or(0, |f| f.parse().expect("two ASCII digits"))
+    };
+    Some(sign * (field(0) * 3600 + field(2) * 60 + field(4)))
+}
+
+/// The JSON path (`$.a.b[0]`, the checkpoint's own spelling) of the first
+/// value in `properties` that [`survives_stored_form`] rejects.
+pub(crate) fn first_unstorable_path<'a>(
+    properties: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) -> Option<String> {
+    fn within(v: &Value, path: &mut String) -> bool {
+        if survives_stored_form(v) {
+            return false;
+        }
+        let at = path.len();
+        match v {
+            Value::List(xs) => {
+                for (i, x) in xs.iter().enumerate() {
+                    path.push_str(&format!("[{i}]"));
+                    if within(x, path) {
+                        return true;
+                    }
+                    path.truncate(at);
+                }
+                false
+            }
+            Value::Map(map) => {
+                for (k, x) in map.iter() {
+                    path.push('.');
+                    path.push_str(k);
+                    if within(x, path) {
+                        return true;
+                    }
+                    path.truncate(at);
+                }
+                false
+            }
+            _ => true,
+        }
+    }
+    for (k, v) in properties {
+        let mut path = format!("$.{k}");
+        if within(v, &mut path) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// [`first_unstorable_path`] as a typed storage error naming `entity`.
+pub(crate) fn ensure_survives_stored_form<'a>(
+    entity: impl std::fmt::Display,
+    properties: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) -> Result<()> {
+    match first_unstorable_path(properties) {
+        None => Ok(()),
+        Some(path) => Err(Error::storage(format!(
+            "{entity}: invalid property {path}: the value does not survive its stored form"
+        ))),
+    }
+}
+
+/// [`ensure_survives_stored_form`] for one edited property: the replay and
+/// default-application entry points hand a single value, and a value the
+/// record cannot carry is a typed error there, never a panic in the pack.
+pub(crate) fn ensure_value_survives_stored_form(
+    entity: impl std::fmt::Display,
+    key: &str,
+    value: &Value,
+) -> Result<()> {
+    if survives_stored_form(value) {
+        return Ok(());
+    }
+    let key = key.to_owned();
+    ensure_survives_stored_form(entity, std::iter::once((&key, value)))
 }
 
 /// Whether a byte array appears inside `v` — the value itself or a list
@@ -279,11 +446,23 @@ pub(crate) fn admit_props(
 /// without cloning the element's whole property map (LABS-853) and
 /// without an interner lookup when the plan resolved the key.
 pub(crate) fn props_all_match(
-    want: &[(NamedToken, Value)],
-    mut read: impl FnMut(&NamedToken) -> Option<Value>,
+    want: &[(NamedToken<PropKeyId>, Value)],
+    mut read: impl FnMut(&NamedToken<PropKeyId>) -> Option<Value>,
 ) -> bool {
-    want.iter()
-        .all(|(key, v)| read(key).is_some_and(|stored| stored.eq_non_null(v)))
+    props_all_eq(want, |key, v| {
+        read(key).is_some_and(|stored| stored.eq_non_null(v))
+    })
+}
+
+/// [`props_all_match`] with the per-entry equality supplied whole, for a
+/// reader that compares in place and builds no owned value: `eq(key, v)`
+/// answers whether the element's `key` is `eq_non_null` to `v` (`false`
+/// for a missing key).
+pub(crate) fn props_all_eq(
+    want: &[(NamedToken<PropKeyId>, Value)],
+    mut eq: impl FnMut(&NamedToken<PropKeyId>, &Value) -> bool,
+) -> bool {
+    want.iter().all(|(key, v)| eq(key, v))
 }
 
 #[cfg(test)]
@@ -297,7 +476,7 @@ mod tests {
     }
 
     /// ADR-0339: one walk decides validity and the reason; the byte-array
-    /// detail is reported for a byte array anywhere inside the value.
+    /// detail is reported for a list holding a byte array at any depth.
     #[test]
     fn property_value_invalidity_classifies_nested_bytes() {
         let scalar = Value::Int(1);
@@ -347,10 +526,12 @@ mod tests {
             Error::ty("InvalidPropertyType")
         );
 
-        // A byte array names itself at any depth; every other non-scalar
-        // keeps the generic detail.
+        // A byte array stores (empty included); a list holding one names
+        // itself at any depth and every other non-scalar keeps the generic
+        // detail.
         let bytes_detail = Error::type_error(BYTES_PROPERTY_DETAIL);
-        assert_eq!(check_property_value(&bytes()).unwrap_err(), bytes_detail);
+        assert!(check_property_value(&bytes()).is_ok());
+        assert!(check_property_value(&Value::Bytes(Vec::new().into())).is_ok());
         assert_eq!(
             check_property_value(&Value::List(vec![bytes()].into())).unwrap_err(),
             bytes_detail
@@ -431,13 +612,8 @@ mod tests {
     /// mix is the storage TypeError).
     #[test]
     fn property_value_temporal_lists_partition_by_kind() {
-        let date = || {
-            Value::temporal(Temporal::CivilDate {
-                year: 2020,
-                month: 1,
-                day: 1,
-            })
-        };
+        let date =
+            || Value::temporal(relate_core::temporal::parse_iso("date", "2020-01-01").unwrap());
         let duration = || {
             Value::temporal(Temporal::Duration {
                 months: 1,
@@ -497,12 +673,51 @@ mod tests {
             admit_props(map(), NullPolicy::Keep).unwrap(),
             BTreeMap::from([("a".into(), Value::Int(1)), ("b".into(), Value::Null)])
         );
-        let bad = BTreeMap::from([("a".to_string(), Value::Null), ("b".to_string(), bytes())]);
+        let bad = BTreeMap::from([
+            ("a".to_string(), Value::Null),
+            ("b".to_string(), Value::List(vec![bytes()].into())),
+        ]);
         for nulls in [NullPolicy::Drop, NullPolicy::Keep] {
             assert_eq!(
                 admit_props(bad.clone(), nulls).unwrap_err(),
                 Error::type_error(BYTES_PROPERTY_DETAIL)
             );
         }
+    }
+
+    /// A zone that only restates the offset is the form's own reading: the
+    /// stored form drops it (or reads zero as `Z`), and the value is stored;
+    /// a named zone and a zone that disagrees with the offset are held to
+    /// strict equality.
+    #[test]
+    fn an_offset_only_zone_survives_its_stored_form() {
+        let utc = chrono::NaiveDate::from_ymd_opt(1984, 10, 10)
+            .unwrap()
+            .and_hms_opt(23, 0, 0)
+            .unwrap();
+        let at = |offset: i32, zone: Option<&str>| {
+            Value::temporal(Temporal::DateTime {
+                utc,
+                offset,
+                zone: zone.map(str::to_owned),
+            })
+        };
+        assert!(survives_stored_form(&at(3600, Some("+01:00"))));
+        assert!(survives_stored_form(&at(-19_800, Some("-05:30"))));
+        assert!(survives_stored_form(&at(3601, Some("+01:00:01"))));
+        assert!(survives_stored_form(&at(0, Some("Z"))));
+        assert!(survives_stored_form(&at(0, None)));
+        assert!(survives_stored_form(&at(3600, None)));
+        assert!(survives_stored_form(&at(3600, Some("Europe/Stockholm"))));
+        assert!(survives_stored_form(&Value::List(
+            vec![at(3600, Some("+01:00"))].into()
+        )));
+        assert!(survives_stored_form(&at(3600, Some("+0100"))));
+        assert!(survives_stored_form(&at(3600, Some("+01"))));
+        assert_eq!(spelled_offset("-05:30"), Some(-19_800));
+        assert_eq!(spelled_offset("+010203"), Some(3723));
+        assert_eq!(spelled_offset("UTC"), None);
+        assert_eq!(spelled_offset("+1:00"), None);
+        assert_eq!(spelled_offset("Europe/Stockholm"), None);
     }
 }

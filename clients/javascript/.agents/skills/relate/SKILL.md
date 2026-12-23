@@ -79,7 +79,9 @@ endElementId, startId, endId, properties}`, paths as alternating arrays,
 `CypherDuration` (four lossless components — `PT36H` ≠ `P1DT12H`),
 `CypherVector`. `result.stats` carries the 11 mutation counters
 (snake_case, zeros included). `result.queryType` is `"r"` / `"w"` /
-`"rw"` / `"s"` and `result.namespace` the resolved namespace
+`"rw"` / `"s"`, `result.writeRouted` is the conservative write-routing flag
+(ADR-0937: `true` for writes, schema statements, constant-false dead writes
+and read-only `LOAD CSV`), and `result.namespace` the resolved namespace
 (`"neo4j"` or `"system"`). `result.bookmark` is the
 auto-commit bookmark (`"relate:<n>"`) or null.
 `result.notifications` is the engine-native query
@@ -147,6 +149,10 @@ those shapes (`kind`, element ids, labels, type, endpoints, properties).
 ## Gotchas
 
 - A result map key containing an interior NUL is refused with an error (the C ABI looks keys up NUL-terminated); string values keep their NULs.
+- bun/pnpm/deno may report koffi's install script as blocked or
+  ignored — harmless: on the published platforms koffi loads a prebuilt
+  binary at require time; install and query work unchanged, nothing to
+  approve.
 - `":memory:"` vanishes when the process exits — use a path for durable work.
 - One writer per database; open `{ readOnly: true }` for concurrent readers.
 - Release handles with `close()`: `conn.close()` (rolls back an open

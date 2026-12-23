@@ -53,7 +53,7 @@ use std::collections::{BTreeMap, HashSet};
 use relate_core::{NodeId, Value};
 use relate_ir::{
     classify_aggregate, AggregateKind, Clause, Expr, MatchMode, PathMode, PathPattern,
-    PatternElement, QuantifiedPathPattern,
+    PatternElement,
 };
 use relate_names::SmallName;
 use relate_planner::PatternStats;
@@ -453,11 +453,12 @@ pub(crate) fn compile_frontier<'a>(
     // spine (variable round length) or accumulates list-of-list groups,
     // and the fixed-round reconstruction cannot bind those rows — the
     // DFS keeps the shape, answers identical.
-    if pattern
-        .elements
-        .iter()
-        .any(|element| matches!(element, PatternElement::Quantified(qpp) if spine_unrolls(qpp)))
-    {
+    if pattern.elements.iter().any(|element| {
+        matches!(
+            element,
+            PatternElement::Quantified(qpp) if qpp.elements.iter().any(PatternElement::unrolls)
+        )
+    }) {
         return Err(FrontierDecline::NestedSpine);
     }
     // The boundary conjuncts: every flattened WHERE conjunct decodes into
@@ -660,14 +661,10 @@ pub(crate) fn decode_consumer(
     }
     // The capped shape: `LIMIT` without `ORDER BY`, the cap rider's own
     // `Plain` want (`SKIP + LIMIT`). Any projection rides — the ≤ want
-    // reconstructed witnesses bind everything the DFS's rows bind.
-    //
-    // A fold never reaches here: the aggregate branches above answer
-    // `DistinctEndpoints` for every suffix a `RowFold` rides, and the
-    // capped arm is only reached by a plain non-distinct `RETURN`. That
-    // is what keeps `Consumer::Capped` free of the fold's park-and-replay
-    // discipline — a capped shape emits as it goes and cannot hand rows
-    // back — so the two cannot be paired.
+    // reconstructed witnesses bind everything the DFS's rows bind. When a
+    // bounded collector fold rides a chained `MATCH` stage into this arm,
+    // `serve_capped_rows` filters into its local buffer and replays into the
+    // fold only after the `ShortCap` check passes.
     let want = match s.skip_limit_want(graph, params) {
         Ok(want) => want,
         // A LIMIT that errors here declines; the DFS path's own cap
@@ -687,18 +684,6 @@ pub(crate) fn decode_consumer(
         return Err(FrontierDecline::FullEnumeration);
     }
     Ok(Consumer::Capped { want })
-}
-
-/// Whether the quantified spine's inner chain is anything but plain
-/// one-hop rels — a var-length rel or a nested quantified group: the
-/// shape the emission's fixed-round reconstruction (`frontier_emit`)
-/// cannot bind rows for, the `NestedSpine` decline's predicate.
-fn spine_unrolls(qpp: &QuantifiedPathPattern) -> bool {
-    qpp.elements.iter().any(|element| match element {
-        PatternElement::Relationship(rel) => rel.var_length,
-        PatternElement::Quantified(_) => true,
-        PatternElement::Node(_) => false,
-    })
 }
 
 /// The aggregate calls inside `expr`, each as its typed kind plus the

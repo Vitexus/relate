@@ -14,6 +14,7 @@ use crate::{Result, Shared, ThreadStop};
 
 #[cfg(test)]
 #[derive(Default)]
+#[expect(clippy::struct_excessive_bools, reason = "predates the lint")]
 pub(crate) struct FollowTest {
     pub paused: bool,
     pub parked: bool,
@@ -82,17 +83,23 @@ fn follow_test_gate(shared: &Shared) -> std::sync::MutexGuard<'_, FollowTest> {
 /// does join: it needs the thread fully stopped, not just signaled,
 /// before it takes the writer lease.
 pub(crate) fn spawn(weak: Weak<Shared>, stop: Arc<ThreadStop>) -> Result<JoinHandle<()>> {
-    crate::spawn_interval_worker("relate-follow", weak, stop, POLL, follow_tick)?
-        .ok_or_else(|| relate_core::Error::internal("follow thread did not spawn"))
+    let ctl = Arc::clone(&stop);
+    crate::spawn_interval_worker("relate-follow", weak, stop, POLL, move |shared| {
+        follow_tick(shared, &ctl)
+    })?
+    .ok_or_else(|| relate_core::Error::internal("follow thread did not spawn"))
 }
 
-fn follow_tick(shared: &Shared) {
+fn follow_tick(shared: &Shared, stop: &ThreadStop) {
     park_while_paused(shared);
     if shared.follow_failed() {
         return;
     }
-    match catch_up(shared) {
-        Ok(_) => shared.clear_transient_failure(),
+    // A bounded batch per poll (ADR-0555): drain a longer lag within this
+    // tick, so catching up is not paced at one batch per interval, and yield
+    // to a shutdown between batches.
+    match drain(shared, || !stop.stopped()) {
+        Ok(()) => shared.clear_transient_failure(),
         Err(err) => shared.record_failure(err),
     }
 }
@@ -108,7 +115,12 @@ enum CatchUp {
 /// Poll until the handle reaches the WAL tip. The caller holds the writer
 /// lease, so no new commit appears between polls.
 pub(crate) fn catch_up_to_tip(shared: &Shared) -> Result<()> {
-    while catch_up(shared)? == CatchUp::Applied {}
+    drain(shared, || true)
+}
+
+/// Poll until the handle reaches the WAL tip or `more` says stop.
+fn drain(shared: &Shared, more: impl Fn() -> bool) -> Result<()> {
+    while catch_up(shared)? == CatchUp::Applied && more() {}
     Ok(())
 }
 
@@ -160,6 +172,23 @@ fn apply_record(
         .map_err(ApplyFailure::Apply)
 }
 
+fn apply_follow_batch(
+    shared: &Shared,
+    publication: &checkpoint::Publication<'_>,
+    records: Vec<relate_storage::WalRecord>,
+    commit_cursor: impl FnOnce(&mut relate_storage::Wal) -> Result<()>,
+) -> std::result::Result<u64, ApplyFailure> {
+    for record in records {
+        apply_record(shared, publication, record)?;
+    }
+    let mut wal = shared
+        .wal
+        .lock()
+        .map_err(|e| ApplyFailure::Cursor(e.into()))?;
+    commit_cursor(&mut wal).map_err(ApplyFailure::Cursor)?;
+    Ok(wal.lsn)
+}
+
 /// Poll the WAL once and apply any surviving batch, or run recovery on a gap
 /// or torn apply. Returns `CatchUp::Applied` when a batch landed and another
 /// poll may still find frames, or `CatchUp::Done` when idle or replaced by
@@ -179,16 +208,15 @@ fn catch_up(shared: &Shared) -> Result<CatchUp> {
         WalCatchUp::Idle => Ok(CatchUp::Done),
         WalCatchUp::Records { records, cursor } => {
             let publication = begin_follow_apply(shared)?;
-            for record in records {
-                if let Err(failure) = apply_record(shared, &publication, record) {
+            let lsn = match apply_follow_batch(shared, &publication, records, |wal| {
+                wal.commit_follow_cursor(cursor)
+            }) {
+                Ok(lsn) => lsn,
+                Err(failure) => {
                     recover_partial_apply(shared, publication, failure)?;
                     return Ok(CatchUp::Done);
                 }
-            }
-            let mut wal = shared.wal.lock()?;
-            wal.commit_follow_cursor(cursor);
-            let lsn = wal.lsn;
-            drop(wal);
+            };
             shared.publish_data_state(lsn, shared.graph.commit_ts());
             drop(publication);
             Ok(CatchUp::Applied)

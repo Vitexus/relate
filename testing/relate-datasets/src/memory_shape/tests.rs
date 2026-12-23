@@ -6,6 +6,93 @@ use crate::shapes::{
     MID_DEGREE_AVG, MID_DEGREE_GROUP,
 };
 
+/// Write batches until the database returns `capacity exceeded`.
+///
+/// The rejected batch is not committed. A ring closes with one relationship
+/// when that still fits. `base` writes nothing and does not hit the limit.
+fn fill_until_capacity(
+    shape: GraphShape,
+    attributes: u32,
+    indexes: IndexCounts,
+    limit: u64,
+    live: &Mutex<Live>,
+    phase: FillPhase,
+    mut run_one: impl FnMut(&str) -> Result<(), String>,
+) -> Result<Filled, String> {
+    let max_nodes = if shape == GraphShape::Base {
+        None
+    } else {
+        Some(
+            crate::shapes::census(
+                shape,
+                ShapeScale::Large {
+                    logical_bytes: limit,
+                },
+                IndexCounts::NONE,
+                attributes,
+            )?
+            .nodes
+            .saturating_mul(8)
+            .max(1),
+        )
+    };
+    begin_phase(live, phase)?;
+    let mut cursor = FillCursor::new(shape, attributes, indexes);
+    let mut n = 0usize;
+    while let Some(statement) = cursor.next_statement()? {
+        n += 1;
+        match run_statement(&mut cursor, live, phase, n, &statement, &mut run_one)? {
+            StatementOutcome::Acked => {
+                if max_nodes.is_some_and(|max| cursor.nodes > max) {
+                    return Err(format!(
+                        "{} reached {} nodes without the {limit} byte memory limit",
+                        shape.as_str(),
+                        cursor.nodes
+                    ));
+                }
+            }
+            StatementOutcome::CapacityRejected => {
+                progress(&format!(
+                    "      {phase:<5} stopped at the memory limit after {n} statements"
+                ));
+                if let Some(wrap) = cursor.close_ring() {
+                    // A closing edge the limit also rejects is expected: the
+                    // cursor rolled it back and the ring stays open, which is
+                    // the measured shape at the limit.
+                    if let StatementOutcome::CapacityRejected =
+                        run_and_settle(&mut cursor, &wrap, &mut run_one)?
+                    {
+                        progress(&format!(
+                            "      {phase:<5} the ring's closing edge also hit the memory limit"
+                        ));
+                    }
+                }
+                return Ok(Filled {
+                    nodes: cursor.nodes,
+                    rels: cursor.rels,
+                });
+            }
+        }
+    }
+    clear_active(live)?;
+    if n == 0 {
+        progress(&format!("      {phase:<5} no statements"));
+    }
+    // `max_nodes` is the one carrier of "this shape is bounded" (decided
+    // once at construction): a bounded shape that stops before its census
+    // target is a fill failure, the unbounded probe shape is done.
+    if max_nodes.is_some() {
+        return Err(format!(
+            "{} produced no further statements before the {limit} byte memory limit",
+            shape.as_str()
+        ));
+    }
+    Ok(Filled {
+        nodes: cursor.nodes,
+        rels: cursor.rels,
+    })
+}
+
 /// One shape probed at a limit, in its own temp store — the shared
 /// scaffold every fill test below used to repeat (limit, live lock,
 /// tempdir, store path, `probe_store` call). Returns the tempdir (kept
@@ -16,7 +103,15 @@ fn probe_at(shape: GraphShape, limit: u64) -> (tempfile::TempDir, PathBuf, u64, 
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join(shape.to_string());
     let probed = probe_store(shape, limit, &store, &live, &mut |run_one| {
-        fill_until_capacity(shape, 1, IndexCounts::NONE, limit, &live, "probe", run_one)
+        fill_until_capacity(
+            shape,
+            1,
+            IndexCounts::NONE,
+            limit,
+            &live,
+            FillPhase::Probe,
+            run_one,
+        )
     })
     .unwrap();
     (dir, store, probed.0, probed.1, probed.2, probed.3)
@@ -54,9 +149,9 @@ fn ring_fill_closes_when_the_next_batch_does_not_fit() {
     // One closed ring of 2,000 nodes. The next node batch has to miss,
     // and the ring has to be closed when it does. A relationship batch
     // can miss while another node batch still fits, which leaves the
-    // ring open; 1.25 MB sits under that second node batch and over
+    // ring open; 0.90 MB sits under that second node batch and over
     // the closed ring.
-    let limit = 1_250_000;
+    let limit = 900_000;
     let (_dir, _store, used, _, nodes, rels) = probe_at(GraphShape::Ring, limit);
     assert!(
         used <= limit,
@@ -82,7 +177,7 @@ fn fixed_counts_stop_on_a_batch_boundary() {
             IndexCounts::NONE,
             u64::MAX,
             &live,
-            "cursor",
+            FillPhase::Probe,
             |_| Ok(()),
         )
         .unwrap_or_else(|err| panic!("{shape} {err}"));

@@ -464,11 +464,39 @@ impl<'a> Parser<'a> {
                     scope: CallScope::Wildcard,
                     optional: false,
                     in_transactions: None,
-                    origin: CallOrigin::Written,
+                    origin: CallOrigin::BracedBlock,
                 })),
                 trailer,
             ],
             ..Statement::default()
+        }
+    }
+
+    /// Recognizer for synthetic composite-union arm wrappers built by
+    /// [`maybe_wrap_composite_union_arm`]. When `stmt` matches the
+    /// wrapper pattern (`CALL (*) { <arm> } RETURN *` or `... FINISH`),
+    /// returns the inner composite arm.
+    pub fn composite_union_arm_inner(stmt: &Statement) -> Option<&Statement> {
+        match stmt.clauses.as_slice() {
+            [Clause::CallSubquery(csq), Clause::Return(rc)]
+                if matches!(csq.origin, CallOrigin::BracedBlock)
+                    && matches!(csq.scope, CallScope::Wildcard)
+                    && !csq.optional
+                    && csq.in_transactions.is_none()
+                    && rc.items.len() == 1
+                    && rc.items[0].all =>
+            {
+                Some(&csq.statement)
+            }
+            [Clause::CallSubquery(csq), Clause::Finish(_)]
+                if matches!(csq.origin, CallOrigin::BracedBlock)
+                    && matches!(csq.scope, CallScope::Wildcard)
+                    && !csq.optional
+                    && csq.in_transactions.is_none() =>
+            {
+                Some(&csq.statement)
+            }
+            _ => None,
         }
     }
 
@@ -698,28 +726,18 @@ impl<'a> Parser<'a> {
     /// conjunction, both in the same statement).
     pub(in crate::parser) fn check_label_set_mixing(&self, clauses: &[Clause]) -> ParseResult<()> {
         for clause in clauses {
-            let items: Vec<(bool, usize)> = match clause {
-                Clause::Set(sc) => sc
-                    .items
-                    .iter()
-                    .filter(|i| !i.labels.is_empty())
-                    .map(|i| (i.is_keyword, i.labels.len()))
-                    .collect(),
-                Clause::Remove(rc) => rc
-                    .items
-                    .iter()
-                    .filter(|i| !i.labels.is_empty())
-                    .map(|i| (i.is_keyword, i.labels.len()))
-                    .collect(),
+            let sets: Vec<&LabelSet> = match clause {
+                Clause::Set(sc) => sc.items.iter().filter_map(SetItem::label_set).collect(),
+                Clause::Remove(rc) => rc.items.iter().filter_map(RemoveItem::label_set).collect(),
                 _ => continue,
             };
             let mut saw_is = false;
             let mut saw_colon_conjunction = false;
-            for (is_keyword, len) in items {
-                if is_keyword {
-                    saw_is = true;
-                } else if len > 1 {
-                    saw_colon_conjunction = true;
+            for set in sets {
+                match set.syntax {
+                    LabelSetSyntax::Is => saw_is = true,
+                    LabelSetSyntax::Colon if set.labels.len() > 1 => saw_colon_conjunction = true,
+                    LabelSetSyntax::Colon => {}
                 }
             }
             if saw_is && saw_colon_conjunction {
@@ -770,4 +788,10 @@ fn isolate_braced_value_defs(inner: &mut Statement) {
             .arm_value_defs
             .splice(0..0, std::mem::take(&mut inner.value_defs));
     }
+}
+
+/// Recognizer for synthetic composite-union arm wrappers built by
+/// [`Parser::maybe_wrap_composite_union_arm`].
+pub fn composite_union_arm_inner(stmt: &Statement) -> Option<&Statement> {
+    Parser::composite_union_arm_inner(stmt)
 }

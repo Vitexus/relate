@@ -4,6 +4,13 @@ on:
   pull_request:
     paths:
       - ".github/scripts/**"
+      # The CI gate's needs list is pinned against ci.yml's jobs
+      # (test_ci_gate.py): a ci.yml-only edit must run it (ADR-0976).
+      - ".github/workflows/ci.yml"
+      # Every workflow job carries a timeout (test_workflow_timeouts.py).
+      - ".github/workflows/*.yml"
+      # The wasm judges' seeded fixtures (judges.test.mjs) need no bundle.
+      - "surfaces/relate-wasm/tests/*.mjs"
       - "scripts/**"
       - "Makefile"
       - "surfaces/relate-cli/tests/fixtures/releases.json"
@@ -19,6 +26,23 @@ on:
       - "scripts/tests/fixtures/repo-signing/**"
       - "extensions/*/Cargo.toml"
       - "extensions/*/package/extension.json"
+      # The integration-test binary layout (test-merge-test-binaries): a
+      # file added directly under a crate's tests/ is a new separate
+      # binary unless the scan keeps it, and it arrives without touching
+      # scripts/. Top level only: files under tests/integration/ change in
+      # most engine PRs.
+      - "relate/relate/tests/*.rs"
+      - "surfaces/relate-cli/tests/*.rs"
+      # Shard coverage (test-shard-coverage.bats) checks workspace
+      # membership against .sonic/ci.yml's shard lists; trigger whenever
+      # a member manifest or shard list changes so a new crate cannot
+      # land uncovered and break unrelated PRs.
+      - "Cargo.toml"
+      - "relate/*/Cargo.toml"
+      - "surfaces/*/Cargo.toml"
+      - "testing/*/Cargo.toml"
+      - ".sonic/ci.yml"
+      - ".github/workflows/review-scripts-test.yml"
       - ".agents/skills/stellar-review/tools/**"
       - ".agents/skills/stellar-review/passes/**"
       - ".agents/skills/stellar-review/SKILL.md"
@@ -28,6 +52,8 @@ on:
       - ".github/workflows/stellar-nightshift.yml"
       - ".github/workflows/release.yml"
       - ".github/workflows/release-notes.yml"
+      - ".github/workflows/publish-releases-json.yml"
+      - ".github/workflows/slack-announce.yml"
       - ".github/workflows/install-smoke.yml"
   workflow_dispatch:
 
@@ -37,6 +63,13 @@ permissions:
 jobs:
   bats:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The shard exemption approval is read from the PR's label events and the
+    # approver's permission (scripts/api_gate.py approval), like the semver lane.
+    permissions:
+      checks: read
+      contents: read
+      pull-requests: read
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'
@@ -49,12 +82,24 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Two commits: on a pull request HEAD^1 is the base tip, the ref the
+          # shard exemption table may only shrink against
+          # (test-shard-coverage.bats).
+          fetch-depth: 2
 
       - name: Install bats
         run: |
@@ -64,8 +109,63 @@ jobs:
       - name: Run script tests
         run: bats .github/scripts/tests/
 
+      # The exemption table only shrinks. The check runs from the BASE copy of
+      # scripts/ with this PR's table passed in as data: a PR that edits the
+      # table (or deletes a check kept beside it) cannot waive itself. On a
+      # pull request HEAD^1 is the base tip.
+      - name: The shard exemption table only shrinks (base copy of the checker)
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gate="$RUNNER_TEMP/gate"
+          data=.github/scripts/tests/shard-exemptions.txt
+          mkdir -p "$gate"
+          # The checker comes from the base. Until the base carries it (this
+          # gate's own bootstrap) the head's copy is used, and only then.
+          if git cat-file -e HEAD^1:scripts/check_shard_exemptions.py 2>/dev/null; then
+            git archive HEAD^1 scripts | tar -x -C "$gate"
+          else
+            echo "::warning::the base does not carry the shard exemption checker yet (bootstrap): using this head's copy"
+            cp -R scripts "$gate/scripts"
+          fi
+          # The base table. Until the base carries the data file, its table
+          # is the old in-code one (bootstrap, same condition).
+          if git cat-file -e "HEAD^1:$data" 2>/dev/null; then
+            git show "HEAD^1:$data" > "$gate/base.txt"
+          else
+            git show HEAD^1:.github/scripts/tests/test-shard-coverage.bats \
+              | awk '/^EXEMPTED="$/ { on = 1; next } on && /^"$/ { on = 0 } on' > "$gate/base.txt"
+          fi
+          python3 "$gate/scripts/check_shard_exemptions.py" \
+            --base-file "$gate/base.txt" \
+            --head-file "$data" \
+            --bats-file .github/scripts/tests/test-shard-coverage.bats \
+            --repo "${{ github.repository }}" --pr "${{ github.event.pull_request.number }}"
+
       - name: Run the PR review digest suite
         run: python3 scripts/tests/test_pr_review_digest.py
+
+      - name: Check the all-features clippy feature list
+        run: python3 scripts/tests/test_non_vortex_features.py
+      - name: Check the CI gate job (needs list and workflow-only verdict)
+        run: python3 scripts/tests/test_ci_gate.py
+      - name: Check the wasm host-stack and dead-module judges (seeded fixtures)
+        run: node --test surfaces/relate-wasm/tests/judges.test.mjs
+      - name: Check the shard exemption checker
+        run: python3 scripts/tests/test_check_shard_exemptions.py
+      - name: Check the CI resource sampler
+        run: python3 scripts/tests/test_ci_sample_resources.py
+      - name: Check the cadence red-streak alert and the cadence gates that run anyway
+        run: |
+          python3 scripts/tests/test_cadence_red_streak.py
+          python3 scripts/tests/test_cadence_gates.py
+      - name: Check the docs link check (a timeout warns, a broken link fails)
+        run: python3 scripts/tests/test_check_links.py
+      - name: Check every workflow job runs in a timebox
+        run: python3 scripts/tests/test_workflow_timeouts.py
+      - name: Check the fuzz and Jepsen lane failures carry the remediation block
+        run: python3 scripts/tests/test_workflow_remediation.py
 
       - name: Check releases.json skeleton contract
         run: python3 scripts/compare-releases-json-skeletons.py
@@ -103,8 +203,11 @@ jobs:
   winget-manifests:
     name: winget manifest validation
     runs-on: windows-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Generate the manifests from the fixture release manifest
         run: >
@@ -120,6 +223,7 @@ jobs:
 
   stellar-tools:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'
@@ -132,12 +236,20 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Run stellar-review tool tests (facts, ledger, poster, agent sync)
         run: python3 -m unittest discover -s .agents/skills/stellar-review/tools/tests -v

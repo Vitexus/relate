@@ -171,6 +171,16 @@ impl Connection {
         }))
     }
 
+    /// The floor reservation for work that runs outside any statement but
+    /// owns workspace while it does — a commit's existence re-check
+    /// (ADR-0797) and a wire script's accumulated result texts (ADR-0950):
+    /// `None` when the budget is off, growth past the floor charging the
+    /// pool like a statement's, released when the ledger drops. The one
+    /// spelling of that policy for every such caller.
+    pub(crate) fn reserve_floor_ledger(&self) -> Result<Option<relate_core::tokens::TokenLedger>> {
+        self.inner.resolved.budget.reserve_floor().transpose()
+    }
+
     /// Charge the plan that is about to run and return either the cache
     /// template key to grade or an optional statement-scoped hold.
     pub(super) fn charge_plan(&self, origin: PlanOrigin) -> Result<ChargedPlan> {
@@ -187,7 +197,7 @@ impl Connection {
                 let hold = match budget.try_hold_admitted(bytes) {
                     HoldAttempt::Off => None,
                     HoldAttempt::Held(hold) => Some(hold),
-                    HoldAttempt::Refused => return Err(budget.plan_refusal(bytes)),
+                    HoldAttempt::Refused(refusal) => return Err(refusal.into_error(bytes)),
                 };
                 Ok(ChargedPlan::Charged(hold))
             }
@@ -202,7 +212,7 @@ impl Connection {
                     // running-query growth when the pool allows; a refused
                     // grow leaves the plan uncharged by design because the
                     // statement already holds its own reservation.
-                    HoldAttempt::Refused => {
+                    HoldAttempt::Refused(_) => {
                         return Ok(ChargedPlan::Charged(budget.try_hold_grow(bytes)))
                     }
                 };

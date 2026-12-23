@@ -14,11 +14,44 @@ pub fn err_text<T>(result: relate::Result<T>) -> String {
     result.err().expect("expected an error").to_string()
 }
 
+/// Project a QueryResult into rows represented as maps from column name to Value.
+pub fn rows_by_column(result: &relate::QueryResult) -> Vec<BTreeMap<String, relate::Value>> {
+    result
+        .rows
+        .iter()
+        .map(|row| {
+            assert_eq!(
+                row.len(),
+                result.header.columns.len(),
+                "row width must match header columns"
+            );
+            result
+                .header
+                .columns
+                .iter()
+                .cloned()
+                .zip(row.iter().cloned())
+                .collect()
+        })
+        .collect()
+}
+
 /// Assert that `query` is rejected with an error whose rendering contains
 /// `needle`, over a caller-owned connection. The error is returned, so a
 /// caller asserting a further facet (its class) reads the same run.
 pub fn assert_rejected(conn: &mut relate::Connection, query: &str, needle: &str) -> relate::Error {
-    let error = refused_literal(conn, query);
+    assert_rejected_with_params(conn, query, BTreeMap::new(), needle)
+}
+
+/// [`assert_rejected`] for a statement that binds `params` -- the
+/// parameterised half of the pair, both built over [`refused`].
+pub fn assert_rejected_with_params(
+    conn: &mut relate::Connection,
+    query: &str,
+    params: BTreeMap<String, relate::Value>,
+    needle: &str,
+) -> relate::Error {
+    let error = refused(conn, query, params);
     let rendered = error.to_string();
     assert!(
         rendered.contains(needle),
@@ -273,6 +306,17 @@ pub fn refused_literal(conn: &mut relate::Connection, statement: &str) -> relate
     refused(conn, statement, BTreeMap::new())
 }
 
+/// The one negative assertion for a statement the grouping walk must refuse:
+/// [`assert_rejected`] for the `AmbiguousAggregationExpression` token, which
+/// is matched in the rendered text because
+/// the public `relate::Error` carries no kind — the rejection lowers to
+/// `Error::Syntax(String)` at this boundary; the typed
+/// `ErrorKind::AmbiguousAggregationExpression` is pinned one layer down, by
+/// the front-end validation tests.
+pub fn assert_ambiguous_aggregation(conn: &mut relate::Connection, query: &str) {
+    assert_rejected(conn, query, "AmbiguousAggregationExpression");
+}
+
 /// The one assertion for a statement a CE rule must refuse: the error text
 /// ends with the rule's pinned suffix (the class token included) and the
 /// binding reports the matching class. The three plan-based namespace gates
@@ -363,6 +407,45 @@ pub fn run(connection: &mut relate::Connection, query: &str) -> relate::QueryRes
 pub fn warm_twice(connection: &mut relate::Connection, query: &str) {
     run(connection, query);
     run(connection, query);
+}
+
+/// The `(id, score bits)` rows of a `RETURN id, score` SEARCH answer, in
+/// answer order — the differential suites' one answer reader, so the row
+/// shape and its panic text live once.
+pub fn answer_bits(
+    connection: &mut relate::Connection,
+    query: &str,
+    params: &BTreeMap<String, relate::Value>,
+) -> Vec<(i64, u64)> {
+    score_bits(&run_with_params(connection, query, params.clone()).rows)
+}
+
+/// `(id, score bits)` rows in answer order — the bit-identical differential
+/// shape over a `RETURN id, score` projection, the one row reader.
+pub fn score_bits(rows: &[Vec<relate::Value>]) -> Vec<(i64, u64)> {
+    rows.iter()
+        .map(|row| match (&row[0], &row[1]) {
+            (relate::Value::Int(id), relate::Value::Float(score)) => (*id, score.to_bits()),
+            other => panic!("expected (int id, float score), got {other:?}"),
+        })
+        .collect()
+}
+
+/// [`answer_bits`] with the graph-level cache declined: an unrelated
+/// uncommitted `(:scratch_label)` write makes every cached serve path
+/// decline for this snapshot, then the transaction rolls back. The oracle a
+/// differential suite compares a cached answer against.
+pub fn declined_answer_bits(
+    connection: &mut relate::Connection,
+    query: &str,
+    params: &BTreeMap<String, relate::Value>,
+    scratch_label: &str,
+) -> Vec<(i64, u64)> {
+    connection.begin().unwrap();
+    run(connection, &format!("CREATE (:{scratch_label})"));
+    let rows = answer_bits(connection, query, params);
+    connection.rollback().unwrap();
+    rows
 }
 
 /// [`run`] with a parameter map — the `query_with_params` twin, so the
@@ -490,6 +573,15 @@ pub fn assert_comparison_cases(
             ],
             "{a} vs {b}"
         );
+    }
+}
+
+/// Run one `(statement, expected)` case table over a caller-owned
+/// connection: each statement must answer exactly its one scalar, and a
+/// failure names the statement.
+pub fn assert_scalar_cases(conn: &mut relate::Connection, cases: &[(&str, relate::Value)]) {
+    for (stmt, expected) in cases {
+        assert_eq!(&scalar_one(conn, stmt), expected, "{stmt}");
     }
 }
 

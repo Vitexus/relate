@@ -740,3 +740,97 @@ fn negative_duration_components_use_one_decomposition() {
         crate::Value::Int(500_000_000)
     );
 }
+
+/// The datetime-style duration spelling bounds its fields: months 0 to
+/// 12, days 0 to 31, hours 0 to 24, minutes and seconds 0 to 60 (the
+/// answers are Neo4j 2026.11.0's, probed live). The G2 temporal-grammar
+/// differential found `P0001-13-01` and `P0001-12-32T25:00:00` accepted
+/// and normalised.
+#[test]
+fn the_datetime_style_duration_bounds_its_fields() {
+    for (text, expected) in [
+        ("P0001-12-31T24:59:59", "P2Y31DT24H59M59S"),
+        ("P0001-12-31T23:59:60", "P2Y31DT24H"),
+        ("P0001-12-31T23:60:00", "P2Y31DT24H"),
+        ("P0001-12-31T24:00:00", "P2Y31DT24H"),
+        ("P0001-00-00T00:00:00", "P1Y"),
+        ("P0001-12-31", "P2Y31D"),
+        ("P0001-12-31T00:00:60.5", "P2Y31DT1M0.5S"),
+        ("P2024-02-30T00:00:00", "P2024Y2M30D"),
+        ("PT24:30", "PT24H30M"),
+        ("PT00:60", "PT1H"),
+    ] {
+        assert_eq!(
+            parse_duration_iso(text).unwrap().iso_string(),
+            expected,
+            "{text}"
+        );
+    }
+    for text in [
+        "P0001-13-01T00:00:00",
+        "P0001-12-32T00:00:00",
+        "P0001-13-01",
+        "P0001-12-32",
+        "P0001-12-31T25:00:00",
+        "P0001-12-31T00:61",
+        "P0001-12-31T00:00:61",
+        "PT25:00:00",
+        "P2024-12-31T01:30:61",
+    ] {
+        assert!(parse_duration_iso(text).is_err(), "{text}");
+    }
+}
+
+/// A fractional hour or minute folds through one `f64` (each numeral
+/// `Double.parseDouble`d, times 3600 or 60) and splits into whole seconds
+/// and truncated nanoseconds, where the seconds component stays an exact
+/// decimal. Every row is a spelling of the G2 temporal-grammar
+/// differential with Neo4j 2026.11.0's own answer; the exact whole-plus-
+/// fraction fold answered one or two nanoseconds off (`PT7.999999999H` was
+/// `PT7H59M59.9999964S`).
+#[test]
+fn a_fractional_hour_or_minute_folds_through_one_double_as_neo4j_does() {
+    for (text, expected) in [
+        (
+            "-P1Y999999999MT59.000001M",
+            "P-83333334Y-3MT-59M-0.000059999S",
+        ),
+        ("-P999999999M7WT12H1.5M", "P-83333333Y-3M-49DT-12H-1M-30S"),
+        ("P30M0DT100H100.999999999M", "P2Y6MT101H40M59.999999939S"),
+        ("P100DT999999999H30.999999999M", "P100DT999999999H31M"),
+        ("P1W30DT1.1234567890M", "P37DT1M7.40740734S"),
+        ("+P2M2W-12DT999999999.999999999H", "P2M2DT1000000000H"),
+        ("P1MT2.5M", "P1MT2M30S"),
+        ("P2Y100W30DT999999999.25M", "P2Y730DT16666666H39M15S"),
+        ("P2YT59.123457890M", "P2YT59M7.407473399S"),
+        ("-P7M-100WT100H30.5M", "P-7M700DT-100H-30M-30S"),
+        ("+PT12.25M", "PT12M15S"),
+        ("+P100MT59.000001M", "P8Y4MT59M0.000059999S"),
+        ("+P-12MT1.5M", "P-1YT1M30S"),
+        ("P999999999W0DT12.25H", "P6999999993DT12H15M"),
+        ("P59Y12DT12.5H", "P59Y12DT12H30M"),
+        ("PT59H999999999.1234567890M", "PT16666725H39M7.407409667S"),
+        ("P59WT12.5M", "P413DT12M30S"),
+        ("P12MT12.1234567890M", "P1YT12M7.40740734S"),
+        ("P999999999DT1.999999999H", "P999999999DT1H59M59.999996399S"),
+        ("+P100WT999999999.25M", "P700DT16666666H39M15S"),
+        (
+            "P999999999Y999999999M59W1DT59.000001H",
+            "P1083333332Y3M414DT59H0.003599999S",
+        ),
+        ("P0M2DT0.25H", "P2DT15M"),
+        ("-P-0DT30.000001M", "PT-30M-0.00006S"),
+        ("+PT1.1234567890H", "PT1H7M24.4444404S"),
+        (
+            "P-12M0W59DT1H999999999.1234567890M",
+            "P-1Y59DT16666667H39M7.407409667S",
+        ),
+        ("+P100DT7.999999999H", "P100DT7H59M59.999996399S"),
+    ] {
+        assert_eq!(
+            parse_duration_iso(text).unwrap().iso_string(),
+            expected,
+            "{text}"
+        );
+    }
+}

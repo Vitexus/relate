@@ -36,16 +36,26 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: Build the CLI (pull surface under test)
         run: cargo build --release -p relate-cli
@@ -65,7 +75,18 @@ jobs:
         env:
           RELATE_GRAPH_EXAMPLES: "1"
           RELATE_BIN: ${{ github.workspace }}/target/release/relate
-        run: cargo test --release -p relate-graph-examples --test differential -- --nocapture
+        # REL8-4188: the job is killed ("runner received a shutdown signal")
+        # about 15 minutes in on most nights. The sampler prints memory, disk,
+        # load, the top processes and docker stats every 30 s into this step's
+        # log (so the last minutes survive the kill) and into the report dir
+        # (so the artifact carries the series): the cause is observed before
+        # deciding between sharding and a bigger runner.
+        run: |
+          mkdir -p testing/relate-graph-examples/target/graph-examples
+          scripts/ci-sample-resources.sh 30 testing/relate-graph-examples/target/graph-examples/resource-samples.txt &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true' EXIT
+          cargo test --release -p relate-graph-examples --test differential -- --nocapture
 
       # On failure, capture the reference container's logs and inspect
       # output into the report dir so the upload step below ships them.
@@ -111,6 +132,7 @@ jobs:
             testing/relate-graph-examples/target/graph-examples/reference-*.log
             testing/relate-graph-examples/target/graph-examples/reference-*.inspect.json
             testing/relate-graph-examples/target/graph-examples/reference-diagnostics.txt
+            testing/relate-graph-examples/target/graph-examples/resource-samples.txt
             !testing/relate-graph-examples/target/graph-examples/*.env
           if-no-files-found: warn
 
@@ -135,16 +157,26 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:

@@ -7,6 +7,7 @@
 //! checking relationship uniqueness and residual predicates without buffering probe rows into
 //! an unbounded `Vec<Row>`.
 
+mod build_storage;
 pub(crate) mod cross;
 pub(crate) mod csr_intersect;
 pub(crate) mod fanout;
@@ -47,7 +48,6 @@ use crate::pattern_walk::{node_candidates, LadderArm, WalkLadder};
 use crate::row::Row;
 
 use super::far_probe::FarProbe;
-use super::feed::RowStream;
 use super::graph_stats::{element_estimate, GraphStats, StartEstimate};
 use super::one_path::PathFilters;
 use super::pattern_policies::{MatchReduce, MatchTail, Matched};
@@ -55,6 +55,7 @@ use super::predicate_spec;
 use super::profiling::count_hash_join;
 use super::pushdown::{MatchCap, Residual};
 use super::rel_seek::{first_rel_seek, RelSeek};
+use super::stream::RowStream;
 
 /// Minimum side-A row count before the hash join pays for itself.
 const HASH_JOIN_MIN_SIDE_ROWS: usize = relate_planner::HASH_JOIN_MIN_SIDE_ROWS as usize;
@@ -152,10 +153,8 @@ fn hash_join_applies<'p>(
         {
             return None;
         }
-        for r in &p.rels {
-            if r.var_length || r.quantified {
-                return None;
-            }
+        if !p.all_rels_plain_single() {
+            return None;
         }
         for v in path_pattern_vars(p) {
             if row.get_name(v).is_some() {
@@ -542,10 +541,10 @@ pub(crate) fn hash_join_answer<'a: 'r, 'r>(
         for row in batch {
             if let Some(finished) = tail.finish_row(ctx.graph, row, cap.as_deref_mut())? {
                 out.push(finished);
-                if cap.as_ref().is_some_and(|c| c.full()) {
-                    drop(stream);
-                    return Ok(Some(out));
-                }
+            }
+            if tail.halted(cap.as_deref()) {
+                drop(stream);
+                return Ok(Some(out));
             }
         }
     }

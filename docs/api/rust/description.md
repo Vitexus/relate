@@ -198,6 +198,24 @@ clone takes the destination store's own open request and returns the
 opened clone with its one connection, in the codec it published, every
 failed exit owing the destination the emptiness a failed publish left.
 
+The reverse grammar is `Database::export_bundle()` (ADR-0935): the store's
+committed state as the exact bytes of a `.rl` single-file bundle — the
+container `clone` writes, read back out of an in-memory VFS with no host
+path behind it (wasm32's `exportBundle`). The image keeps the source
+store's own checkpoint codec, the one `clone` keeps, with the markdown
+body-property inheritance a clone applies (ADR-0163, ADR-0460) — so a
+source whose committed `relate.yaml` names a folder codec exports an
+image whose config and checkpoint agree. Every codec a handle can hold is
+compiled into the exporting build, so its `open_bundle_bytes` decodes
+what it exported: a native JSON-codec source exports JSON, a native
+Parquet-codec source exports Parquet (which a wasm `openBundle` refuses
+with the codec-unavailable error — a browser-bound copy is republished
+with `relate clone --to-snapshot-format json`). Commits past the last
+checkpoint are in the image and its WAL tail is not, and an open explicit
+transaction is excluded rather than refused. Export never writes, so
+every handle exports: `:memory:`, a live OPFS store, and the ephemeral
+read-only `openBundle` view.
+
 A folder of foreign files opens as a live store through a folder codec
 (ADR-0834): the embedder hands one in through `OpenOptions.folder_codec`, or
 the store names its own in `relate.yaml` (`folder.codec`, optionally pinned
@@ -223,7 +241,7 @@ leaving WAL and snapshot bytes intact (ADR-0090). See the
 [runnable adoption example](examples/adopt_legacy_wal.md).
 
 Recovery bounds untrusted persisted input rather than treating corrupt bytes
-as an empty database (ADR-0086). WAL frames are limited to 64 MiB of payload;
+as an empty database (ADR-0086). A WAL frame's payload length is a non-zero 32-bit field on replay, while a commit is refused at append once its record crosses the per-commit cap (256 MiB by default, `OpenOptions::wal_payload_limit` / `RELATE_WAL_PAYLOAD_LIMIT`, ADR-0650);
 a torn tail on any segment, or a final frame on the active segment that fails
 its checksum, is omitted after replaying the intact prefix, while interior
 corruption still fails recovery. A checksum-valid frame that does not decode
@@ -325,7 +343,10 @@ form with valid minutes and a chrono-representable offset. It returns `Some`
 for `+02:30` and `None` for malformed input such as `+00:60`, multibyte text,
 or `Z`, without panicking. Persistence `Time` decoding uses this parser and
 reports malformed tagged offsets as decode errors; no database handle is
-needed to call the helper. The
+needed to call the helper, and its inverse
+`relate_model::serde_value::format_numeric_offset(&chrono::FixedOffset) ->
+String` formats a minute-aligned offset back into `[+-]HH:MM` form (`+00:00`
+for zero). The
 [CI-run numeric-offset doctest](examples/decoder_formats.md) demonstrates
 both outcomes.
 
@@ -489,6 +510,12 @@ the wrapped statement's type, a caller can route read-only from writing
 statements from `EXPLAIN` without executing anything; over Bolt the same
 code rides the `type` key of the SUCCESS that ends the result, which Neo4j
 drivers read as the summary's query type (ADR-0309).
+`QueryResult::is_write_routed()` reports the engine's conservative write
+classification beside it: `true` for any write clause (a dead write behind a
+constant-false predicate included), `LOAD CSV`, schema DDL or a writing
+procedure. `queryType` follows Neo4j and reports `r` for a dead write and a
+read-only `LOAD CSV` (ADR-0937); a READ gate checks both, so neither slips
+past it.
 A surface that gates statement access — the MCP tools' read/write split,
 the HTTP `READ` transaction guard — classifies through
 `Connection::classify`: the `EXPLAIN` run's result shape (query type, plan

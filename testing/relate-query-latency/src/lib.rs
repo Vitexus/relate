@@ -36,6 +36,7 @@
 pub mod answers;
 pub mod cli;
 pub mod corpus;
+pub mod counts;
 pub mod fetch;
 pub mod load;
 pub mod pokec;
@@ -45,6 +46,7 @@ pub mod run;
 pub mod schema;
 pub mod shape;
 pub mod suite;
+pub mod watchdog;
 pub mod workload;
 
 use std::collections::BTreeMap;

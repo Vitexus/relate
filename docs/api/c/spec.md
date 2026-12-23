@@ -18,6 +18,16 @@ entry point per operation (ADR-0220).
 Empty URIs honor `RELATE_SNAPSHOT_FORMAT`. Persistent URIs honor
 `RELATE_CHECKPOINT_INTERVAL_SECS` and `RELATE_LOGICAL_GRAPH_SIZE_LIMIT`.
 
+## Compatibility gate (ADR-0960)
+
+CI classifies every change to `surfaces/relate-ffi/include/relate.h`
+against the merge base (`python3 scripts/check_c_abi.py --base origin/main`).
+Additive changes pass: new functions, enum members, typedefs and constants.
+Breaking changes fail: a removed or changed prototype (parameter names are
+ignored), a removed enum member or changed value, any struct field change,
+and a removed or changed typedef or constant. A break passes only with the
+`api-break-approved` label applied by a maintainer other than the author (until 2027-01-04 the author's own label counts, ADR-1017).
+
 ## Platform requirements
 
 The Linux `librelate_ffi` builds are glibc builds: the release builds them
@@ -111,6 +121,15 @@ a worker thread reports its own error to whoever reads that call's outputs.
 
 See [`examples/error_channel.c`](examples/error_channel.c).
 
+## Query input limits (ADR-0257)
+
+Every statement passed to `relate_query_params` or `relate_classify_params` is subject to two hard input limits, enforced in the engine's parser before any planning or execution:
+
+- **Query text size: 4 MiB (4 194 304 bytes).** The cap counts the UTF-8 bytes of one statement's text and is checked before lexing: a text of exactly 4 194 304 bytes is accepted, 4 194 305 bytes is refused.
+- **Nesting depth: 500.** Parser nesting (parenthesized expressions, list and map literals, `NOT` and unary-minus chains, function arguments, `CASE`, subqueries and similar) is capped at 500 levels; the front-end lowering boundary enforces the same cap again. The enclosing clause occupies levels of the 500, so the deepest nesting that is accepted depends on the construct and on the clauses around it (between 497 and 501 of the construct itself, for example 499 nested parentheses in `RETURN`), and one level more is refused.
+
+A refused statement is a **statement failure** (see the error channel above): the call returns `RELATE_OK` with an error result, `relate_result_is_error(r)` is 1, and `relate_result_error_json(r)` carries `"kind":"SyntaxError"`, `"code":"Neo.ClientError.Statement.SyntaxError"`, `"gql_status":"42N06"`, `"stage":"compile"` and a message that names the exceeded limit. The process never aborts and the connection stays usable.
+
 ## Ownership rules
 
 The return type is the rule: **mutable `char *` is caller-owned,
@@ -196,6 +215,8 @@ result has no cells).
 | `relate_result_error_json(result)` | `const char *` | the error shape on an error result, NULL on a good result |
 | `relate_result_bookmark(result)` | `const char *` | the auto-commit bookmark (see Bookmarks) |
 | `relate_result_query_type(result)` | `const char *` | the query type (ADR-0162): exactly `"r"`, `"w"`, `"rw"` or `"s"`, classified from the plan; EXPLAIN/PROFILE report the wrapped statement's type |
+| `relate_result_is_write_routed(result)` | `uint8_t` | conservative write-routing flag (ADR-0937): `1` when the statement routes through the write engine (including constant-false dead writes and read-only `LOAD CSV` whose query type is `"r"`), `0` otherwise, on an error result, or on NULL |
+| `relate_result_plan_cache(result)` | `const char *` | the plan-cache stage (ADR-0503, ADR-0687, ADR-0700): exactly `"hit-template"`, `"hit-raw-fastpath"`, `"replan"`, `"miss"` or `"bypassed"` |
 | `relate_result_namespace(result)` | `const char *` | the resolved namespace (ADR-0117): exactly `"neo4j"` or `"system"` — the `USE` target when the statement carries one, otherwise the session namespace |
 | `relate_result_stats(result)` | `const char *` | the mutation counters as a JSON object string (ADR-0216): the canonical 11, snake_case, zeros included |
 | `relate_result_notifications(result)` | `const char *` | the query notifications as a JSON array string (ADR-0363), always present on a good result, `[]` on a plain run |
@@ -225,8 +246,9 @@ is owned by the result**; there is no per-value free, and
 `_NODE=5`, `_RELATIONSHIP=6`, `_PATH=7`, `_LIST=8`, `_MAP=9`, `_POINT=10`,
 `_DATE=11`, `_TIME=12`, `_LOCAL_TIME=13`, `_DATETIME=14`,
 `_LOCAL_DATETIME=15`, `_DURATION=16`, `_VECTOR=17`, `_UUID=18` (ADR-0747:
-`relate_value_string` serves the UUID's canonical hyphenated text). Byte
-arrays cross as LIST of INT. A Cypher `null` is a handle of kind `NULL`,
+`relate_value_string` serves the UUID's canonical hyphenated text),
+`_BYTES=19` (ADR-0915: a byte array; `relate_value_bytes` reads it, and
+before ADR-0915 it crossed as LIST of INT). A Cypher `null` is a handle of kind `NULL`,
 never a NULL handle — a NULL handle means "no such value" (index out of
 range, absent map key, an error result). A client meeting an enumerator it
 does not know (a later, additive ABI) treats it as a defined, reportable
@@ -255,6 +277,7 @@ stays usable:
 | `relate_value_float(v, double *out)` | FLOAT | NaN and ±Inf included |
 | `relate_value_is_nan(v, uint8_t *out)` / `_is_inf` | FLOAT | 1 when NaN / infinite (either sign) |
 | `relate_value_string(v, size_t *len)` | STRING | NUL-terminated UTF-8, result-owned; `*len` (when non-NULL) is the byte length without the terminator — a string with an interior NUL crosses whole |
+| `relate_value_bytes(v, const uint8_t **data, size_t *len)` | BYTES | `*data` is a result-owned pointer to the payload (non-NULL, also for the empty array), `*len` its length; any other kind, a NULL handle or a NULL out-param → `RELATE_ERROR` with both untouched |
 | `relate_value_element_id(v)` | NODE, RELATIONSHIP | spelled exactly as Cypher `elementId()` returns it (`"4:rl-id:n0"`, `"5:rl-id:r0"`), so `WHERE elementId(n) = $id` round-trips |
 | `relate_value_start_element_id(v)` / `_end_element_id` | RELATIONSHIP | the end nodes' element ids |
 | `relate_value_id(v, int64_t *out)` | NODE, RELATIONSHIP | the deprecated numeric entity id — exactly the INTEGER Cypher `id()` returns for the same entity (ADR-0506); driver providers that decide entity equality by numeric id read it here |
@@ -345,6 +368,7 @@ are read as C strings; an interior NUL in a name is a defined refusal).
 | `relate_params_put_bool(p, name, uint8_t v, &err)` | 0 is false, any other value true |
 | `relate_params_put_int(p, name, int64_t v, &err)` | full int64 range |
 | `relate_params_put_float(p, name, double v, &err)` | NaN/±Inf bind |
+| `relate_params_put_bytes(p, name, const uint8_t *v, size_t len, &err)` | `len` bytes, any value (ADR-0915); an interior zero crosses whole; a NULL `v` with no bytes binds the empty byte array, a NULL `v` that claims bytes refuses ("null bytes value"); read back as kind `RELATE_V_BYTES` |
 | `relate_params_put_string(p, name, const char *v, size_t len, &err)` | `len` bytes of UTF-8; an interior NUL crosses whole; invalid UTF-8 refuses; a NULL `v` with no bytes binds the empty string (a marshalling layer may hand a zero-length buffer over as NULL — koffi does), a NULL `v` that claims bytes refuses ("null string value"); `put_null` binds an explicit null |
 | `relate_params_put_date(p, name, year, month, day, &err)` | a real calendar date |
 | `relate_params_put_local_time(p, name, hour, minute, second, nanosecond, &err)` | wall clock only |
@@ -420,6 +444,8 @@ See [`examples/namespace.c`](examples/namespace.c) and
 [`examples/result_metadata.c`](examples/result_metadata.c).
 
 ### Statement timeout (ADR-0692)
+
+The budget bounds the whole statement, planning included: a statement still being parsed, bound or planned when the deadline passes (or a host cancel arrives) is stopped the same way and returns the same error, not only one that is executing (ADR-0979).
 
 `relate_conn_set_statement_timeout(conn, timeout_ms, &err)` bounds each
 following statement on one connection. A statement still running past its
@@ -678,8 +704,18 @@ plan.
   (ADR-0893) — `0` beside a nonzero `value_scan` or `companion` being the
   score-first decline; the packed
   matrix was deleted, ADR-0786), `fulltext_scan` (`{postings_read,
-  docs_scored, corpus_warm, corpus_built}` — the fulltext scans' work facts,
-  ADR-0897), `combine` (`{fused_entries, fused_bytes, sources: [{source,
+  docs_scored, corpus_warm, corpus_built, corpus_cold, corpus_rebuilt,
+  corpus_statement_built, corpus_delta, corpus_documents, build_enumerate_ms,
+  build_read_tokenize_ms, build_assemble_ms}` — the fulltext scans' work
+  facts and how the corpus was served, ADR-0897, ADR-0930, ADR-0973: `corpus_built` is
+  the derived sum of the three build outcomes; `corpus_cold` is
+  the first build of an index in the shared cache, `corpus_rebuilt` a rebuild
+  after a write, `corpus_statement_built` a build the statement ran because the
+  shared cache could not serve its snapshot, `corpus_delta` an exact-term hit
+  ranked from the stale cached corpus plus the documents edited since it was
+  built (no build ran); `corpus_documents` and the three
+  `build_*_ms` phase times cover those builds and are `0` when none ran, a
+  build that ran never reports a `0` phase), `combine` (`{fused_entries, fused_bytes, sources: [{source,
   kind, index, candidates, vector_scan | fulltext_scan}]}` — on a `COMBINE`
   operator, one entry per source: `source` is the dot-joined 0-based path
   (`"1.0"` for the first source of the nested `COMBINE` that is the outer

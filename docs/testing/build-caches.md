@@ -107,7 +107,10 @@ not once per job:
 
 | Key | Jobs | Profile |
 | --- | --- | --- |
-| `dev` | `test` (3 shards), `feature-bundles`, `python`, `relate-bolt`, `relate-clients`, `npm-smoke`, `loadtest-smoke` | dev (`CARGO_PROFILE_DEV_DEBUG=line-tables-only` in every member so the restored cache is fingerprint-compatible — the trim `test` already needed for disk) |
+| `test-<shard>-v1` | `test` (one key per shard: light, engine, storage, examples) | the test profile of that shard's own packages (full codegen). Saved only from `main`, workspace crates not cached (a fresh checkout's mtimes rebuild them regardless, ADR-0331). Before this the shards restored the shared `dev` entry, which `main-compiles` (`cargo check`, metadata-only artifacts) won on the cold-miss race, so every test lane reported a cache hit and still recompiled all ~184 dependencies |
+| `check-v1` | `main-compiles`, `merge-compiles` | `cargo check` of the workspace; saved only from `main`, restored by the merge-compile check on PRs |
+| `dev` | `feature-bundles`, `python`, `relate-bolt`, `relate-clients`, `npm-smoke` | dev (`CARGO_PROFILE_DEV_DEBUG=line-tables-only` in every member so the restored cache is fingerprint-compatible — the trim `test` already needed for disk) |
+| `smoke` | `loadtest-smoke` | dev profile plus the test profile of `relate-datasets` (`[profile.test] opt-level = 1`): a family of its own because the shared `dev` key is saved by whichever lane wins the cold race, and no other lane builds these artifacts |
 | `release` | `stack-release`, `doc-examples`, `notebook` | release |
 | `corpus` | `corpus` (merged TCK + CIP-eval, ADR-0252) | corpus (pre-existing, ADR-0212) |
 | `os-filesystem`, `os-surface` | the Windows lanes | pre-existing per-lane keys |
@@ -134,11 +137,29 @@ service is down, the preamble probes the backend with a server start first
 and exports `RUSTC_WRAPPER` only on success — on an outage the lanes compile
 uncached instead of going red (ADR-0331).
 
+**sccache status (measured).** The paragraph above describes the mechanism.
+The preamble's `sccache` input is now **off by default**: on the Linux host
+lanes the Actions cache service never served it. Every one of 46 Test jobs
+failed the backend probe, and a measurement draft that gave the Draft smoke
+lane the Swift lane's token step still saw 412 compile requests with 0 hits,
+320 misses and 108 write errors on the `linux-4-core-x86` runner (a warm
+re-run took 5m40s, no gain). It is on only where hits are measured: the Swift
+lane (1,128 requests, 1,035 hits, 0 misses, 0 write errors; the job takes
+about 4 minutes against about 30 without it) and the release workflow's
+macOS legs, which keep their explicit `sccache: "true"` until measured. A lane
+that wants it sets the input and, on a runner that needs it, the Swift lane's
+cache-service step. The rust-cache restore on the Linux lanes is the compile
+cache now.
+
 Trade-off to watch: a shared key means last-saver-wins per `Cargo.lock`
 hash, so jobs with divergent feature sets partially recompile after a save
 from a different member — still strictly better than the per-job cold
 starts they replace. If the `dev` entry churns against the repo's 10 GB
 cache pool, split the family rather than reverting to per-job keys.
+
+### The Sonic stage image
+
+`build-sonic-rust` (`.sonic/ci.yml`) used to `docker build` the stage image in every job (about 72 s: apt, rustup, nextest). The `gosonic` action now restores it from the Actions cache, keyed `sonic-rust-image-v1-<hash of the Dockerfile and the two scripts it mounts>`, loads it, and the stage skips its build when the loaded image's `relate.inputs` label equals that hash (the same check protects a local run from a stale image). Only a push to the default branch saves the entry (`docker save | zstd`); PRs read. The host-side mold apt install is skipped for these lanes (`mold-install: false`): the RUSTFLAGS line that feeds the cache env hash is still exported, the package is the container's own. The host toolchain stays: its `rustc -vV` is part of the rust-cache key.
 
 ### The `prebuild` handoff — removed (LABS-310 round 3)
 
@@ -291,6 +312,36 @@ cold-compiled the full dependency tree per release.
   the second release onward (each release's `Cargo.lock` version bump
   rotates the rust-cache lock-hash — the stale-generation restore plus
   sccache is the expected warm shape, same as the shared-key families).
+
+### Who writes a cache entry: PRs read, main writes
+
+A cache entry belongs to the ref that saved it, and a pull request restores
+`main`'s entries but not another PR's. When `Cargo.lock` changes, the key
+changes: `main` and every PR in flight start cold together, and each saves
+its own copy of the same entry. Lock changes land about three times a day, so
+each one costs `(1 + PRs in flight)` copies of the entry until LRU removes
+them. On 2026-12-21 the repository held 11.6 GB against GitHub's 10 GB limit;
+the seven open PR refs held 4.7 GB of it, 3.3 GB of that four extra copies of
+the 0.82 GB `smoke-v1` entry and 1.1 GB the PRs' own sccache objects.
+
+The rule for a shared-key lane: **PRs read, main writes.**
+
+- Every rust-cache step saves only on the default branch: `setup-rust-ci`'s
+  shared and plain variants set `save-if` to a default-branch check (combined
+  with `cache-save-if-cold-only` for the shared one), and so do the nightly and
+  lab workflows' own steps. A PR in the window before `main` has saved is cold
+  once, as before. The guard `scripts/check_cache_save_main_only.py` (the
+  zizmor workflow, `make verify-local`) fails any rust-cache step without that
+  `save-if`, any `actions/cache/save` without a default-branch `if`, and any
+  combined `actions/cache` in a pull-request workflow. Why: an entry saved from
+  a pull request is scoped to `refs/pull/N/merge`, only that PR can read it,
+  and it still counts against the 10 GB pool, where it evicts what `main`
+  saved (measured: 12.85 GB of a 15.6 GB pool was PR-scoped, 61 entries of
+  300-480 MB each).
+- The Swift lane sets `SCCACHE_GHA_RW_MODE=READ_ONLY` on `pull_request`: a PR
+  reads `main`'s warm objects and writes none. Its own re-run no longer hits
+  objects the first run wrote; the PR that introduced this records that cost.
+- 
 
 ### The Swift lane
 

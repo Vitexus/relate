@@ -2,83 +2,12 @@
 //! label/equality candidate sets, the residual scan, and the plan-time
 //! cardinality reads. A sibling of `index.rs`.
 
-use std::ops::ControlFlow;
-
 use super::declared::intersect_acc;
 use super::index_postings::EqualityRoute;
+use super::prop_store::StoreConsult;
+use super::recheck::RecheckSpec;
 use super::*;
-
-/// The fixed half of an equality re-check walk — what every examined
-/// candidate is re-verified against, and the cap contract — bundled so
-/// the walk ([`RecheckWalk`]) reads one context per candidate.
-pub(in crate::graph) struct RecheckSpec<'a> {
-    /// Every pattern label and property, re-applied per candidate by
-    /// [`Graph::node_matches`].
-    pub(in crate::graph) labels: &'a [String],
-    pub(in crate::graph) props: &'a BTreeMap<String, Value>,
-    /// The snapshot the re-check verifies against.
-    pub(in crate::graph) ts: u64,
-    /// The capped contract's stop: `Break` at the first `cap + 1`
-    /// matches ([`Graph::lookup_nodes_upto_at`]); `None` never breaks.
-    pub(in crate::graph) cap: Option<usize>,
-}
-
-/// Resolved interned pattern half of an equality re-check: interned label ids
-/// and property key-value pairs (`(kid, value)`). `None` when any sought label
-/// or property key is absent from the interner (fail-closed).
-type ResolvedRecheck<'a> = (Vec<u32>, Vec<(u32, &'a Value)>);
-
-/// One equality re-check walk over an id stream: the hits and the
-/// examined count, carrying the shared per-candidate body (count the
-/// read, re-verify the snapshot with the canonical node predicate,
-/// record the hit, stop at the cap) and the closing count-and-sort.
-/// The caller supplies only the stream — a label bucket, a declared
-/// posting walk, or a lazy posting bucket — visiting each id through
-/// [`Self::visit`] and taking the answer from [`Self::finish`].
-pub(in crate::graph) struct RecheckWalk<'a, 'g> {
-    graph: &'g Graph,
-    spec: &'a RecheckSpec<'a>,
-    resolved: Option<ResolvedRecheck<'a>>,
-    matched: Vec<NodeId>,
-    examined: u64,
-}
-
-impl RecheckWalk<'_, '_> {
-    /// One examined candidate — the shared body; `Break` at the cap.
-    pub(in crate::graph) fn visit(&mut self, id: NodeId) -> ControlFlow<()> {
-        self.examined += 1;
-        let hit = self.resolved.as_ref().is_some_and(|(lids, kvs)| {
-            self.graph.raw_node_matches_kvs(id, lids, kvs, self.spec.ts)
-        });
-        if hit {
-            self.matched.push(id);
-        }
-        if self.spec.cap.is_some_and(|cap| self.matched.len() > cap) {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    }
-
-    /// The closing half: count the reads, sort the hits.
-    pub(in crate::graph) fn finish(self) -> Vec<NodeId> {
-        crate::ctx::count_node_reads(self.examined);
-        let mut matched = self.matched;
-        matched.sort_unstable();
-        matched
-    }
-}
-
-/// Whether a candidate resolution consults the attached store: the
-/// ordinary path consults ([`StoreConsult::Consult`]); the equality
-/// serve's per-value fallback rides [`StoreConsult::Bypass`] because its
-/// one whole-list consult already asked and was declined — a typed
-/// policy, not a caller's bare bool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StoreConsult {
-    Consult,
-    Bypass,
-}
+use relate_names::PropKeyId;
 
 impl Graph {
     /// Approximate number of nodes carrying `label`: the label-index set
@@ -87,12 +16,12 @@ impl Graph {
     /// the store has never interned is 0.
     pub fn label_count(&self, label: &str) -> u64 {
         self.interner
-            .get_id(label)
+            .label_id(label)
             .map_or(0, |lid| self.label_count_by_id(lid))
     }
 
     /// [`Graph::label_count`] for an already-resolved label token id.
-    pub fn label_count_by_id(&self, lid: u32) -> u64 {
+    pub fn label_count_by_id(&self, lid: LabelId) -> u64 {
         self.indexes
             .label_index
             .get(&lid)
@@ -118,52 +47,6 @@ impl Graph {
         ts: u64,
     ) -> Option<Vec<NodeId>> {
         self.lookup_nodes_upto_at(labels, props, ts, None)
-    }
-
-    /// Single-property index lookup at `ts`, ascending and deduplicated: fast
-    /// path for a 1-label 1-property point seek that avoids `BTreeMap`,
-    /// `HashSet`, and `String` allocations when a declared range index covers
-    /// the pair.
-    pub(crate) fn lookup_single_prop_at(
-        &self,
-        label: &str,
-        key: &str,
-        value: &Value,
-        ts: u64,
-    ) -> Vec<NodeId> {
-        if value.is_null() || matches!(value, Value::Float(f) if f.is_nan()) {
-            return Vec::new();
-        }
-
-        let (Some(lid), Some(kid)) = (self.interner.get_id(label), self.interner.get_id(key))
-        else {
-            return Vec::new();
-        };
-
-        if !crate::group_key::identity_narrower_than_eq(value)
-            && GroupKey::for_property_index(value).is_some()
-            && self.indexes.range_pairs.contains_key(&(lid, kid))
-        {
-            if let Some(ids) = self.range_equality_ids(lid, kid, value) {
-                crate::ctx::count_node_reads(ids.len() as u64);
-                let mut out: Vec<NodeId> = ids
-                    .into_iter()
-                    .filter(|&id| self.raw_node_matches_kvs(id, &[lid], &[(kid, value)], ts))
-                    .collect();
-                if out.len() > 1 {
-                    out.sort_unstable();
-                    out.dedup();
-                }
-                return out;
-            }
-        }
-
-        self.lookup_nodes_at(
-            &[label.to_string()],
-            &BTreeMap::from([(key.to_string(), value.clone())]),
-            ts,
-        )
-        .unwrap_or_default()
     }
 
     /// [`Graph::lookup_nodes_at`] for a caller that only needs to know
@@ -203,7 +86,51 @@ impl Graph {
         if labels.len() == 1 && props.is_empty() {
             return Some(self.node_ids_with_label_at(&labels[0], ts));
         }
+        if labels.len() == 1 && props.len() == 1 {
+            let (key, value) = props.first_key_value().expect("len == 1");
+            if let Some(ids) =
+                self.lookup_single_prop_indexed_at(&labels[0], key, value, ts, cap, consult)
+            {
+                return Some(ids);
+            }
+            return self.node_candidates(labels, props, ts, cap, StoreConsult::Bypass);
+        }
         self.node_candidates(labels, props, ts, cap, consult)
+    }
+
+    /// Capped single-label, single-property equality seek at `ts`, ascending
+    /// and deduplicated: rides the zero-alloc indexed path first and falls
+    /// back to `node_candidates` only when no index or store covers the pair.
+    pub(crate) fn lookup_single_prop_upto_at(
+        &self,
+        label: &str,
+        key: &str,
+        value: &Value,
+        ts: u64,
+        cap: Option<usize>,
+    ) -> Vec<NodeId> {
+        if let Some(ids) = self.serve_single_prop_equality(label, key, value, ts, cap) {
+            return ids;
+        }
+        self.node_candidates(
+            &[label.to_string()],
+            &BTreeMap::from([(key.to_string(), value.clone())]),
+            ts,
+            cap,
+            StoreConsult::Bypass,
+        )
+        .expect("one label and one property never take node_candidates' both-empty arm")
+    }
+
+    /// Uncapped single-label, single-property equality seek at `ts`.
+    pub(crate) fn lookup_single_prop_at(
+        &self,
+        label: &str,
+        key: &str,
+        value: &Value,
+        ts: u64,
+    ) -> Vec<NodeId> {
+        self.lookup_single_prop_upto_at(label, key, value, ts, None)
     }
 
     /// The capped `=` / `IN` point seek over one property: the ids whose
@@ -246,7 +173,12 @@ impl Graph {
         // is consulted for the whole list, and whether a store decline
         // hands the CALLER the single scan — never a bool beside a
         // re-test of the same enum.
-        match self.values_equality_route(labels, key, values) {
+        // Single-label, single-value equality rides the zero-alloc path directly.
+        if labels.len() == 1 && values.len() == 1 {
+            return self.serve_single_prop_equality(&labels[0], key, &values[0], ts, Some(cap));
+        }
+        let route = self.values_equality_route(labels, key, values);
+        match route {
             EqualityRoute::Scan => {
                 if let Some(ids) = self.prop_store_equality(labels, key, values, ts, Some(cap)) {
                     return Some(ids);
@@ -303,7 +235,7 @@ impl Graph {
             // An uninterned label can match nothing.
             let ids = self
                 .interner
-                .get_id(label)
+                .label_id(label)
                 .and_then(|lid| self.indexes.label_index.get(&lid).map(|r| r.to_hash_set()))
                 .unwrap_or_default();
             intersect_acc(&mut acc, ids);
@@ -313,7 +245,7 @@ impl Graph {
 
     /// Index postings for a node lookup, or a finished answer when the
     /// index cannot serve the predicate.
-    fn node_candidates(
+    pub(in crate::graph) fn node_candidates(
         &self,
         labels: &[String],
         props: &BTreeMap<String, Value>,
@@ -394,65 +326,18 @@ impl Graph {
                 return Some(ids);
             }
         }
-        match route {
-            EqualityRoute::Postings => {
-                return Some(self.equality_postings_upto(labels, props, ts, cap));
-            }
-            EqualityRoute::Scan => {
-                return Some(self.scan_match(labels, props, ts, cap));
-            }
-            // A declared RANGE pair covers every sought property: the
-            // capped stream or the intersect loop below answers it.
-            EqualityRoute::Declared => {}
-        }
-        // A capped caller streams the shortest posting instead of
-        // building every posting's id set; a vanished pair (a concurrent
-        // `DROP INDEX`) falls to the scan below.
-        if let Some(cap) = cap {
-            return match self.range_equality_upto(labels, props, ts, cap) {
-                Some(ids) => Some(ids),
-                None => Some(self.scan_match(labels, props, ts, Some(cap))),
-            };
-        }
-        let mut acc: Option<HashSet<NodeId>> = None;
-        for (key, value) in props {
-            if GroupKey::for_property_index(value).is_none() {
-                return Some(Vec::new());
-            }
-            let Some(kid) = self.interner.get_id(key) else {
-                return Some(Vec::new());
-            };
-            let mut next: Option<HashSet<NodeId>> = None;
-            for label in labels {
-                let Some(lid) = self.interner.get_id(label) else {
-                    continue;
-                };
-                if !self.indexes.range_pairs.contains_key(&(lid, kid)) {
-                    continue;
-                }
-                let Some(ids) = self.range_equality_ids(lid, kid, value) else {
-                    return Some(self.scan_match(labels, props, ts, cap));
-                };
-                intersect_acc(&mut next, ids);
-            }
-            intersect_acc(&mut acc, next.unwrap_or_default());
-        }
-        // The declared pairs' accumulated postings, finished here: the
-        // shared re-check walk verifies each against the full predicate —
-        // the walk counts each examined posting itself, no cap on this
-        // arm (`cap: None` makes the walk's `Break` unreachable — the
-        // discard states it).
-        let spec = RecheckSpec {
-            labels,
-            props,
-            ts,
-            cap: None,
-        };
-        let mut walk = self.recheck_walk(&spec);
-        for id in acc.unwrap_or_default() {
-            let _ = walk.visit(id);
-        }
-        Some(walk.finish())
+        // One decision, one exit: the lazy postings, the scan, or the
+        // declared pairs' probe (the smallest posting streamed, every other
+        // key a membership test, the survivors re-checked). A vanished
+        // declared pair (a concurrent `DROP INDEX`) falls to the scan.
+        Some(match route {
+            EqualityRoute::Postings => self.equality_postings_upto(labels, props, ts, cap),
+            EqualityRoute::Scan => self.scan_match(labels, props, ts, cap),
+            EqualityRoute::Declared => match self.range_equality_upto(labels, props, ts, cap) {
+                Some(ids) => ids,
+                None => self.scan_match(labels, props, ts, cap),
+            },
+        })
     }
 
     /// Whether a keyed node lookup on `(labels, props)` is answered by
@@ -474,8 +359,10 @@ impl Graph {
     /// The label half of [`Self::node_matches`]: the node carries every one
     /// of `labels`. The overlay's scratch merge asks it too, so one
     /// containment rule serves the committed and the scratch side.
-    pub(crate) fn node_carries_labels(n: &Node, labels: &[String]) -> bool {
-        labels.iter().all(|l| n.labels().iter().any(|x| x == l))
+    pub(crate) fn node_carries_labels<S: AsRef<str>>(n: &Node, labels: &[S]) -> bool {
+        labels
+            .iter()
+            .all(|l| n.labels().iter().any(|x| x == l.as_ref()))
     }
 
     /// The canonical node-predicate for a label/property seek: every
@@ -501,31 +388,6 @@ impl Graph {
             })
     }
 
-    /// Begin one equality re-check walk over `spec` — the shared
-    /// per-candidate body and the closing count-and-sort behind
-    /// [`RecheckWalk`], the form every re-checking site (the scan tail,
-    /// both equality serves, the `Indexed` arm's posting re-check)
-    /// reads.
-    pub(in crate::graph) fn recheck_walk<'a>(
-        &self,
-        spec: &'a RecheckSpec<'a>,
-    ) -> RecheckWalk<'a, '_> {
-        let lids = self.intern_labels(spec.labels);
-        let kvs: Option<Vec<(u32, &'a Value)>> = spec
-            .props
-            .iter()
-            .map(|(k, v)| self.interner.get_id(k).map(|kid| (kid, v)))
-            .collect();
-        let resolved = lids.zip(kvs);
-        RecheckWalk {
-            graph: self,
-            spec,
-            resolved,
-            matched: Vec::new(),
-            examined: 0,
-        }
-    }
-
     /// The interned pattern label with the smallest label-index bucket —
     /// the one bucket a label-conjunction scan or a postings serve
     /// streams, so a serve never examines more nodes than the scan it
@@ -533,12 +395,15 @@ impl Graph {
     /// fail-closed rule: no node carries it, so the whole label
     /// conjunction matches nothing) or `labels` is empty — the answer
     /// both shapes give then.
-    fn smallest_bucket_from_lids(&self, lids: impl IntoIterator<Item = u32>) -> Option<u32> {
+    fn smallest_bucket_from_lids(
+        &self,
+        lids: impl IntoIterator<Item = LabelId>,
+    ) -> Option<LabelId> {
         lids.into_iter()
             .min_by_key(|lid| self.label_count_by_id(*lid))
     }
 
-    pub(crate) fn smallest_interned_bucket(&self, labels: &[String]) -> Option<u32> {
+    pub(crate) fn smallest_interned_bucket(&self, labels: &[String]) -> Option<LabelId> {
         self.smallest_bucket_from_lids(self.intern_labels(labels)?)
     }
 
@@ -548,10 +413,10 @@ impl Graph {
     pub(crate) fn smallest_interned_pattern_bucket<T>(
         &self,
         labels: &[(relate_names::SmallName, T)],
-    ) -> Option<u32> {
-        let lids: Option<Vec<u32>> = labels
+    ) -> Option<LabelId> {
+        let lids: Option<Vec<LabelId>> = labels
             .iter()
-            .map(|(label, _)| label.with_str(|s| self.interner.get_id(s)))
+            .map(|(label, _)| label.with_str(|s| self.interner.label_id(s)))
             .collect();
         self.smallest_bucket_from_lids(lids?)
     }
@@ -561,31 +426,14 @@ impl Graph {
     /// label conjunction matches nothing. The one spelling of the rule
     /// the keyed lookup's label-only arm, the shortest-bucket choice,
     /// and `finish_ids`' re-check all read.
-    pub(in crate::graph) fn intern_labels(&self, labels: &[String]) -> Option<Vec<u32>> {
-        labels.iter().map(|l| self.interner.get_id(l)).collect()
-    }
-
-    /// Raw-version per-candidate re-check against multiple properties: true when
-    /// `id` has a visible version at `ts` carrying every label in `lids` and every
-    /// property in `kvs` passing `have.eq_non_null(v)`.
-    pub(in crate::graph) fn raw_node_matches_kvs(
+    pub(in crate::graph) fn intern_labels(
         &self,
-        id: NodeId,
-        lids: &[u32],
-        kvs: &[(u32, &Value)],
-        ts: u64,
-    ) -> bool {
-        self.nodes.get(&id).is_some_and(|vers| {
-            visible_version(&vers, ts).is_some_and(|ver| {
-                ver.live.has_labels(lids)
-                    && kvs.iter().all(|(kid, v)| {
-                        ver.live
-                            .props
-                            .get(*kid)
-                            .is_some_and(|have| have.eq_non_null(v))
-                    })
-            })
-        })
+        labels: &[impl AsRef<str>],
+    ) -> Option<Vec<LabelId>> {
+        labels
+            .iter()
+            .map(|l| self.interner.label_id(l.as_ref()))
+            .collect()
     }
 
     /// Raw-version per-candidate re-check shared by [`Self::finish_ids`] and
@@ -594,22 +442,37 @@ impl Graph {
     pub(in crate::graph) fn raw_node_matches(
         &self,
         id: NodeId,
-        lids: &[u32],
-        kid: u32,
+        lids: &[LabelId],
+        kid: PropKeyId,
         ts: u64,
         pred: &impl Fn(&Value) -> bool,
     ) -> bool {
-        self.nodes.get(&id).is_some_and(|vers| {
-            visible_version(&vers, ts).is_some_and(|ver| {
-                ver.live.has_labels(lids) && ver.live.props.get(kid).is_some_and(pred)
-            })
-        })
+        self.raw_node_value(id, lids, kid, ts)
+            .is_some_and(|value| pred(&value))
+    }
+
+    /// The `kid` value of `id`'s version visible at `ts`, when that version
+    /// carries every label in `lids` and the property: the value-returning
+    /// form of [`Self::raw_node_matches`] for a caller that classifies by it.
+    pub(in crate::graph) fn raw_node_value(
+        &self,
+        id: NodeId,
+        lids: &[LabelId],
+        kid: PropKeyId,
+        ts: u64,
+    ) -> Option<Value> {
+        let vers = self.nodes.get(&id)?;
+        let ver = visible_version(&vers, ts)?;
+        if !ver.live.has_labels(&self.interner, lids) {
+            return None;
+        }
+        ver.live.props.view().get(kid).map(|v| v.to_owned())
     }
 
     /// Re-check each posted candidate against the snapshot at `ts`: the
     /// visible version must carry every pattern label and a `key` value
     /// that satisfies `pred`. Reads the raw version — interned label ids
-    /// and the one-slot `CompactProps::get` — never `node_at`, which
+    /// and the one-slot `PropsView::get` — never `node_at`, which
     /// materializes the full property map per candidate (the profile-hot
     /// `to_map` path, ADR-0033; LABS-853). The raw-version member of the
     /// recheck family (beside [`RecheckWalk`]'s materializing form): the
@@ -627,7 +490,7 @@ impl Graph {
         // Every stored label and key was interned before its version
         // committed, so a pattern label or key the interner never saw is
         // carried by no node: nothing survives the re-check.
-        let (Some(lids), Some(kid)) = (self.intern_labels(labels), self.interner.get_id(key))
+        let (Some(lids), Some(kid)) = (self.intern_labels(labels), self.interner.key_id(key))
         else {
             return Vec::new();
         };
@@ -655,14 +518,14 @@ impl Graph {
     ) -> Vec<NodeId> {
         // One probe per examined node: counted, so a scan that finds few
         // matches in a large bucket reports the reads it performed —
-        // the shared walk body ([`Self::recheck_walk`]).
-        let spec = RecheckSpec {
+        // the shared walk body ([`RecheckSpec::walk`]).
+        let mut walk = RecheckSpec {
             labels,
             props,
             ts,
             cap,
-        };
-        let mut walk = self.recheck_walk(&spec);
+        }
+        .walk(self);
         // The id stream, one shape for both patterns: every node for a
         // label-less pattern, else the shortest interned label bucket —
         // its ids copied under one short guard and visited outside it,
@@ -705,155 +568,5 @@ impl Graph {
         ts: u64,
     ) -> Option<Vec<NodeId>> {
         self.lookup_text_prefix(labels, key, prefix, ts)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use relate_core::Value;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn recheck_walk_matches_node_matches_identically() {
-        let g = Graph::default();
-        g.begin_write().unwrap();
-        // Matching node
-        let n_match = g
-            .create_node(
-                vec!["A".into(), "B".into()],
-                BTreeMap::from([
-                    ("num".into(), Value::Int(1)),
-                    ("name".into(), Value::String("alice".into())),
-                    ("extra".into(), Value::Int(99)),
-                ]),
-            )
-            .unwrap();
-        // Matching node with float 1.0 (numeric equivalence: 1 == 1.0)
-        let n_float = g
-            .create_node(
-                vec!["A".into(), "B".into()],
-                BTreeMap::from([
-                    ("num".into(), Value::Float(1.0)),
-                    ("name".into(), Value::String("alice".into())),
-                ]),
-            )
-            .unwrap();
-        // Missing label ("B")
-        let n_miss_label = g
-            .create_node(
-                vec!["A".into()],
-                BTreeMap::from([
-                    ("num".into(), Value::Int(1)),
-                    ("name".into(), Value::String("alice".into())),
-                ]),
-            )
-            .unwrap();
-        // Missing property ("name")
-        let n_miss_prop = g
-            .create_node(
-                vec!["A".into(), "B".into()],
-                BTreeMap::from([("num".into(), Value::Int(1))]),
-            )
-            .unwrap();
-        // Non-matching property value
-        let n_wrong_val = g
-            .create_node(
-                vec!["A".into(), "B".into()],
-                BTreeMap::from([
-                    ("num".into(), Value::Int(2)),
-                    ("name".into(), Value::String("alice".into())),
-                ]),
-            )
-            .unwrap();
-        // Deleted node
-        let n_deleted = g
-            .create_node(
-                vec!["A".into(), "B".into()],
-                BTreeMap::from([
-                    ("num".into(), Value::Int(1)),
-                    ("name".into(), Value::String("alice".into())),
-                ]),
-            )
-            .unwrap();
-        g.commit_write();
-
-        g.begin_write().unwrap();
-        g.delete_node(n_deleted, true).unwrap();
-        g.commit_write();
-
-        let ts = g.commit_ts();
-        let all_candidates = vec![
-            n_match,
-            n_float,
-            n_miss_label,
-            n_miss_prop,
-            n_wrong_val,
-            n_deleted,
-        ];
-
-        let test_cases: Vec<(Vec<String>, BTreeMap<String, Value>)> = vec![
-            (
-                vec!["A".into(), "B".into()],
-                BTreeMap::from([
-                    ("num".into(), Value::Int(1)),
-                    ("name".into(), Value::String("alice".into())),
-                ]),
-            ),
-            // Pattern has label never interned in graph
-            (
-                vec!["UnknownLabel".into()],
-                BTreeMap::from([("num".into(), Value::Int(1))]),
-            ),
-            // Pattern has property key never interned in graph
-            (
-                vec!["A".into()],
-                BTreeMap::from([("unknown_key".into(), Value::Int(1))]),
-            ),
-            // Empty labels and empty properties (matches all live nodes)
-            (vec![], BTreeMap::new()),
-            // Only labels
-            (vec!["A".into()], BTreeMap::new()),
-            // Only properties
-            (
-                vec![],
-                BTreeMap::from([("name".into(), Value::String("alice".into()))]),
-            ),
-            // Property with Null sought (should match nothing since null is never eq_non_null)
-            (
-                vec!["A".into()],
-                BTreeMap::from([("num".into(), Value::Null)]),
-            ),
-        ];
-
-        for (labels, props) in test_cases {
-            let spec = RecheckSpec {
-                labels: &labels,
-                props: &props,
-                ts,
-                cap: None,
-            };
-            let mut walk = g.recheck_walk(&spec);
-            for &id in &all_candidates {
-                let _ = walk.visit(id);
-            }
-            let walk_hits = walk.finish();
-
-            let mut eager_hits = Vec::new();
-            for &id in &all_candidates {
-                if let Some(n) = g.node_at(id, ts) {
-                    if Graph::node_matches(&n, &labels, &props) {
-                        eager_hits.push(id);
-                    }
-                }
-            }
-            eager_hits.sort_unstable();
-
-            assert_eq!(
-                walk_hits, eager_hits,
-                "mismatch for labels={:?}, props={:?}",
-                labels, props
-            );
-        }
     }
 }

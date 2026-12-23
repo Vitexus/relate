@@ -4,6 +4,7 @@
 //! Cypher; helpers that touch only `Graph` APIs live here, beside the
 //! graph's own `tests.rs`.
 
+use relate_names::RelTypeId;
 use std::collections::BTreeMap;
 
 use relate_core::{Node, NodeId, RelId, Relationship, Temporal, Value};
@@ -11,6 +12,31 @@ use relate_core::{Node, NodeId, RelId, Relationship, Temporal, Value};
 use super::adjacency::AdjSide;
 use super::Graph;
 use crate::adjacency::COMPACTION_DELTA_FLOOR;
+
+/// Single-property `{n: n}` map used by chain and adjacency accounting tests.
+pub(crate) fn props(n: i64) -> BTreeMap<String, Value> {
+    BTreeMap::from([("n".into(), Value::Int(n))])
+}
+
+/// The estimate-then-apply oracle charge-exactness tests run: the estimate
+/// equals the charge the apply lands, the recount agrees with the used bytes,
+/// and the delete spill is reported on its own.
+pub(crate) fn step_matches_charge(g: &Graph, ops: Vec<crate::redo::RedoOp>, spill: bool) {
+    let ops_dbg = format!("{ops:?}");
+    // Pin the pre-commit snapshot so the exactness oracle measures the
+    // conservative pinned worst case that `estimate_redo_delta` prices.
+    let _pin = (g.commit_ts() > 0).then(|| g.pin_now().unwrap());
+    let before = g.used_bytes();
+    let estimate = g.estimate_redo_delta(&ops);
+    g.apply_redo(ops, g.commit_ts() + 1).unwrap();
+    assert_eq!(g.used_bytes(), g.accounted_bytes());
+    assert_eq!(
+        g.used_bytes() as i64 - before as i64,
+        estimate.total,
+        "{ops_dbg}"
+    );
+    assert_eq!(estimate.spill > 0, spill, "{ops_dbg}");
+}
 
 /// One node carrying `labels` and `props`, inside the caller's open
 /// write — the one seeding primitive every suite's seeder reads:
@@ -107,7 +133,7 @@ pub(crate) fn endpoints(g: &Graph) -> (NodeId, NodeId) {
 /// [`COMPACTION_DELTA_FLOOR`] committed `:T` rels of ascending `ts` between
 /// two fresh [`endpoints`], folded by the checkpoint GC so the chunk seals.
 /// Returns the endpoints, the rel ids in creation order, and `:T`'s type id.
-pub(crate) fn folded_floor_chunk(g: &Graph) -> (NodeId, NodeId, Vec<RelId>, u32) {
+pub(crate) fn folded_floor_chunk(g: &Graph) -> (NodeId, NodeId, Vec<RelId>, RelTypeId) {
     let (a, b) = endpoints(g);
     let mut ids = Vec::new();
     g.begin_write().unwrap();
@@ -123,7 +149,7 @@ pub(crate) fn folded_floor_chunk(g: &Graph) -> (NodeId, NodeId, Vec<RelId>, u32)
         );
     }
     g.commit_write();
-    let type_id = g.interner.get_id("T").unwrap();
+    let type_id = g.interner.rel_type_id("T").unwrap();
     g.gc_versions();
     (a, b, ids, type_id)
 }
@@ -248,14 +274,14 @@ pub(crate) fn adversarial_multigraph(each: usize) -> AdversarialMultigraph {
     (g, nodes, rels)
 }
 
-/// The first node id the store will not place in a dense slot array for
-/// `slot` — the side-map boundary, advanced on the store's own
-/// [`SpanPlacement`](crate::memory::SpanPlacement) policy, never a use-site
-/// re-split of it.
+/// The first node id the store will not place in a dense or paged slot array
+/// for `slot` — the side-map boundary, advanced past both [`SpanPlacement`]
+/// (sealed span table) and [`ID_MAX_PAGED_IDS`] (paged `IdVec`).
 pub(crate) fn first_side_map_id(slot: u64) -> i64 {
     let mut id = 1i64;
     while crate::memory::SpanPlacement::classify(0, usize::try_from(id).unwrap(), slot)
         != crate::memory::SpanPlacement::SideEntry
+        || usize::try_from(id).unwrap() < crate::memory::ID_MAX_PAGED_IDS
     {
         id = id.saturating_mul(2);
     }
@@ -298,7 +324,7 @@ pub(crate) fn out_of_window_local_datetime() -> Value {
 
 /// The length of `node`'s sealed chunk for `type_id` on one side — the one
 /// spelling of "the sealed region must exist, read its chunk".
-pub(super) fn sealed_chunk_len(side: &AdjSide<'_>, node: NodeId, type_id: u32) -> usize {
+pub(super) fn sealed_chunk_len(side: &AdjSide<'_>, node: NodeId, type_id: RelTypeId) -> usize {
     side.sealed()
         .region(node)
         .expect("the node has a sealed region")

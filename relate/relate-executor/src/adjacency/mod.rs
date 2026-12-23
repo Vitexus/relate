@@ -26,7 +26,7 @@
 //! range dead; arena compaction rides the checkpoint fold
 //! ([`SealedArena::compact`]).
 
-mod bitpack;
+pub(crate) mod bitpack;
 mod codec;
 mod delta;
 #[cfg(test)]
@@ -38,7 +38,6 @@ pub(crate) use self::delta::{
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::mem::size_of;
 
 use relate_core::RelId;
 
@@ -47,7 +46,6 @@ use relate_core::RelId;
 /// a consumer engages it).
 #[cfg(test)]
 pub(crate) use self::pages::{decode_block, decode_ranged, encode_block, zone_maps};
-use crate::memory::vec_growth;
 
 /// A never-sealed chunk seals only when its delta reaches this hop count
 /// (ADR-0551: the measured knee of the cutoff sweep).
@@ -80,27 +78,52 @@ pub(crate) const PHYSICAL_READ_TS: u64 = 0;
 mod arena;
 mod span_table;
 
-#[cfg(test)]
-pub(crate) use self::arena::with_arena_wall;
 pub(crate) use self::arena::{
-    arena_admits, hop_count, streams_admit, tombstone_bucket_stride, ArenaReadGuard, Entry,
-    SealedArena, SealedRegion, SealedStream, Supersede, Tombstone, TombstoneColumn,
+    arena_admits, entry_column_growth, hop_count, streams_admit, tombstone_slots_heap,
+    ArenaReadGuard, SealedArena, SealedRegion, SealedStream, Supersede, Tombstone,
 };
+#[cfg(test)]
+pub(crate) use self::arena::{tombstone_bucket_stride, with_arena_wall, Entry, TombstoneColumn};
 pub(crate) use self::span_table::{span_stride, MAX_SPAN_TYPES};
 
-/// Bytes the entry array and its tombstone column gain from `added` new
-/// entries, at the lengths `entries`/`tombstones` hold now.
-pub(crate) fn entry_column_growth(entries: usize, tombstones: usize, added: usize) -> u64 {
-    vec_growth(entries, added, size_of::<Entry>() as u64)
-        + vec_growth(tombstones, added, size_of::<TombstoneColumn>() as u64)
-}
+use std::ops::ControlFlow;
 
-/// Floor bytes one fresh joining chunk brings besides the entry-column growth:
-/// its tombstone slots (the zero-hop stream appends no arena bytes, ADR-0599).
-/// The apply path is `tombstone_deleted` on a never-sealed type, so the
-/// admission estimate needs the same term.
-pub(crate) fn fresh_sealed_chunk_floor_bytes(tombstone_count: usize) -> u64 {
-    crate::memory::id_map_heap(tombstone_count, tombstone_bucket_stride())
+/// Merge a delta chunk and a decoded sealed chunk in `cmp_ts_desc` order,
+/// resuming from `(delta_idx, sealed_idx)` and stopping early if `f` returns `ControlFlow::Break(())`.
+pub(crate) fn merge_chunk_from(
+    delta: Option<&DeltaChunk>,
+    sealed: &[Hop],
+    delta_idx: &mut usize,
+    sealed_idx: &mut usize,
+    mut f: impl FnMut(Hop) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    // A missing delta chunk (a type whose hops all sealed away) is the
+    // empty hop slice: the sealed stream still reads, merged against
+    // nothing.
+    let (delta, delta_absent): (&[AdjHop], u32) =
+        delta.map_or((&[], 0), |c| (&c.hops, c.absent_len()));
+    while *delta_idx < delta.len() && *sealed_idx < sealed.len() {
+        let d_hop = resolve(delta, delta_absent, *delta_idx);
+        let s_hop = sealed[*sealed_idx];
+        if cmp_ts_desc(&s_hop, &d_hop) == Ordering::Less {
+            *sealed_idx += 1;
+            f(s_hop)?;
+        } else {
+            *delta_idx += 1;
+            f(d_hop)?;
+        }
+    }
+    while *delta_idx < delta.len() {
+        let d_hop = resolve(delta, delta_absent, *delta_idx);
+        *delta_idx += 1;
+        f(d_hop)?;
+    }
+    while *sealed_idx < sealed.len() {
+        let s_hop = sealed[*sealed_idx];
+        *sealed_idx += 1;
+        f(s_hop)?;
+    }
+    ControlFlow::Continue(())
 }
 
 /// Merge a delta chunk — its raw hop slice and presence boundary derived
@@ -108,28 +131,12 @@ pub(crate) fn fresh_sealed_chunk_floor_bytes(tombstone_count: usize) -> u64 {
 /// travels split — and a decoded sealed chunk in `cmp_ts_desc` order. Both
 /// inputs are already sorted; on a tie the delta hop goes first.
 pub(crate) fn merge_chunk(delta: Option<&DeltaChunk>, sealed: &[Hop], mut f: impl FnMut(Hop)) {
-    // A missing delta chunk (a type whose hops all sealed away) is the
-    // empty hop slice: the sealed stream still reads, merged against
-    // nothing.
-    let (delta, delta_absent): (&[AdjHop], u32) =
-        delta.map_or((&[], 0), |c| (&c.hops, c.absent_len()));
-    let (mut i, mut j) = (0, 0);
-    while i < delta.len() && j < sealed.len() {
-        if cmp_ts_desc(&sealed[j], &resolve(delta, delta_absent, i)) == Ordering::Less {
-            f(sealed[j]);
-            j += 1;
-        } else {
-            f(resolve(delta, delta_absent, i));
-            i += 1;
-        }
-    }
-    while i < delta.len() {
-        f(resolve(delta, delta_absent, i));
-        i += 1;
-    }
-    for hop in &sealed[j..] {
-        f(*hop);
-    }
+    let mut delta_idx = 0;
+    let mut sealed_idx = 0;
+    let _ = merge_chunk_from(delta, sealed, &mut delta_idx, &mut sealed_idx, |hop| {
+        f(hop);
+        ControlFlow::Continue(())
+    });
 }
 
 /// Drop the hops whose tombstone stamp is at or below `horizon`, from the

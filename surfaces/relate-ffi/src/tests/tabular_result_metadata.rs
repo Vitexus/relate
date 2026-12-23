@@ -1,5 +1,7 @@
+use crate::abi::relate_status;
+use crate::params::{relate_params_free, relate_params_new, relate_params_put_int};
 use crate::result::*;
-use crate::support::{run, Session};
+use crate::support::{run, run_any, run_classify, run_query, text, Session};
 use std::ffi::CStr;
 use std::ptr;
 
@@ -31,6 +33,7 @@ unsafe fn result_plan_json(result: *mut relate_query_result) -> serde_json::Valu
 /// type on an EXPLAIN (ADR-0162): `EXPLAIN CREATE (n)` classifies `w`, and
 /// EXPLAIN never executes — a follow-up MATCH shows the node was not created.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_explain_create_reports_write_type_without_creating() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
@@ -56,6 +59,7 @@ fn ffi_explain_create_reports_write_type_without_creating() {
 /// notifications (ADR-0381 + ADR-0363), joined by operator id: an agent
 /// reads the diagnosis and the action beside it.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_result_plan_json_warnings_carry_the_remedy() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
@@ -101,6 +105,7 @@ fn ffi_result_plan_json_warnings_carry_the_remedy() {
 /// (ADR-0117 §7): a USE-routed statement resolves to its USE target while
 /// the session namespace stays `neo4j` for unrouted statements.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_result_namespace_reports_resolved_not_session_namespace() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
@@ -129,10 +134,13 @@ fn ffi_result_namespace_reports_resolved_not_session_namespace() {
 /// The metadata accessors follow the result-accessor contract: a NULL
 /// result yields NULL.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_result_metadata_accessors_null_safe() {
     // SAFETY: passing NULL exercises the documented null contract.
     unsafe {
         assert!(relate_result_query_type(ptr::null_mut()).is_null());
+        assert_eq!(relate_result_is_write_routed(ptr::null_mut()), 0);
+        assert!(relate_result_plan_cache(ptr::null_mut()).is_null());
         assert!(relate_result_namespace(ptr::null_mut()).is_null());
         assert!(relate_result_notifications(ptr::null_mut()).is_null());
     }
@@ -145,6 +153,7 @@ fn ffi_result_metadata_accessors_null_safe() {
 /// plain run derives no notifications and returns the empty array `[]`; the
 /// string stays result-owned and readable until the result is destroyed.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_result_notifications_explain_carries_cartesian_product() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
@@ -204,6 +213,7 @@ fn ffi_result_notifications_explain_carries_cartesian_product() {
 /// elapsed (ADR-0221): finite and non-negative on a real statement, `0.0`
 /// on a NULL result per the accessor contract.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_result_elapsed_ms_is_engine_stamped_and_null_safe() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
@@ -226,6 +236,7 @@ fn ffi_result_elapsed_ms_is_engine_stamped_and_null_safe() {
 /// elapsed: each finite and non-negative, each `0.0` on a NULL result, and
 /// — the ADR-0491 invariant — their sum never exceeds the elapsed total.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_result_phase_ms_split_the_elapsed_and_are_null_safe() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
@@ -261,6 +272,7 @@ fn ffi_result_phase_ms_split_the_elapsed_and_are_null_safe() {
 /// profiled flag, and the root operator — and NULL on a plain run, which
 /// carries no plan.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_result_plan_json_reports_the_agent_native_document() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
@@ -301,6 +313,7 @@ fn ffi_result_plan_json_reports_the_agent_native_document() {
 /// Virtual plan operators: the FFI plan document passes the engine's
 /// fused children through — each names its fused parent operator.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_result_plan_json_lists_the_fused_children() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
@@ -338,6 +351,7 @@ fn ffi_result_plan_json_lists_the_fused_children() {
 /// statements with zero mutations return the static zero JSON, while mutating
 /// statements lazily serialize the actual counts.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_result_stats_zero_and_nonzero() {
     // SAFETY: test drives the FFI with handles, strings and out-params it owns.
     unsafe {
@@ -364,5 +378,103 @@ fn ffi_result_stats_zero_and_nonzero() {
         assert_eq!(write_val["properties_set"], 1);
         assert_eq!(write_val["labels_added"], 1);
         relate_destroy_result(write_result);
+    }
+}
+
+/// `relate_result_plan_cache` returns NULL on an error result per the `guard_rows` contract.
+#[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+fn ffi_result_plan_cache_error_result_is_null() {
+    // SAFETY: test drives the FFI with handles, strings and out-params it owns.
+    unsafe {
+        let session = Session::open();
+        let (_, conn) = session.handles();
+        let result = run_any(conn, "THIS IS A SYNTAX ERROR");
+        assert_eq!(relate_result_is_error(result), 1);
+        assert!(relate_result_plan_cache(result).is_null());
+        relate_destroy_result(result);
+    }
+}
+
+/// Exhaustive parity between `plan_cache_to_cstr` and `PlanCacheOutcome::as_str`.
+#[test]
+fn ffi_result_plan_cache_exhaustive_parity() {
+    for outcome in [
+        relate::PlanCacheOutcome::HitTemplate,
+        relate::PlanCacheOutcome::HitRawFastPath,
+        relate::PlanCacheOutcome::Replan,
+        relate::PlanCacheOutcome::Miss,
+        relate::PlanCacheOutcome::Bypassed,
+    ] {
+        assert_eq!(
+            plan_cache_to_cstr(outcome).to_str().unwrap(),
+            outcome.as_str()
+        );
+    }
+}
+
+/// `relate_result_plan_cache` reports the plan cache lifecycle transitions end-to-end:
+/// `bypassed` on EXPLAIN, `miss` on first run, `hit-raw-fastpath` on identical re-run,
+/// `hit-template` on parameterized variant, and `replan` after schema DDL.
+#[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+fn ffi_result_plan_cache_end_to_end_transitions() {
+    // SAFETY: test drives the FFI with handles, strings and out-params it owns.
+    unsafe {
+        let session = Session::open();
+        let (_, conn) = session.handles();
+
+        // Seed data and create index on `id` so lookups price from the index.
+        relate_destroy_result(run(
+            conn,
+            "CREATE (:User {id: 1, name: 'ada'}), (:User {id: 2, name: 'bob'})",
+        ));
+        relate_destroy_result(run(conn, "CREATE INDEX user_id FOR (n:User) ON (n.id)"));
+
+        // Error result returns null per guard_rows contract.
+        let bad = run_any(conn, "THIS IS A SYNTAX ERROR");
+        assert_eq!(relate_result_is_error(bad), 1);
+        assert!(relate_result_plan_cache(bad).is_null());
+        relate_destroy_result(bad);
+
+        // Classification / EXPLAIN shape bypasses the plan cache.
+        let classified = run_classify(conn, "MATCH (n:User {id: 1}) RETURN n.name", ptr::null());
+        assert_eq!(text(relate_result_plan_cache(classified)), "bypassed");
+        relate_destroy_result(classified);
+
+        // Reserved parameter map prefix (__AUTO_*) also bypasses the plan cache.
+        let mut err = ptr::null_mut();
+        let p = relate_params_new();
+        assert!(matches!(
+            relate_params_put_int(p, c"__AUTO_INT_0__".as_ptr(), 42, &mut err),
+            relate_status::RELATE_OK
+        ));
+        let bypassed = run_query(conn, "MATCH (n:User {id: 1}) RETURN n.name", p);
+        assert_eq!(text(relate_result_plan_cache(bypassed)), "bypassed");
+        relate_destroy_result(bypassed);
+        relate_params_free(p);
+
+        // First run: cache miss, compiles and inserts template.
+        let first = run(conn, "MATCH (n:User {id: 1}) RETURN n.name");
+        assert_eq!(text(relate_result_plan_cache(first)), "miss");
+        relate_destroy_result(first);
+
+        // Same query: hit-raw-fastpath.
+        let raw = run(conn, "MATCH (n:User {id: 1}) RETURN n.name");
+        assert_eq!(text(relate_result_plan_cache(raw)), "hit-raw-fastpath");
+        relate_destroy_result(raw);
+
+        // Same template with different literal: hit-template.
+        let templated = run(conn, "MATCH (n:User {id: 2}) RETURN n.name");
+        assert_eq!(text(relate_result_plan_cache(templated)), "hit-template");
+        relate_destroy_result(templated);
+
+        // Schema DDL moves full-invalidation epoch.
+        relate_destroy_result(run(conn, "CREATE INDEX user_name FOR (n:User) ON (n.name)"));
+
+        // Next run of cached template re-plans.
+        let replanned = run(conn, "MATCH (n:User {id: 1}) RETURN n.name");
+        assert_eq!(text(relate_result_plan_cache(replanned)), "replan");
+        relate_destroy_result(replanned);
     }
 }

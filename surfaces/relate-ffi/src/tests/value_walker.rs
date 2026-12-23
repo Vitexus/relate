@@ -16,6 +16,7 @@ use crate::value::*;
 ///
 /// # Safety
 /// `v` must be null or a live handle.
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 unsafe fn kind(v: *const relate_value) -> i32 {
     unsafe { relate_value_kind(v) }
 }
@@ -24,6 +25,7 @@ unsafe fn kind(v: *const relate_value) -> i32 {
 ///
 /// # Safety
 /// `v` must be a live handle.
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 unsafe fn float_of(v: *const relate_value) -> f64 {
     let mut out = 0.0;
     assert!(matches!(
@@ -37,6 +39,7 @@ unsafe fn float_of(v: *const relate_value) -> f64 {
 ///
 /// # Safety
 /// `v` must be a live handle.
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 unsafe fn get(v: *const relate_value, key: &str) -> *const relate_value {
     let k = CString::new(key).unwrap();
     let child = unsafe { relate_value_map_get(v, k.as_ptr()) };
@@ -45,7 +48,7 @@ unsafe fn get(v: *const relate_value, key: &str) -> *const relate_value {
 }
 
 /// Every kind enumerator, in ABI order.
-const ALL_KINDS: [relate_value_kind; 19] = [
+const ALL_KINDS: [relate_value_kind; 20] = [
     RELATE_V_NULL,
     RELATE_V_BOOL,
     RELATE_V_INT,
@@ -65,6 +68,7 @@ const ALL_KINDS: [relate_value_kind; 19] = [
     RELATE_V_DURATION,
     RELATE_V_VECTOR,
     RELATE_V_UUID,
+    RELATE_V_BYTES,
 ];
 
 /// The header's `enum relate_value_kind` and the Rust enum agree name
@@ -99,6 +103,7 @@ fn header_kind_enum_mirrors_the_rust_enum() {
 /// like a node staying a MAP, a named-zone datetime keeping its zone id,
 /// NaN nested in a map.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn walker_round_trips_kinds_at_every_depth() {
     // SAFETY: test drives the FFI with handles it owns; every value handle
     // is read before its result is destroyed.
@@ -239,6 +244,7 @@ fn walker_round_trips_kinds_at_every_depth() {
 /// The remaining temporal kinds: TIME (offset, zone ""), LOCAL_TIME and
 /// LOCAL_DATETIME (no offset, no zone), an offset-only DATETIME (zone "").
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn walker_reads_every_temporal_kind_as_components() {
     // SAFETY: test drives the FFI with handles it owns.
     unsafe {
@@ -301,6 +307,7 @@ fn walker_reads_every_temporal_kind_as_components() {
 /// the rest — strings cross whole (interior NUL included), points report
 /// srid and dimension, vectors their dtype and per-dtype elements.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn walker_reads_scalars_points_and_vectors() {
     // SAFETY: test drives the FFI with handles it owns.
     unsafe {
@@ -386,6 +393,7 @@ fn walker_reads_scalars_points_and_vectors() {
 /// canonical hyphenated text (ADR-0747) — constructed, or echoed from a
 /// stored UUID property.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn walker_reads_the_uuid_kind_and_its_canonical_text() {
     // SAFETY: test drives the FFI with handles it owns.
     unsafe {
@@ -421,12 +429,103 @@ fn walker_reads_the_uuid_kind_and_its_canonical_text() {
     }
 }
 
+/// A BYTES value (ADR-0915): bound through the params builder, stored as a
+/// node property and read back through `relate_value_bytes` — an interior
+/// zero and the empty array cross whole — and every out-of-kind access is
+/// the defined refusal, in both directions.
+#[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+fn walker_reads_the_bytes_kind_and_refuses_out_of_kind_access() {
+    use crate::params::*;
+    // SAFETY: test drives the FFI with handles it owns.
+    unsafe {
+        let session = Session::open();
+        let (_, conn) = session.handles();
+        let p = relate_params_new();
+        let mut err = ptr::null_mut();
+        let name_b = CString::new("b").unwrap();
+        let name_e = CString::new("e").unwrap();
+        let payload = [0u8, 1, 0, 255];
+        assert!(matches!(
+            relate_params_put_bytes(
+                p,
+                name_b.as_ptr(),
+                payload.as_ptr(),
+                payload.len(),
+                &mut err
+            ),
+            relate_status::RELATE_OK
+        ));
+        // A NULL buffer with no bytes binds the empty array; NULL with
+        // bytes to read refuses.
+        assert!(matches!(
+            relate_params_put_bytes(p, name_e.as_ptr(), ptr::null(), 0, &mut err),
+            relate_status::RELATE_OK
+        ));
+        assert!(matches!(
+            relate_params_put_bytes(p, name_e.as_ptr(), ptr::null(), 3, &mut err),
+            relate_status::RELATE_ERROR
+        ));
+        assert!(!err.is_null());
+        crate::support::take_error_json(err);
+
+        let result = crate::support::run_query(
+            conn,
+            "CREATE (n:X {b: $b, e: $e}) RETURN n.b AS b, n.e AS e, 1 AS one",
+            p,
+        );
+        for (col, expected) in [(0i64, &payload[..]), (1i64, &[][..])] {
+            let v = cell(result, 0, col);
+            assert_eq!(kind(v), RELATE_V_BYTES as i32);
+            let mut data: *const u8 = ptr::null();
+            let mut len = 99usize;
+            assert!(matches!(
+                relate_value_bytes(v, &mut data, &mut len),
+                relate_status::RELATE_OK
+            ));
+            assert!(!data.is_null());
+            assert_eq!(std::slice::from_raw_parts(data, len), expected);
+            // Out-of-kind accessors refuse the kind.
+            assert_eq!(relate_value_list_len(v), -1);
+            assert!(relate_value_string(v, ptr::null_mut()).is_null());
+            let mut n = 0i64;
+            assert!(matches!(
+                relate_value_int(v, &mut n),
+                relate_status::RELATE_ERROR
+            ));
+        }
+        // Another kind, a NULL handle and a NULL out-param refuse with the
+        // out-params untouched.
+        let one = cell(result, 0, 2);
+        let mut data: *const u8 = ptr::null();
+        let mut len = 7usize;
+        assert!(matches!(
+            relate_value_bytes(one, &mut data, &mut len),
+            relate_status::RELATE_ERROR
+        ));
+        assert!(matches!(
+            relate_value_bytes(ptr::null(), &mut data, &mut len),
+            relate_status::RELATE_ERROR
+        ));
+        assert!(matches!(
+            relate_value_bytes(cell(result, 0, 0), ptr::null_mut(), &mut len),
+            relate_status::RELATE_ERROR
+        ));
+        assert!(data.is_null());
+        assert_eq!(len, 7);
+
+        relate_destroy_result(result);
+        relate_params_free(p);
+    }
+}
+
 /// The legacy numeric entity ids (ADR-0506): `relate_value_id` equals
 /// the INTEGER `id()` returns in the same row, the relationship endpoints
 /// equal `id(startNode(r))` / `id(endNode(r))`, at the top level and
 /// nested inside a LIST and a PATH — and the endpoint accessors refuse a
 /// NODE, the wrong kind for them.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn walker_reads_legacy_numeric_entity_ids() {
     // SAFETY: test drives the FFI with handles it owns; every value handle
     // is read before its result is destroyed.
@@ -507,6 +606,7 @@ fn walker_reads_legacy_numeric_entity_ids() {
 /// out-of-range index. A Cypher null is a NULL-kind handle, never a NULL
 /// handle, so the refusal stays distinguishable from the value.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn walker_out_of_kind_access_is_a_defined_refusal() {
     // SAFETY: test drives the FFI with handles it owns, and NULL handles
     // the contract defines.
@@ -605,6 +705,7 @@ fn walker_out_of_kind_access_is_a_defined_refusal() {
 /// statements on the connection until its own result is destroyed. An
 /// error result has no cells.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn walker_handles_are_result_owned_and_stable() {
     // SAFETY: test drives the FFI with handles it owns.
     unsafe {

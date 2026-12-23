@@ -248,6 +248,7 @@ pub(super) fn schema_name(n: &cl::SchemaName) -> Result<String> {
 fn lower_call_origin(origin: &cl::CallOrigin) -> mdb::CallOrigin {
     match origin {
         cl::CallOrigin::Written => mdb::CallOrigin::Written,
+        cl::CallOrigin::BracedBlock => mdb::CallOrigin::BracedBlock,
         cl::CallOrigin::Synthesized => mdb::CallOrigin::Synthesized,
         cl::CallOrigin::LocalProcedure { name, output } => mdb::CallOrigin::LocalProcedure {
             name: name.clone(),
@@ -340,59 +341,41 @@ pub fn lower_order(items: &[cl::OrderByItem]) -> Result<Vec<mdb::OrderItem>> {
 pub(super) fn lower_set_items(items: &[cl::SetItem]) -> Result<Vec<mdb::SetItem>> {
     items
         .iter()
-        .map(|s| {
-            if let Some((target, op)) = &s.labels_function {
-                return Ok(mdb::SetItem::LabelsFunction {
+        .map(|s| match &s.kind {
+            cl::SetItemKind::LabelsFunction { target, op, value } => {
+                Ok(mdb::SetItem::LabelsFunction {
                     target: lower_expr(target)?,
-                    value: s
-                        .value
-                        .as_ref()
-                        .map(lower_expr)
-                        .transpose()?
-                        .unwrap_or(mdb::Expr::Null),
+                    value: lower_expr(value)?,
                     op: match op {
                         cl::LabelsFunctionOp::Overwrite => mdb::LabelsFunctionOp::Overwrite,
                         cl::LabelsFunctionOp::Extend => mdb::LabelsFunctionOp::Extend,
                         cl::LabelsFunctionOp::Remove => mdb::LabelsFunctionOp::Remove,
                     },
-                });
+                })
             }
-            if !s.labels.is_empty() {
-                let labels = s
+            cl::SetItemKind::Labels(set) => Ok(mdb::SetItem::Labels {
+                target: mdb::Expr::Variable(set.variable.clone()),
+                labels: set
                     .labels
                     .iter()
                     .map(lower_label_expr)
-                    .collect::<Result<_>>()?;
-                let target = s
-                    .variable
-                    .as_ref()
-                    .map(|v| mdb::Expr::Variable(v.clone()))
-                    .ok_or_else(|| nyi("SET labels without variable"))?;
-                return Ok(mdb::SetItem::Labels { target, labels });
-            }
-            let target = if let Some(p) = &s.property {
-                lower_property(p)?
-            } else if let Some(v) = &s.variable {
-                mdb::Expr::Variable(v.clone())
-            } else {
-                return Err(nyi("SET item shape"));
-            };
-            let value = s
-                .value
-                .as_ref()
-                .map(lower_expr)
-                .transpose()?
-                .unwrap_or(mdb::Expr::Null);
-            // The parser already keeps the `SET n = <map>` vs
-            // `SET n.k = v` split (`s.property`), so the IR variant is
-            // minted here rather than re-derived downstream by sniffing
-            // the target expression's shape.
-            if s.merge {
-                Ok(mdb::SetItem::MergeMap { target, value })
-            } else if s.property.is_some() {
-                Ok(mdb::SetItem::Property { target, value })
-            } else {
-                Ok(mdb::SetItem::ReplaceAll { target, value })
+                    .collect::<Result<_>>()?,
+            }),
+            cl::SetItemKind::Property { target, value } => Ok(mdb::SetItem::Property {
+                target: lower_property(target)?,
+                value: lower_expr(value)?,
+            }),
+            cl::SetItemKind::Variable {
+                variable,
+                value,
+                op,
+            } => {
+                let target = mdb::Expr::Variable(variable.clone());
+                let value = lower_expr(value)?;
+                match op {
+                    cl::VariableSetOp::Merge => Ok(mdb::SetItem::MergeMap { target, value }),
+                    cl::VariableSetOp::Assign => Ok(mdb::SetItem::ReplaceAll { target, value }),
+                }
             }
         })
         .collect()
@@ -401,26 +384,18 @@ pub(super) fn lower_set_items(items: &[cl::SetItem]) -> Result<Vec<mdb::SetItem>
 pub(super) fn lower_remove_items(items: &[cl::RemoveItem]) -> Result<Vec<mdb::RemoveItem>> {
     items
         .iter()
-        .map(|r| {
-            if !r.labels.is_empty() {
-                let labels = r
+        .map(|r| match &r.kind {
+            cl::RemoveItemKind::Labels(set) => Ok(mdb::RemoveItem::Labels {
+                target: mdb::Expr::Variable(set.variable.clone()),
+                labels: set
                     .labels
                     .iter()
                     .map(lower_label_expr)
-                    .collect::<Result<_>>()?;
-                let target = r
-                    .variable
-                    .as_ref()
-                    .map(|v| mdb::Expr::Variable(v.clone()))
-                    .ok_or_else(|| nyi("REMOVE labels without variable"))?;
-                return Ok(mdb::RemoveItem::Labels { target, labels });
-            }
-            let Some(p) = &r.property else {
-                return Err(nyi("REMOVE item shape"));
-            };
-            Ok(mdb::RemoveItem::Property {
+                    .collect::<Result<_>>()?,
+            }),
+            cl::RemoveItemKind::Property(p) => Ok(mdb::RemoveItem::Property {
                 target: lower_property(p)?,
-            })
+            }),
         })
         .collect()
 }
@@ -437,7 +412,7 @@ struct MatchWhereHalves {
 /// MATCH's outer WHERE splits at its top-level `AND` conjuncts (the one
 /// canonical [`flatten_binary`](crate::ast::tree::flatten_binary),
 /// paren-transparent so `(a AND s)` splits like its paren-free spelling) —
-/// the conjuncts that never mention the `SCORE AS` variable stay the
+/// the conjuncts that never mention a `SCORE AS` variable stay the
 /// MATCH's `where_clause`, the mentioning ones become the SEARCH clause's
 /// `post_where`. Which half carries which conjunct, and why the score
 /// cannot join the window's count, is `SearchClause::post_where`'s
@@ -452,12 +427,13 @@ fn split_match_where(m: &cl::MatchClause) -> Result<MatchWhereHalves> {
             score: None,
         });
     };
-    let Some(score_var) = crate::ast::collect::search_score_var(m) else {
+    let score_vars: Vec<_> = crate::ast::collect::search_score_vars(m).collect();
+    if score_vars.is_empty() {
         return Ok(MatchWhereHalves {
             entity: Some(lower_expr(where_expr)?),
             score: None,
         });
-    };
+    }
     let mut conjuncts = Vec::new();
     crate::ast::tree::flatten_binary(where_expr, "AND", &mut conjuncts);
     // The score half is the whole-tree mention test (ADR-0678's split):
@@ -465,9 +441,12 @@ fn split_match_where(m: &cl::MatchClause) -> Result<MatchWhereHalves> {
     // body is still a score conjunct — the scope collector would miss
     // it, and the pattern-side probe would then evaluate the conjunct
     // with no score binding at all.
-    let (score_side, entity_side): (Vec<&cl::Expr>, Vec<&cl::Expr>) = conjuncts
-        .into_iter()
-        .partition(|conjunct| crate::ast::collect::expr_mentions_variable(conjunct, score_var));
+    let (score_side, entity_side): (Vec<&cl::Expr>, Vec<&cl::Expr>) =
+        conjuncts.into_iter().partition(|conjunct| {
+            score_vars
+                .iter()
+                .any(|name| crate::ast::collect::expr_mentions_variable(conjunct, name))
+        });
     // Each side folds back through the IR's one conjunction constructor
     // (left-associative `AND`: each conjunct becomes the right child of
     // the chain built so far) — `lower_expr` lowers each conjunct
@@ -535,6 +514,7 @@ fn lower_search_spec(binding_var: &SmallName, spec: &cl::SearchSpec) -> Result<m
                 .map(|source| {
                     Ok(mdb::SearchWeightedSource {
                         spec: lower_search_spec(binding_var, &source.spec)?,
+                        score_var: source.score_var.clone(),
                         weight_expr: lower_boxed(source.weight_expr.as_ref(), lower_expr)?,
                     })
                 })

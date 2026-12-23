@@ -7,7 +7,10 @@
 use relate_core::{Result, Value};
 
 use super::growth::{grow_candidates, Round};
-use super::{attach_score, spec_window, RowSourceCtx, SearchEnv};
+use super::{
+    attach_score, candidate_entity_id, spec_window, RowSourceCtx, SearchEnv, SourceScores,
+};
+use crate::exec::fulltext::pre_bound_id;
 use crate::exec::match_clause::match_clause;
 use crate::row::Row;
 
@@ -18,9 +21,11 @@ fn match_candidate(
     input: &Row,
     source: &RowSourceCtx<'_>,
     (candidate, score): (Value, f64),
+    source_scores: &SourceScores,
 ) -> Result<Vec<Row>> {
     let search = source.search;
     let mut seeded = input.clone();
+    env.attach_source_scores(&mut seeded, source_scores, candidate_entity_id(&candidate)?);
     seeded.insert(search.binding_var.to_string(), candidate);
     attach_score(&mut seeded, search.score_var.as_ref(), Value::Float(score));
     match_clause(
@@ -69,37 +74,30 @@ pub(super) fn direct_search_rows(
     let mut out = Vec::new();
     let mut skipped = 0usize;
     let mut survivors = 0usize;
-    grow_candidates(
-        env,
-        input,
-        search,
-        source.binding_kind,
-        window,
-        |candidates| {
-            for candidate in candidates {
-                let matched = match_candidate(env, input, source, candidate)?;
-                if matched.is_empty() {
-                    continue;
-                }
-                // The candidate survives the whole MATCH: the SKIP window
-                // consumes its leading survivors, the LIMIT keeps the rest.
-                if skipped < window.skip {
-                    skipped += 1;
-                    continue;
-                }
-                out.extend(matched);
-                survivors += 1;
-                if window.satisfied(survivors) {
-                    break;
-                }
+    grow_candidates(env, input, source, window, None, |candidates, scores| {
+        for candidate in candidates {
+            let matched = match_candidate(env, input, source, candidate, scores)?;
+            if matched.is_empty() {
+                continue;
             }
-            Ok(if window.satisfied(survivors) {
-                Round::Done
-            } else {
-                Round::NeedMore
-            })
-        },
-    )?;
+            // The candidate survives the whole MATCH: the SKIP window
+            // consumes its leading survivors, the LIMIT keeps the rest.
+            if skipped < window.skip() {
+                skipped += 1;
+                continue;
+            }
+            out.extend(matched);
+            survivors += 1;
+            if window.satisfied(survivors) {
+                break;
+            }
+        }
+        Ok(if window.satisfied(survivors) {
+            Round::Done
+        } else {
+            Round::NeedMore
+        })
+    })?;
     Ok(out)
 }
 
@@ -137,10 +135,10 @@ pub(super) fn pre_bound_search_rows(
     grow_candidates(
         env,
         input,
-        search,
-        source.binding_kind,
+        source,
         window,
-        |candidates| {
+        pre_bound_id(search, bound),
+        |candidates, scores| {
             // An entity appears once in its own ranking (a wider window only
             // appends lower-ranked entities), so its candidate is the row's
             // one verdict: kept rows or none, never another round.
@@ -150,7 +148,7 @@ pub(super) fn pre_bound_search_rows(
             else {
                 return Ok(Round::NeedMore);
             };
-            verdict = match_candidate(env, input, source, candidate)?;
+            verdict = match_candidate(env, input, source, candidate, scores)?;
             Ok(Round::Done)
         },
     )?;

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use relate_core::{NodeId, RelId};
 use relate_ir::RelPattern;
-use relate_names::Token;
+use relate_names::{LabelId, RelTypeId, Token};
 
 use crate::store::{LiveNode, RelTypes};
 
@@ -48,31 +48,105 @@ fn count_label_probe_check() {}
 /// copy of that label doubles it (ADR-0171's lock-order rounds).
 const FIRST_COPY: usize = 64;
 
-/// What one scratch has learned about one label at its snapshot (ADR-0171's
-/// memo). The memo's `complete` is `whole && pending.is_empty()`: every id
-/// of a whole-set copy has been checked, so `visible` is `S`.
-struct LabelMemo {
-    /// Ids already inspected.
-    checked: HashSet<NodeId>,
-    /// Ids copied but not yet checked, in copy order.
-    pending: VecDeque<NodeId>,
-    /// Checked ids whose version visible at the snapshot carries the label.
-    /// Signed like the `k = need - D` it is compared with.
-    visible: i64,
-    /// The latest copy took the whole set.
-    whole: bool,
-    /// Size of the next copy.
-    next_copy: usize,
+enum LabelMemo {
+    Probing {
+        checked: HashSet<NodeId>,
+        pending: VecDeque<NodeId>,
+        visible: i64,
+        next_copy: usize,
+    },
+    FinalDrain {
+        checked: HashSet<NodeId>,
+        pending: VecDeque<NodeId>,
+        visible: i64,
+    },
+    Complete {
+        visible: i64,
+    },
 }
 
 impl LabelMemo {
     fn new() -> Self {
-        Self {
+        Self::Probing {
             checked: HashSet::new(),
             pending: VecDeque::new(),
             visible: 0,
-            whole: false,
             next_copy: FIRST_COPY,
+        }
+    }
+
+    fn drain_pending(
+        checked: &mut HashSet<NodeId>,
+        pending: &mut VecDeque<NodeId>,
+        visible: &mut i64,
+        k: i64,
+        check_node: &mut impl FnMut(NodeId) -> bool,
+    ) -> bool {
+        while *visible < k {
+            let Some(id) = pending.pop_front() else {
+                return false;
+            };
+            checked.insert(id);
+            if check_node(id) {
+                *visible += 1;
+            }
+        }
+        true
+    }
+
+    fn probe_below(
+        &mut self,
+        k: i64,
+        mut copy: impl FnMut(usize) -> (Vec<NodeId>, bool),
+        mut check_node: impl FnMut(NodeId) -> bool,
+    ) -> Option<i64> {
+        loop {
+            match self {
+                Self::Complete { visible } => {
+                    return (*visible < k).then_some(*visible);
+                }
+                Self::FinalDrain {
+                    checked,
+                    pending,
+                    visible,
+                } => {
+                    if Self::drain_pending(checked, pending, visible, k, &mut check_node) {
+                        return None;
+                    }
+                    let exact = *visible;
+                    *self = Self::Complete { visible: exact };
+                    return Some(exact);
+                }
+                Self::Probing {
+                    checked,
+                    pending,
+                    visible,
+                    next_copy,
+                } => {
+                    if Self::drain_pending(checked, pending, visible, k, &mut check_node) {
+                        return None;
+                    }
+                    let (ids, whole) = copy(*next_copy);
+                    let fresh: VecDeque<NodeId> =
+                        ids.into_iter().filter(|id| !checked.contains(id)).collect();
+                    if whole {
+                        let visible = *visible;
+                        if fresh.is_empty() {
+                            *self = Self::Complete { visible };
+                            return Some(visible);
+                        }
+                        let checked = std::mem::take(checked);
+                        *self = Self::FinalDrain {
+                            checked,
+                            pending: fresh,
+                            visible,
+                        };
+                    } else {
+                        *next_copy = next_copy.saturating_mul(2);
+                        *pending = fresh;
+                    }
+                }
+            }
         }
     }
 }
@@ -87,7 +161,7 @@ impl LabelMemo {
 #[derive(Clone)]
 pub(crate) struct LabelProbe {
     snapshot_ts: u64,
-    memos: Arc<Mutex<HashMap<u32, LabelMemo>>>,
+    memos: Arc<Mutex<HashMap<LabelId, LabelMemo>>>,
 }
 
 impl LabelProbe {
@@ -98,7 +172,7 @@ impl LabelProbe {
         }
     }
 
-    fn memos(&self) -> MutexGuard<'_, HashMap<u32, LabelMemo>> {
+    fn memos(&self) -> MutexGuard<'_, HashMap<LabelId, LabelMemo>> {
         self.memos.lock().unwrap_or_else(|poisoned| {
             // A panic mid-probe can leave a memo half-updated. The memos only
             // cache snapshot facts, so dropping them is always correct.
@@ -150,28 +224,14 @@ impl LabelProbe {
         };
         let mut memos = self.memos();
         let memo = memos.entry(lid).or_insert_with(LabelMemo::new);
-        loop {
-            if memo.visible >= k {
-                return None;
-            }
-            if let Some(id) = memo.pending.pop_front() {
-                memo.checked.insert(id);
+        memo.probe_below(
+            k,
+            |cap| graph.label_index_copy(lid, cap),
+            |id| {
                 count_label_probe_check();
-                if graph.node_carries_label_at(id, lid, self.snapshot_ts) {
-                    memo.visible += 1;
-                }
-            } else if memo.whole {
-                return Some(memo.visible);
-            } else {
-                let (ids, whole) = graph.label_index_copy(lid, memo.next_copy);
-                memo.next_copy = memo.next_copy.saturating_mul(2);
-                memo.whole = whole;
-                memo.pending = ids
-                    .into_iter()
-                    .filter(|id| !memo.checked.contains(id))
-                    .collect();
-            }
-        }
+                graph.node_carries_label_at(id, lid, self.snapshot_ts)
+            },
+        )
     }
 }
 
@@ -184,22 +244,22 @@ impl Graph {
     /// Interned id of `label`. `None` means no node has ever carried it: the
     /// interner is append-only and a label is interned before any version
     /// carrying it is installed.
-    pub(crate) fn label_id(&self, label: &str) -> Option<u32> {
-        self.interner.get_id(label)
+    pub(crate) fn label_id(&self, label: &str) -> Option<LabelId> {
+        self.interner.label_id(label)
     }
 
     /// Interned id of property key `key`; `None` when no payload ever
     /// carried it. The one spelling of the key internment the scan
     /// predicates resolve once per walk instead of once per row.
-    pub(crate) fn prop_key_id(&self, key: &str) -> Option<u32> {
-        self.interner.get_id(key)
+    pub(crate) fn prop_key_id(&self, key: &str) -> Option<relate_names::PropKeyId> {
+        self.interner.key_id(key)
     }
 
     /// The interned id of relationship type `rel_type`; `None` when no rel
-    /// ever carried it. The interner is append-only and a type is interned
+    /// ever carried it. The dictionary is append-only and a type is interned
     /// before any version carrying it is installed.
-    pub(crate) fn rel_type_id(&self, rel_type: &str) -> Option<u32> {
-        self.interner.get_id(rel_type)
+    pub(crate) fn rel_type_id(&self, rel_type: &str) -> Option<RelTypeId> {
+        self.interner.rel_type_id(rel_type)
     }
 
     /// `names` — a pattern's written type list — resolved to the interned
@@ -220,7 +280,7 @@ impl Graph {
     pub(crate) fn rel_types_of(
         &self,
         rel: &RelPattern,
-        resolve: impl Fn(&str, Token) -> Option<u32>,
+        resolve: impl Fn(&str, Token<RelTypeId>) -> Option<RelTypeId>,
     ) -> RelTypes {
         RelTypes::of_pattern_resolved(&self.interner, rel, resolve)
     }
@@ -233,8 +293,8 @@ impl Graph {
     /// was interned before any version carried it, so a miss is a bug,
     /// not data: the interner panics by its own documented rule rather
     /// than answering a fabricated name.
-    pub(crate) fn rel_type_name(&self, tid: u32) -> Arc<str> {
-        self.interner.get(tid)
+    pub(crate) fn rel_type_name(&self, tid: RelTypeId) -> Arc<str> {
+        self.interner.rel_type_name_arc(tid)
     }
 
     /// The type name shared for a VISIBLE relationship at `ts` — the
@@ -242,16 +302,16 @@ impl Graph {
     /// `None` when the rel is not visible: the overlay's shared type
     /// read resolves the batch layer first, so this is the base half.
     pub(crate) fn rel_type_name_shared(&self, id: RelId, ts: u64) -> Option<Arc<str>> {
-        self.rels
-            .get(&id)
-            .and_then(|vers| visible_version(&vers, ts).map(|ver| ver.live.type_name_shared()))
+        self.rels.get(&id).and_then(|vers| {
+            visible_version(&vers, ts).map(|ver| ver.live.type_name_shared(&self.interner))
+        })
     }
 
     /// At most `cap` ids of label `lid`'s `label_index` set, copied under one
     /// short read guard, and whether that copy took the whole set
     /// (`len <= cap`). A label with no set copies nothing, and that copy is
     /// whole.
-    pub(super) fn label_index_copy(&self, lid: u32, cap: usize) -> (Vec<NodeId>, bool) {
+    pub(super) fn label_index_copy(&self, lid: LabelId, cap: usize) -> (Vec<NodeId>, bool) {
         match self.indexes.label_index.get(&lid) {
             Some(set) => set.copy_capped(cap),
             None => (Vec::new(), true),
@@ -265,7 +325,7 @@ impl Graph {
     /// `nodes` guard so lock order (`nodes -> label_index`) is never reversed.
     pub(crate) fn next_label_chunk_in_bounds_at(
         &self,
-        lid: u32,
+        lid: LabelId,
         cursor: &mut Option<NodeId>,
         range: super::LabelIdRange,
         ts: u64,
@@ -300,7 +360,7 @@ impl Graph {
     /// concurrent commit modified the bucket) or `offset >= expected_len`.
     pub(crate) fn label_bucket_nth_id_if_len(
         &self,
-        lid: u32,
+        lid: LabelId,
         expected_len: usize,
         offset: usize,
         direction: super::Extremum,
@@ -332,8 +392,8 @@ impl Graph {
 
     /// Whether `id`'s newest version visible at `ts` exists and carries
     /// label id `lid`, read under one short `nodes` read guard.
-    pub(super) fn node_carries_label_at(&self, id: NodeId, lid: u32, ts: u64) -> bool {
-        self.with_visible_node(id, ts, |live| live.has_label(lid))
+    pub(super) fn node_carries_label_at(&self, id: NodeId, lid: LabelId, ts: u64) -> bool {
+        self.with_visible_node(id, ts, |live| live.has_label(&self.interner, lid))
             .unwrap_or(false)
     }
 
@@ -341,14 +401,14 @@ impl Graph {
     /// it — the one interning lookup a caller that checks the label per
     /// candidate makes (ADR-0473's prepared programs), instead of one per
     /// candidate.
-    pub(crate) fn interned_label_id(&self, label: &str) -> Option<u32> {
+    pub(crate) fn interned_label_id(&self, label: &str) -> Option<LabelId> {
         self.label_id(label)
     }
 
     /// Whether `id`'s version visible at `ts` carries the interned label
     /// `lid`. `None` when no version is visible.
-    pub(crate) fn node_has_label_id_at(&self, id: NodeId, ts: u64, lid: u32) -> Option<bool> {
-        self.with_visible_node(id, ts, |live| live.has_label(lid))
+    pub(crate) fn node_has_label_id_at(&self, id: NodeId, ts: u64, lid: LabelId) -> Option<bool> {
+        self.with_visible_node(id, ts, |live| live.has_label(&self.interner, lid))
     }
 
     /// Filter a bounded batch of `nodes` at snapshot `ts` against `req` under a
@@ -383,7 +443,7 @@ impl Graph {
         &self,
         batch: &[NodeId],
         ts: u64,
-        prior_lids: &[Option<u32>],
+        prior_lids: &[Option<LabelId>],
         out: &mut Vec<NodeId>,
     ) {
         out.clear();
@@ -391,6 +451,7 @@ impl Graph {
             out.extend_from_slice(batch);
             return;
         }
+        let interner = &self.interner;
         let guard = self.nodes.read_guard();
         for &id in batch {
             let seen = guard
@@ -399,7 +460,7 @@ impl Graph {
                 .is_some_and(|v| {
                     prior_lids
                         .iter()
-                        .any(|lid| lid.is_some_and(|l| v.live.has_label(l)))
+                        .any(|lid| lid.is_some_and(|l| v.live.has_label(interner, l)))
                 });
             if !seen {
                 out.push(id);
@@ -450,5 +511,7 @@ impl Graph {
     }
 }
 
+#[cfg(test)]
+mod model_check;
 #[cfg(test)]
 mod tests;

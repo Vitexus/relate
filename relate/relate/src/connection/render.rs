@@ -27,9 +27,7 @@ use relate_planner::LogicalPlan;
 /// admission's own parsed preamble — one fact, one source, so it cannot
 /// arrive wrong: the dispatch's EXPLAIN branch is guarded by it, the
 /// PROFILE epilogue runs only under it, and `Connection::classify` hands
-/// it whatever preamble the bare statement parsed to. [`RenderFacts::new`]
-/// is the one projection body — the destructured parts of a by-value
-/// admission — and `From<&Admission>` is its borrowed form.
+/// it whatever preamble the bare statement parsed to.
 pub(super) struct RenderFacts<'a> {
     pub(super) logical: &'a LogicalPlan,
     pub(super) admin: bool,
@@ -41,46 +39,31 @@ pub(super) struct RenderFacts<'a> {
     /// The stamp's plan-derived query type (ADR-0162), for the render's
     /// header.
     pub(super) qtype: crate::QueryType,
+    /// The stamp's write route, for the render's header.
+    pub(super) write_route: bool,
     /// The preamble keyword the statement echo strips (ADR-0359): the
     /// admission's parsed preamble, so a bare statement keeps its text
     /// whole and a caller-typed `EXPLAIN`/`PROFILE` strips its own
     /// keyword.
     pub(super) echo: relate_parser::PreambleMode,
-}
-
-impl<'a> RenderFacts<'a> {
-    /// The one projection body: the admission's destructured parts, as
-    /// the by-value destructure in `run_admitted_once` holds them.
-    pub(super) fn new(
-        logical: &'a LogicalPlan,
-        admin: bool,
-        stamp: &crate::gate::ResultStamp,
-        started: Instant,
-        timing: crate::phase_timing::AdmissionTiming,
-        echo: relate_parser::PreambleMode,
-    ) -> Self {
-        Self {
-            logical,
-            admin,
-            namespace: stamp.namespace,
-            started,
-            timing,
-            qtype: stamp.qtype,
-            echo,
-        }
-    }
+    /// Pre-rewrite notification inputs captured at admission before
+    /// restated-projection rewriting substitutes them.
+    pub(super) pre_rewrite_notices: &'a crate::statement_notifications::PreRewriteNotices,
 }
 
 impl<'a> From<&'a AdmittedFacts> for RenderFacts<'a> {
     fn from(facts: &'a AdmittedFacts) -> Self {
-        Self::new(
-            facts.plan.logical.as_ref(),
-            facts.admin,
-            &facts.stamp,
-            facts.started,
-            facts.timing,
-            facts.preamble,
-        )
+        Self {
+            logical: facts.plan.logical.as_ref(),
+            admin: facts.admin,
+            namespace: facts.stamp.namespace,
+            started: facts.started,
+            timing: facts.timing,
+            qtype: facts.stamp.qtype,
+            write_route: facts.stamp.write_route,
+            echo: facts.preamble,
+            pre_rewrite_notices: &facts.pre_rewrite_notices,
+        }
     }
 }
 
@@ -142,12 +125,14 @@ impl Connection {
         let statement = explain::NotificationInputs {
             view: &view,
             params,
+            pre_rewrite: facts.pre_rewrite_notices,
         }
         .derive(facts.logical)?;
         Ok(explain::explain_result(
             facts.logical,
             facts.namespace.into(),
             facts.qtype,
+            facts.write_route,
             timing,
             &stats,
             explain::statement_echo(cypher, facts.echo),
@@ -244,6 +229,7 @@ impl Connection {
         let statement = match (explain::NotificationInputs {
             view: &view,
             params,
+            pre_rewrite: facts.pre_rewrite_notices,
         })
         .derive(facts.logical)
         {

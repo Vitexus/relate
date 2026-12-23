@@ -2,6 +2,7 @@ use super::super::fixtures::{
     compact, comparison, fold_base_node, mixed_node, node, or_node, predicated, row_bound, seeking,
 };
 use super::*;
+use relate_planner::best_priced_seek;
 
 /// The one plan-tree walk the file's end-to-end assertions share:
 /// an operator match whose details carry the needle (the empty needle
@@ -187,20 +188,20 @@ fn a_pick_with_an_op_outside_the_seek_domain_declines() {
     // The pick the fixtures form, its op widened outside the
     // domain — the shape a deferred level would hand the
     // narration.
-    let mut pick = best_seek(
+    let mut priced = best_priced_seek(
         &user[0].nodes[0],
         where_conjuncts_of(Some(&where_age)),
         &stats,
     )
     .expect("the window pick forms");
-    pick.op = BinaryOp::In;
+    priced.pick.op = BinaryOp::In;
     assert!(seek_narration(
         user[0].nodes[0]
             .variable
             .as_ref()
             .map(|v| v.to_string())
             .as_deref(),
-        pick
+        priced
     )
     .is_none());
     // End to end, an op outside the domain in the WHERE clause
@@ -669,4 +670,64 @@ fn a_string_start_narrates_the_index_that_serves_it() {
     };
     let seek = index_seek(&patterns, Some(&mixed), &ranged).expect("both serve");
     assert!(seek.line.starts_with("RANGE INDEX n:P(age)"));
+}
+
+/// A `WHERE` of equality conjuncts on `var`, one per `(prop)` in order, each
+/// bound to a per-row expression.
+fn row_bound_conjuncts(var: &str, props: &[&str]) -> Expr {
+    props
+        .iter()
+        .map(|prop| comparison(var, prop, BinaryOp::Eq, row_bound("n", prop)))
+        .reduce(|left, right| Expr::Binary {
+            op: BinaryOp::And,
+            left: Box::new(left),
+            right: Box::new(right),
+        })
+        .expect("at least one conjunct")
+}
+
+/// A complete key names the indexes the lookup reads: a composite index the
+/// keys cover is one `(a, b)` target, separate single-property indexes are
+/// each named and joined by `INTERSECT`, in sorted key order whichever way
+/// the predicate was spelled (ADR-0942).
+#[test]
+fn a_complete_key_names_the_indexes_it_reads() {
+    let patterns = [compact(vec![node(Some("m"), &["Model"])], Vec::new())];
+    let base = || seeking(&[("Model", 4)], &[], &[], BTreeMap::new());
+    let composite = base().indexed_composite("Model", &["a", "b"]);
+    let singles = base().indexed(&[("Model", "a"), ("Model", "b")]);
+    for (stats, want) in [
+        (&composite, "RANGE INDEX m:Model(a, b)"),
+        (&singles, "RANGE INDEX m:Model(a) INTERSECT m:Model(b)"),
+    ] {
+        for order in [["a", "b"], ["b", "a"]] {
+            let where_clause = row_bound_conjuncts("m", &order);
+            let seek = index_seek(&patterns, Some(&where_clause), stats)
+                .expect("a complete key on served pairs keys");
+            assert_eq!(seek.operator, "NodeByLabelSeek");
+            assert_eq!(seek.line, want, "{order:?}");
+        }
+    }
+    // A composite index plus a separate index for a third key: the composite
+    // takes its two keys whole, the single index the rest.
+    let mixed = base()
+        .indexed_composite("Model", &["a", "b"])
+        .indexed(&[("Model", "c")]);
+    let where_clause = row_bound_conjuncts("m", &["a", "b", "c"]);
+    let seek = index_seek(&patterns, Some(&where_clause), &mixed).expect("every key served");
+    assert_eq!(seek.line, "RANGE INDEX m:Model(a, b) INTERSECT m:Model(c)");
+}
+
+/// A key no index serves on the arm declines the narration rather than
+/// naming a partial set of indexes: the plan never claims a seek it cannot
+/// name.
+#[test]
+fn a_complete_key_with_an_unserved_key_declines_the_composite_line() {
+    let patterns = [compact(vec![node(Some("m"), &["Model"])], Vec::new())];
+    let stats = seeking(&[("Model", 4)], &[], &[], BTreeMap::new()).indexed(&[("Model", "a")]);
+    let where_clause = row_bound_conjuncts("m", &["a", "b"]);
+    // `a` alone still keys (its own single-key candidate); the two-key
+    // candidate is not admitted, so no line names `b`.
+    let seek = index_seek(&patterns, Some(&where_clause), &stats).expect("the served key keys");
+    assert_eq!(seek.line, "RANGE INDEX m:Model(a)");
 }

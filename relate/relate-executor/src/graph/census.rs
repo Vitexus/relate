@@ -9,13 +9,12 @@
 
 use std::mem::size_of;
 
-use relate_core::Value;
-
 use crate::memory::{self, ChainCensus, OVERHEAD_MAP_ENTRY};
 
 use super::adjacency::AdjSide;
 
 use super::Graph;
+use crate::store::ValueRef;
 
 pub use super::declared::DeclaredCensus;
 
@@ -32,11 +31,11 @@ pub struct HeapCensus {
     pub node_slot_bytes: u64,
     pub node_chain_bytes: u64,
     pub node_record_bytes: u64,
-    /// Heap of the node property vectors, from their real capacities
-    /// (`CompactProps::heap_bytes`, the figure the node account charges) —
-    /// the share of `node_record_bytes` that is vector heap, a reading
-    /// beside it, not an addend. A restored (exact-fit) node reads lower
-    /// than a live-built one with the same properties.
+    /// Bytes of the packed node property records (`CompactProps::record_len`,
+    /// the figure the node account charges, ADR-0909) — the share of
+    /// `node_record_bytes` that is property heap, a reading beside it, not an
+    /// addend. A record is exactly sized, so a restored node and a live-built
+    /// one with the same properties read the same.
     pub node_prop_heap_bytes: u64,
     // ---- relationships ----
     pub rel_ids: usize,
@@ -184,11 +183,11 @@ impl Graph {
             for v in vers.iter() {
                 c.node_record_bytes +=
                     memory::live_node_account_live(v.live, &self.interner, &charge);
-                c.node_prop_heap_bytes += v.live.props.heap_bytes();
-                c.node_label_refs += v.live.labels.len() as u64;
-                for (_kid, value) in v.live.props.iter() {
+                c.node_prop_heap_bytes += v.live.props.record_len();
+                c.node_label_refs += v.live.label_ids(&self.interner).len() as u64;
+                for (_kid, value) in v.live.props.view().iter() {
                     c.node_props += 1;
-                    if let Value::String(s) = value {
+                    if let ValueRef::Str(s) = value {
                         c.node_string_bytes += s.len() as u64;
                     }
                 }
@@ -206,18 +205,10 @@ impl Graph {
             c.rel_chain_bytes += memory::chain_bytes(vers.shape(), super::rel_version_stride());
             for v in vers.iter() {
                 c.rel_record_bytes += memory::live_rel_account_live(v.live);
-                match &v.live.payload {
-                    crate::store::RelPayload::Triple { id, .. } => {
-                        c.rel_props += 3;
-                        c.rel_string_bytes += id.len() as u64;
-                    }
-                    crate::store::RelPayload::Other(props) => {
-                        for (_kid, value) in props.iter() {
-                            c.rel_props += 1;
-                            if let Value::String(s) = value {
-                                c.rel_string_bytes += s.len() as u64;
-                            }
-                        }
+                for (_kid, value) in v.live.props.view().iter() {
+                    c.rel_props += 1;
+                    if let ValueRef::Str(s) = value {
+                        c.rel_string_bytes += s.len() as u64;
                     }
                 }
             }
@@ -253,7 +244,8 @@ impl Graph {
         c.degree_hist_bytes = self.degree_stats_structure_bytes();
         c.constraint_key_bytes = self.constraint_keys_structure_bytes();
 
-        // Interner: interned strings plus the label-vec cache it retains.
+        // Interner: the three token dictionaries' interned strings plus the
+        // label-set table's entries and their lazily built strings.
         c.interner_keys = self.interner.key_count();
         c.interner_bytes = self.interner.bytes();
 

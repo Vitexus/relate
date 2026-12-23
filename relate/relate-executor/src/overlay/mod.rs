@@ -45,6 +45,17 @@ fn distinct_labels(labels: &[String]) -> Vec<&str> {
         .collect()
 }
 
+/// RAII guard detaching live query progress from the write scratch when dropped.
+pub(crate) struct QueryProgressGuard<'g, 'a> {
+    graph: &'g ExecGraph<'a>,
+}
+
+impl Drop for QueryProgressGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.graph.set_query_progress(None);
+    }
+}
+
 /// Read view of committed graph plus optional overlay (ADR-0016).
 pub struct ExecGraph<'a> {
     base: &'a Graph,
@@ -119,6 +130,8 @@ pub struct ExecGraph<'a> {
     /// and the compact records answer as before. A cell like its
     /// neighbours: single-threaded executor access.
     serving_store: std::cell::OnceCell<Option<std::sync::Arc<dyn crate::graph::PropStore>>>,
+    /// ADR-0948: store-wide live transaction registry for SHOW/TERMINATE TRANSACTIONS.
+    tx_registry: Option<&'a dyn relate_engine_api::TransactionRegistry>,
 }
 
 /// Sampling mask for cooperative cancellation checks on hot per-row loops
@@ -176,9 +189,9 @@ impl<'a> ExecGraph<'a> {
     pub(crate) fn exact_degree_proof(
         &self,
         dir: relate_ir::Direction,
-        type_ids: &[u32],
-        req_labels: &[u32],
-        any_of_labels: Option<&[u32]>,
+        type_ids: &[relate_names::RelTypeId],
+        req_labels: &[relate_names::LabelId],
+        any_of_labels: Option<&[relate_names::LabelId]>,
     ) -> Option<crate::graph::HomogeneityProof> {
         if !self.sees_exact_base_stats() {
             return None;
@@ -341,6 +354,7 @@ impl<'a> ExecGraph<'a> {
             spelled: SpelledNames::default(),
             active_values: ActiveValueStack::default(),
             serving_store: std::cell::OnceCell::new(),
+            tx_registry: None,
         }
     }
 
@@ -388,6 +402,19 @@ impl<'a> ExecGraph<'a> {
     pub fn with_transaction_metadata(mut self, metadata: &'a TxMetadata) -> Self {
         self.transaction_metadata = Some(metadata);
         self
+    }
+
+    /// Attach the live transaction registry (ADR-0948).
+    pub fn with_tx_registry(
+        mut self,
+        registry: Option<&'a dyn relate_engine_api::TransactionRegistry>,
+    ) -> Self {
+        self.tx_registry = registry;
+        self
+    }
+
+    pub(crate) fn tx_registry(&self) -> Option<&'a dyn relate_engine_api::TransactionRegistry> {
+        self.tx_registry
     }
 
     /// The metadata slot of the transaction this view runs in.
@@ -503,6 +530,11 @@ impl<'a> ExecGraph<'a> {
             .is_some_and(|cell| cell.borrow().changes_node_membership())
     }
 
+    pub(crate) fn overlay_touches_entities(&self) -> bool {
+        self.scratch
+            .is_some_and(|cell| cell.borrow().touches_entities())
+    }
+
     pub(crate) fn snapshot_ts(&self) -> u64 {
         self.scratch
             .map(|s| s.borrow().snapshot_ts())
@@ -584,6 +616,25 @@ impl<'a> ExecGraph<'a> {
         Row::new()
     }
 
+    /// Attach live query progress counters to the write scratch if one is open.
+    pub(crate) fn set_query_progress(
+        &self,
+        progress: Option<std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
+    ) {
+        if let Some(scratch) = self.scratch {
+            scratch.borrow_mut().set_progress(progress);
+        }
+    }
+
+    /// Attach live query progress counters and return an RAII guard that detaches them on drop.
+    pub(crate) fn attach_query_progress(
+        &self,
+        progress: Option<std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
+    ) -> QueryProgressGuard<'_, 'a> {
+        self.set_query_progress(progress);
+        QueryProgressGuard { graph: self }
+    }
+
     /// Record names the statement declares: the `__`-prefixed ones are the
     /// statement's own, not the executor's. Called only by the statement-entry
     /// plan walk ([`crate::exec::scope::declare_plan_names`]).
@@ -658,7 +709,8 @@ impl<'a> ExecGraph<'a> {
     }
 
     pub(crate) fn scratch_snapshot(&self) -> Option<ScratchCheckpoint> {
-        self.scratch.map(|scratch| scratch.borrow().checkpoint())
+        self.scratch
+            .map(|scratch| scratch.borrow_mut().checkpoint())
     }
 
     /// The current batch's created bytes for PROFILE (REL8-2047): the
@@ -833,6 +885,8 @@ impl<'a> ExecGraph<'a> {
 }
 
 mod adjacency;
+pub(crate) use adjacency::HopCursor;
+mod batch;
 mod catalog;
 mod label_probe;
 mod materialize;

@@ -15,7 +15,7 @@ use crate::exec::test_support::{
 use crate::graph::Graph;
 use crate::redo::RedoOp;
 use relate_core::Value;
-use relate_names::{Token, TokenId};
+use relate_names::Token;
 
 /// ADR-0210: `ExecGraph::commit_batch` hands the batch's redo ops to the
 /// sink, rebases the scratch onto the new commit timestamp, and preserves
@@ -284,7 +284,7 @@ fn absent_key_token_resolves_only_once_the_scratch_rebased() {
         "rebased: Absent re-resolves by name against the live interner"
     );
     assert_eq!(
-        view.prop_key_id_resolved("w", Token::Id(TokenId(interned))),
+        view.prop_key_id_resolved("w", Token::Id(interned)),
         Some(interned),
         "an Id token answers the plan's id either way"
     );
@@ -356,7 +356,7 @@ fn a_rollback_that_cannot_invert_its_redo_is_refused_not_half_applied() {
         .next()
         .expect("the first statement's node is in the batch");
 
-    let mark = scratch.borrow().mark_statement();
+    let mark = scratch.borrow_mut().mark_statement();
     exec_write(&g, &scratch, "CREATE (:Person {name: 'Grace'})").unwrap();
     assert_eq!(scratch.borrow().batch.nodes.len(), 2);
 
@@ -390,7 +390,7 @@ fn a_statement_mark_rolls_back_only_the_marked_statement() {
     let scratch = write_scratch(&g);
     exec_write(&g, &scratch, "CREATE (:Person {name: 'Ada'})").unwrap();
 
-    let mark = scratch.borrow().mark_statement();
+    let mark = scratch.borrow_mut().mark_statement();
     // Two relationships on one endpoint, so the rollback cannot read its
     // adjacency entries off the end of the list.
     exec_write(

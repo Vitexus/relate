@@ -53,8 +53,9 @@ fn a_set_after_the_build_dirty_marks_the_committed_pair() {
     g.commit_write();
     assert_eq!(g.rel_equality_postings("R", "x", &Value::Int(1)), vec![id]);
 
+    let _pin = g.pin_now().unwrap();
     g.begin_write().unwrap();
-    g.set_property_rel(id, "x", Value::Int(2));
+    g.set_property_rel(id, "x", Value::Int(2)).unwrap();
     g.commit_write();
 
     // The new value's bucket picks the id up on the next probe...

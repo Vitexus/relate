@@ -16,6 +16,7 @@
 use std::collections::{HashMap, HashSet};
 
 use relate_core::{NodeId, RelId};
+use relate_names::RelTypeId;
 
 use super::accounting::adjacency::FreshIds;
 use super::count_state::CountDelta;
@@ -81,7 +82,7 @@ struct BatchSim {
     /// of the cache-fill-and-borrow pattern: the
     /// batch's simulated set, or the live set, cached once so no
     /// per-lookup clone of the live set rides the admission path.
-    node_labels: HashMap<NodeId, Vec<u32>>,
+    node_labels: HashMap<NodeId, Vec<relate_names::LabelId>>,
     /// Fresh-name interning: a fresh name interns to an id no committed
     /// map can hold, so a fresh label's entry is always a creation.
     fresh_ids: FreshIds,
@@ -155,13 +156,13 @@ impl BatchRelState {
 struct BatchRel {
     start: NodeId,
     end: NodeId,
-    type_id: u32,
+    type_id: RelTypeId,
 }
 
 impl BatchRel {
     /// The rel from the store's live-identity probe — the one spelling
     /// of the tuple-to-rel transition.
-    fn from_identity((start, end, type_id): (NodeId, NodeId, u32)) -> Self {
+    fn from_identity((start, end, type_id): (NodeId, NodeId, RelTypeId)) -> Self {
         Self {
             start,
             end,
@@ -182,16 +183,16 @@ impl BatchRel {
 #[derive(Clone, Debug, PartialEq)]
 struct ChargeLedger {
     /// The charge-only tiers' seen sets (label, histogram).
-    labels: HashSet<u32>,
-    hists: HashSet<(u32, u32)>,
+    labels: HashSet<relate_names::LabelId>,
+    hists: HashSet<(relate_names::LabelId, RelTypeId)>,
     /// The label-set tier (ADR-0589): a live count overlay like the pair
     /// tier, seeded lazily — a set's committed count is probed on first
     /// touch instead of the map being copied, so pricing a batch never
     /// scales with the number of committed sets.
-    sets: HashMap<Vec<u32>, u64>,
+    sets: HashMap<Vec<relate_names::LabelId>, u64>,
     /// The pair tier: the pair counts this batch rides, the committed
     /// counts seeded once and every arm's net delta after.
-    pairs: HashMap<(u32, u32, u32), u64>,
+    pairs: HashMap<(relate_names::LabelId, RelTypeId, relate_names::LabelId), u64>,
     /// The total the accounted-for keys charged, net of the refunds a
     /// draining delete returns — the estimate's answer, counted in the
     /// entry-byte constants' own domain.
@@ -217,7 +218,7 @@ impl ChargeLedger {
     /// One label-count entry's charge: each charge binds its seen set
     /// to its own entry price — the association the open generic left
     /// as two independent inputs.
-    fn charge_label(&mut self, key: u32) {
+    fn charge_label(&mut self, key: relate_names::LabelId) {
         Self::charge_new(
             &mut self.labels,
             key,
@@ -229,20 +230,25 @@ impl ChargeLedger {
     /// One node's label set entering or leaving the set map (ADR-0589),
     /// priced through the apply's own policy over the lazily seeded
     /// overlay ([`Graph::estimate_set_move`]).
-    fn bump_set(&mut self, g: &Graph, set: &[u32], delta: CountDelta) {
+    fn bump_set(&mut self, g: &Graph, set: &[relate_names::LabelId], delta: CountDelta) {
         self.growth += g.estimate_set_move(&mut self.sets, set, delta);
     }
 
     /// One node moving between label sets (ADR-0589): the old set loses it,
     /// the new one gains it — the paired Remove/Add every label seam
     /// prices.
-    fn move_set(&mut self, g: &Graph, from: &[u32], to: &[u32]) {
+    fn move_set(
+        &mut self,
+        g: &Graph,
+        from: &[relate_names::LabelId],
+        to: &[relate_names::LabelId],
+    ) {
         self.bump_set(g, from, CountDelta::Remove);
         self.bump_set(g, to, CountDelta::Add);
     }
 
     /// One histogram entry's charge.
-    fn charge_hist(&mut self, key: (u32, u32)) {
+    fn charge_hist(&mut self, key: (relate_names::LabelId, RelTypeId)) {
         Self::charge_new(
             &mut self.hists,
             key,
@@ -257,9 +263,9 @@ impl ChargeLedger {
     /// canonical `charge_pair_cross`, never a re-derivation.
     fn bump_pair_cross(
         &mut self,
-        start_ids: &[u32],
-        type_id: u32,
-        end_ids: &[u32],
+        start_ids: &[relate_names::LabelId],
+        type_id: RelTypeId,
+        end_ids: &[relate_names::LabelId],
         delta: CountDelta,
     ) {
         self.growth +=
@@ -345,9 +351,9 @@ impl BatchSim {
     /// one prices its exact-count entry — a fresh name interns to an id
     /// no committed map can hold, so every one of them is a creation.
     fn create_node(&mut self, g: &Graph, id: NodeId, labels: &[String]) {
-        let ids: Vec<u32> = labels
+        let ids: Vec<relate_names::LabelId> = labels
             .iter()
-            .map(|l| self.fresh_ids.resolve(g, l))
+            .map(|l| self.fresh_ids.resolve_label(g, l))
             .collect();
         for &lid in &ids {
             self.charges.charge_label(lid);
@@ -361,9 +367,9 @@ impl BatchSim {
     /// its old set may drain (a refund) and its new one may be created, so
     /// the move is priced and the simulated set follows it.
     fn remove_labels(&mut self, g: &Graph, id: NodeId, labels: &[String]) {
-        let drop: Vec<u32> = labels
+        let drop: Vec<relate_names::LabelId> = labels
             .iter()
-            .map(|l| self.fresh_ids.resolve(g, l))
+            .map(|l| self.fresh_ids.resolve_label(g, l))
             .collect();
         let ids = fill_labels(&mut self.node_labels, g, id);
         let before = ids.clone();
@@ -380,7 +386,7 @@ impl BatchSim {
     /// pair cross each price, and the rel joins the simulation for the
     /// AddLabels steps that follow.
     fn create_rel(&mut self, g: &Graph, id: RelId, start: NodeId, end: NodeId, rel_type: &str) {
-        let t = self.fresh_ids.resolve(g, rel_type);
+        let t = self.fresh_ids.resolve_rel_type(g, rel_type);
         fill_labels(&mut self.node_labels, g, start);
         fill_labels(&mut self.node_labels, g, end);
         // Both endpoint sets are ensured above — the index read is the
@@ -465,7 +471,7 @@ impl BatchSim {
         let ids = fill_labels(&mut self.node_labels, g, id);
         let before = ids.len();
         for l in labels {
-            let lid = self.fresh_ids.resolve(g, l);
+            let lid = self.fresh_ids.resolve_label(g, l);
             self.charges.charge_label(lid);
             if !ids.contains(&lid) {
                 ids.push(lid);
@@ -539,7 +545,7 @@ impl BatchSim {
         &mut self,
         g: &Graph,
         id: NodeId,
-        mine: &[u32],
+        mine: &[relate_names::LabelId],
         incidents: &[IncidentRel],
     ) {
         // The type set is a set by construction: the term is
@@ -548,7 +554,7 @@ impl BatchSim {
         // probes only distinct keys. The types come through the incident
         // vocabulary, not endpoint equality over the batch's rels (the
         // LABS-515 one enumeration, one side spelling).
-        let mut types: HashSet<u32> = g
+        let mut types: HashSet<RelTypeId> = g
             .out_chunks(id)
             .into_iter()
             .chain(g.in_chunks(id))
@@ -586,9 +592,9 @@ impl BatchSim {
         &mut self,
         g: &Graph,
         id: NodeId,
-        mine: &[u32],
-        own_out: &[u32],
-        own_in: &[u32],
+        mine: &[relate_names::LabelId],
+        own_out: &[relate_names::LabelId],
+        own_in: &[relate_names::LabelId],
         incidents: &[IncidentRel],
     ) {
         // The pricing pass over the stream: the pair keys follow the
@@ -662,8 +668,8 @@ mod tests {
         let a = g.create_node(vec!["A".into()], BTreeMap::new()).unwrap();
         let b = g.create_node(vec!["B".into()], BTreeMap::new()).unwrap();
         g.commit_write();
-        let a_id = g.interner.get_id("A").unwrap();
-        let b_id = g.interner.get_id("B").unwrap();
+        let a_id = g.interner.label_id("A").unwrap();
+        let b_id = g.interner.label_id("B").unwrap();
 
         let mut sim = BatchSim::new(&g);
         // The initial state: the ledger's sets are seeded with the
@@ -686,7 +692,7 @@ mod tests {
         );
         // "R" is a fresh name in this batch — the simulator's memoized
         // mint is the id the state's rels carry.
-        let r_id = sim.fresh_ids.resolve(&g, "R");
+        let r_id = sim.fresh_ids.resolve_rel_type(&g, "R");
         assert_eq!(
             sim.batch_rels,
             HashMap::from([(
@@ -712,7 +718,7 @@ mod tests {
         sim.step(&g, &RedoOp::add_labels(a, vec!["A2".into()]));
         // "A2" is fresh too — resolve returns the same memoized mint the
         // step used.
-        let a2_id = sim.fresh_ids.resolve(&g, "A2");
+        let a2_id = sim.fresh_ids.resolve_label(&g, "A2");
         assert_eq!(sim.node_labels[&a], vec![a_id, a2_id]);
         assert!(sim.charges.labels.contains(&a2_id));
         assert_eq!(
@@ -767,7 +773,7 @@ mod tests {
         g.create_rel(a, b, "R".to_string(), BTreeMap::new())
             .unwrap();
         g.commit_write();
-        let a_id = g.interner.get_id("A").unwrap();
+        let a_id = g.interner.label_id("A").unwrap();
 
         let mut sim = BatchSim::new(&g);
         // The ledger's committed seed already holds every live label
@@ -815,7 +821,7 @@ mod tests {
             &RedoOp::create_rel(9, a, b, "R".to_string(), BTreeMap::new()),
         );
         sim.step(&g, &RedoOp::delete_rel(9));
-        let r_id = sim.fresh_ids.resolve(&g, "R");
+        let r_id = sim.fresh_ids.resolve_rel_type(&g, "R");
         assert_eq!(
             sim.batch_rels.get(&9),
             Some(&BatchRelState::BatchDead(BatchRel {
@@ -848,7 +854,7 @@ mod tests {
             sim.batch_rels.get(&committed),
             Some(BatchRelState::StoreDead)
         ));
-        let c_id = sim.fresh_ids.resolve(&g, "C");
+        let c_id = sim.fresh_ids.resolve_rel_type(&g, "C");
         assert!(
             !sim.batch_incidents(a, BatchRelState::priced_histogram)
                 .any(|inc| inc.type_id == c_id),

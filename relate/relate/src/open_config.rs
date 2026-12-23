@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use relate_core::{
     parse_expression_memory_limit, parse_memory_limit, parse_positive_memory_limit,
-    require_positive_memory_limit, require_traversal_depth, PreviewFeatures, PreviewSources,
-    MAX_TRAVERSAL_DEPTH,
+    require_positive_memory_limit, require_traversal_depth, ParsedPreview, PreviewFeatures,
+    PreviewSources, ResolvedPreview, MAX_TRAVERSAL_DEPTH,
 };
 use relate_executor::PatternEngine;
 use relate_storage::{CodecOpenConfig, SnapshotCodecKind};
@@ -176,6 +176,9 @@ fn renamed_env_error(
 /// spelling is itself a retired name (the pre-rename engine had already
 /// renamed them once): each names its current spelling directly, so the
 /// guard never points at a knob the engine also rejects.
+// Only the native environment scan reaches this; wasm32 has no
+// environment to rename.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn current_spelling(old: &str) -> Option<&'static str> {
     match old {
         "CYPHERLITE_MEMORY_LIMIT" => Some("RELATE_LOGICAL_GRAPH_SIZE_LIMIT"),
@@ -195,6 +198,9 @@ fn current_spelling(old: &str) -> Option<&'static str> {
 /// because Windows environment lookup is, and three knobs the pre-rename
 /// engine had already renamed once are guided to their *current*
 /// spelling, not the mechanical intermediate the engine also rejects.
+// The wasm32 early return leaves the native scan and its tail
+// unreachable there by construction, so the lint is scoped to this fn.
+#[cfg_attr(target_arch = "wasm32", allow(unreachable_code))]
 pub fn reject_cypherlite_env() -> Result<()> {
     // The scan iterates the whole environment. wasm32 has none —
     // `std::env::vars_os` is unsupported there and panics (the per-name
@@ -453,6 +459,16 @@ fn bounded_wal_payload_limit(cap: u64, source: &str) -> Result<u64> {
     relate_storage::check_payload_cap(cap, source).map(|()| cap)
 }
 
+fn positive_size_from_setting(
+    name: &'static str,
+    raw: std::result::Result<String, std::env::VarError>,
+) -> Result<Option<u64>> {
+    match present_env_value(name, raw)? {
+        Some(raw) => parse_positive_memory_limit(name, &raw).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// The `RELATE_WAL_PAYLOAD_LIMIT` value: unset, blank, and whitespace are
 /// `Ok(None)` (the caller keeps the default); a present value uses
 /// [`parse_positive_memory_limit`], the same `SIZE` grammar as every memory
@@ -461,10 +477,7 @@ fn bounded_wal_payload_limit(cap: u64, source: &str) -> Result<u64> {
 fn wal_payload_limit_from_setting(
     raw: std::result::Result<String, std::env::VarError>,
 ) -> Result<Option<u64>> {
-    match present_env_value("RELATE_WAL_PAYLOAD_LIMIT", raw)? {
-        Some(raw) => parse_positive_memory_limit("RELATE_WAL_PAYLOAD_LIMIT", &raw).map(Some),
-        None => Ok(None),
-    }
+    positive_size_from_setting("RELATE_WAL_PAYLOAD_LIMIT", raw)
 }
 
 /// The ADR-0209 bulk-write batching knobs, resolved once at open from
@@ -498,12 +511,7 @@ pub(crate) fn resolve_bulk_batch_limits() -> Result<(u64, u64)> {
 pub fn workspace_limit_from_setting(
     raw: std::result::Result<String, std::env::VarError>,
 ) -> Result<Option<u64>> {
-    match present_env_value("RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT", raw)? {
-        Some(raw) => {
-            parse_positive_memory_limit("RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT", &raw).map(Some)
-        }
-        None => Ok(None),
-    }
+    positive_size_from_setting("RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT", raw)
 }
 
 /// Token admission limits (ADR-0452). A positive concurrent
@@ -526,56 +534,39 @@ pub(crate) fn resolve_token_limits(opts: &OpenOptions) -> Result<crate::token_bu
         None => workspace_limit_from_setting(std::env::var(
             "RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT",
         ))?,
-    };
+    }
+    .map(|n| std::num::NonZeroU64::new(n).expect("positive memory limit validators reject zero"));
     Ok(crate::token_budget::TokenLimits { capacity })
 }
 
-/// The preview-feature opt-in from an already-read `RELATE_PREVIEW`
-/// value (ADR-0371). Unset or empty enables nothing; an unknown feature
-/// name fails open with a loud usage error naming the known names, the
-/// same fail-closed contract as the bulk-batch knobs. A value present but
-/// not valid UTF-8 also fails open naming the variable: the documented
-/// contract is that an invalid value is never silently ignored, and
-/// [`env_setting`] would fold `VarError::NotUnicode` into unset. Pure in
-/// the raw value, so tests never touch the process environment.
 pub(crate) fn preview_features_from_setting(
     raw: std::result::Result<String, std::env::VarError>,
-) -> Result<PreviewFeatures> {
-    // Unset and blank both enable nothing: the one optional opt-in rule.
-    PreviewFeatures::parse_optional(
-        relate_core::PREVIEW_ENV_VAR,
+) -> Result<ParsedPreview> {
+    Ok(PreviewFeatures::parse_env(
         present_env_value(relate_core::PREVIEW_ENV_VAR, raw)?.as_deref(),
-    )
+    ))
 }
 
-/// The preview sources the preflight can see (ADR-0371, ADR-0719): the
-/// `RELATE_PREVIEW` variable and the typed `OpenOptions.preview` field,
-/// known before the store exists. The store-committed part is not a
-/// field — a [`PreviewSources`] exists only once [`Self::complete`]
-/// joins the loaded store's declaration, so no value carries a
-/// stand-in for it.
-#[derive(Clone, Copy)]
 pub(crate) struct PreflightPreview {
-    env: PreviewFeatures,
+    env: ParsedPreview,
     option: PreviewFeatures,
 }
 
 impl PreflightPreview {
-    /// The complete sources, the store's declaration joined (ADR-0719
-    /// decision 3) — the one construction of the open's resolved set.
-    pub(crate) fn complete(self, config: PreviewFeatures) -> PreviewSources {
-        PreviewSources {
-            env: self.env,
-            config,
-            option: self.option,
-        }
+    pub(crate) fn union_with(&self, config: &relate_storage::StoreConfig) -> PreviewFeatures {
+        PreviewSources::new(
+            self.env.features(),
+            config.preview().features(),
+            self.option,
+        )
+        .union()
+    }
+
+    pub(crate) fn complete(self, config: &relate_storage::StoreConfig) -> ResolvedPreview {
+        ResolvedPreview::new(&self.env, config.preview(), self.option)
     }
 }
 
-/// Resolve the preflight's preview sources. The typed field arrives
-/// already resolved (each surface parses its own spelling once, at its
-/// own boundary); the variable parses here — see
-/// [`preview_features_from_setting`] for its contract.
 pub(crate) fn resolve_preflight_preview(opts: &OpenOptions) -> Result<PreflightPreview> {
     Ok(PreflightPreview {
         env: preview_features_from_setting(std::env::var(relate_core::PREVIEW_ENV_VAR))?,
@@ -583,13 +574,12 @@ pub(crate) fn resolve_preflight_preview(opts: &OpenOptions) -> Result<PreflightP
     })
 }
 
-/// Pre-open preview features known before opening `uri` (ADR-0371, ADR-0719):
-/// resolves `RELATE_PREVIEW` (failing loud on unknown names or non-UTF-8
-/// values), joins `opts.preview`, and peeks any directory-store `relate.yaml`
-/// through [`relate_storage::peek_preflight_config`]. Returns `Ok(None)` when
-/// `uri` names a `.rl` bundle or a remote scheme (both may carry store config
-/// that only open reads), and `Ok(Some(features))` for existing directory
-/// stores, memory URIs, or nonexistent local paths.
+/// Pre-open preview features known before opening `uri` (ADR-0371, ADR-0719, ADR-0931):
+/// resolves `RELATE_PREVIEW` (failing loud only on non-UTF-8), joins `opts.preview`,
+/// and peeks any directory-store `relate.yaml` through [`relate_storage::peek_preflight_config`].
+/// Returns `Ok(None)` when `uri` names a `.rl` bundle or a remote scheme (both may carry store
+/// config that only open reads), and `Ok(Some(features))` for existing directory stores,
+/// memory URIs, or nonexistent local paths.
 #[doc(hidden)]
 pub fn preflight_preview_features(
     uri: &str,
@@ -599,7 +589,7 @@ pub fn preflight_preview_features(
     let Some(declared) = relate_storage::peek_preflight_config(uri)? else {
         return Ok(None);
     };
-    Ok(Some(preflight.complete(declared.preview()).union()))
+    Ok(Some(preflight.union_with(&declared)))
 }
 
 /// The diagnostic pattern-engine switch (ADR-0519) from an already-read

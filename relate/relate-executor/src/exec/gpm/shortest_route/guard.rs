@@ -8,7 +8,7 @@ use relate_ir::{
     pattern_prop_key, Expr, MatchMode, NodePattern, PathMode, PathPattern, PathSelector,
     PatternElement, QuantifiedPathPattern, RelPattern,
 };
-use relate_names::NamedToken;
+use relate_names::{NamedToken, PropKeyId};
 
 use crate::ctx::ExecCtx;
 use crate::eval::{bytecode::NodeBytecode, expr_vars};
@@ -434,10 +434,11 @@ fn routed_hop<'p>(
                 (rel, filter, Some(inner), qpp.min, qpp.max)
             }
         }
-        Slot::Rel(rel, filter) if rel.var_length => {
-            (*rel, filter, None, rel.min_hops, rel.max_hops)
+        Slot::Rel(rel, filter) => {
+            let (min, max) = rel.quantification.bounds()?;
+            (*rel, filter, None, min, max)
         }
-        _ => return None,
+        Slot::Node(_) => return None,
     };
     // 1-hop QPP single-path selectors (`ANY SHORTEST`, `SHORTEST 1`, `ANY 1`)
     // route through `Keep::Paths(1)` so equal-length ties keep deterministic
@@ -485,7 +486,7 @@ fn qpp_hop<'p>(
     else {
         return None;
     };
-    if rel.var_length
+    if rel.quantification.is_var_length()
         // ADR-0776: the same per-relationship decidability the outer hop
         // gate applies — an inner rel `WHERE`/property map rides the
         // admission when decidable, the walk otherwise.
@@ -538,19 +539,22 @@ fn qpp_own_vars<'a>(
 /// only over raise-free inner predicates.
 fn inner_predicates_cannot_raise(head: &NodePattern, rel: &RelPattern, tail: &NodePattern) -> bool {
     let own = qpp_own_vars(head, rel, tail);
-    let properties_ok = |props: Option<&Expr>| match props {
-        None => true,
-        Some(Expr::Map(entries)) => entries.iter().all(|(_, v)| v.is_seek_const()),
-        Some(_) => false,
-    };
-    let where_ok =
-        |w: Option<&Expr>| w.is_none_or(|w| crate::exec::expr_safety::cannot_raise_over(w, &own));
-    where_ok(head.where_clause.as_ref())
-        && where_ok(tail.where_clause.as_ref())
-        && where_ok(rel.where_clause.as_ref())
-        && properties_ok(head.properties.as_ref())
-        && properties_ok(tail.properties.as_ref())
-        && properties_ok(rel.properties.as_ref())
+    relate_ir::element_constraints_cannot_raise(
+        head.label_expr.as_ref(),
+        head.properties.as_ref(),
+        head.where_clause.as_ref(),
+        &own,
+    ) && relate_ir::element_constraints_cannot_raise(
+        rel.type_expr.as_ref(),
+        rel.properties.as_ref(),
+        rel.where_clause.as_ref(),
+        &own,
+    ) && relate_ir::element_constraints_cannot_raise(
+        tail.label_expr.as_ref(),
+        tail.properties.as_ref(),
+        tail.where_clause.as_ref(),
+        &own,
+    )
 }
 
 /// Where the conjuncts of a QPP-level `WHERE` evaluate: in the head or tail
@@ -599,10 +603,10 @@ fn qpp_where_buckets<'p>(
     // the walker.
     if !conjuncts
         .iter()
-        .all(|c| crate::exec::expr_safety::cannot_raise_over(c, &own))
+        .all(|c| relate_ir::cannot_raise_over(c, &own))
     {
         if matches!(rel.direction, relate_ir::Direction::Both)
-            || !crate::exec::expr_safety::is_boolean_prop_predicate(where_expr, &own)
+            || !relate_ir::is_boolean_prop_predicate(where_expr, &own)
         {
             return None;
         }
@@ -655,7 +659,7 @@ fn compile_inner_node_plan(
     if !np.labels_serve_by_name() {
         return InnerPlan::Fallback;
     }
-    let map_entries: Vec<(NamedToken, &Expr)> = match &np.properties {
+    let map_entries: Vec<(NamedToken<PropKeyId>, &Expr)> = match &np.properties {
         None => Vec::new(),
         Some(Expr::Map(entries)) => entries
             .iter()

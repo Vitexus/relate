@@ -11,6 +11,7 @@ use indexmap::IndexMap;
 use relate_core::tokens::WorkspaceCharge;
 use relate_core::{NodeId, Result, Value};
 use relate_ir::PathPattern;
+use relate_names::PropKeyId;
 
 use crate::ctx::ExecCtx;
 use crate::eval::bytecode::BATCH_ROWS;
@@ -300,7 +301,7 @@ impl<'a> AggregateSink<'a> {
     /// by [`KeySpec::NodeProp`] keys on its grouping slot (`new()` guarantees
     /// `SingleNode` sinks always have non-empty `key_specs`), or `None`
     /// otherwise.
-    pub(super) fn node_prop_keys(&self) -> Option<Vec<&relate_names::NamedToken>> {
+    pub(super) fn node_prop_keys(&self) -> Option<Vec<&relate_names::NamedToken<PropKeyId>>> {
         let SinkStorage::SingleNode { slot, .. } = self.storage else {
             return None;
         };
@@ -771,7 +772,7 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
     };
 
     let has_unexpanded_varlen = |p: &PathPattern| {
-        p.rels.iter().any(|r| r.var_length)
+        p.rels.iter().any(|r| r.quantification.is_var_length())
             || p.elements
                 .iter()
                 .any(|e| matches!(e, relate_ir::PatternElement::Quantified(_)))
@@ -905,10 +906,8 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
                 }) = MorselAggDegreePlan::prove(exec_ctx, &chain, &sink, &bound_slots)
                 {
                     let compiled_slice = std::slice::from_ref(&path);
-                    let residual = super::pushdown::Residual {
-                        conjuncts: &conjuncts,
-                        scope: &super::pushdown::match_scope(graph, &rows[0], compiled_slice),
-                    };
+                    let scope = super::pushdown::match_scope(graph, &rows[0], compiled_slice);
+                    let residual = super::pushdown::Residual::complete(&conjuncts, &scope);
                     let uniqueness = super::morsel_agg_single_node::single_node_key_uniqueness(
                         graph,
                         anchor_slot,

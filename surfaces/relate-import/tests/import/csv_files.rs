@@ -48,8 +48,8 @@ fn lsqb_shaped_pipe_files_import_and_reopen() {
 }
 
 /// The index an import builds on each id column is a real index: the planner
-/// seeks it, SHOW INDEXES renders its statement, and the first write after the
-/// import maintains it.
+/// seeks it, SHOW INDEXES renders the uniqueness constraint that owns it
+/// (ADR-0940), and the first write after the import maintains it.
 #[test]
 fn the_import_made_id_index_serves_lookups() {
     let dir = tempfile::tempdir().unwrap();
@@ -80,12 +80,8 @@ fn the_import_made_id_index_serves_lookups() {
             &db,
             "SHOW INDEXES YIELD name, createStatement WHERE name = 'import_Person_id' RETURN createStatement"
         ),
-        "CREATE RANGE INDEX `import_Person_id` FOR (n:`Person`) ON (n.`id`)"
+        "CREATE CONSTRAINT `import_Person_id` FOR (n:`Person`) REQUIRE (n.`id`) IS UNIQUE"
     );
-    // The same index declared again is the ordinary equivalent-rule outcome,
-    // not a conflict with a half-registered row.
-    c.query("CREATE INDEX IF NOT EXISTS FOR (n:Person) ON (n.id)")
-        .unwrap();
     c.query("CREATE (:Person {id: 4, name: 'dee'})").unwrap();
     assert_eq!(count(&db, "MATCH (p:Person {id: 4}) RETURN count(p)"), 1);
     assert_eq!(count(&db, "MATCH (p:Person {id: 2}) RETURN count(p)"), 1);
@@ -261,6 +257,77 @@ fn a_later_csv_file_with_a_different_header_is_refused_not_read_as_data() {
     assert!(
         matches!(&err, ImportError::Validation { message, .. } if message.contains("differs from the group's")),
         "{err:?}"
+    );
+}
+
+#[test]
+fn empty_and_header_only_files_preceding_data_files_import_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = write(dir.path(), "0.csv", "");
+    let header = write(dir.path(), "1.csv", "id:ID(P),score\n");
+    let data = write(dir.path(), "2.csv", "1,10\n2,2.5\n");
+    let more = write(dir.path(), "3.csv", "id:ID(P),score\n3,4\n");
+    let db_path = dir.path().join("store");
+    let report = run(&opts(
+        &db_path,
+        &[format!("P={empty},{header},{data},{more}")],
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(report.nodes, 3);
+    assert_eq!(report.schema[0].columns[1].1, "float");
+    let db = Database::open(db_path.to_str().unwrap()).unwrap();
+    assert_eq!(count(&db, "MATCH (p:P) RETURN count(p)"), 3);
+
+    let err = run(&opts(
+        &dir.path().join("empty_store"),
+        &[format!("P={empty},{header}")],
+        &[],
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(&err, ImportError::Validation { message, .. } if message.contains("no data rows")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn report_schema_preserves_role_and_ignore_header_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = write(
+        dir.path(),
+        "nodes.csv",
+        "id:ID(P),:LABEL,:IGNORE,name\n1,Extra,skip,ada\n",
+    );
+    let rels = write(
+        dir.path(),
+        "rels.csv",
+        ":START_ID(P),:END_ID(P),:TYPE,:IGNORE\n1,1,KNOWS,drop\n",
+    );
+    let mut o = opts(
+        &dir.path().join("store"),
+        &[format!("P={nodes}")],
+        &[format!("={rels}")],
+    );
+    o.check = true;
+    let report = run(&o).unwrap();
+    assert_eq!(
+        report.schema[0].columns,
+        vec![
+            ("id:ID(P)".to_string(), "int".to_string()),
+            (":LABEL".to_string(), "string".to_string()),
+            (":IGNORE".to_string(), "string".to_string()),
+            ("name".to_string(), "string".to_string()),
+        ]
+    );
+    assert_eq!(
+        report.schema[1].columns,
+        vec![
+            (":START_ID(P)".to_string(), "int".to_string()),
+            (":END_ID(P)".to_string(), "int".to_string()),
+            (":TYPE".to_string(), "string".to_string()),
+            (":IGNORE".to_string(), "string".to_string()),
+        ]
     );
 }
 

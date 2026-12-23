@@ -67,7 +67,7 @@ use relate_core::{CancelToken, NodeId, Result, Value};
 use relate_ir::{
     is_pred_op, var_prop_named, BinaryOp, Expr, MatchMode, NodePattern, PathPattern, UnaryOp,
 };
-use relate_names::{NamedToken, SmallName};
+use relate_names::{NamedToken, PropKeyId, SmallName};
 
 use crate::ctx::ExecCtx;
 use crate::eval::bytecode::{NodeBytecode, SelectionMask};
@@ -97,7 +97,7 @@ const SMALL_BATCH_LIMIT: usize = 1;
 /// Evaluated at most once on the first candidate that passes label/visibility
 /// checks, matching `node_ok`'s error timing on empty candidate sets.
 struct LazyNodeProps {
-    evaluated: std::cell::OnceCell<Vec<(NamedToken, Value)>>,
+    evaluated: std::cell::OnceCell<Vec<(NamedToken<PropKeyId>, Value)>>,
 }
 
 impl LazyNodeProps {
@@ -118,7 +118,7 @@ impl LazyNodeProps {
         if !node_labels_ok(graph, id, np, seed, params)? {
             return Ok(false);
         }
-        let want: &[(NamedToken, Value)] = match self.evaluated.get() {
+        let want: &[(NamedToken<PropKeyId>, Value)] = match self.evaluated.get() {
             Some(w) => w.as_slice(),
             None if np.properties.is_none() => return Ok(true),
             None => {
@@ -264,7 +264,7 @@ pub(super) fn try_scan_filter_batch_into(
     rows: &[Row],
     clause: MatchClauseInputs<'_>,
     want: Option<usize>,
-    mut on_rows: impl FnMut(Vec<Row>) -> Result<()>,
+    mut on_rows: impl FnMut(Vec<Row>) -> Result<std::ops::ControlFlow<()>>,
 ) -> Result<bool> {
     // LABS-359 test hook: force the decline so a differential test can
     // pin the per-row path's answer on a shape the chain would take.
@@ -334,8 +334,8 @@ pub(super) fn try_scan_filter_batch_into(
         // carry's own row loop a no-op, so a branch around it changes no
         // answer — and would invite a fourth copy of the policy.
         carry_scope_bindings(&mut chunk_rows, seed);
-        if !chunk_rows.is_empty() {
-            on_rows(chunk_rows)?;
+        if !chunk_rows.is_empty() && on_rows(chunk_rows)?.is_break() {
+            break;
         }
     }
     Ok(true)
@@ -486,7 +486,7 @@ struct BatchPlan<'a> {
     var: String,
     /// Distinct properties read by [`BatchPred`] (indexed 0-based by each
     /// predicate's `slot`).
-    keys: Vec<NamedToken>,
+    keys: Vec<NamedToken<PropKeyId>>,
     /// The compiled `WHERE` conjuncts, in evaluation order.
     preds: Vec<BatchPred>,
 }
@@ -596,6 +596,20 @@ fn compile<'a>(
     Some(plan)
 }
 
+/// Whether `<prop> <op> <bound>` is a string test the bytecode's string
+/// column gather answers on the record bytes: `=` and `<>` against a string
+/// literal, `STARTS WITH` against a literal or a parameter (its bound is a
+/// string whenever it holds).
+fn gathers_strings(op: BinaryOp, bound: &Expr) -> bool {
+    matches!(
+        (op, bound),
+        (
+            BinaryOp::Eq | BinaryOp::Neq | BinaryOp::StartsWith,
+            Expr::String(_)
+        ) | (BinaryOp::StartsWith, Expr::Parameter(_))
+    )
+}
+
 /// Compile one conjunct, appending any new scratch key to `keys`.
 ///
 /// Single-property `Null` and row-invariant `Cmp` compile to their fast-path
@@ -606,12 +620,12 @@ fn compile<'a>(
 fn compile_pred(
     expr: &Expr,
     var: &SmallName,
-    keys: &mut Vec<NamedToken>,
+    keys: &mut Vec<NamedToken<PropKeyId>>,
     scope: ValueScope<'_>,
 ) -> Option<BatchPred> {
     /// The chunk slot a predicate's key reads: an already-seen key keeps
     /// its column, a new one claims the next scratch slot.
-    fn slot_of(key: NamedToken, keys: &mut Vec<NamedToken>) -> usize {
+    fn slot_of(key: NamedToken<PropKeyId>, keys: &mut Vec<NamedToken<PropKeyId>>) -> usize {
         // Compare by written name: one token per name within a plan.
         match keys.iter().position(|(name, _)| *name == key.0) {
             Some(index) => index,
@@ -622,6 +636,17 @@ fn compile_pred(
             }
         }
     }
+    // The predicate as one bytecode program over the node: the string-test
+    // route and the general fallback below compile it the same way.
+    let bytecode_pred = || {
+        NodeBytecode::compile_entries_and_exprs_in_scope(
+            Some(var),
+            std::iter::empty(),
+            std::slice::from_ref(expr),
+            scope,
+        )
+        .map(BatchPred::Bytecode)
+    };
     match expr {
         Expr::Unary {
             op: op @ (UnaryOp::IsNull | UnaryOp::IsNotNull),
@@ -638,6 +663,15 @@ fn compile_pred(
         }
         Expr::Binary { op, left, right } if is_pred_op(*op) => {
             if let Some((v, key)) = var_prop_named(left) {
+                // A string test reads the property off the record in place
+                // (the bytecode's string column gather) instead of
+                // materializing an owned string per row into a chunk column.
+                // The route is decided by the predicate's shape alone: the
+                // bytecode answers it or the clause declines, never a silent
+                // second kind for the same shape.
+                if v == var && gathers_strings(*op, right) {
+                    return bytecode_pred();
+                }
                 if v == var && scope.admits_bound(right, var) {
                     return Some(BatchPred::Cmp {
                         slot: slot_of(key, keys),
@@ -649,13 +683,7 @@ fn compile_pred(
         }
         _ => {}
     }
-    NodeBytecode::compile_entries_and_exprs_in_scope(
-        Some(var),
-        std::iter::empty(),
-        std::slice::from_ref(expr),
-        scope,
-    )
-    .map(BatchPred::Bytecode)
+    bytecode_pred()
 }
 
 /// The scan operator: one chunk over a batch of admitted candidates —

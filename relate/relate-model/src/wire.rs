@@ -163,6 +163,8 @@ pub fn value_to_wire_json(val: &CypherValue) -> Value {
         CypherValue::Int(i) => Value::Number((*i).into()),
         CypherValue::Float(f) => json_f64(*f),
         CypherValue::Str(s) => Value::String(s.clone()),
+        // Standard padded base64 under the `BINARY` column type (ADR-0915).
+        CypherValue::Bytes(b) => Value::String(crate::bytes_to_base64(b)),
         CypherValue::List(items) => Value::Array(items.iter().map(value_to_wire_json).collect()),
         CypherValue::Map(map) => Value::Object(map_to_wire_json(map)),
         CypherValue::Node {
@@ -616,11 +618,9 @@ pub const STAT_COUNTERS: [StatCounter; 11] = [
 /// renamed or extended kind fails to compile at every mapping site instead
 /// of drifting into a second hand-maintained table.
 ///
-/// `Binary` is the one reserved kind: no value enum has a distinct
-/// variant that classifies into it today (an engine byte array crosses
-/// as the `LIST<INTEGER>` of its values and stamps `LIST`). `Uuid` went
-/// live with `CypherValue::Uuid` (ADR-0747): both value taxonomies carry
-/// the variant and classify it here.
+/// `Binary` went live with `CypherValue::Bytes` (ADR-0915), as `Uuid` did
+/// with `CypherValue::Uuid` (ADR-0747): both value taxonomies carry the
+/// variant and classify it here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnTypeKind {
     Any,
@@ -684,6 +684,7 @@ pub fn column_type_kind(value: &CypherValue) -> ColumnTypeKind {
         CypherValue::Float(_) => ColumnTypeKind::Float,
         CypherValue::Str(_) => ColumnTypeKind::String,
         CypherValue::Uuid(_) => ColumnTypeKind::Uuid,
+        CypherValue::Bytes(_) => ColumnTypeKind::Binary,
         CypherValue::List(_) => ColumnTypeKind::List,
         CypherValue::Map(_) => ColumnTypeKind::Map,
         CypherValue::Node { .. } => ColumnTypeKind::Node,
@@ -779,6 +780,7 @@ mod plan_combine;
 #[path = "plan_keys.rs"]
 pub mod plan_keys;
 
+pub use plan_args::{metric_i64, metric_u64, time_ns_ms};
 pub use plan_combine::{
     CombineSourceKind, PlanCombineSourceScan, PlanCombineSourceWire, PlanCombineWire,
 };
@@ -790,8 +792,8 @@ pub use plan_metrics_wire::{
     PlanVectorScanWire,
 };
 pub use plan_wire::{
-    metric_i64, metric_u64, plan_node_wire, plan_subtree_totals, profiled_facts, time_ns_ms,
-    PlanNodeWire, CYPHER_VERSION, NEO4J_PLANNER_IMPL, PLAN_UNAVAILABLE,
+    plan_node_wire, plan_subtree_totals, profiled_facts, PlanNodeRole, PlanNodeWire, RowEstimate,
+    CYPHER_VERSION, NEO4J_PLANNER_IMPL, PLAN_UNAVAILABLE,
 };
 
 // The typed plan-warning vocabulary (LABS-461: one warning type) — its
@@ -823,8 +825,8 @@ mod notification_wire;
 
 pub use notification_wire::{
     notification_keys, notification_to_neo4j_entries, notification_to_neo4j_json,
-    notification_to_wire_json, notifications_to_wire_json, Notification, NotificationCategory,
-    NotificationKind, NotificationSeverity,
+    notification_to_wire_json, notifications_to_wire_json, status_keys, GqlStatusClass,
+    Notification, NotificationCategory, NotificationKind, NotificationSeverity,
 };
 
 // ---------------------------------------------------------------------------
@@ -837,6 +839,7 @@ pub use notification_wire::{
 mod envelope;
 
 pub use envelope::{
-    error_envelope, rendered_row_bytes, response_envelope, ResponseEnvelope, RowCapBy,
-    RowCapRecord, TimingStampMs, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, ROW_CAP_KEY,
+    error_envelope, rendered_row_bytes, response_envelope, write_response_envelope,
+    ResponseEnvelope, RowCapBy, RowCapRecord, StreamedResponseEnvelope, TimingStampMs,
+    COUNTERS_KEY, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, EFFECT_KEY, ROW_CAP_KEY,
 };

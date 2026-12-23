@@ -83,6 +83,7 @@ jobs:
     # PR-ref scoped). The paid 4-core class stays free for the
     # compile-bound lanes it exists for.
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       # No stored credentials: this checkout is never used to push, and
       # the comment step passes github.token explicitly (ADR-0482 §5,
@@ -233,7 +234,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Standard Rust preamble (toolchain 1.99, sccache, mold, rust-cache).
+      # Standard Rust preamble (toolchain 1.99, mold, rust-cache).
       # free-disk is off: the lane's whole footprint is ~1–2 GB (its
       # rust-cache measures 188 MiB — one cdylib, no test binaries; the
       # ENOSPC history that justifies the script is the multi-binary
@@ -250,7 +251,7 @@ jobs:
 
       # The venv is created fresh every run and never cached: a cached venv
       # holds the engine wheel (the thing under test) and a stale one
-      # silently measures the wrong engine (ADR-0482). Only cargo/sccache
+      # silently measures the wrong engine (ADR-0482). Only cargo
       # artifacts are cached, never pip state.
       - name: Create the harness venv (never cached — the wheel is reinstalled every run)
         if: env.DOCS_ONLY != '1'
@@ -404,6 +405,7 @@ jobs:
                              # rides the merge lane, which never runs
                              # PR-authored code)
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       # The artifact may legitimately not exist (a docs-only run, a
       # harness failure before the report): the download step tolerates

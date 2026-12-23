@@ -12,7 +12,8 @@ use relate_executor::{take_fulltext_corpus_builds, take_fulltext_corpus_serves};
 use relate_model::EntityKind;
 
 use crate::common;
-use common::plan::{find_node_where, plan, tree_metric};
+use common::fulltext::{answer, oracle};
+use common::plan::{assert_searches, plan, tree_metric};
 
 #[derive(Clone, Copy)]
 struct CorpusCounter<'a> {
@@ -53,37 +54,6 @@ impl<'a> CorpusCounter<'a> {
         let _ = self.builds();
         let _ = self.serves();
     }
-}
-
-fn assert_search_plan(result: &relate::QueryResult, context: &str) {
-    assert!(
-        find_node_where(plan(result), |n| n.details.contains(", SEARCH")).is_some(),
-        "expected SEARCH operator in PROFILE plan ({context})"
-    );
-}
-
-/// `(id, score bits)` rows in answer order for bit-identical differential checks.
-fn answer(c: &mut Connection, statement: &str, p: &BTreeMap<String, Value>) -> Vec<(i64, u64)> {
-    c.query_with_params(statement, p.clone())
-        .unwrap()
-        .rows
-        .iter()
-        .map(|row| match (&row[0], &row[1]) {
-            (Value::Int(id), Value::Float(s)) => (*id, s.to_bits()),
-            other => panic!("expected (int id, float score), got {other:?}"),
-        })
-        .collect()
-}
-
-/// Uncommitted-overlay oracle: an unrelated uncommitted write inside a rolled-back
-/// transaction forces `has_no_pending_writes() == false`, declining the graph
-/// cache and building a fresh corpus through the per-statement `CorpusMemo`.
-fn oracle(c: &mut Connection, statement: &str, p: &BTreeMap<String, Value>) -> Vec<(i64, u64)> {
-    c.begin().unwrap();
-    c.query("CREATE (:FtOracleScratch)").unwrap();
-    let rows = answer(c, statement, p);
-    c.rollback().unwrap();
-    rows
 }
 
 /// ADR-0781 two-size work pin + PROFILE plan-shape assertions:
@@ -135,7 +105,7 @@ fn second_statement_work_and_profile_are_flat_across_index_sizes() {
         assert_eq!(warm.rows.len(), 1);
         assert_eq!(counter.builds(), 1);
         assert_eq!(counter.serves(), 1);
-        assert_search_plan(&warm, "warm");
+        assert_searches(&warm, "warm");
 
         // Second statement: absent term via SEARCH.
         let absent_search = c
@@ -147,7 +117,7 @@ fn second_statement_work_and_profile_are_flat_across_index_sizes() {
         assert_eq!(absent_search.rows.len(), 0);
         assert_eq!(counter.builds(), 0);
         assert_eq!(counter.serves(), 1);
-        assert_search_plan(&absent_search, "absent search");
+        assert_searches(&absent_search, "absent search");
         let absent_search_hits = tree_metric(plan(&absent_search), |m| m.db_hits);
 
         // Third statement: df=1 term via SEARCH.
@@ -160,7 +130,7 @@ fn second_statement_work_and_profile_are_flat_across_index_sizes() {
         assert_eq!(rare_search.rows.len(), 1);
         assert_eq!(counter.builds(), 0);
         assert_eq!(counter.serves(), 1);
-        assert_search_plan(&rare_search, "rare search");
+        assert_searches(&rare_search, "rare search");
         let rare_search_hits = tree_metric(plan(&rare_search), |m| m.db_hits);
 
         // Syntactic perturbations stay on the same Search operator and cached corpus.
@@ -191,7 +161,7 @@ fn second_statement_work_and_profile_are_flat_across_index_sizes() {
             assert_eq!(res.rows.len(), 1, "perturbation failed: {stmt}");
             assert_eq!(counter.builds(), 0, "rebuilt on: {stmt}");
             assert_eq!(counter.serves(), 1, "missed on: {stmt}");
-            assert_search_plan(&res, stmt);
+            assert_searches(&res, stmt);
         }
 
         // Procedure surface shares the same graph-level slot.
@@ -333,46 +303,57 @@ fn node_mutations_invalidate_selectively_and_match_oracle() {
         );
     }
 
-    // Invalidating writes: EACH must rebuild `ft_node` once and match the oracle.
+    // Invalidating writes: each outdates `ft_node` and must match the oracle. A
+    // population write rebuilds once; a property-only write is ranked from the
+    // stale corpus plus the edited documents instead (ADR-0973), no rebuild.
     let invalidating = [
         (
             "indexed-label create",
             format!("CREATE (:{L} {{id: 2, title: 'rust cache'}})"),
+            1,
         ),
         (
             "indexed prop edit",
             format!("MATCH (n:{L} {{id: 1}}) SET n.title = 'rust search updated'"),
+            0,
         ),
         (
             "indexed map merge",
             format!("MATCH (n:{L} {{id: 1}}) SET n += {{title: 'rust search merged'}}"),
+            0,
         ),
         (
             "indexed map replace drops title",
             format!("MATCH (n:{L} {{id: 2}}) SET n = {{id: 2, views: 7}}"),
+            0,
         ),
         (
             "indexed prop restore then remove",
             format!("MATCH (n:{L} {{id: 2}}) SET n.title = 'rust temp'"),
+            0,
         ),
         (
             "indexed prop remove",
             format!("MATCH (n:{L} {{id: 2}}) REMOVE n.title"),
+            0,
         ),
         (
             "covered label added to existing node",
             format!("CREATE (s:FtSeed {{id: 3, title: 'rust seeded'}}) SET s:{L}"),
+            1,
         ),
         (
             "covered label removed from node",
             format!("MATCH (n:{L} {{id: 3}}) REMOVE n:{L}"),
+            1,
         ),
         (
             "indexed-label delete",
             format!("MATCH (n:{L} {{id: 2}}) DETACH DELETE n"),
+            1,
         ),
     ];
-    for (name, write_stmt) in invalidating {
+    for (name, write_stmt, rebuilds) in invalidating {
         c.query(&write_stmt).unwrap();
         SINGLE_COUNTER.drain();
         check_agree(&mut c, &search_q, &p_rust, name);
@@ -380,10 +361,10 @@ fn node_mutations_invalidate_selectively_and_match_oracle() {
         check_agree(&mut c, proc_q, &p_rust, name);
         assert_eq!(
             SINGLE_COUNTER.builds(),
-            1,
-            "invalidating write `{name}` must trigger exactly one rebuild"
+            rebuilds,
+            "invalidating write `{name}`: rebuilds"
         );
-        assert_eq!(SINGLE_COUNTER.serves(), 2);
+        assert_eq!(SINGLE_COUNTER.serves(), 2 * rebuilds);
     }
 
     // Multi-label selective invalidation: writing `:FtMultiB` invalidates
@@ -403,8 +384,10 @@ fn node_mutations_invalidate_selectively_and_match_oracle() {
     ))
     .unwrap();
     check_agree(&mut c, multi_q, &p_multi, "covered multi label prop edit");
-    assert_eq!(MULTI_COUNTER.builds(), 1);
-    assert_eq!(MULTI_COUNTER.serves(), 1);
+    // An exact-term query is ranked from the stale corpus plus the edited
+    // document (ADR-0973): no rebuild and no cached-corpus serve.
+    assert_eq!(MULTI_COUNTER.builds(), 0);
+    assert_eq!(MULTI_COUNTER.serves(), 0);
 }
 
 /// Differential pin for relationship fulltext indexes: writes to other

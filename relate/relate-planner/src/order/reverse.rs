@@ -29,10 +29,7 @@ pub(super) fn has_reversible_quantified_elements(path: &PathPattern) -> bool {
     }
     if !path.nodes.is_empty()
         && (path.elements.len() != path.nodes.len() + path.rels.len()
-            || path
-                .rels
-                .iter()
-                .any(|rel| rel.var_length && rel.variable.is_some()))
+            || path.has_named_var_length_rel())
     {
         return false;
     }
@@ -41,7 +38,7 @@ pub(super) fn has_reversible_quantified_elements(path: &PathPattern) -> bool {
             matches!(el, PatternElement::Node(_))
         } else {
             match el {
-                PatternElement::Relationship(rel) => !(rel.var_length && rel.variable.is_some()),
+                PatternElement::Relationship(rel) => !rel.names_var_length(),
                 PatternElement::Quantified(qpp) => reversible_var_length_rel(qpp).is_some(),
                 PatternElement::Node(_) => false,
             }
@@ -72,10 +69,7 @@ fn orientation_locked(path: &PathPattern) -> bool {
     }
     let compact_reversible = path.has_compact_alternating_elements()
         && path.nodes.len() >= 2
-        && !path
-            .rels
-            .iter()
-            .any(|rel| rel.var_length && rel.variable.is_some());
+        && !path.has_named_var_length_rel();
     !(compact_reversible || has_reversible_quantified_elements(path))
 }
 
@@ -114,6 +108,17 @@ pub(super) fn pattern_inline_refs(path: &PathPattern) -> HashSet<String> {
         relate_ir::expr_vars(w, &mut refs);
     }
     refs
+}
+
+/// Whether any element payload or path-level `WHERE` on `path` references a
+/// variable other than the element's own variable.
+///
+/// A pattern that returns `true` cannot be evaluated standalone from an empty
+/// row (e.g. as the build side of a cross-clause or junction-split hash join):
+/// either it depends on an incoming outer variable absent from the empty row,
+/// or it references a peer element whose binding order path reversal may invert.
+pub fn pattern_has_external_inline_refs(path: &PathPattern) -> bool {
+    !pattern_inline_refs(path).is_empty()
 }
 
 /// The set of anchor variables introduced by `path`.

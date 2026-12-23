@@ -52,7 +52,7 @@ resolution. No release download or custom extraction occurs at runtime.
 | `Query(cypher, parameters = null)`, `QueryAsync(cypher, parameters = null, cancellationToken)` | One Cypher statement; return a fully materialized `QueryResult`. A token cancelled while the statement runs ends it (ADR-0906) and the call throws `OperationCanceledException` whose `InnerException` is the `RelateException` (`query cancelled`); cancelled while queued, the call never starts. |
 | `Classify(cypher, parameters = null)`, `ClassifyAsync(cypher, parameters = null, cancellationToken)` | Plan one Cypher statement **without executing it** (ADR-0773): the `EXPLAIN` run's `QueryResult` — `QueryType`, `PlanJson` and `Notifications` populated, no records. The statement is classified as sent, so a syntax error throws the same `RelateException` text `Query` reports for it; parameters bind as `Query`'s, so the plan is the run's. A caller-typed `PROFILE` classifies as the statement it wraps and never runs. |
 | `ChangeNamespace(namespace)` | Change the session default between transactions; unknown namespaces fail. |
-| `SetStatementTimeout(timeout)` | Bound each following statement on the connection (ADR-0692); a statement past it is cancelled and throws `RelateException` with code `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration`. `TimeSpan.Zero` clears the bound (the default: none); a negative value throws `ArgumentOutOfRangeException`. |
+| `SetStatementTimeout(timeout)` | Bound each following statement on the connection (ADR-0692); a statement past it is cancelled and throws `RelateException` with code `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration`. `TimeSpan.Zero` clears the bound (the default: none); a negative value throws `ArgumentOutOfRangeException`. The budget covers parsing and planning as well as execution (ADR-0979). |
 | `Cancel()` | End the statement running on the connection from another thread (ADR-0906). The running call throws `RelateException` with code `Neo.ClientError.Transaction.TransactionTimedOut` and message `query cancelled`; the connection stays usable. It never waits and never takes the connection's call gate. A cancel with no statement running is dropped, not queued, so a late cancel never aborts the next statement; after disposal it does nothing. In an explicit transaction a cancelled statement fails the transaction, as a timed-out one does. |
 | `ReadOnly<T>(Func<T>)`, `ReadOnly(Action)` | Run the body with the connection armed read-only (ADR-0887) and restore the previous mode whatever the outcome; a write throws `RelateException` with code `Neo.ClientError.Statement.AccessMode` (`42N02`) at admission. A transaction begun and ended inside the body is read-only. Arming only narrows; a read-only open keeps its own refusal (`42N18`). The raw `relate_conn_set_access_mode` is never exposed. |
 | `BeginTransaction()`, `BeginTransactionAsync(token)` | Start one explicit transaction; a second active transaction fails. |
@@ -129,7 +129,8 @@ requires preserved properties; trimmed/NativeAOT applications are not validated.
 | `TimeSpan`, `CypherDuration` | DURATION; TimeSpan uses seconds and nanoseconds |
 | `CypherPoint`, `CypherVector` | POINT, typed VECTOR |
 | `System.Guid` | UUID — result values hydrate as `Guid` (ADR-0747); a `Guid` parameter keeps its pre-existing binding as the hyphenated STRING |
-| IEnumerable / byte array, dictionary / object | LIST, MAP |
+| `byte[]` | BINARY byte array — results hydrate as `byte[]` (ADR-0915) |
+| IEnumerable, dictionary / object | LIST, MAP |
 
 Locations, Cypher text, namespaces, parameter/map keys and zone IDs are C strings
 and reject embedded NUL and lone UTF-16 surrogates with `ArgumentException`.
@@ -191,7 +192,10 @@ query serialization.
 ## Metadata, bookmarks and errors
 
 `QueryResult.Namespace` is the resolved statement namespace. `QueryType` maps
-`r/w/rw/s` to Read/Write/ReadWrite/Schema; the ABI guarantees exactly those
+`r/w/rw/s` to Read/Write/ReadWrite/Schema, and `WriteRouted` reports the
+conservative write-routing flag (ADR-0937: `true` for writes, schema
+statements, constant-false dead writes and read-only `LOAD CSV`, even when
+`QueryType` is `Read`); the ABI guarantees exactly those four
 codes on a good result, so an unrecognized code is contract drift and throws a
 `FormatException`. `Counters` contains NodesCreated/Deleted, RelationshipsCreated/Deleted,
 PropertiesSet, LabelsAdded/Removed, IndexesAdded/Removed,
@@ -222,6 +226,17 @@ strings/results/builders are released even if decoding throws. Invalid ABI
 collection lengths or missing handles/keys throw rather than fabricate values.
 Missing libraries throw `DllNotFoundException`; incompatible binaries can throw
 `BadImageFormatException`, and a mismatched ABI major throws `NotSupportedException`.
+
+## Query input limits (ADR-0257)
+
+Every statement passed to `Query`, `QueryAsync`, `Classify` and `ClassifyAsync` is subject to two hard input limits, enforced in the engine's parser before planning or execution:
+
+- **Query text size: 4 MiB (4 194 304 bytes).** The cap counts the UTF-8 bytes of one statement's text and is checked before lexing: a text of exactly 4 194 304 bytes is accepted, 4 194 305 bytes is refused.
+- **Nesting depth: 500.** Parser nesting (parenthesized expressions, list and map literals, `NOT` and unary-minus chains, function arguments, `CASE`, subqueries and similar) is capped at 500 levels; the front-end lowering boundary enforces the same cap again. The enclosing clause occupies levels of the 500, so the deepest nesting that is accepted depends on the construct and on the clauses around it (between 497 and 501 of the construct itself, for example 499 nested parentheses in `RETURN`), and one level more is refused.
+
+A refused statement throws `RelateException` with `Code` `Neo.ClientError.Statement.SyntaxError`, `GqlStatus` `42N06`, `Stage` `ErrorStage.Compile`, `Kind` `"SyntaxError"`, `IsRetryable` `false` and a `Message` that names the exceeded limit. The process never aborts and the connection stays usable.
+
+The client enforces no size or depth cap of its own: the statement text goes to the C ABI unchanged and the engine's limits are the only ones.
 
 ## Runnable examples
 

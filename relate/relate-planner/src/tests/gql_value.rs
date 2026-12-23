@@ -4,11 +4,11 @@ use relate_ir::{
     BinaryOp, CallScope, Clause, Expr, InTransactions, Projection, Query, SingleQuery,
     ValueBinding, ValueClause, WithOrigin,
 };
-use relate_names::{Token, TokenId, TokenResolver};
+use relate_names::{PropKeyId, Token, TokenResolver};
 
 use crate::{
     is_write, plan, plan_is_create_only, plan_of, plan_output_names_expect, plan_parameter_names,
-    plan_with_tokens, query_type, rejection, NoPatternStats, QueryType,
+    plan_with_tokens, rejection, type_of, NoPatternStats, QueryType,
 };
 
 fn raw_query(value_defs: Vec<ValueClause>, parts: Vec<SingleQuery>) -> Query {
@@ -475,25 +475,17 @@ fn value_statements_classify_by_query_type() {
         "{ VALUE x = 1 RETURN x } UNION { VALUE x = 1 RETURN x }",
         "VALUE x = EXISTS { CALL { RETURN 1 AS a } RETURN a } RETURN x",
     ] {
-        let lp = plan_of(read_cypher);
-        assert!(!is_write(&lp), "must not classify as write: {read_cypher}");
-        assert_eq!(
-            query_type(&lp, &mut |_| false),
-            QueryType::Read,
-            "{read_cypher}"
+        assert!(
+            !is_write(&plan_of(read_cypher)),
+            "must not classify as write: {read_cypher}"
         );
+        assert_eq!(type_of(read_cypher), QueryType::Read, "{read_cypher}");
     }
 
     assert!(is_write(&plan_of("VALUE x = 1 CREATE (:N {v: x})")));
+    assert_eq!(type_of("VALUE x = 1 CREATE (:N {v: x})"), QueryType::Write);
     assert_eq!(
-        query_type(&plan_of("VALUE x = 1 CREATE (:N {v: x})"), &mut |_| false),
-        QueryType::Write
-    );
-    assert_eq!(
-        query_type(
-            &plan_of("VALUE x = 1 CREATE (:N {v: x}) RETURN x"),
-            &mut |_| false
-        ),
+        type_of("VALUE x = 1 CREATE (:N {v: x}) RETURN x"),
         QueryType::ReadWrite
     );
 }
@@ -502,12 +494,18 @@ fn value_statements_classify_by_query_type() {
 fn resolve_query_resolves_property_tokens_inside_value_defs() {
     struct Resolver;
     impl TokenResolver for Resolver {
-        fn resolve(&self, name: &str) -> Token {
+        fn resolve_key(&self, name: &str) -> Token<PropKeyId> {
             if name == "age" {
-                Token::Id(TokenId(7))
+                Token::Id(PropKeyId::from_raw(7))
             } else {
                 Token::Absent
             }
+        }
+        fn resolve_label(&self, _name: &str) -> Token<relate_names::LabelId> {
+            Token::Absent
+        }
+        fn resolve_rel_type(&self, _name: &str) -> Token<relate_names::RelTypeId> {
+            Token::Absent
         }
     }
 
@@ -517,7 +515,7 @@ fn resolve_query_resolves_property_tokens_inside_value_defs() {
     let Expr::Property { key_id, .. } = &lp.value_defs[0].bindings[0].expr else {
         panic!("expected property expr");
     };
-    assert_eq!(*key_id, Token::Id(TokenId(7)));
+    assert_eq!(*key_id, Token::Id(PropKeyId::from_raw(7)));
     let Expr::Property { key_id, .. } = &lp.value_defs[0].bindings[1].expr else {
         panic!("expected property expr");
     };

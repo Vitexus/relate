@@ -3,22 +3,12 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use relate_executor::Graph;
+use relate_executor::{Graph, RangeIndexGroup};
 use relate_ir::{BinaryOp, Expr};
-use relate_names::{NamedToken, SmallName};
+use relate_names::{LabelId, NamedToken, PropKeyId, RelTypeId, SmallName};
 use relate_planner::PatternStats;
 
 use crate::Value;
-
-/// One node `(label, property)` pair a RANGE index serves — the typed fact
-/// the `MissingIndex` notification reads (ADR-0363). The label and the bare
-/// property are separate fields, so no caller re-parses a
-/// `:Label(property)` schema-text string.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RangeIndexedProperty {
-    pub(crate) label: String,
-    pub(crate) property: String,
-}
 
 /// The one contract every plan-tree stats read goes through (ADR-0218
 /// estimates + typed node warnings): the planner's `PatternStats`
@@ -30,24 +20,24 @@ pub(crate) trait PlanStats: PatternStats {
     /// tree's `AllNodesScan` warning reads (it names no index).
     fn has_property_index(&self) -> bool;
 
-    /// Every node `(label, property)` pair a RANGE index serves an equality
-    /// seek on — the fact the `MissingIndex` notification tests against,
-    /// read through the executor's typed catalog details (never a re-parse of
-    /// `IndexDef.property`). A composite range index contributes every
-    /// component (the executor materializes and seeks each one); a
-    /// relationship index contributes no node pair.
-    fn range_indexed_properties(&self) -> Vec<RangeIndexedProperty>;
+    /// Every node RANGE index as one group of its ordered properties — the
+    /// one fact both the `MissingIndex` notification and the keyed seek line
+    /// read, through the executor's typed catalog details (never a re-parse
+    /// of `IndexDef.property`). A composite index is one group, which the
+    /// per-pair view cannot tell from several single-property indexes; a
+    /// relationship index contributes none.
+    fn range_index_groups(&self) -> Vec<RangeIndexGroup>;
 
     /// Whether the store carries a RANGE index serving an equality seek
     /// on one `(label, property)` pair — the one spelling of the
     /// predicate both the keyed-lookup narration (LABS-1083's
     /// `NodeByLabelSeek`) and the `MissingIndex` notification test
-    /// against, defaulted over [`Self::range_indexed_properties`] so
-    /// every implementor answers it without a second table.
+    /// against, derived from [`Self::range_index_groups`] (every component
+    /// of a composite index serves) so no second table states it.
     fn range_index_serves(&self, label: &str, property: &str) -> bool {
-        self.range_indexed_properties()
+        self.range_index_groups()
             .iter()
-            .any(|pair| pair.label == label && pair.property == property)
+            .any(|g| g.label == label && g.properties.iter().any(|p| p == property))
     }
 
     /// The POINT-index seek one `WHERE` conjunct on `var` expresses over
@@ -163,17 +153,8 @@ impl PlanStats for GraphPatternStats<'_> {
         !self.graph.named_indexes().is_empty()
     }
 
-    /// The store's range-indexed node pairs, read through the executor's
-    /// typed catalog details — the fact `MissingIndex` tests, never a
-    /// re-parse of the rendered `:Label(property)` text. Every component of
-    /// a composite range index is covered, a relationship index serves no
-    /// node pair, and a comma-bearing property name stays one name.
-    fn range_indexed_properties(&self) -> Vec<RangeIndexedProperty> {
-        self.graph
-            .range_indexed_node_properties()
-            .into_iter()
-            .map(|(label, property)| RangeIndexedProperty { label, property })
-            .collect()
+    fn range_index_groups(&self) -> Vec<RangeIndexGroup> {
+        self.graph.range_indexed_node_groups()
     }
 
     /// The POINT-index window rides the executor's one recognizer and
@@ -215,16 +196,16 @@ impl PatternStats for GraphPatternStats<'_> {
     // One canonical live-graph implementation (LABS-351): every
     // PatternStats method delegates to the executor's GraphStats, so
     // plan-time ordering and exec-time start selection read the same
-    // numbers. Only has_property_index and range_indexed_properties
+    // numbers. Only has_property_index and range_index_groups
     // (this crate's own plan-warning/notification facts) stay local.
-    fn label_rows(&self, label: &NamedToken) -> Option<u64> {
+    fn label_rows(&self, label: &NamedToken<LabelId>) -> Option<u64> {
         relate_executor::GraphStats::new(self.graph, self.params).label_rows(label)
     }
 
     fn equality_rows(
         &self,
-        label: &NamedToken,
-        property: &NamedToken,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
         value: &Expr,
     ) -> Option<u64> {
         relate_executor::GraphStats::new(self.graph, self.params)
@@ -237,8 +218,8 @@ impl PatternStats for GraphPatternStats<'_> {
     /// `degree_tail` precedent, LABS-426).
     fn range_rows(
         &self,
-        label: &NamedToken,
-        property: &NamedToken,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
         op: BinaryOp,
         bound: &Expr,
     ) -> Option<u64> {
@@ -248,35 +229,39 @@ impl PatternStats for GraphPatternStats<'_> {
 
     fn contains_rows(
         &self,
-        label: &NamedToken,
-        property: &NamedToken,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
         needle: &Expr,
     ) -> Option<relate_planner::ContainsCount> {
         relate_executor::GraphStats::new(self.graph, self.params)
             .contains_rows(label, property, needle)
     }
 
-    fn rel_type_rows(&self, rel_type: &NamedToken) -> Option<u64> {
+    fn rel_type_rows(&self, rel_type: &NamedToken<RelTypeId>) -> Option<u64> {
         relate_executor::GraphStats::new(self.graph, self.params).rel_type_rows(rel_type)
     }
 
     /// LABS-426 (the mean-to-tail flip): the histogram tail rides the same
     /// delegation — without this forward the plan path answered the
     /// trait's default `None` and every live plan kept the mean.
-    fn degree_tail(&self, label: &NamedToken, rel_type: &NamedToken) -> Option<u64> {
+    fn degree_tail(
+        &self,
+        label: &NamedToken<LabelId>,
+        rel_type: &NamedToken<RelTypeId>,
+    ) -> Option<u64> {
         relate_executor::GraphStats::new(self.graph, self.params).degree_tail(label, rel_type)
     }
 
     /// LABS-991: the any-label tail rides the same delegation.
-    fn any_degree_tail(&self, rel_type: Option<&SmallName>) -> Option<u64> {
+    fn any_degree_tail(&self, rel_type: Option<&NamedToken<RelTypeId>>) -> Option<u64> {
         relate_executor::GraphStats::new(self.graph, self.params).any_degree_tail(rel_type)
     }
 
     /// The degree moments ride the same delegation.
     fn degree_moments(
         &self,
-        labels: &[NamedToken],
-        rel_types: &[NamedToken],
+        labels: &[NamedToken<LabelId>],
+        rel_types: &[NamedToken<RelTypeId>],
     ) -> Option<relate_planner::DegreeMoments> {
         relate_executor::GraphStats::new(self.graph, self.params).degree_moments(labels, rel_types)
     }
@@ -286,8 +271,8 @@ impl PatternStats for GraphPatternStats<'_> {
     /// live plan could read a measured key (the `range_rows` precedent).
     fn key_stats(
         &self,
-        label: &NamedToken,
-        property: &NamedToken,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
     ) -> Option<std::sync::Arc<relate_planner::KeyStats>> {
         self.key_stats_consulted.store(true, Ordering::Relaxed);
         relate_executor::GraphStats::new(self.graph, self.params).key_stats(label, property)
@@ -296,8 +281,8 @@ impl PatternStats for GraphPatternStats<'_> {
     /// The unindexed-equality estimate rides the same delegation.
     fn equality_estimate(
         &self,
-        label: &NamedToken,
-        property: &NamedToken,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
         value: &Expr,
     ) -> Option<relate_planner::RowEstimate> {
         self.key_stats_consulted.store(true, Ordering::Relaxed);
@@ -315,30 +300,38 @@ impl PatternStats for GraphPatternStats<'_> {
     }
 
     /// The in-degree sum rides the same delegation.
-    fn in_degree_sum(&self, labels: &[NamedToken], rel_types: &[NamedToken]) -> Option<u128> {
+    fn in_degree_sum(
+        &self,
+        labels: &[NamedToken<LabelId>],
+        rel_types: &[NamedToken<RelTypeId>],
+    ) -> Option<u128> {
         relate_executor::GraphStats::new(self.graph, self.params).in_degree_sum(labels, rel_types)
     }
 
     fn directional_degree_stats(
         &self,
-        label: &NamedToken,
-        rel_type: &NamedToken,
+        label: &NamedToken<LabelId>,
+        rel_type: &NamedToken<RelTypeId>,
         dir: relate_planner::DegreeDir,
     ) -> Option<relate_planner::DirectionalDegreeStats> {
         relate_executor::GraphStats::new(self.graph, self.params)
             .directional_degree_stats(label, rel_type, dir)
     }
 
-    fn in_degree_tail(&self, label: &NamedToken, rel_type: &NamedToken) -> Option<u64> {
+    fn in_degree_tail(
+        &self,
+        label: &NamedToken<LabelId>,
+        rel_type: &NamedToken<RelTypeId>,
+    ) -> Option<u64> {
         relate_executor::GraphStats::new(self.graph, self.params).in_degree_tail(label, rel_type)
     }
 
     fn two_hop_count(
         &self,
         shape: relate_planner::TwoHopShape,
-        mid_label: Option<&NamedToken>,
-        first_type: &NamedToken,
-        second_type: &NamedToken,
+        mid_label: Option<&NamedToken<LabelId>>,
+        first_type: &NamedToken<RelTypeId>,
+        second_type: &NamedToken<RelTypeId>,
     ) -> Option<u128> {
         relate_executor::GraphStats::new(self.graph, self.params).two_hop_count(
             shape,
@@ -413,8 +406,11 @@ mod tests {
         graph.commit_write();
         let params = BTreeMap::new();
         let stats = super::GraphPatternStats::new(&graph, &params);
+        let named_label = |name: &str| {
+            relate_names::unresolved::<relate_names::LabelId>(SmallName::from_name(name))
+        };
         let named = |name: &str| relate_names::unresolved(SmallName::from_name(name));
-        let (city, country) = (named("City"), named("country"));
+        let (city, country) = (named_label("City"), named("country"));
         let value = Expr::String("C1".into());
         assert!(stats.key_stats(&city, &country).is_none(), "unbuilt");
         assert!(stats.equality_estimate(&city, &country, &value).is_none());
@@ -460,11 +456,14 @@ mod tests {
         graph.commit_write();
         let params = BTreeMap::new();
         let stats = super::GraphPatternStats::new(&graph, &params);
+        let named_label = |name: &str| {
+            relate_names::unresolved::<relate_names::LabelId>(SmallName::from_name(name))
+        };
         let named = |name: &str| (SmallName::from_name(name), Token::Unresolved);
         assert_eq!(
-            stats.in_degree_sum(&[named("Sink")], &[named("R")]),
+            stats.in_degree_sum(&[named_label("Sink")], &[named("R")]),
             Some(1)
         );
-        assert_eq!(stats.in_degree_sum(&[named("Src")], &[]), Some(0));
+        assert_eq!(stats.in_degree_sum(&[named_label("Src")], &[]), Some(0));
     }
 }

@@ -8,9 +8,10 @@
 //! front half (with_leading_match) lives there too: the root's
 //! first_hop rides it and the child reaches up, never down).
 
+use relate_names::RelTypeId;
 use std::cell::Cell;
 
-use relate_names::NamedToken;
+use relate_names::{NamedToken, PropKeyId};
 
 use super::*;
 use crate::order::estimate::range_seek_wins;
@@ -21,13 +22,13 @@ use crate::stats::{ContainsCount, PatternStats};
 struct SawParameter(Cell<bool>);
 
 impl PatternStats for SawParameter {
-    fn label_rows(&self, _: &NamedToken) -> Option<u64> {
+    fn label_rows(&self, _: &NamedToken<relate_names::LabelId>) -> Option<u64> {
         None
     }
     fn equality_rows(
         &self,
-        (label, _): &NamedToken,
-        property: &NamedToken,
+        (label, _): &NamedToken<relate_names::LabelId>,
+        property: &NamedToken<PropKeyId>,
         value: &Expr,
     ) -> Option<u64> {
         if label == "Place"
@@ -39,10 +40,15 @@ impl PatternStats for SawParameter {
         }
         None
     }
-    fn contains_rows(&self, _: &NamedToken, _: &NamedToken, _: &Expr) -> Option<ContainsCount> {
+    fn contains_rows(
+        &self,
+        _: &NamedToken<relate_names::LabelId>,
+        _: &NamedToken<PropKeyId>,
+        _: &Expr,
+    ) -> Option<ContainsCount> {
         None
     }
-    fn rel_type_rows(&self, _: &NamedToken) -> Option<u64> {
+    fn rel_type_rows(&self, _: &NamedToken<RelTypeId>) -> Option<u64> {
         None
     }
 }
@@ -61,11 +67,16 @@ fn equality_parameters_reach_stats() {
 struct SawRange(Cell<bool>);
 
 impl PatternStats for SawRange {
-    fn label_rows(&self, (label, _): &NamedToken) -> Option<u64> {
+    fn label_rows(&self, (label, _): &NamedToken<relate_names::LabelId>) -> Option<u64> {
         (label == "Hub").then_some(200_000)
     }
 
-    fn equality_rows(&self, _: &NamedToken, _: &NamedToken, _: &Expr) -> Option<u64> {
+    fn equality_rows(
+        &self,
+        _: &NamedToken<relate_names::LabelId>,
+        _: &NamedToken<PropKeyId>,
+        _: &Expr,
+    ) -> Option<u64> {
         None
     }
 
@@ -74,8 +85,8 @@ impl PatternStats for SawRange {
     /// implementor's), with the op the recognizer oriented.
     fn range_rows(
         &self,
-        (label, _): &NamedToken,
-        property: &NamedToken,
+        (label, _): &NamedToken<relate_names::LabelId>,
+        property: &NamedToken<PropKeyId>,
         op: BinaryOp,
         bound: &Expr,
     ) -> Option<u64> {
@@ -90,11 +101,16 @@ impl PatternStats for SawRange {
         None
     }
 
-    fn contains_rows(&self, _: &NamedToken, _: &NamedToken, _: &Expr) -> Option<ContainsCount> {
+    fn contains_rows(
+        &self,
+        _: &NamedToken<relate_names::LabelId>,
+        _: &NamedToken<PropKeyId>,
+        _: &Expr,
+    ) -> Option<ContainsCount> {
         None
     }
 
-    fn rel_type_rows(&self, _: &NamedToken) -> Option<u64> {
+    fn rel_type_rows(&self, _: &NamedToken<RelTypeId>) -> Option<u64> {
         None
     }
 }
@@ -313,5 +329,58 @@ fn the_crossover_gates_multi_label_nodes_against_the_smallest_label() {
     assert_eq!(
         multi_label_estimate(&[("A", "x", BinaryOp::Lt, 10, 900)]),
         Estimate::Measured(900)
+    );
+}
+
+/// A complete key's equality terms price together (the backed-off
+/// selectivities the label level uses), not at the smallest term alone:
+/// `region` 5% and `age` 4% of a million `User`s are 8,945 rows, where
+/// the old pick read 40,000. Every spelling of the key lands on that one
+/// estimate — map, `WHERE`, mirrored, written order reversed — and what
+/// the key cannot widen stays put: a single term, the same property
+/// twice, and a term the stats cannot price keep the smallest count.
+#[test]
+fn a_complete_key_prices_its_joint_count_not_its_smallest_term() {
+    let stats = Stub {
+        labels: &[("User", 1_000_000)],
+        equals: &[
+            ("User", "region", "z", 50_000),
+            ("User", "age", "a25", 40_000),
+        ],
+        ..Stub::EMPTY
+    };
+    // A joint count is a statistic, a lone index count a measurement.
+    let rows = |cypher: &str| match estimate_of(cypher, &stats) {
+        Estimate::Measured(rows) => rows,
+        Estimate::Scanned {
+            rows,
+            scan,
+            basis: Basis::Statistic(_),
+        } => {
+            assert_eq!(scan, 40_000, "{cypher}: the floor is the tightest posting");
+            rows
+        }
+        other => panic!("{cypher}: unexpected estimate {other:?}"),
+    };
+    let joint = 8_945;
+    for cypher in [
+        "MATCH (u:User {region: 'z', age: 'a25'}) RETURN u",
+        "MATCH (u:User {age: 'a25', region: 'z'}) RETURN u",
+        "MATCH (u:User) WHERE u.region = 'z' AND u.age = 'a25' RETURN u",
+        "MATCH (u:User) WHERE 'a25' = u.age AND 'z' = u.region RETURN u",
+    ] {
+        assert_eq!(rows(cypher), joint, "{cypher}");
+    }
+    // One term: the index's own count, unchanged.
+    assert_eq!(rows("MATCH (u:User {age: 'a25'}) RETURN u"), 40_000);
+    // The same property twice is one term, never a second selectivity.
+    assert_eq!(
+        rows("MATCH (u:User) WHERE u.age = 'a25' AND u.age = 'a25' RETURN u"),
+        40_000
+    );
+    // A term the stats cannot price is no term: the priced one stands.
+    assert_eq!(
+        rows("MATCH (u:User {age: 'a25', nick: 'q'}) RETURN u"),
+        40_000
     );
 }

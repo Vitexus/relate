@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use relate_core::{NodeId, Value};
 use relate_ir::{BinaryOp, Expr, UnaryOp};
-use relate_names::{NamedToken, SmallName};
+use relate_names::{NamedToken, PropKeyId, SmallName};
 
 use crate::ctx::ExecCtx;
 use crate::graph::Graph;
@@ -131,7 +131,7 @@ fn var_tok(var: &str) -> SmallName {
     SmallName::from(var)
 }
 
-fn named_tok(key: &str) -> NamedToken {
+fn named_tok(key: &str) -> NamedToken<PropKeyId> {
     (SmallName::from(key), relate_names::Token::Unresolved)
 }
 
@@ -262,6 +262,14 @@ fn eval_batch_differential_against_scalar_admits() {
                 op: BinaryOp::Regex,
                 left: Box::new(var_prop("n", "tag")),
                 right: Box::new(Expr::String("al.*|be.*".into())),
+            },
+        ),
+        (
+            "regex over a non-string property: `=~` is null for the row, never an error",
+            Expr::Binary {
+                op: BinaryOp::Regex,
+                left: Box::new(var_prop("n", "age")),
+                right: Box::new(Expr::String("a.*".into())),
             },
         ),
     ];

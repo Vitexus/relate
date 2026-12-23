@@ -25,11 +25,15 @@
 //! keeps ADR-0503's per-commit check for such an entry.
 
 use relate_ir::{walk_clauses, walk_pattern_payloads, Clause, Expr, PatternPayload};
-use relate_names::{unresolved, NamedToken, SmallName, Token, TokenId};
+use relate_names::{
+    unresolved, LabelId, NamedToken, PropKeyId, RelTypeId, SmallName, Token, TokenResolver,
+};
 use relate_planner::{
     best_seek, plan_value_buckets, walk_plan_parts, where_conjuncts_of, LogicalPlan, PatternStats,
     SelectivityBucket,
 };
+
+use crate::token_changes::TokenChanges;
 
 /// The cardinality ratio at which a footprint number's move no longer
 /// leaves the plan's ordering plausibly intact (ADR-0687 decision 5):
@@ -87,14 +91,15 @@ pub(crate) struct PlanFootprint {
     /// [`PatternStats::label_rows`] answered. `None` is the stats
     /// source's decline — the planner priced the label without a count —
     /// never a fabricated zero.
-    pub(crate) labels: Vec<(TokenId, Option<u64>)>,
-    /// Relationship types the plan reads, each with
+    pub(crate) labels: Vec<(LabelId, Option<u64>)>,
+    /// Relationship types the plan reads, in the relationship-type
+    /// dictionary's typed id space (ADR-0900), each with
     /// [`PatternStats::rel_type_rows`].
-    pub(crate) rel_types: Vec<(TokenId, Option<u64>)>,
+    pub(crate) rel_types: Vec<(RelTypeId, Option<u64>)>,
     /// Property keys the plan reads. No per-token count: the planner
     /// prices a key only through a `(label, key)` pair consult, which
     /// charges no token of its own (ADR-0687 decision 5).
-    pub(crate) prop_keys: Vec<TokenId>,
+    pub(crate) prop_keys: Vec<PropKeyId>,
     /// The equality and range seeks the plan's endpoint pricing read
     /// (ADR-0687 decision 5), one per winning consult in the clause walk's
     /// order — each carrying the count [`best_seek`] answered, so the
@@ -118,15 +123,26 @@ impl PlanFootprint {
     /// generation — not after it, the entry is clean. The one spelling of
     /// the footprint's stamp read; `last_changed` is the store's
     /// per-token table read under the publication read guard.
-    pub(crate) fn newest_change(&self, last_changed: impl Fn(u32) -> u64) -> u64 {
-        self.labels
+    pub(crate) fn newest_change(&self, table: &TokenChanges) -> u64 {
+        let newest_label = self
+            .labels
             .iter()
-            .map(|(id, _)| id.0)
-            .chain(self.rel_types.iter().map(|(id, _)| id.0))
-            .chain(self.prop_keys.iter().map(|id| id.0))
-            .map(last_changed)
+            .map(|(id, _)| table.last_changed_label(*id))
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let newest_rel_type = self
+            .rel_types
+            .iter()
+            .map(|(id, _)| table.last_changed_rel_type(*id))
+            .max()
+            .unwrap_or(0);
+        let newest_token = self
+            .prop_keys
+            .iter()
+            .map(|id| table.last_changed(*id))
+            .max()
+            .unwrap_or(0);
+        newest_label.max(newest_rel_type).max(newest_token)
     }
 
     /// Whether the buckets recorded at plan time no longer hold for the
@@ -160,17 +176,17 @@ impl PlanFootprint {
     /// recorded or live count is unknown is skipped: a decline is never
     /// read as zero drift-free.
     pub(crate) fn drift_past_threshold(&self, stats: &dyn PatternStats) -> bool {
-        let label_moved = |(id, planned): &(TokenId, Option<u64>)| {
+        let label_moved = |(id, planned): &(LabelId, Option<u64>)| {
             planned.is_some_and(|planned| {
                 stats
-                    .label_rows(&id_token(*id))
+                    .label_rows(&id_label_token(*id))
                     .is_some_and(|live| moved_past(planned, live))
             })
         };
-        let type_moved = |(id, planned): &(TokenId, Option<u64>)| {
+        let type_moved = |(id, planned): &(RelTypeId, Option<u64>)| {
             planned.is_some_and(|planned| {
                 stats
-                    .rel_type_rows(&id_token(*id))
+                    .rel_type_rows(&id_rel_type_token(*id))
                     .is_some_and(|live| moved_past(planned, live))
             })
         };
@@ -185,10 +201,16 @@ impl PlanFootprint {
     }
 }
 
-/// A recorded id as the [`NamedToken`] the stats source re-reads it by:
-/// [`Token::Id`] answers the id without consulting the name, so the empty
-/// name beside it is never read (`GraphStats::id_of`'s dispatch).
-fn id_token(id: TokenId) -> NamedToken {
+/// A recorded label id as the [`NamedToken`] the stats source re-reads it
+/// by: [`Token::Id`] answers the id without consulting the name, so the
+/// empty name beside it is never read (`GraphStats::id_of_label`'s dispatch).
+fn id_label_token(id: LabelId) -> NamedToken<LabelId> {
+    (SmallName::from_name(""), Token::Id(id))
+}
+
+/// [`id_label_token`] for a relationship type, in the relationship-type
+/// dictionary's typed id space.
+fn id_rel_type_token(id: RelTypeId) -> NamedToken<RelTypeId> {
     (SmallName::from_name(""), Token::Id(id))
 }
 
@@ -205,30 +227,58 @@ fn moved_past(planned: u64, live: u64) -> bool {
     high != low && high >= low.saturating_mul(DRIFT_FACTOR)
 }
 
-/// The token footprint of `plan` and the per-token counts it was planned
-/// against (ADR-0687), read through `stats` — the caller passes the same
-/// [`crate::stats::GraphPatternStats`] construction the plan was compiled
-/// with, under the same publication read guard (ADR-0218), so a recorded
-/// count is the one the planner was told.
-///
-/// Only [`relate_names::Token::Id`] is a footprint token: an absent name
-/// has no id to stamp, and a name planning left unresolved was never
-/// resolved against this store (ADR-0541's coverage), so neither appears.
-#[derive(Clone, Copy)]
-enum PlanTokenRole {
-    Label,
-    RelType,
-    PropKey,
+/// One token a plan resolves, carrying the role that fixes its id kind
+/// (ADR-0900): a label list's label dictionary, a relationship-type list's
+/// relationship-type dictionary, or a property-key position's key
+/// dictionary. The one shape the plan walk hands its sink, so the role
+/// dispatch is written here once instead of once per consumer.
+#[derive(Clone, Copy, Debug)]
+enum PlanToken<'a> {
+    Label(&'a SmallName, Token<LabelId>),
+    RelType(&'a SmallName, Token<RelTypeId>),
+    Key(&'a SmallName, Token<PropKeyId>),
 }
 
-fn is_uninterned(token: Token) -> bool {
-    token.id().is_none()
+impl PlanToken<'_> {
+    /// Whether planning left this token without a store id — an absent name
+    /// has no id to stamp, and a name planning left unresolved was never
+    /// resolved against this store (ADR-0687 decision 3, ADR-0541's
+    /// coverage). Only [`Token::Id`] is a footprint token.
+    fn is_uninterned(self) -> bool {
+        match self {
+            Self::Label(_, token) => token.id().is_none(),
+            Self::RelType(_, token) => token.id().is_none(),
+            Self::Key(_, token) => token.id().is_none(),
+        }
+    }
+
+    /// Whether this is a [`Token::Absent`] the resolver has since interned
+    /// — the one change a concurrent commit can make go stale;
+    /// [`Token::Unresolved`] already looks its name up at execution time
+    /// and [`Token::Id`] needs no lookup. The role picks the resolver
+    /// method, so no consumer re-spells the dispatch.
+    fn absent_now_interned(self, resolver: &dyn TokenResolver) -> bool {
+        match self {
+            Self::Label(name, Token::Absent) => {
+                name.with_str(|text| resolver.resolve_label(text) != Token::Absent)
+            }
+            Self::RelType(name, Token::Absent) => {
+                name.with_str(|text| resolver.resolve_rel_type(text) != Token::Absent)
+            }
+            Self::Key(name, Token::Absent) => {
+                name.with_str(|text| resolver.resolve_key(text) != Token::Absent)
+            }
+            Self::Label(..) | Self::RelType(..) | Self::Key(..) => false,
+        }
+    }
 }
 
-fn for_each_plan_token(
-    plan: &LogicalPlan,
-    mut on_token: impl FnMut(PlanTokenRole, &SmallName, Token),
-) {
+/// Visit every token a plan resolves, as one role-carrying [`PlanToken`]:
+/// node labels, relationship types, and property keys — a pattern's
+/// property keys and a property expression's key alike. The plan walk takes
+/// one `&mut` sink per node kind and two of them report tokens, so the
+/// caller's single callback is shared through this cell.
+fn for_each_plan_token(plan: &LogicalPlan, mut on_token: impl FnMut(PlanToken<'_>)) {
     let on_token = std::cell::RefCell::new(&mut on_token);
     relate_planner::walk_plan(
         plan,
@@ -236,23 +286,22 @@ fn for_each_plan_token(
             let Clause::Match { patterns, .. } = clause else {
                 return;
             };
-            let mut visit = on_token.borrow_mut();
             for pattern in patterns {
                 walk_pattern_payloads(pattern, &mut |payload| match payload {
                     PatternPayload::Node(node) => {
                         for (name, token) in &node.labels {
-                            visit(PlanTokenRole::Label, name, *token);
+                            (on_token.borrow_mut())(PlanToken::Label(name, *token));
                         }
                         for (name, token) in &node.prop_keys {
-                            visit(PlanTokenRole::PropKey, name, *token);
+                            (on_token.borrow_mut())(PlanToken::Key(name, *token));
                         }
                     }
                     PatternPayload::Relationship(rel) => {
                         for (name, token) in &rel.types {
-                            visit(PlanTokenRole::RelType, name, *token);
+                            (on_token.borrow_mut())(PlanToken::RelType(name, *token));
                         }
                         for (name, token) in &rel.prop_keys {
-                            visit(PlanTokenRole::PropKey, name, *token);
+                            (on_token.borrow_mut())(PlanToken::Key(name, *token));
                         }
                     }
                     PatternPayload::Quantified(_) => {}
@@ -261,26 +310,39 @@ fn for_each_plan_token(
         },
         &mut |expr| {
             if let Expr::Property { key, key_id, .. } = expr {
-                (on_token.borrow_mut())(PlanTokenRole::PropKey, key, *key_id);
+                (on_token.borrow_mut())(PlanToken::Key(key, *key_id));
             }
         },
         &mut |_| {},
     );
 }
 
+/// The token footprint of `plan` and the per-token counts it was planned
+/// against (ADR-0687), read through `stats` — the caller passes the same
+/// [`crate::stats::GraphPatternStats`] construction the plan was compiled
+/// with, under the same publication read guard (ADR-0218), so a recorded
+/// count is the one the planner was told.
 pub(crate) fn plan_footprint(plan: &LogicalPlan, stats: &dyn PatternStats) -> PlanFootprint {
-    let mut labels: Vec<NamedToken> = Vec::new();
-    let mut rel_types: Vec<NamedToken> = Vec::new();
-    let mut prop_keys: Vec<TokenId> = Vec::new();
-    let mut absent = false;
-    for_each_plan_token(plan, |role, name, token| {
-        absent |= is_uninterned(token);
-        match role {
-            PlanTokenRole::Label => labels.push((name.clone(), token)),
-            PlanTokenRole::RelType => rel_types.push((name.clone(), token)),
-            PlanTokenRole::PropKey => {
+    let mut labels: Vec<(LabelId, Option<u64>)> = Vec::new();
+    let mut rel_types: Vec<(RelTypeId, Option<u64>)> = Vec::new();
+    let mut prop_keys: Vec<PropKeyId> = Vec::new();
+    let absent = std::cell::Cell::new(false);
+    for_each_plan_token(plan, |token| {
+        absent.set(absent.get() | token.is_uninterned());
+        match token {
+            PlanToken::Label(name, token) => {
                 if let Some(id) = token.id() {
-                    prop_keys.push(TokenId(id));
+                    labels.push((id, stats.label_rows(&(name.clone(), token))));
+                }
+            }
+            PlanToken::RelType(name, token) => {
+                if let Some(id) = token.id() {
+                    rel_types.push((id, stats.rel_type_rows(&(name.clone(), token))));
+                }
+            }
+            PlanToken::Key(_, token) => {
+                if let Some(id) = token.id() {
+                    prop_keys.push(id);
                 }
             }
         }
@@ -318,24 +380,26 @@ pub(crate) fn plan_footprint(plan: &LogicalPlan, stats: &dyn PatternStats) -> Pl
             &mut |_| {},
         );
     });
-    prop_keys.sort_unstable_by_key(|id| id.0);
+    prop_keys.sort_unstable_by_key(|id| *id);
     prop_keys.dedup();
     PlanFootprint {
-        labels: counted(&labels, |token| stats.label_rows(token)),
-        rel_types: counted(&rel_types, |token| stats.rel_type_rows(token)),
+        labels: counted(labels),
+        rel_types: counted(rel_types),
         prop_keys,
         seeks,
         buckets: recorded_buckets(plan, stats),
-        absent,
+        absent: absent.get(),
     }
 }
 
+/// Whether any token the plan reads lacks a store id at plan time, so the
+/// entry has no complete footprint to check (ADR-0687 decision 3).
 pub(crate) fn plan_has_absent_tokens(plan: &LogicalPlan) -> bool {
-    let mut found = false;
-    for_each_plan_token(plan, |_, _, token| {
-        found |= is_uninterned(token);
+    let found = std::cell::Cell::new(false);
+    for_each_plan_token(plan, |token| {
+        found.set(found.get() | token.is_uninterned());
     });
-    found
+    found.get()
 }
 
 /// Whether any `Token::Absent` in `plan` has been interned since admission;
@@ -343,18 +407,13 @@ pub(crate) fn plan_has_absent_tokens(plan: &LogicalPlan) -> bool {
 /// `Token::Absent` can go stale on a concurrent commit.
 pub(crate) fn any_absent_token_now_interned(
     plan: &LogicalPlan,
-    resolver: &dyn relate_names::TokenResolver,
+    resolver: &dyn TokenResolver,
 ) -> bool {
-    let mut found = false;
-    for_each_plan_token(plan, |_, name, token| {
-        if !found
-            && token == Token::Absent
-            && name.with_str(|text| resolver.resolve(text) != Token::Absent)
-        {
-            found = true;
-        }
+    let found = std::cell::Cell::new(false);
+    for_each_plan_token(plan, |token| {
+        found.set(found.get() | token.absent_now_interned(resolver));
     });
-    found
+    found.get()
 }
 
 /// The buckets a plan records: every slot of [`plan_value_buckets`], or
@@ -371,26 +430,20 @@ fn recorded_buckets(
     buckets
 }
 
-/// Each token once, beside the count `read` answers for it, in id order —
-/// the footprint reads a name once however many positions spell it. The
-/// dedup is the module's one spelling, the same sort-then-dedup the property
-/// keys take: sort by id, then drop the repeats.
-fn counted(
-    tokens: &[NamedToken],
-    read: impl Fn(&NamedToken) -> Option<u64>,
-) -> Vec<(TokenId, Option<u64>)> {
-    let mut entries: Vec<(TokenId, Option<u64>)> = tokens
-        .iter()
-        .filter_map(|token| token.1.id().map(|id| (TokenId(id), read(token))))
-        .collect();
-    entries.sort_unstable_by_key(|(id, _)| id.0);
-    entries.dedup_by_key(|(id, _)| id.0);
+/// Each token once, beside the count the stats source answered for it, in
+/// id order — the footprint reads a name once however many positions spell
+/// it. The dedup is the module's one spelling for every token kind, the
+/// same sort-then-dedup the property keys take: sort by id, then drop the
+/// repeats.
+fn counted<K: Copy + Ord>(mut entries: Vec<(K, Option<u64>)>) -> Vec<(K, Option<u64>)> {
+    entries.sort_unstable_by_key(|(id, _)| *id);
+    entries.dedup_by_key(|(id, _)| *id);
     entries
 }
 
 #[cfg(test)]
 mod tests {
-    use relate_names::{Token, TokenResolver};
+    use relate_names::{PropKeyId, Token, TokenResolver};
     use relate_planner::ContainsCount;
 
     use super::*;
@@ -399,13 +452,26 @@ mod tests {
     struct Interned;
 
     impl TokenResolver for Interned {
-        fn resolve(&self, name: &str) -> Token {
-            match ["Person", "KNOWS", "age"]
-                .iter()
-                .position(|known| *known == name)
-            {
-                Some(i) => Token::Id(TokenId(i as u32)),
-                None => Token::Absent,
+        fn resolve_key(&self, name: &str) -> Token<PropKeyId> {
+            match name {
+                "age" => Token::Id(PropKeyId::from_raw(0)),
+                _ => Token::Absent,
+            }
+        }
+
+        fn resolve_label(&self, name: &str) -> Token<LabelId> {
+            // The label dictionary's first label is `Person`, id 0.
+            match name {
+                "Person" => Token::Id(LabelId::from_raw(0)),
+                _ => Token::Absent,
+            }
+        }
+
+        fn resolve_rel_type(&self, name: &str) -> Token<RelTypeId> {
+            // The relationship-type dictionary's first type is `KNOWS`, id 0.
+            match name {
+                "KNOWS" => Token::Id(RelTypeId::from_raw(0)),
+                _ => Token::Absent,
             }
         }
     }
@@ -414,14 +480,14 @@ mod tests {
     struct Rows;
 
     impl PatternStats for Rows {
-        fn label_rows(&self, _label: &NamedToken) -> Option<u64> {
+        fn label_rows(&self, _label: &NamedToken<LabelId>) -> Option<u64> {
             Some(12)
         }
 
         fn equality_rows(
             &self,
-            _label: &NamedToken,
-            _property: &NamedToken,
+            _label: &NamedToken<LabelId>,
+            _property: &NamedToken<PropKeyId>,
             _value: &Expr,
         ) -> Option<u64> {
             None
@@ -429,14 +495,14 @@ mod tests {
 
         fn contains_rows(
             &self,
-            _label: &NamedToken,
-            _property: &NamedToken,
+            _label: &NamedToken<LabelId>,
+            _property: &NamedToken<PropKeyId>,
             _needle: &Expr,
         ) -> Option<ContainsCount> {
             None
         }
 
-        fn rel_type_rows(&self, _rel_type: &NamedToken) -> Option<u64> {
+        fn rel_type_rows(&self, _rel_type: &NamedToken<RelTypeId>) -> Option<u64> {
             Some(4)
         }
     }
@@ -457,14 +523,14 @@ mod tests {
     }
 
     impl PatternStats for Counts {
-        fn label_rows(&self, _label: &NamedToken) -> Option<u64> {
+        fn label_rows(&self, _label: &NamedToken<LabelId>) -> Option<u64> {
             Some(self.label)
         }
 
         fn equality_rows(
             &self,
-            _label: &NamedToken,
-            _property: &NamedToken,
+            _label: &NamedToken<LabelId>,
+            _property: &NamedToken<PropKeyId>,
             _value: &Expr,
         ) -> Option<u64> {
             Some(self.equality)
@@ -472,8 +538,8 @@ mod tests {
 
         fn range_rows(
             &self,
-            _label: &NamedToken,
-            _property: &NamedToken,
+            _label: &NamedToken<LabelId>,
+            _property: &NamedToken<PropKeyId>,
             _op: relate_ir::BinaryOp,
             _bound: &Expr,
         ) -> Option<u64> {
@@ -482,14 +548,14 @@ mod tests {
 
         fn contains_rows(
             &self,
-            _label: &NamedToken,
-            _property: &NamedToken,
+            _label: &NamedToken<LabelId>,
+            _property: &NamedToken<PropKeyId>,
             _needle: &Expr,
         ) -> Option<ContainsCount> {
             None
         }
 
-        fn rel_type_rows(&self, _rel_type: &NamedToken) -> Option<u64> {
+        fn rel_type_rows(&self, _rel_type: &NamedToken<RelTypeId>) -> Option<u64> {
             Some(0)
         }
     }
@@ -511,7 +577,7 @@ mod tests {
     #[test]
     fn a_one_label_match_yields_that_label_id() {
         let footprint = footprint_of("MATCH (n:Person) RETURN n");
-        assert_eq!(footprint.labels, vec![(TokenId(0), Some(12))]);
+        assert_eq!(footprint.labels, vec![(LabelId::from_raw(0), Some(12))]);
         assert!(footprint.rel_types.is_empty());
         assert!(footprint.prop_keys.is_empty());
         assert!(!footprint.absent);
@@ -529,9 +595,9 @@ mod tests {
     #[test]
     fn every_token_role_is_collected() {
         let footprint = footprint_of("MATCH (n:Person)-[:KNOWS]->(m) WHERE n.age > 1 RETURN m");
-        assert_eq!(footprint.labels, vec![(TokenId(0), Some(12))]);
-        assert_eq!(footprint.rel_types, vec![(TokenId(1), Some(4))]);
-        assert_eq!(footprint.prop_keys, vec![TokenId(2)]);
+        assert_eq!(footprint.labels, vec![(LabelId::from_raw(0), Some(12))]);
+        assert_eq!(footprint.rel_types, vec![(RelTypeId::from_raw(0), Some(4))]);
+        assert_eq!(footprint.prop_keys, vec![PropKeyId::from_raw(0)]);
     }
 
     /// A pattern property key is a footprint token too, and a name read in
@@ -539,8 +605,8 @@ mod tests {
     #[test]
     fn pattern_keys_are_collected_once() {
         let footprint = footprint_of("MATCH (n:Person {age: 1}) RETURN n.age AS age");
-        assert_eq!(footprint.labels, vec![(TokenId(0), Some(12))]);
-        assert_eq!(footprint.prop_keys, vec![TokenId(2)]);
+        assert_eq!(footprint.labels, vec![(LabelId::from_raw(0), Some(12))]);
+        assert_eq!(footprint.prop_keys, vec![PropKeyId::from_raw(0)]);
     }
 
     /// Absent names resolve to no id, so they contribute no footprint
@@ -561,18 +627,19 @@ mod tests {
     #[test]
     fn newest_change_takes_the_latest_stamp_over_every_role() {
         let mut footprint = footprint_of("MATCH (n:Person)-[:KNOWS]->(m) WHERE n.age > 1 RETURN m");
-        footprint.prop_keys.push(TokenId(9));
-        let stamps = |id: u32| match id {
-            0 => 3,  // Person
-            1 => 7,  // KNOWS
-            2 => 5,  // age
-            _ => 11, // the pushed key
-        };
-        assert_eq!(footprint.newest_change(stamps), 11);
+        footprint.prop_keys.push(PropKeyId::from_raw(9));
+        // Person, KNOWS and age are each their dictionary's first id.
+        let mut table = TokenChanges::default();
+        table.labels.stamp([0], 3);
+        table.rel_types.stamp([0], 7);
+        table.keys.stamp([0], 5);
+        // The pushed key's stamp is the newest over every role.
+        table.keys.stamp([9], 11);
+        assert_eq!(footprint.newest_change(&table), 11);
         // No token ever changed: zero, the table's "never" generation.
-        assert_eq!(footprint.newest_change(|_| 0), 0);
+        assert_eq!(footprint.newest_change(&TokenChanges::default()), 0);
         assert_eq!(
-            PlanFootprint::default().newest_change(|_| 99),
+            PlanFootprint::default().newest_change(&table),
             0,
             "an empty footprint has no change to report"
         );
@@ -584,7 +651,7 @@ mod tests {
     #[test]
     fn drift_past_threshold_is_the_two_times_ratio() {
         let labels = |planned: u64| PlanFootprint {
-            labels: vec![(TokenId(0), Some(planned))],
+            labels: vec![(LabelId::from_raw(0), Some(planned))],
             ..PlanFootprint::default()
         };
         assert!(labels(6).drift_past_threshold(&Rows), "12/6 = 2.0");
@@ -598,32 +665,32 @@ mod tests {
         // Zero to zero is no move (the same predicate over an empty store).
         struct Empty;
         impl PatternStats for Empty {
-            fn label_rows(&self, _label: &NamedToken) -> Option<u64> {
+            fn label_rows(&self, _label: &NamedToken<LabelId>) -> Option<u64> {
                 Some(0)
             }
             fn equality_rows(
                 &self,
-                _label: &NamedToken,
-                _property: &NamedToken,
+                _label: &NamedToken<LabelId>,
+                _property: &NamedToken<PropKeyId>,
                 _value: &Expr,
             ) -> Option<u64> {
                 None
             }
             fn contains_rows(
                 &self,
-                _label: &NamedToken,
-                _property: &NamedToken,
+                _label: &NamedToken<LabelId>,
+                _property: &NamedToken<PropKeyId>,
                 _needle: &Expr,
             ) -> Option<ContainsCount> {
                 None
             }
-            fn rel_type_rows(&self, _rel_type: &NamedToken) -> Option<u64> {
+            fn rel_type_rows(&self, _rel_type: &NamedToken<RelTypeId>) -> Option<u64> {
                 Some(0)
             }
         }
         assert!(
             !PlanFootprint {
-                labels: vec![(TokenId(0), Some(0))],
+                labels: vec![(LabelId::from_raw(0), Some(0))],
                 ..PlanFootprint::default()
             }
             .drift_past_threshold(&Empty),
@@ -631,7 +698,7 @@ mod tests {
         );
         // A type's count (4) drifts on its own role's number.
         let rel_types = |planned: u64| PlanFootprint {
-            rel_types: vec![(TokenId(1), Some(planned))],
+            rel_types: vec![(RelTypeId::from_raw(1), Some(planned))],
             ..PlanFootprint::default()
         };
         assert!(rel_types(2).drift_past_threshold(&Rows));
@@ -639,7 +706,7 @@ mod tests {
         // A count the stats source declines on either side is never read
         // as drift.
         assert!(!PlanFootprint {
-            labels: vec![(TokenId(0), None)],
+            labels: vec![(LabelId::from_raw(0), None)],
             ..PlanFootprint::default()
         }
         .drift_past_threshold(&Rows));
@@ -675,6 +742,30 @@ mod tests {
         assert!(
             planned("MATCH (n:Person) RETURN n").is_empty(),
             "no seek predicate, no seek number"
+        );
+    }
+
+    /// A complete key is priced at its joint count, but the footprint
+    /// records the winning posting's own count — the number a live re-read
+    /// of that posting returns — so an unchanged store never reads as
+    /// drift (ADR-1012).
+    #[test]
+    fn a_complete_keys_footprint_records_the_posting_not_the_joint_count() {
+        let stats = Counts {
+            label: 100,
+            equality: 20,
+            range: 2,
+        };
+        let plan = plan_with(&stats, "MATCH (n:Person {age: 1, city: 2}) RETURN n");
+        let footprint = plan_footprint(&plan, &stats);
+        assert_eq!(footprint.seeks.len(), 1);
+        assert_eq!(
+            footprint.seeks[0].planned, 20,
+            "the tightest posting's count, not the backed-off joint"
+        );
+        assert!(
+            !footprint.drift_past_threshold(&stats),
+            "an unchanged store is no drift"
         );
     }
 
@@ -717,26 +808,26 @@ mod tests {
     fn a_declined_count_is_recorded_as_absent() {
         struct Declines;
         impl PatternStats for Declines {
-            fn label_rows(&self, _label: &NamedToken) -> Option<u64> {
+            fn label_rows(&self, _label: &NamedToken<LabelId>) -> Option<u64> {
                 None
             }
             fn equality_rows(
                 &self,
-                _label: &NamedToken,
-                _property: &NamedToken,
+                _label: &NamedToken<LabelId>,
+                _property: &NamedToken<PropKeyId>,
                 _value: &Expr,
             ) -> Option<u64> {
                 None
             }
             fn contains_rows(
                 &self,
-                _label: &NamedToken,
-                _property: &NamedToken,
+                _label: &NamedToken<LabelId>,
+                _property: &NamedToken<PropKeyId>,
                 _needle: &Expr,
             ) -> Option<ContainsCount> {
                 None
             }
-            fn rel_type_rows(&self, _rel_type: &NamedToken) -> Option<u64> {
+            fn rel_type_rows(&self, _rel_type: &NamedToken<RelTypeId>) -> Option<u64> {
                 None
             }
         }
@@ -745,7 +836,7 @@ mod tests {
             relate_planner::plan_with_tokens(query, &mut |_| false, &Declines, &Interned).unwrap();
         assert_eq!(
             plan_footprint(&plan, &Declines).labels,
-            vec![(TokenId(0), None)]
+            vec![(LabelId::from_raw(0), None)]
         );
     }
 }

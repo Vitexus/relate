@@ -2,12 +2,14 @@
 //! `Expr`-shape recognizers beside it. The expression model itself
 //! ([`Expr`] and its two carried types) lives in [`expr`], the pattern
 //! model ([`PathPattern`] and its element vocabulary) in [`pattern`],
-//! the label and type expression vocabulary ([`LabelExpr`] and kin) in
-//! [`label_expr`], the shared body-descent classification fold
-//! ([`ConcludingVerdict`] and its two entries) in [`body_descent`], and
-//! all four are re-exported here, so the public path stays `ast::*`.
+//! the relationship quantification state machine ([`RelQuantification`])
+//! in [`quantification`], the label and type expression vocabulary
+//! ([`LabelExpr`] and kin) in [`label_expr`], the shared body-descent
+//! classification fold ([`ConcludingVerdict`] and its two entries) in
+//! [`body_descent`], and all five are re-exported here, so the public
+//! path stays `ast::*`.
 
-use relate_names::{FunctionName, SmallName};
+use relate_names::{FunctionName, PropKeyId, SmallName, Token};
 
 use crate::search::SearchSpec;
 
@@ -24,6 +26,9 @@ mod label_expr;
 #[cfg(test)]
 mod label_expr_fixtures;
 mod pattern;
+mod quantification;
+#[cfg(test)]
+mod quantification_test;
 mod type_admit;
 pub use body_descent::*;
 pub use call::*;
@@ -31,6 +36,7 @@ pub use clause::*;
 pub use expr::*;
 pub use label_expr::*;
 pub use pattern::*;
+pub use quantification::*;
 pub use type_admit::*;
 
 /// One `<value initializer>` (`<binding variable> = <value expression>`) inside
@@ -211,11 +217,12 @@ impl<'a> LeadingWith<'a> {
     }
 
     /// The names this importing `WITH` pulls in from `outer` — the one home
-    /// for the import policy: a bare item imports its variable
-    /// ([`Projection::imported_name`]), a `*` imports the whole outer
-    /// scope, and anything else (the aliased forms 42I28 rejects) imports
-    /// nothing. A consumer already holding the payload ([`SingleQuery::leading_importing_with`])
-    /// reads the names off it instead of classifying the clause twice.
+    /// for the import policy: a bare or identity-aliased variable imports
+    /// itself ([`Projection::imported_name`]), a `*` imports the whole outer
+    /// scope, and anything else (the renaming-alias and expression forms
+    /// 42I28 rejects) imports nothing. A consumer already holding the payload
+    /// ([`SingleQuery::leading_importing_with`]) reads the names off it
+    /// instead of classifying the clause twice.
     pub fn imports(
         &self,
         outer: &std::collections::BTreeSet<String>,
@@ -384,6 +391,20 @@ pub enum SetItem {
     },
 }
 
+impl SetItem {
+    /// The expression this item writes through: a property access, or the
+    /// bare variable / `labels(...)` target of a map or label write.
+    pub fn target(&self) -> &Expr {
+        match self {
+            Self::Property { target, .. }
+            | Self::ReplaceAll { target, .. }
+            | Self::MergeMap { target, .. }
+            | Self::Labels { target, .. }
+            | Self::LabelsFunction { target, .. } => target,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LabelsFunctionOp {
     Overwrite,
@@ -418,7 +439,7 @@ pub fn var_prop(expr: &Expr) -> Option<(&SmallName, &SmallName)> {
 /// [`var_prop`] with the key's plan-resolved token beside the borrowed
 /// names: the one recognizer of a token-carrying `<var>.<key>`; the owned
 /// [`var_prop_named`] and the planner's order module derive from it.
-pub fn var_prop_token(expr: &Expr) -> Option<(&SmallName, &SmallName, relate_names::Token)> {
+pub fn var_prop_token(expr: &Expr) -> Option<(&SmallName, &SmallName, Token<PropKeyId>)> {
     let Expr::Property { key_id, .. } = expr else {
         return None;
     };
@@ -428,7 +449,7 @@ pub fn var_prop_token(expr: &Expr) -> Option<(&SmallName, &SmallName, relate_nam
 /// [`var_prop`] with the key as the shared [`relate_names::NamedToken`]:
 /// the written name beside its plan-resolved token, for the executor reads
 /// that skip the by-name interner lookup.
-pub fn var_prop_named(expr: &Expr) -> Option<(&SmallName, relate_names::NamedToken)> {
+pub fn var_prop_named(expr: &Expr) -> Option<(&SmallName, relate_names::NamedToken<PropKeyId>)> {
     var_prop_token(expr).map(|(var, key, token)| (var, (key.clone(), token)))
 }
 
@@ -507,6 +528,15 @@ pub fn is_pred_op(op: BinaryOp) -> bool {
     )
 }
 
+/// What a pass-through projection item carries ([`Projection::pass_through`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassThrough<'a> {
+    /// `*`: the whole scope.
+    Star,
+    /// A variable kept under its own name.
+    Variable(&'a SmallName),
+}
+
 impl Projection {
     /// Column name of this projection item.
     ///
@@ -538,16 +568,44 @@ impl Projection {
         format!("column_{idx}")
     }
 
-    /// The name this item imports from the enclosing scope, when it is a
-    /// legal *importing-WITH* item: a bare, unaliased variable reference.
-    /// `None` for an aliased item — a shape 42I28 rejects, never an import
-    /// under a silently different name. The one home for that policy: the
-    /// planner's 42I28 classifier and the notification layer's import-set
-    /// analysis both read it.
-    pub fn imported_name(&self) -> Option<&SmallName> {
+    /// How the item passes its scope entry through unchanged, or `None`
+    /// when it computes, renames or aliases something: `*`, or a bare
+    /// variable kept under its own name (no alias, or an alias equal to
+    /// the variable).
+    pub fn pass_through(&self) -> Option<PassThrough<'_>> {
         match (&self.expr, &self.alias) {
-            (Expr::Variable(name), None) => Some(name),
+            (Expr::Star, None) => Some(PassThrough::Star),
+            (Expr::Variable(name), None) => Some(PassThrough::Variable(name)),
+            (Expr::Variable(name), Some(alias)) if name == alias => {
+                Some(PassThrough::Variable(name))
+            }
             _ => None,
+        }
+    }
+
+    /// The output column name this item shadows, or `None` when it passes
+    /// incoming bindings through unchanged ([`Self::pass_through`]: `*`, a
+    /// bare variable `n`, or `n AS n`).
+    ///
+    /// The one home for the pass-through/shadowing policy: both the planner
+    /// (`scan_order`) and the executor (`scope::names`) delegate here.
+    pub fn shadowed_name(&self, idx: usize) -> Option<String> {
+        self.pass_through().is_none().then(|| self.output_name(idx))
+    }
+
+    /// The name this item imports from the enclosing scope, when it is a
+    /// legal *importing-WITH* item: a bare variable reference (`a`) or an
+    /// identity-aliased variable reference (`a AS a`) — the variable arm of
+    /// [`Self::pass_through`]. `None` for a renaming alias (`a AS b`) or a
+    /// non-variable expression (`a + 1 AS a`) — shapes 42I28 rejects, never
+    /// an import under a silently different name. The one home for that
+    /// policy: the planner's 42I28 classifier, the executor's naked CALL
+    /// seed builder, and the notification layer's import-set analysis all
+    /// read it.
+    pub fn imported_name(&self) -> Option<&SmallName> {
+        match self.pass_through() {
+            Some(PassThrough::Variable(name)) => Some(name),
+            Some(PassThrough::Star) | None => None,
         }
     }
 }
@@ -661,5 +719,70 @@ mod tests {
         let unnamed = path(None, None);
         assert!(unnamed.path_names().next().is_none());
         assert!(!unnamed.has_path_name());
+    }
+
+    #[test]
+    fn projection_shadowed_name_matches_pass_through_policy() {
+        let proj = |expr: Expr, alias: Option<&str>| Projection {
+            expr,
+            alias: alias.map(SmallName::from_name),
+            source_text: None,
+        };
+        assert_eq!(proj(Expr::Star, None).shadowed_name(0), None);
+        assert_eq!(
+            proj(Expr::Variable(SmallName::from_name("n")), None).shadowed_name(0),
+            None
+        );
+        assert_eq!(
+            proj(Expr::Variable(SmallName::from_name("n")), Some("n")).shadowed_name(0),
+            None
+        );
+        assert_eq!(
+            proj(Expr::Variable(SmallName::from_name("m")), Some("n")).shadowed_name(0),
+            Some("n".to_string())
+        );
+        assert_eq!(
+            proj(
+                Expr::MapProjection {
+                    expr: Box::new(Expr::Variable(SmallName::from_name("n"))),
+                    items: vec![],
+                },
+                None
+            )
+            .shadowed_name(0),
+            Some("n".to_string())
+        );
+        assert_eq!(
+            proj(Expr::Int(1), Some("n")).shadowed_name(0),
+            Some("n".to_string())
+        );
+        assert_eq!(
+            proj(Expr::Int(1), None).shadowed_name(2),
+            Some("column_2".to_string())
+        );
+    }
+
+    #[test]
+    fn projection_imported_name_accepts_bare_and_identity_alias() {
+        let proj = |expr: Expr, alias: Option<&str>| Projection {
+            expr,
+            alias: alias.map(SmallName::from_name),
+            source_text: None,
+        };
+        let n = SmallName::from_name("n");
+        assert_eq!(
+            proj(Expr::Variable(n.clone()), None).imported_name(),
+            Some(&n)
+        );
+        assert_eq!(
+            proj(Expr::Variable(n.clone()), Some("n")).imported_name(),
+            Some(&n)
+        );
+        assert_eq!(
+            proj(Expr::Variable(n.clone()), Some("m")).imported_name(),
+            None
+        );
+        assert_eq!(proj(Expr::Star, None).imported_name(), None);
+        assert_eq!(proj(Expr::Int(1), Some("n")).imported_name(), None);
     }
 }

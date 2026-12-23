@@ -94,6 +94,16 @@ fn check_node_payload(
     Ok(())
 }
 
+fn rel_where_locals(rel: &relate_ir::RelPattern) -> Vec<(&SmallName, Binding)> {
+    if !rel.quantification.is_postfix() {
+        return Vec::new();
+    }
+    rel.variable
+        .iter()
+        .map(|name| (name, Binding::Rel))
+        .collect()
+}
+
 /// One relationship payload's expression checks — the arm both payload
 /// views share. A quantified relationship's inline predicate is checked
 /// against a local env carrying its own variable, the per-element rule
@@ -107,18 +117,10 @@ fn check_rel_payload(
         check_expr(ctx, is_write_procedure, expr)?;
     }
     if let Some(predicate) = &rel.where_clause {
-        if rel.quantified {
-            let local: Vec<(&SmallName, Binding)> = rel
-                .variable
-                .iter()
-                .map(|name| (name, Binding::Rel))
-                .collect();
-            ctx.with_locals(&local, |inner| {
-                check_pred(inner, is_write_procedure, predicate)
-            })?;
-        } else {
-            check_pred(ctx, is_write_procedure, predicate)?;
-        }
+        let local = rel_where_locals(rel);
+        ctx.with_locals(&local, |inner| {
+            check_pred(inner, is_write_procedure, predicate)
+        })?;
     }
     Ok(())
 }
@@ -282,18 +284,21 @@ pub(crate) fn check_pattern_pred_vars(
 
 pub(crate) fn check_write_rels(p: &PathPattern, clause: WriteClause) -> Result<()> {
     if p.where_clause.is_some()
-        || p.elements.iter().any(|element| match element {
-            PatternElement::Node(node) => node.where_clause.is_some(),
-            PatternElement::Relationship(rel) => rel.where_clause.is_some(),
-            PatternElement::Quantified(_) => true,
-        })
+        || p.elements
+            .iter()
+            .any(|element| element.inline_where().is_some())
     {
         return Err(Error::syntax(
             "InvalidNodePatternPredicate: inline pattern predicates are not allowed in CREATE/MERGE",
         ));
     }
+    if p.elements.iter().any(PatternElement::unrolls) {
+        return Err(Error::syntax(
+            "CreatingVarLength: variable-length relationships cannot be created",
+        ));
+    }
     for r in &p.rels {
-        if r.var_length {
+        if r.quantification.is_var_length() {
             return Err(Error::syntax(
                 "CreatingVarLength: variable-length relationships cannot be created",
             ));
@@ -303,29 +308,13 @@ pub(crate) fn check_write_rels(p: &PathPattern, clause: WriteClause) -> Result<(
                 "RequiresDirectedRelationship: CREATE requires a directed relationship",
             ));
         }
-        if r.types.len() != 1
-            && !r
-                .type_expr
-                .as_ref()
-                .is_some_and(label_expr_contains_dynamic)
-        {
+        if r.types.len() != 1 && !r.type_expr.as_ref().is_some_and(|e| !e.is_dynamic_free()) {
             return Err(Error::syntax(
                 "NoSingleRelationshipType: CREATE/MERGE requires exactly one relationship type",
             ));
         }
     }
     Ok(())
-}
-
-pub(crate) fn label_expr_contains_dynamic(expr: &relate_ir::LabelExpr) -> bool {
-    match expr {
-        relate_ir::LabelExpr::Dynamic { .. } => true,
-        relate_ir::LabelExpr::Not(inner) => label_expr_contains_dynamic(inner),
-        relate_ir::LabelExpr::And(items) | relate_ir::LabelExpr::Or(items) => {
-            items.iter().any(label_expr_contains_dynamic)
-        }
-        relate_ir::LabelExpr::Label(_) | relate_ir::LabelExpr::Wildcard => false,
-    }
 }
 
 /// Whether a path pattern references a dynamic name operand anywhere:
@@ -341,11 +330,10 @@ pub(crate) fn pattern_contains_dynamic_operands(pattern: &PathPattern) -> bool {
         PatternPayload::Node(node) => node
             .label_expr
             .as_ref()
-            .is_some_and(label_expr_contains_dynamic),
-        PatternPayload::Relationship(rel) => rel
-            .type_expr
-            .as_ref()
-            .is_some_and(label_expr_contains_dynamic),
+            .is_some_and(|e| !e.is_dynamic_free()),
+        PatternPayload::Relationship(rel) => {
+            rel.type_expr.as_ref().is_some_and(|e| !e.is_dynamic_free())
+        }
         // The group itself carries no name operand; the payloads nested
         // in it arrive as their own visits.
         PatternPayload::Quantified(_) => false,
@@ -496,7 +484,7 @@ pub(crate) fn collect_qpp_group_names(
         match element {
             // the postfix quantifier spelling: the rel variable follows
             // the legacy rules
-            PatternElement::Relationship(rel) if rel.quantified => {
+            PatternElement::Relationship(rel) if rel.quantification.is_postfix() => {
                 if let Some(name) = &rel.variable {
                     name_is_legal(name, GroupOrigin::VarLengthRel, outer, seen)?;
                 }

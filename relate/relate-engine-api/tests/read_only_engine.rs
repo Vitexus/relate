@@ -1,6 +1,8 @@
 //! A read-only engine implements only the base [`QueryEngine`] trait: no
 //! graph export or import, no transaction scratch, no redo.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
 use relate_core::{Result, Value};
@@ -41,8 +43,6 @@ fn read_at<E: QueryEngine>(engine: &E, snapshot_ts: u64) -> Result<E::Output> {
         next: None,
         authored_alias_calls: Vec::new(),
         use_target: None,
-        match_strategies: BTreeMap::new(),
-        wcoj_plans: BTreeMap::new(),
     };
     let params = BTreeMap::new();
     engine.execute_read(ReadRequest {
@@ -55,6 +55,8 @@ fn read_at<E: QueryEngine>(engine: &E, snapshot_ts: u64) -> Result<E::Output> {
             principal: None,
             cancel: None,
             ontology_document: None,
+            tx_registry: None,
+            query_progress: None,
         },
     })
 }

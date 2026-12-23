@@ -26,7 +26,10 @@
 //! [`crate::result`] module; this module owns the database and connection
 //! handles and their lifecycle entry points.
 
-#![allow(non_camel_case_types)]
+#![expect(
+    non_camel_case_types,
+    reason = "the C ABI types keep their relate_* names from relate.h"
+)]
 
 use std::ffi::CString;
 use std::os::raw::c_char;
@@ -45,6 +48,8 @@ use crate::abi::{
 };
 use crate::params::{self, relate_params};
 use crate::result::{pack_error_result, pack_result, relate_query_result};
+
+pub(crate) mod cancel;
 
 fn ok() -> relate_status {
     relate_status::RELATE_OK
@@ -236,6 +241,14 @@ fn ensure_codec_provider() {
     REGISTERED.call_once(|| relate_codec_host::register(|_| None));
 }
 
+fn opened_db(result: relate::Result<Database>) -> Result<Database, RenderedError> {
+    let db = result.map_err(|e| engine_error_json(&e))?;
+    for warning in db.preview_warnings() {
+        eprintln!("{warning}");
+    }
+    Ok(db)
+}
+
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 unsafe fn database_open(
@@ -249,7 +262,7 @@ unsafe fn database_open(
         // contract; the one decode idiom, like every other boundary read.
         let uri = unsafe { read_cstr(uri) }.map_err(|m| boundary_error_json(&m))?;
         ensure_codec_provider();
-        Database::open_with(&uri, OpenOptions::with_mode(mode)).map_err(|e| engine_error_json(&e))
+        opened_db(Database::open_with(&uri, OpenOptions::with_mode(mode)))
     };
     // SAFETY: forwarded contract; `open_into` checks `out`.
     unsafe { open_into(out, open) }
@@ -258,6 +271,7 @@ unsafe fn database_open(
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 pub unsafe extern "C" fn relate_database_open(
     uri: *const c_char,
     out: *mut *mut relate_database,
@@ -270,6 +284,7 @@ pub unsafe extern "C" fn relate_database_open(
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 pub unsafe extern "C" fn relate_database_open_read_only(
     uri: *const c_char,
     out: *mut *mut relate_database,
@@ -303,6 +318,7 @@ pub(crate) const CREATE_MUST_NOT_EXIST: i32 = 2;
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_database_open_with_create(
     uri: *const c_char,
     mode: i32,
@@ -341,14 +357,13 @@ pub unsafe extern "C" fn relate_database_open_with_create(
         // contract; the one decode idiom, like every other boundary read.
         let uri = unsafe { read_cstr(uri) }.map_err(|m| boundary_error_json(&m))?;
         ensure_codec_provider();
-        Database::open_with(
+        opened_db(Database::open_with(
             &uri,
             OpenOptions {
                 create,
                 ..Default::default()
             },
-        )
-        .map_err(|e| engine_error_json(&e))
+        ))
     };
     // SAFETY: `open_into` checks `out`.
     let result = unsafe { open_into(out, open) };
@@ -378,8 +393,7 @@ pub unsafe extern "C" fn relate_database_open_bytes(
         // trusted-length contract.
         let bytes =
             unsafe { read_bytes(ptr, len, "pointer") }.map_err(|m| boundary_error_json(&m))?;
-        Database::open_bundle_bytes(bytes, OpenOptions::default())
-            .map_err(|e| engine_error_json(&e))
+        opened_db(Database::open_bundle_bytes(bytes, OpenOptions::default()))
     };
     // SAFETY: forwarded contract; `open_into` checks `out`.
     let result = unsafe { open_into(out, open) };
@@ -443,6 +457,8 @@ pub unsafe extern "C" fn relate_database_close(db: *mut relate_database) -> rela
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_connect_namespace(
     db: *mut relate_database,
     name: *const c_char,
@@ -487,6 +503,8 @@ pub unsafe extern "C" fn relate_connect_namespace(
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_conn_set_namespace(
     conn: *mut relate_connection,
     name: *const c_char,
@@ -511,6 +529,7 @@ pub unsafe extern "C" fn relate_conn_set_namespace(
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_conn_set_statement_timeout(
     conn: *mut relate_connection,
     timeout_ms: u64,
@@ -543,6 +562,7 @@ pub(crate) const ACCESS_READ: i32 = 1;
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_conn_set_access_mode(
     conn: *mut relate_connection,
     mode: i32,
@@ -603,83 +623,6 @@ pub unsafe extern "C" fn relate_disconnect(conn: *mut relate_connection) -> rela
     ok()
 }
 
-/// A connection's cancel handle (ADR-0906): it shares a slot with the
-/// connection, not the connection, so it outlives `relate_disconnect` and
-/// cancelling it needs no connection lock.
-pub struct relate_cancel_handle {
-    handle: CancelHandle,
-}
-
-/// Hand out the connection's cancel handle (ADR-0906) into `out`, under the
-/// connection's usual one-call-at-a-time rule. The caller owns
-/// the handle and frees it with [`relate_cancel_handle_free`]; each call
-/// returns a fresh handle onto the same connection.
-///
-/// # Safety
-/// Pointer arguments must be null or valid for this call, matching the C header.
-#[no_mangle]
-pub unsafe extern "C" fn relate_conn_cancel_handle(
-    conn: *mut relate_connection,
-    out: *mut *mut relate_cancel_handle,
-    error_json: *mut *mut c_char,
-) -> relate_status {
-    if out.is_null() {
-        // SAFETY: the out-param is null, which `report` tolerates as opt-out.
-        return unsafe { report(Err(boundary_error_json("null out pointer")), error_json) };
-    }
-    // SAFETY: `out` is non-null (checked above) and writable per the caller contract.
-    unsafe {
-        *out = ptr::null_mut();
-    }
-    // SAFETY: `conn` is null or a valid connection per the caller contract.
-    let result = unsafe {
-        guard(conn, |handle| {
-            // SAFETY: `out` is non-null (checked above) and writable.
-            *out = Box::into_raw(Box::new(relate_cancel_handle {
-                handle: handle.cancel.clone(),
-            }));
-            Ok(())
-        })
-    };
-    // SAFETY: `error_json` is null or a writable out-param per the caller contract.
-    unsafe { report(result, error_json) }
-}
-
-/// Request the cancel of the statement running on the handle's connection
-/// (ADR-0906). Safe from any thread and lock-free against the connection;
-/// a no-op between statements, after the connection was disconnected, and
-/// for a NULL handle.
-///
-/// # Safety
-/// `handle` must be null or a live handle from [`relate_conn_cancel_handle`].
-#[no_mangle]
-pub unsafe extern "C" fn relate_cancel_handle_cancel(handle: *mut relate_cancel_handle) {
-    if handle.is_null() {
-        return;
-    }
-    // SAFETY: `handle` is non-null and live per the caller contract; the
-    // reference is shared, and the handle's slot is itself thread-safe.
-    let handle = unsafe { &*handle };
-    let _ = catch_unwind(AssertUnwindSafe(|| handle.handle.cancel()));
-}
-
-/// Release a cancel handle (ADR-0906); NULL is a no-op. Freeing a handle
-/// twice, or cancelling it after freeing it, is undefined behaviour like any
-/// freed C handle.
-///
-/// # Safety
-/// `handle` must be null or a live handle from [`relate_conn_cancel_handle`],
-/// not used again after this call.
-#[no_mangle]
-pub unsafe extern "C" fn relate_cancel_handle_free(handle: *mut relate_cancel_handle) {
-    if handle.is_null() {
-        return;
-    }
-    // SAFETY: `handle` is non-null and uniquely owned per the caller contract.
-    let boxed = unsafe { Box::from_raw(handle) };
-    let _ = catch_unwind(AssertUnwindSafe(move || drop(boxed)));
-}
-
 /// The one statement-boundary body (ADR-0220's query, ADR-0773's
 /// classify): the engine's two `(&mut Connection, &str, BTreeMap<String,
 /// Value>) -> Result<QueryResult>` entry points share their shape, so the
@@ -688,6 +631,8 @@ pub unsafe extern "C" fn relate_cancel_handle_free(handle: *mut relate_cancel_ha
 ///
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 unsafe fn statement_boundary(
     conn: *mut relate_connection,
     cypher: *const c_char,
@@ -802,6 +747,7 @@ pub unsafe extern "C" fn relate_classify_params(
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_conn_begin(
     conn: *mut relate_connection,
     error_json: *mut *mut c_char,
@@ -830,6 +776,7 @@ pub unsafe extern "C" fn relate_conn_begin(
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_conn_commit(
     conn: *mut relate_connection,
     bookmark_out: *mut *mut c_char,
@@ -877,6 +824,7 @@ pub unsafe extern "C" fn relate_conn_commit(
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_conn_rollback(
     conn: *mut relate_connection,
     error_json: *mut *mut c_char,
@@ -889,6 +837,7 @@ pub unsafe extern "C" fn relate_conn_rollback(
 /// # Safety
 /// Pointer arguments must be null or valid for this call, matching the C header.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_checkpoint(
     db: *mut relate_database,
     error_json: *mut *mut c_char,

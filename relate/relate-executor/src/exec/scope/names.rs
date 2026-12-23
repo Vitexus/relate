@@ -49,7 +49,39 @@ fn projects_name_text(items: &[Projection], name: &str) -> bool {
     items
         .iter()
         .enumerate()
-        .any(|(index, item)| !is_star_item(item) && item.output_name(index) == name)
+        .any(|(index, item)| names_output(item, index, name))
+}
+
+/// Whether the non-`*` item at `index` is the output column `name` — the one
+/// naming rule (`Projection::output_name`: its alias, else its canonical or
+/// source text) a projection's `ORDER BY` and its scope reads share.
+pub(crate) fn names_output(item: &Projection, index: usize, name: &str) -> bool {
+    !is_star_item(item) && item.output_name(index) == name
+}
+
+/// Incoming variable names rebound by `items` to something other than a
+/// pass-through of the same variable.
+pub(crate) fn shadowed_names(items: &[Projection]) -> HashSet<String> {
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| item.shadowed_name(index))
+        .collect()
+}
+
+/// Whether `name` is rebound by any item in `items` to something other than a
+/// pass-through of the same incoming variable.
+pub(crate) fn is_shadowed_by_projection(items: &[Projection], name: &str) -> bool {
+    items
+        .iter()
+        .enumerate()
+        .any(|(index, item)| item.shadowed_name(index).as_deref() == Some(name))
+}
+
+/// Whether every variable referenced by `expr` escapes `shadowed` — so
+/// evaluating `expr` reads only the incoming row's bindings.
+pub(crate) fn reads_incoming_only(expr: &Expr, shadowed: &HashSet<String>) -> bool {
+    relate_ir::all_vars_satisfy(expr, |var| !shadowed.contains(var))
 }
 
 /// The one walk of the names a path pattern BINDS: its path names (the outer

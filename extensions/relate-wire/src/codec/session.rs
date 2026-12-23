@@ -4,15 +4,19 @@
 use std::fmt;
 use std::io::{BufRead, Write};
 
-use relate_model::folder_codec::{CodecError, CodecSettings, FolderCodec, FolderCodecError};
+use relate_model::folder_codec::{
+    CodecError, CodecOntology, CodecSettings, DecodeInput, EncodeInput, FolderCodec,
+    FolderCodecError, FolderFile,
+};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use serde_json::Value;
 
+use super::cache::{CacheInputs, ResolveError, SessionCacheMode, DEFAULT_SESSION_CACHE_BYTES};
 use super::{
-    capped_line, error_code, CodecRequest, DecodeResult, EncodeResult, ImplicitKeysResult,
-    InitializeResult, LegacyRelIdentitiesResult, OutgoingLineError, SelectResult, CODEC_PROTOCOL,
-    MAX_CODEC_MESSAGE_BYTES,
+    capped_line, error_code, CodecMethod, CodecRequest, DecodeResult, EncodeResult,
+    ImplicitKeysResult, InitializeParams, InitializeResult, LegacyRelIdentitiesResult,
+    OutgoingLineError, SelectResult, CODEC_CACHE_MISS, CODEC_PROTOCOL, MAX_CODEC_MESSAGE_BYTES,
 };
 use crate::jsonrpc::{
     decode_request_as, Response, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION,
@@ -62,21 +66,75 @@ pub(super) fn serve_session<C: FolderCodec>(
     }
 }
 
+enum SessionPhase<C> {
+    Uninitialized(Open<C>),
+    Initialized { codec: C, cache: SessionCacheMode },
+}
+
+enum SessionState<C> {
+    Live(SessionPhase<C>),
+    Failed,
+}
+
+impl<C> SessionState<C> {
+    fn live<W: Write, R>(
+        &mut self,
+        id: &Value,
+        reply: &mut Reply<'_, W>,
+        run: impl FnOnce(
+            SessionPhase<C>,
+            &mut Reply<'_, W>,
+        ) -> Result<(SessionPhase<C>, R), SessionError>,
+    ) -> Result<R, SessionError> {
+        let phase = match std::mem::replace(self, Self::Failed) {
+            Self::Live(phase) => phase,
+            Self::Failed => return Err(reply.refuse_failed(id)),
+        };
+        let (next, result) = run(phase, reply)?;
+        *self = Self::Live(next);
+        Ok(result)
+    }
+
+    fn ready<W: Write, R>(
+        &mut self,
+        method: CodecMethod,
+        id: &Value,
+        reply: &mut Reply<'_, W>,
+        run: impl FnOnce(&C, &mut SessionCacheMode, &mut Reply<'_, W>) -> Result<R, SessionError>,
+    ) -> Result<R, SessionError> {
+        self.live(id, reply, |phase, reply| {
+            let SessionPhase::Initialized { codec, mut cache } = phase else {
+                return Err(reply.refuse(
+                    id,
+                    INVALID_REQUEST,
+                    format!("'{}' before 'initialize'", method.as_str()),
+                ));
+            };
+            let result = run(&codec, &mut cache, reply)?;
+            Ok((SessionPhase::Initialized { codec, cache }, result))
+        })
+    }
+}
+
 /// One codec session: it answers `initialize` once, first — building the
 /// codec from the settings it carries — and every other method only
 /// after it. Every answer is one line under `cap`.
 pub(super) struct Session<C> {
-    open: Option<Open<C>>,
-    codec: Option<C>,
+    state: SessionState<C>,
     cap: u64,
+    cache_bytes: usize,
 }
 
 impl<C: FolderCodec> Session<C> {
     pub(super) fn new(open: Open<C>, cap: u64) -> Self {
+        Self::with_cache_capacity(open, cap, DEFAULT_SESSION_CACHE_BYTES)
+    }
+
+    pub(super) fn with_cache_capacity(open: Open<C>, cap: u64, cache_bytes: usize) -> Self {
         Self {
-            open: Some(open),
-            codec: None,
+            state: SessionState::Live(SessionPhase::Uninitialized(open)),
             cap,
+            cache_bytes,
         }
     }
 
@@ -85,101 +143,197 @@ impl<C: FolderCodec> Session<C> {
     /// ([`SessionError::Refused`]); a codec's refusal or failure is
     /// answered and the session goes on.
     pub(super) fn answer(&mut self, line: &[u8], out: &mut impl Write) -> Result<(), SessionError> {
-        let cap = self.cap;
-        let request = match decode_request_as::<&RawValue>(line.trim_ascii_end()) {
-            Ok(request) => request,
-            Err(error) => return refuse(out, cap, Value::Null, error.code(), error.to_string()),
-        };
-        let Some(id) = request.id else {
-            return refuse(
-                out,
-                cap,
-                Value::Null,
-                INVALID_REQUEST,
-                format!("the codec wire has no notifications: '{}'", request.method),
-            );
-        };
-        let request = match CodecRequest::from_parts(&request.method, request.params) {
-            Ok(request) => request,
-            Err(error) => return refuse(out, cap, id, error.code, error.message),
-        };
-        match (&self.codec, request) {
-            (None, CodecRequest::Initialize(params)) => {
-                if params.protocol != CODEC_PROTOCOL {
-                    return refuse(
-                        out,
-                        cap,
-                        id,
-                        INVALID_PARAMS,
-                        format!(
-                            "unsupported codec protocol '{}': this codec speaks '{CODEC_PROTOCOL}'",
-                            params.protocol
-                        ),
-                    );
-                }
-                let open = self
-                    .open
-                    .take()
-                    .expect("a session without its codec still holds its open");
-                let codec = match open(&params.settings) {
-                    Ok(codec) => codec,
-                    Err(error) => {
-                        let (code, message) = failure(&error);
-                        return refuse(out, cap, id, code, message);
-                    }
-                };
-                let result = InitializeResult {
-                    protocol: CODEC_PROTOCOL.to_string(),
-                    codec: codec.info().clone(),
-                };
-                self.codec = Some(codec);
-                answer(out, &id, Ok(&result), cap)
-            }
-            (None, request) => {
-                let message = format!("'{}' before 'initialize'", request.method().as_str());
-                refuse(out, cap, id, INVALID_REQUEST, message)
-            }
-            (Some(_), CodecRequest::Initialize(_)) => {
-                let message = "the session is already initialized".to_string();
-                refuse(out, cap, id, INVALID_REQUEST, message)
-            }
-            (Some(codec), CodecRequest::Select(params)) => {
-                let outcome = codec
-                    .select(&params.paths, params.ontology.as_deref())
-                    .map(|paths| SelectResult { paths });
-                answer(out, &id, outcome.as_ref(), cap)
-            }
-            (Some(codec), CodecRequest::Decode(params)) => {
-                let outcome = codec.decode(params.input()).map(DecodeResult::from);
-                answer(out, &id, outcome.as_ref(), cap)
-            }
-            (Some(codec), CodecRequest::Encode(params)) => {
-                let outcome = codec.encode(params.input()).map(EncodeResult::from);
-                answer(out, &id, outcome.as_ref(), cap)
-            }
-            (Some(codec), CodecRequest::Check(params)) => {
-                let outcome = codec.check(
-                    &params.paths,
-                    &params.files,
-                    &params.delta,
-                    params.ontology.as_deref(),
-                );
-                answer(out, &id, outcome.as_ref(), cap)
-            }
-            (Some(codec), CodecRequest::ImplicitKeys(params)) => {
-                let outcome = codec
-                    .implicit_keys(&params.state)
-                    .map(|keys| ImplicitKeysResult { keys });
-                answer(out, &id, outcome.as_ref(), cap)
-            }
-            (Some(codec), CodecRequest::LegacyRelIdentities(params)) => {
-                let outcome = codec
+        let mut reply = Reply { out, cap: self.cap };
+        let outcome = step(&mut self.state, self.cache_bytes, line, &mut reply);
+        if outcome.is_err() {
+            self.state = SessionState::Failed;
+        }
+        outcome
+    }
+}
+
+fn step<C: FolderCodec>(
+    state: &mut SessionState<C>,
+    cache_bytes: usize,
+    line: &[u8],
+    reply: &mut Reply<'_, impl Write>,
+) -> Result<(), SessionError> {
+    let request = match decode_request_as::<&RawValue>(line.trim_ascii_end()) {
+        Ok(request) => request,
+        Err(error) => return Err(reply.refuse(&Value::Null, error.code(), error.to_string())),
+    };
+    let Some(id) = request.id else {
+        return Err(reply.refuse(
+            &Value::Null,
+            INVALID_REQUEST,
+            format!("the codec wire has no notifications: '{}'", request.method),
+        ));
+    };
+    let request = match CodecRequest::from_parts(&request.method, request.params) {
+        Ok(request) => request,
+        Err(error) => return Err(reply.refuse(&id, error.code, error.message)),
+    };
+    let method = request.method();
+    match request {
+        CodecRequest::Initialize(params) => initialize(state, cache_bytes, params, &id, reply),
+        CodecRequest::Select(params) => serve_cached_call(
+            state,
+            method,
+            &id,
+            reply,
+            CacheInputs {
+                files: Vec::new(),
+                ontology: params.ontology,
+            },
+            |codec, _, ontology| {
+                codec
+                    .select(&params.paths, ontology.as_ref())
+                    .map(|paths| SelectResult { paths })
+            },
+        ),
+        CodecRequest::Decode(params) => serve_cached_call(
+            state,
+            method,
+            &id,
+            reply,
+            CacheInputs {
+                files: params.files,
+                ontology: params.ontology,
+            },
+            |codec, files, ontology| {
+                codec
+                    .decode(DecodeInput {
+                        files: &files,
+                        ontology: ontology.as_ref(),
+                        state: &params.state,
+                        value_encoding: params.value_encoding,
+                    })
+                    .map(DecodeResult::from)
+            },
+        ),
+        CodecRequest::Encode(params) => serve_cached_call(
+            state,
+            method,
+            &id,
+            reply,
+            CacheInputs {
+                files: params.files,
+                ontology: params.ontology,
+            },
+            |codec, files, ontology| {
+                codec
+                    .encode(EncodeInput {
+                        files: &files,
+                        graph: &params.graph,
+                        ontology: ontology.as_ref(),
+                        state: &params.state,
+                        vector_properties: &params.vector_properties,
+                    })
+                    .map(EncodeResult::from)
+            },
+        ),
+        CodecRequest::Check(params) => serve_cached_call(
+            state,
+            method,
+            &id,
+            reply,
+            CacheInputs {
+                files: params.files,
+                ontology: params.ontology,
+            },
+            |codec, files, ontology| {
+                codec.check(&params.paths, &files, &params.delta, ontology.as_ref())
+            },
+        ),
+        CodecRequest::ImplicitKeys(params) => serve_call(state, method, &id, reply, |codec| {
+            codec
+                .implicit_keys(&params.state)
+                .map(|keys| ImplicitKeysResult { keys })
+        }),
+        CodecRequest::LegacyRelIdentities(params) => {
+            serve_call(state, method, &id, reply, |codec| {
+                codec
                     .legacy_rel_identities(&params.rels)
-                    .map(|identities| LegacyRelIdentitiesResult { identities });
-                answer(out, &id, outcome.as_ref(), cap)
-            }
+                    .map(|identities| LegacyRelIdentitiesResult { identities })
+            })
         }
     }
+}
+
+fn initialize<C: FolderCodec>(
+    state: &mut SessionState<C>,
+    cache_bytes: usize,
+    params: InitializeParams<'_>,
+    id: &Value,
+    reply: &mut Reply<'_, impl Write>,
+) -> Result<(), SessionError> {
+    state.live(id, reply, |phase, reply| {
+        let SessionPhase::Uninitialized(open) = phase else {
+            return Err(reply.refuse(
+                id,
+                INVALID_REQUEST,
+                "the session is already initialized".to_string(),
+            ));
+        };
+        if params.protocol != CODEC_PROTOCOL {
+            return Err(reply.refuse(
+                id,
+                INVALID_PARAMS,
+                format!(
+                    "unsupported codec protocol '{}': this codec speaks '{CODEC_PROTOCOL}'",
+                    params.protocol
+                ),
+            ));
+        }
+        let codec = match open(&params.settings) {
+            Ok(codec) => codec,
+            Err(error) => {
+                let (code, message) = failure(&error);
+                return Err(reply.refuse(id, code, message));
+            }
+        };
+        let info = codec.info().clone();
+        let cache = SessionCacheMode::for_codec(info.session_cache, cache_bytes);
+        let result = InitializeResult {
+            protocol: CODEC_PROTOCOL.to_string(),
+            codec: info,
+        };
+        reply.respond(id, &result)?;
+        Ok((SessionPhase::Initialized { codec, cache }, ()))
+    })
+}
+
+fn serve_cached_call<C: FolderCodec, R: Serialize>(
+    state: &mut SessionState<C>,
+    method: CodecMethod,
+    id: &Value,
+    reply: &mut Reply<'_, impl Write>,
+    inputs: CacheInputs,
+    call: impl FnOnce(&C, Vec<FolderFile>, Option<CodecOntology>) -> Result<R, FolderCodecError>,
+) -> Result<(), SessionError> {
+    state.ready(method, id, reply, |codec, cache, reply| {
+        match cache.resolve_call(inputs) {
+            Ok((resolved_files, resolved_ontology)) => {
+                reply.outcome(id, call(codec, resolved_files, resolved_ontology))
+            }
+            Err(ResolveError::Disabled(message)) => Err(reply.refuse(id, INVALID_PARAMS, message)),
+            Err(ResolveError::Miss(message)) => {
+                reply.error(id, CODEC_CACHE_MISS, &message, "response")
+            }
+        }
+    })
+}
+
+fn serve_call<C: FolderCodec, R: Serialize>(
+    state: &mut SessionState<C>,
+    method: CodecMethod,
+    id: &Value,
+    reply: &mut Reply<'_, impl Write>,
+    call: impl FnOnce(&C) -> Result<R, FolderCodecError>,
+) -> Result<(), SessionError> {
+    state.ready(method, id, reply, |codec, _, reply| {
+        reply.outcome(id, call(codec))
+    })
 }
 
 /// A codec call's failure as the JSON-RPC error it answers: a refusal
@@ -238,40 +392,71 @@ impl fmt::Display for SessionError {
     }
 }
 
-fn answer<R: Serialize>(
-    out: &mut impl Write,
-    id: &Value,
-    outcome: Result<&R, &FolderCodecError>,
+struct Reply<'a, W> {
+    out: &'a mut W,
     cap: u64,
-) -> Result<(), SessionError> {
-    let frame = |result| SuccessFrame {
-        jsonrpc: JSONRPC_VERSION,
-        id,
-        result,
-    };
-    // The answer's line, or the error that keeps the session in its
-    // place: the codec's refusal, or an answer past the cap — the host's
-    // to hear about.
-    let answered = match outcome {
-        Ok(result) => match capped_line(&frame(result), cap) {
-            Ok(line) => Ok(line),
-            Err(error @ OutgoingLineError::TooLarge { .. }) => {
-                Err((INTERNAL_ERROR, format!("the codec's response: {error}")))
-            }
+}
+
+impl<W: Write> Reply<'_, W> {
+    fn respond<R: Serialize>(&mut self, id: &Value, result: &R) -> Result<(), SessionError> {
+        let frame = SuccessFrame {
+            jsonrpc: JSONRPC_VERSION,
+            id,
+            result,
+        };
+        match capped_line(&frame, self.cap) {
+            Ok(line) => self.write(&line, "response"),
+            Err(error @ OutgoingLineError::TooLarge { .. }) => self.error(
+                id,
+                INTERNAL_ERROR,
+                &format!("the codec's response: {error}"),
+                "response",
+            ),
             Err(OutgoingLineError::Unencodable { detail }) => {
-                return Err(SessionError::Unencodable { detail })
+                Err(SessionError::Unencodable { detail })
             }
-        },
-        Err(error) => Err(failure(error)),
-    };
-    let line = match answered {
-        Ok(line) => line,
-        Err((code, message)) => error_line(id, code, &message, cap)?,
-    };
-    write_line(out, &line).map_err(|source| SessionError::Write {
-        what: "response",
-        source,
-    })
+        }
+    }
+
+    fn outcome<R: Serialize>(
+        &mut self,
+        id: &Value,
+        outcome: Result<R, FolderCodecError>,
+    ) -> Result<(), SessionError> {
+        match outcome {
+            Ok(result) => self.respond(id, &result),
+            Err(error) => {
+                let (code, message) = failure(&error);
+                self.error(id, code, &message, "response")
+            }
+        }
+    }
+
+    fn refuse(&mut self, id: &Value, code: i64, message: String) -> SessionError {
+        if let Err(err) = self.error(id, code, &message, "refusal") {
+            return err;
+        }
+        SessionError::Refused { code, message }
+    }
+
+    fn refuse_failed(&mut self, id: &Value) -> SessionError {
+        self.refuse(id, INVALID_REQUEST, "the session has failed".to_string())
+    }
+
+    fn error(
+        &mut self,
+        id: &Value,
+        code: i64,
+        message: &str,
+        what: &'static str,
+    ) -> Result<(), SessionError> {
+        let line = error_line(id, code, message, self.cap)?;
+        self.write(&line, what)
+    }
+
+    fn write(&mut self, line: &str, what: &'static str) -> Result<(), SessionError> {
+        write_line(self.out, line).map_err(|source| SessionError::Write { what, source })
+    }
 }
 
 /// One JSON-RPC error line under `cap`, through the one capped encoder
@@ -293,19 +478,3 @@ fn error_line(id: &Value, code: i64, message: &str, cap: u64) -> Result<String, 
 
 /// The message an error line carries in place of one past the cap.
 pub(super) const TOO_LARGE_REFUSAL: &str = "the codec's error message exceeds the message cap";
-
-/// Answer the request with a JSON-RPC error and end the session on it.
-fn refuse(
-    out: &mut impl Write,
-    cap: u64,
-    id: Value,
-    code: i64,
-    message: String,
-) -> Result<(), SessionError> {
-    let line = error_line(&id, code, &message, cap)?;
-    write_line(out, &line).map_err(|source| SessionError::Write {
-        what: "refusal",
-        source,
-    })?;
-    Err(SessionError::Refused { code, message })
-}

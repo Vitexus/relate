@@ -9,7 +9,7 @@ use relate_core::{
     camel_value_name, integer_args, CancelToken, Error, Result, Value, SUBSCRIPT_LIST_OR_MAP_DETAIL,
 };
 use relate_ir::{BinaryOp, Expr, UnaryOp};
-use relate_names::{NamedToken, SmallName};
+use relate_names::{NamedToken, PropKeyId, SmallName};
 
 use crate::overlay::ExecGraph;
 use crate::row::Row;
@@ -32,7 +32,7 @@ use super::{bool_operand, eval, predicate_value_holds, short_circuit};
 /// policy below cannot be missed by a caller that only picks a subset of
 /// the dispatch (the subscript string arm used to answer `null` for a
 /// deleted node).
-pub(crate) fn prop(graph: &ExecGraph<'_>, v: &Value, key: &NamedToken) -> Result<Value> {
+pub(crate) fn prop(graph: &ExecGraph<'_>, v: &Value, key: &NamedToken<PropKeyId>) -> Result<Value> {
     reject_deleted_access(graph, v)?;
     key.0.with_str(|text| {
         Ok(match v {
@@ -492,22 +492,27 @@ pub(crate) fn str_pred(l: Value, r: Value, f: impl Fn(&str, &str) -> bool) -> Va
     }
 }
 
-/// The `=~` predicate's three policies in one place: null propagates,
-/// non-string operands are the 22NB1 type mismatch, and a string match
-/// runs whole-string against the Java dialect (the cache seam's
-/// invalid-pattern mapping, 22N11). The cancellation poll is the
-/// caller's (the binary dispatcher's Regex arm) — the one site every
-/// entry funnels through, so the match policies here stay pure.
+/// The `=~` predicate's policies in one place, decided by the subject
+/// first: a null or non-string subject is null whatever the pattern is
+/// (its type is only known per row, and the pattern is never compiled
+/// for it); a string subject over a string pattern matches whole-string
+/// against the Java dialect (the cache seam's invalid-pattern mapping,
+/// 22N11); over a null pattern it is null; over any other pattern it is
+/// the 22NB1 type mismatch. A statically-known non-string operand never
+/// reaches here (the front-end rejects it at plan time). The cancellation
+/// poll is the caller's (the binary dispatcher's Regex arm) — the one
+/// site every entry funnels through, so the match policies here stay pure.
 pub(crate) fn regex_pred(l: &Value, r: &Value) -> Result<Value> {
-    Ok(match (l, r) {
-        (Value::Null, _) | (_, Value::Null) => Value::Null,
-        (Value::String(a), Value::String(b)) => Value::Bool(regex_is_match(a, b)?),
-        _ => {
-            return Err(Error::invalid_argument_type(
-                "the regex operator requires string operands",
-            ))
-        }
-    })
+    let Value::String(subject) = l else {
+        return Ok(Value::Null);
+    };
+    match r {
+        Value::Null => Ok(Value::Null),
+        Value::String(pattern) => regex_is_match(subject, pattern).map(Value::Bool),
+        _ => Err(Error::invalid_argument_type(
+            "the regex operator requires string operands",
+        )),
+    }
 }
 
 pub(crate) fn subscript(graph: &ExecGraph<'_>, v: &Value, index: Value) -> Result<Value> {

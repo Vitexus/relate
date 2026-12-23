@@ -9,15 +9,13 @@
 //! range dead; compaction re-lays the live streams and re-indexes the spans.
 
 use std::collections::HashSet;
-use std::mem::size_of;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use relate_core::{NodeId, RelId};
+use relate_names::RelTypeId;
 
 use crate::hash_seed::IdMap;
-use crate::memory::{
-    fit_exact, fit_reserved, id_map_growth, id_map_heap, reserved_len, vec_heap, vec_heap_exact,
-};
+use crate::memory::{fit_exact, fit_reserved, id_map_growth, reserved_len};
 
 use super::codec;
 use super::span_table::{SpanTable, MAX_SPAN_TYPES};
@@ -88,13 +86,6 @@ fn streamless_reclaimable(entry: Entry, column: &TombstoneColumn, horizon: u64) 
 /// path's filter are one lookup each, never a scan of the entry's history.
 pub(crate) type TombstoneColumn = IdMap<RelId, TombstoneStamps>;
 
-/// One tombstone slot's bucket stride — key, stamps and hashbrown's
-/// control byte — owned beside the type, so the layout the chunk's floor
-/// and growth terms price is stated once.
-pub(crate) fn tombstone_bucket_stride() -> u64 {
-    (size_of::<RelId>() + size_of::<TombstoneStamps>() + 1) as u64
-}
-
 /// One sealed chunk's fixed header in the arena (ADR-0599): its rel type,
 /// the offset of its encoded stream in [`SealedArena`]'s bytes, and its hop
 /// count. Twelve bytes — the codec's own leading `u32` hop-count header is
@@ -103,7 +94,7 @@ pub(crate) fn tombstone_bucket_stride() -> u64 {
 /// so a `(node, type)` lookup is a binary search, not a linear scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
-    pub type_id: u32,
+    pub type_id: RelTypeId,
     pub off: u32,
     pub hops: u32,
 }
@@ -151,20 +142,6 @@ impl std::fmt::Debug for SealedArena {
     }
 }
 
-/// The sealed tier's floor split (ADR-0599): the arena byte buffer, the
-/// addressing structures around it, and the dead arena bytes awaiting
-/// compaction. The heap census's per-side sealed terms; `arena + index` is
-/// the tier's whole floor, `dead` a subset of `arena`.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SealedTierBytes {
-    pub arena: u64,
-    pub index: u64,
-    /// The dead arena ranges' share — emitted in a research-feature
-    /// build only, the heap census its one reader.
-    #[cfg(feature = "research")]
-    pub dead: u64,
-}
-
 /// One shard's sealed output of a wholesale build (ADR-0608): the encoded
 /// streams in a buffer of its own and the entries addressing them, built
 /// off the arena's lock and laid in by [`SealedArena::install`]. Offsets are
@@ -185,7 +162,7 @@ impl SealedStream {
     /// node's span is at its `u16` length wall, or the stream's bytes plus
     /// the encoded chunk would cross the arena's 4 GiB wall, and the chunk
     /// stays delta (ADR-0599).
-    pub(crate) fn seal_chunk(&mut self, node: NodeId, type_id: u32, hops: &[Hop]) -> bool {
+    pub(crate) fn seal_chunk(&mut self, node: NodeId, type_id: RelTypeId, hops: &[Hop]) -> bool {
         if self.entries.len() - self.node_start >= MAX_SPAN_TYPES {
             return false;
         }
@@ -308,20 +285,31 @@ impl ArenaStore {
     }
 
     /// The entry index of `type_id` in `node`'s span, or `None`.
-    fn entry_index(&self, node: NodeId, type_id: u32) -> Option<usize> {
+    fn entry_index(&self, node: NodeId, type_id: RelTypeId) -> Option<usize> {
         self.span_search(node, type_id).ok()
     }
 
     /// Physical hop count of `node`'s `type_id` sealed chunk — no decode.
     #[inline]
-    fn chunk_len(&self, node: NodeId, type_id: u32) -> usize {
+    fn chunk_len(&self, node: NodeId, type_id: RelTypeId) -> usize {
         self.entry_index(node, type_id)
             .map_or(0, |i| self.entries[i].hops as usize)
     }
 
+    /// Whether every hop in `node`'s `type_id` sealed chunk carries an integer
+    /// `ts` — delegates the bitmap layout check to [`codec::all_ts_present`].
+    #[inline]
+    fn chunk_all_ts_present(&self, node: NodeId, type_id: RelTypeId) -> bool {
+        let Some(i) = self.entry_index(node, type_id) else {
+            return true;
+        };
+        let e = self.entries[i];
+        codec::all_ts_present(&self.bytes[e.off as usize..], e.hops as usize)
+    }
+
     /// The hop stream `node`'s `type_id` holds, decoded and with tombstones
     /// hidden at `ts` dropped.
-    fn visible_hops(&self, node: NodeId, type_id: u32, ts: u64) -> Vec<Hop> {
+    fn visible_hops(&self, node: NodeId, type_id: RelTypeId, ts: u64) -> Vec<Hop> {
         let Some(i) = self.entry_index(node, type_id) else {
             return Vec::new();
         };
@@ -339,7 +327,7 @@ impl ArenaStore {
     /// sorts at. A hole span's range is empty and its `Err` is never
     /// read: the founding arm computes its own tail position, and
     /// `entry_index` keeps only the `Ok`.
-    fn span_search(&self, node: NodeId, type_id: u32) -> Result<usize, usize> {
+    fn span_search(&self, node: NodeId, type_id: RelTypeId) -> Result<usize, usize> {
         let r = self.range_of(node);
         match self.entries[r.clone()].binary_search_by_key(&type_id, |e| e.type_id) {
             Ok(i) => Ok(r.start + i),
@@ -379,7 +367,7 @@ impl ArenaStore {
 
     /// Insert a new zero-hop entry into `node`'s span, keeping it
     /// type-sorted and shifting every later node's span. Returns the index.
-    fn insert_entry(&mut self, node: NodeId, type_id: u32) -> usize {
+    fn insert_entry(&mut self, node: NodeId, type_id: RelTypeId) -> usize {
         let s = self.spans.of(node);
         if !s.is_live() {
             // A fresh span at the array's tail: no live span starts at or
@@ -401,7 +389,7 @@ impl ArenaStore {
     /// Insert a zero-hop entry and its tombstone slot at `pos` — the
     /// columns stay in lockstep through this one writer, an append
     /// included (`pos == entries.len()`).
-    fn insert_columns(&mut self, pos: usize, type_id: u32) {
+    fn insert_columns(&mut self, pos: usize, type_id: RelTypeId) {
         self.entries.insert(
             pos,
             Entry {
@@ -447,7 +435,7 @@ impl ArenaStore {
     fn put_chunk(
         &mut self,
         node: NodeId,
-        type_id: u32,
+        type_id: RelTypeId,
         hops: &[Hop],
         tombstones: Vec<Tombstone>,
     ) -> bool {
@@ -508,7 +496,7 @@ impl ArenaStore {
     fn tombstone_deleted(
         &mut self,
         node: NodeId,
-        type_id: u32,
+        type_id: RelTypeId,
         id: RelId,
         ts: u64,
         supersede: Supersede,
@@ -541,26 +529,34 @@ impl ArenaStore {
         }
     }
 
-    /// Reclaim the dead tombstones of `node`'s streamless entries
-    /// (ADR-0850): the commit-time reclaim dropped the delta entry, so no
-    /// delta hop survives for a tombstone to hide — an entry whose
-    /// tombstones are all dead at `horizon` drops outright, as the fold's
-    /// zero-hop reclaim arm does for chunk-driven nodes. One write guard,
-    /// indices descending so a removal never re-searches.
-    fn reclaim_streamless(&mut self, node: NodeId, horizon: u64) {
-        for i in self.range_of(node).rev() {
+    /// Reclaim the dead tombstones of `node`'s streamless entries and return
+    /// the exact O(node types) signed byte delta of [`Self::entry_bytes`]
+    /// without scanning unrelated entries' tombstone maps. Used by commit-time
+    /// unpinned delete reclamation so never-sealed deletes leave no zero-hop
+    /// sealed entries or dead tombstones behind.
+    fn reclaim_streamless_delta(&mut self, node: NodeId, horizon: u64) -> i64 {
+        let range = self.range_of(node);
+        let col_before = self.entry_column_bytes();
+        let mut tombstone_delta: i64 = 0;
+        for i in range.rev() {
             if !streamless_reclaimable(self.entries[i], &self.tombstones[i], horizon) {
                 continue;
             }
-            // Retain in place: the map is the column, no round-trip
-            // through the fold boundary's `Vec<Tombstone>`.
+            let tb_before = bytes::tombstone_slots_heap(self.tombstones[i].capacity()) as i64;
+            // `HashMap::retain` preserves `capacity()`, so only dropping an
+            // emptied entry's map moves the tombstone capacity term.
             self.tombstones[i].retain(|_, t| !t.dead_at(horizon));
             if self.tombstones[i].is_empty() {
-                // The drop arm of `put_chunk`: a streamless entry with no
-                // tombstones leaves nothing behind.
+                tombstone_delta -= tb_before;
                 self.remove_entry(node, i);
             }
         }
+        let col_delta = self.entry_column_bytes() as i64 - col_before as i64;
+        tombstone_delta + col_delta
+    }
+
+    fn reclaim_streamless(&mut self, node: NodeId, horizon: u64) {
+        let _ = self.reclaim_streamless_delta(node, horizon);
     }
 
     /// Reclaim the arena's dead data (ADR-0599): drop the dead bytes by
@@ -671,33 +667,6 @@ impl ArenaStore {
         fit_reserved(&mut self.tombstones);
         self.spans.fit();
     }
-
-    /// The arena byte buffer charged at its exact encoded length (ADR-0599).
-    fn arena_bytes(&self) -> u64 {
-        vec_heap_exact(self.bytes.len(), 1)
-    }
-
-    /// The entry array and the tombstone column it indexes, the tombstone
-    /// column's per-entry maps included (charged at their live capacity,
-    /// ADR-0850).
-    fn entry_bytes(&self) -> u64 {
-        vec_heap(self.entries.len(), size_of::<Entry>() as u64)
-            + vec_heap(self.tombstones.len(), size_of::<TombstoneColumn>() as u64)
-            + self
-                .tombstones
-                .iter()
-                .map(|t| id_map_heap(t.capacity(), tombstone_bucket_stride()))
-                .sum::<u64>()
-    }
-
-    /// The whole tier's reserved heap minus the span table: the arena
-    /// byte buffer, the entry array, and the tombstone column — the test
-    /// oracle's split of [`SealedArena::tier_bytes`]; the dead bytes are
-    /// the scalar [`ArenaStore::dead_bytes`], not a heap term.
-    #[cfg(test)]
-    fn floor_bytes(&self) -> u64 {
-        self.arena_bytes() + self.entry_bytes()
-    }
 }
 
 impl SealedArena {
@@ -736,7 +705,7 @@ impl SealedArena {
     pub(crate) fn tombstone_deleted(
         &self,
         node: NodeId,
-        type_id: u32,
+        type_id: RelTypeId,
         id: RelId,
         ts: u64,
         supersede: Supersede,
@@ -781,6 +750,10 @@ impl SealedArena {
         (s.entries.len(), s.tombstones.len())
     }
 
+    pub(crate) fn reclaim_streamless_delta(&self, node: NodeId, horizon: u64) -> i64 {
+        self.write().reclaim_streamless_delta(node, horizon)
+    }
+
     /// Every node whose span holds a streamless entry with a tombstone
     /// dead at `horizon` — the tier's own candidate list for the fold's
     /// streamless reclaim (ADR-0850), under the one read guard. Whether
@@ -798,24 +771,6 @@ impl SealedArena {
                     .then_some(node)
             })
             .collect()
-    }
-
-    /// The tier's floor split (ADR-0599) — the one composition of the
-    /// tier's whole floor, which the recount's floor and the heap census
-    /// both read: the arena byte buffer charged at its exact encoded
-    /// length, the addressing structures around it — the entry array, the
-    /// tombstone column, the span table, and the side map — and, in a
-    /// research-feature build, the dead arena bytes awaiting compaction
-    /// ([`ArenaStore::dead_bytes`]), the share of `arena` the next
-    /// checkpoint fold reclaims.
-    pub(crate) fn tier_bytes(&self) -> SealedTierBytes {
-        let s = self.read();
-        SealedTierBytes {
-            arena: s.arena_bytes(),
-            index: s.entry_bytes() + s.spans.table_bytes(),
-            #[cfg(feature = "research")]
-            dead: s.dead_bytes,
-        }
     }
 
     pub(crate) fn clear(&self) {
@@ -904,5 +859,7 @@ impl SealedArena {
     }
 }
 
+mod bytes;
+pub(crate) use bytes::{entry_column_growth, tombstone_bucket_stride, tombstone_slots_heap};
 mod region;
 pub(crate) use region::{ArenaReadGuard, SealedRegion};

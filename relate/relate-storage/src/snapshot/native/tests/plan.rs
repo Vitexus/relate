@@ -39,7 +39,8 @@ fn plan(rewrite: Rewrite, kind: Kind, target: u64, slots: &[Slot], ids: Ids<'_>)
     let store = memory_store();
     let graph = Graph::default();
     let mut owned = Vec::new();
-    let ctx = ShardWrite::new(&store, &graph, 1, target, rewrite, &mut owned);
+    let anchor = AnchorState::noop();
+    let ctx = ShardWrite::new(&store, &graph, 1, target, rewrite, &mut owned, &anchor);
     let steps = plan_units(&ctx, kind, slots, ids.all, ids.dirty, MIN_COLUMN_CAP).unwrap();
     steps
         .into_iter()
@@ -230,7 +231,9 @@ fn halves_of_a_halved_file_stay_apart() {
     for (half, id) in [(0, 1), (1, 6)] {
         let before = manifest(&store).node_parts;
         graph.begin_write().unwrap();
-        graph.set_property_node(id, "text", Value::String(noise(&mut seed, 2000).into()));
+        graph
+            .set_property_node(id, "text", Value::String(noise(&mut seed, 2000).into()))
+            .unwrap();
         let ts = apply_commit(&graph);
         assert_eq!(decoded(ts).unwrap(), target);
         let (watched, opens) = watch_opens(&store);

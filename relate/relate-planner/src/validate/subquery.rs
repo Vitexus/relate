@@ -19,8 +19,9 @@ use crate::binding::{resolve_bound, Binding, Env, EnvBridge};
 use crate::expr_text::expr_text;
 use crate::names::{explicit_return_names, query_with_persistent_imports};
 
-use super::chain::{validate_query_with_env, ConcludingScope, StageSeed};
+use super::chain::{validate_query_with_provenance, ConcludingScope, ScopeClause, StageSeed};
 use super::in_transactions::{check_in_transactions_modifiers, contains_in_transactions, Depth};
+use super::safe_mode::{ProvEntry, ProvEnv};
 use super::write::ClausePosition;
 use super::Scope;
 
@@ -92,11 +93,12 @@ fn remove_value_bindings(names: &mut HashSet<String>, defs: &[ValueClause]) {
 
 /// The VALUE boundary's closed-body fact: a naked `CALL { … }` body is
 /// closed to the enclosing scope when VALUE definitions enclose the
-/// call (`outer.value.enclosing`) or the body itself carries any — the
-/// boundary that both the importing-WITH refusal and the empty-env
+/// call (`outer.value.encloses_clause_list()`) or the body itself carries any —
+/// the boundary that both the importing-WITH refusal and the empty-env
 /// substitution below read.
 fn value_closed_body(outer: &Scope, scope: &CallScope, query: &Query) -> bool {
-    !scope.has_scope_clause() && (outer.value.enclosing || relate_ir::query_any_value_def(query))
+    !scope.has_scope_clause()
+        && (outer.value.encloses_clause_list() || relate_ir::query_any_value_def(query))
 }
 
 /// The VALUE boundary's importing-WITH refusal: a closed body admits no
@@ -134,6 +136,7 @@ pub(super) fn check_call_subquery_clause(
     query: &Query,
     scope: &CallScope,
     in_transactions: Option<&InTransactions>,
+    origin: &relate_ir::CallOrigin,
 ) -> Result<()> {
     if contains_in_transactions(query, Depth::Nested) {
         return Err(Error::syntax(
@@ -145,45 +148,70 @@ pub(super) fn check_call_subquery_clause(
             return Err(site.write_before_call_in_transactions());
         }
     }
-    // One dispatch off the VALUE boundary: a closed body both refuses an
-    // importing `WITH` and starts with neither outer bindings nor
-    // incoming names; any other body carries the demoted enclosing
-    // bindings and the per-scope incoming names
-    // ([`relate_ir::CallScope::body_incoming_names`], the same fact the
-    // executor's export-column derivation reads).
-    let (imported, incoming) = if value_closed_body(outer, scope, query) {
-        refuse_value_importing_with(outer, query)?;
-        (Env::new(), Vec::new())
+    let visible: Vec<String> = outer.env.keys().cloned().collect();
+    let mut imported = imported_scope(&outer.env, scope)?;
+    let mut imported_prov = outer.safe_mode.as_ref().map(|outer_prov| {
+        imported
+            .keys()
+            .filter_map(|k| outer_prov.get(k).map(|v| (k.clone(), v.clone())))
+            .collect::<ProvEnv>()
+    });
+    let body_value = if outer.value.encloses_clause_list() {
+        super::ValueFacts::enclosed_empty()
     } else {
-        let visible: Vec<String> = outer.env.keys().cloned().collect();
-        (
-            imported_scope(&outer.env, scope)?,
-            scope.body_incoming_names(&query.parts, &visible),
-        )
+        super::ValueFacts::Unenclosed
     };
-    let persistent_imports = crate::names::call_import_exclusions(scope, &incoming);
-    let import_names: HashSet<String> = persistent_imports.iter().cloned().collect();
-    let seed_names = incoming;
-    crate::expr_check::shadowing::reject_shadowing_projections(query, &persistent_imports)?;
-    if !scope.has_scope_clause() {
-        let imported_names: HashSet<String> = imported.keys().cloned().collect();
-        for part in &query.parts {
-            reject_invalid_importing_with(part, &imported_names)?;
+    let (scope_clause, seed_names, persistent_imports) = match origin {
+        relate_ir::CallOrigin::BracedBlock => (ScopeClause::None, visible.clone(), visible),
+        _ => {
+            // One dispatch off the VALUE boundary: a closed body both refuses an
+            // importing `WITH` and starts with neither outer bindings nor
+            // incoming names; any other body carries the demoted enclosing
+            // bindings and the per-scope incoming names
+            // ([`relate_ir::CallScope::body_incoming_names`], the same fact the
+            // executor's export-column derivation reads).
+            let incoming = if value_closed_body(outer, scope, query) {
+                refuse_value_importing_with(outer, query)?;
+                imported = Env::new();
+                if let Some(p) = &mut imported_prov {
+                    p.clear();
+                }
+                Vec::new()
+            } else {
+                scope.body_incoming_names(&query.parts, &visible)
+            };
+            let (scope_clause, persistent_imports) = ScopeClause::from_call_scope(scope, &incoming);
+            crate::expr_check::shadowing::reject_shadowing_projections(query, &persistent_imports)?;
+            if !scope_clause.is_declared() {
+                let imported_names: HashSet<String> = imported.keys().cloned().collect();
+                for part in &query.parts {
+                    reject_invalid_importing_with(part, &imported_names)?;
+                }
+            }
+            (scope_clause, incoming, persistent_imports)
         }
-    }
+    };
     let scoped_query = query_with_persistent_imports(query, &persistent_imports);
-    let output_names = validate_query_with_env(
+    let (output_names, output_prov) = validate_query_with_provenance(
         &scoped_query,
         StageSeed::body(
-            scope,
+            scope_clause,
             imported,
             seed_names,
-            import_names,
-            outer.value.encloses_clause_list(),
+            body_value,
+            imported_prov,
         ),
         is_write_procedure,
         ConcludingScope::Body,
     )?;
+    if matches!(origin, relate_ir::CallOrigin::BracedBlock) {
+        let next: Env = output_names
+            .iter()
+            .map(|name| (name.clone(), Binding::Value))
+            .collect();
+        outer.advance_projection(next, output_prov, &output_names);
+        return Ok(());
+    }
     if let Some(tx) = in_transactions {
         check_in_transactions_modifiers(tx, outer, is_write_procedure, position)?;
     }
@@ -193,9 +221,19 @@ pub(super) fn check_call_subquery_clause(
         .and_then(|tx| tx.report_status.as_ref());
     reject_post_call_collisions(&outer.env, &explicit, &output_names, status_name)?;
     for name in output_names {
+        if let Some(outer_prov) = &mut outer.safe_mode {
+            let entry = output_prov
+                .as_ref()
+                .and_then(|p| p.get(&name).cloned())
+                .unwrap_or_else(ProvEntry::narrowed);
+            outer_prov.insert(name.clone(), entry);
+        }
         outer.env.insert(name, Binding::Value);
     }
     if let Some(status) = status_name {
+        if let Some(outer_prov) = &mut outer.safe_mode {
+            outer_prov.insert(status.to_string(), ProvEntry::narrowed());
+        }
         outer.env.insert(status.to_string(), Binding::Map);
     }
 
@@ -237,8 +275,9 @@ fn reject_post_call_collisions(
 }
 
 /// One item of an importing WITH, classified once. `Import` is the legal
-/// shape — `*`, or a bare unaliased reference to an outside variable;
-/// `Refused` carries the text the 42I28 message quotes.
+/// shape — `*`, or a direct reference to an outside variable (bare `a` or
+/// identity alias `a AS a`, via [`Projection::imported_name`]); `Refused`
+/// carries the text the 42I28 message quotes.
 enum LeadingItem {
     Import,
     Refused(String),
@@ -264,9 +303,10 @@ fn classify_leading_item(item: &Projection, imported: &HashSet<String>) -> Leadi
 
 /// 42I28: a CALL subquery body that opens with an *importing* WITH — one
 /// whose items reference the enclosing scope (or pull it in with `*`) — may
-/// consist only of direct, unaliased references to outside variables, with
-/// no `DISTINCT`/`ORDER BY`/`SKIP`/`LIMIT`/`WHERE` subclause ("Importing
-/// WITH can consist only of direct references to outside variables").
+/// consist only of direct references to outside variables (bare `a` or
+/// identity alias `a AS a`), with no
+/// `DISTINCT`/`ORDER BY`/`SKIP`/`LIMIT`/`WHERE` subclause ("Importing WITH
+/// can consist only of direct references to outside variables").
 /// A WITH that references nothing from the outer scope is an ordinary
 /// projection and stays unrestricted (the "non-importing WITH at the start
 /// of a subquery" scenarios). Live-verified against

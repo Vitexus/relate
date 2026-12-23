@@ -119,6 +119,13 @@ impl Graph {
             .extend(dirty.rels.iter().copied());
     }
 
+    /// Clear incremental-checkpoint dirty marks (used on non-durable
+    /// recycle-only checkpoints that have no published snapshot to update).
+    pub fn clear_dirty_ids(&self) {
+        self.dirty_nodes.lock().unwrap().clear();
+        self.dirty_rels.lock().unwrap().clear();
+    }
+
     /// Variable checkpoint payload of the node visible at `ts`: label bytes
     /// plus tagged property JSON. The Parquet codec adds its Int64 column
     /// width. Borrows compact properties; does not build the property map.
@@ -167,6 +174,10 @@ impl Graph {
         let mut next = 0;
         for node in nodes {
             next = next.max(checked_persisted_id(node.id, "node")?);
+            crate::props::ensure_survives_stored_form(
+                format_args!("node {}", node.id),
+                node.properties().iter(),
+            )?;
         }
         self.next_node_id.fetch_max(next, Ordering::Relaxed);
         self.catalog
@@ -207,6 +218,10 @@ impl Graph {
             next = next.max(checked_persisted_id(rel.id, "relationship")?);
             checked_persisted_id(rel.start, "relationship start")?;
             checked_persisted_id(rel.end, "relationship end")?;
+            crate::props::ensure_survives_stored_form(
+                format_args!("relationship {}", rel.id),
+                rel.properties().iter(),
+            )?;
         }
         self.next_rel_id.fetch_max(next, Ordering::Relaxed);
         {
@@ -254,43 +269,19 @@ impl Graph {
     pub fn finish_restore(&self) {
         self.close_restoring();
         self.rebuild_adj();
-        // The snapshot already holds every restored row: drop their marks.
-        let _ = self.take_checkpoint_dirty();
+        // The snapshot already holds every restored row: drop their marks and
+        // pin the ID reuse floor above restored IDs so sidecar key maps cannot
+        // alias a deleted pre-snapshot ID before the next checkpoint.
+        self.note_checkpoint_id_floor();
+        self.clear_dirty_ids();
         self.invalidate_schema_snapshot();
     }
 
-    /// A checkpoint load's entry: take the graph's restore phase for a
-    /// slice. The phase is one latch — born open, closed once by
-    /// [`Self::close_restoring`] — so every later slice of the same load
-    /// takes the same open latch; a graph that left it is refused in
-    /// [`Self::check_restoring`].
     fn begin_restoring(&self) -> Result<()> {
-        if self.in_write.load(Ordering::Acquire) {
-            return Err(relate_core::Error::storage(
-                "checkpoint restore while a write is open",
-            ));
-        }
-        self.check_restoring()
+        self.write_window.check_restoring()
     }
 
-    /// The latch's read half: refuse a load the graph no longer accepts —
-    /// the restore phase closed by `finish_restore` or a published commit.
-    /// The phase, never a slot's version-chain shape, is the evidence: a
-    /// committed single-version write leaves the `Inline` chain a restored
-    /// row itself holds, and shape cannot tell the two apart.
-    fn check_restoring(&self) -> Result<()> {
-        if !self.restoring.load(Ordering::Acquire) {
-            return Err(relate_core::Error::storage(
-                "checkpoint restore into a graph with committed writes",
-            ));
-        }
-        Ok(())
-    }
-
-    /// The latch's one transition: open -> closed, final. Every entry that
-    /// ends the restore phase — [`Self::finish_restore`], a published
-    /// commit, a redo apply — closes through here.
     pub(super) fn close_restoring(&self) {
-        self.restoring.store(false, Ordering::Release);
+        self.write_window.close_restoring();
     }
 }

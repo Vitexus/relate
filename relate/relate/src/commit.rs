@@ -31,12 +31,16 @@ use bulk_batch::BulkBatchPlan;
 use gate::AdmittingBatch;
 #[cfg(test)]
 use group::flush_group;
+#[cfg(test)]
+pub(crate) use group::EnqueueRole;
 use group::GroupBatchCommit;
 pub(crate) use group::{try_wal_commit, GroupCommit};
 use preflight::commit_preflighted;
 use records::{encode_for_append, Admitted};
 #[cfg(test)]
 use records::{CommitSlot, CommitWaiter};
+#[cfg(test)]
+pub(crate) use records::{WaiterCompletion, WaiterSlot};
 
 /// The ADR-0310 bookmark string form of a commit timestamp — the one
 /// spelling of the engine's bookmark (`relate:<n>`, ADR-0502 §7),
@@ -113,7 +117,8 @@ fn run_on_scratch<'t, T>(
     ));
     let view = ExecGraph::write(&shared.graph, &scratch)
         .with_cancel(Some(cancel))
-        .with_ontology_document(ontology_document);
+        .with_ontology_document(ontology_document)
+        .with_tx_registry(Some(shared.tx_registry.as_ref()));
     let out = f(&view)?;
     let (ops, workspace) = scratch.borrow_mut().take_redo_with_workspace()?;
     let final_ts = scratch.borrow().snapshot_ts();

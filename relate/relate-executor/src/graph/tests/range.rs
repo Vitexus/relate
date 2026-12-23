@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::graph::test_support::out_of_window_local_datetime;
-use crate::graph::WalkStep;
+use crate::graph::WalkOutcome;
 
 #[test]
 fn range_index_orders_numbers() {
@@ -60,7 +60,7 @@ fn the_pair_answers_again_once_an_unpostable_value_is_superseded() {
     // Supersede it: the next read drains the dirty mark and the live value
     // alone decides the trust mark — the aggregate answers again.
     g.begin_write().unwrap();
-    g.set_property_node(node, "x", Value::Int(5));
+    g.set_property_node(node, "x", Value::Int(5)).unwrap();
     g.commit_write();
     assert_eq!(
         g.range_extremum_at("N", "x", Extremum::Min, g.commit_ts()),
@@ -105,9 +105,9 @@ fn walked(g: &Graph, descending: bool) -> Option<Vec<Vec<NodeId>>> {
     let mut out = Vec::new();
     loop {
         match g.next_ordered_bucket_at(&mut walk) {
-            WalkStep::Bucket(bucket) => out.push(bucket),
-            WalkStep::Exhausted => break,
-            WalkStep::Gone => panic!("the pair vanished"),
+            WalkOutcome::Found(bucket) => out.push(bucket),
+            WalkOutcome::Exhausted => break,
+            WalkOutcome::Gone => panic!("the pair vanished"),
         }
     }
     Some(out)
@@ -158,7 +158,7 @@ fn the_ordered_walk_orders_strings_bytewise() {
 fn the_ordered_walk_skips_a_superseded_posting_and_a_dead_node() {
     let (g, ids) = graph_of(&[Value::Int(1), Value::Int(2), Value::Int(3)]);
     g.begin_write().unwrap();
-    g.set_property_node(ids[0], "x", Value::Int(9));
+    g.set_property_node(ids[0], "x", Value::Int(9)).unwrap();
     g.delete_node(ids[1], false).unwrap();
     g.commit_write();
     // The key-1 posting is stale (the node now holds 9), the key-2 node is

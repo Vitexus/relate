@@ -7,8 +7,8 @@
 //! produced nothing for the input row.
 //!
 //! The policy is a [`FeedSource`] (the feed spine in `feed.rs`, ADR-0555):
-//! a projection follower — the same `projection_follows` guard `UNWIND` and
-//! `LOAD CSV` park by — pulls the composed rows one at a time and they are
+//! a projection follower — the same `projection_follows` guard `LOAD CSV`
+//! parks by — pulls the composed rows one at a time and they are
 //! never held, so the input-rows × procedure-rows cross product costs
 //! constant memory however wide it is. The materializing form
 //! ([`ComposeSource::compose_into`]) charges each input row's production to
@@ -70,16 +70,45 @@ impl Produced {
     }
 }
 
-/// One open composition: the input row being expanded (the template every
-/// composed row clones), its produced row sources in pull order, and
-/// whether any composed row passed the WHERE gate — the OPTIONAL pad's own
-/// fact (the pad row, when it fires, counts as passed, so a further pull
-/// is exhaustion).
-struct OpenCompose {
-    input: Row,
-    produced: Produced,
-    cursor: usize,
-    passed_any: bool,
+enum ComposeState {
+    Streaming {
+        input: Row,
+        produced: Produced,
+        cursor: usize,
+        passed_any: bool,
+    },
+    Exhausted,
+}
+
+impl ComposeState {
+    fn open_streaming(&self) -> Option<(&Row, &Produced, usize)> {
+        match self {
+            Self::Streaming {
+                input,
+                produced,
+                cursor,
+                ..
+            } => Some((input, produced, *cursor)),
+            Self::Exhausted => None,
+        }
+    }
+
+    fn take_exhausted_pad(&mut self, optional: bool, resolved: &[YieldColumn]) -> Option<Row> {
+        let prev = std::mem::replace(self, Self::Exhausted);
+        match prev {
+            Self::Streaming {
+                mut input,
+                passed_any,
+                ..
+            } if optional && !passed_any => {
+                for column in resolved {
+                    input.insert(column.key.clone(), Value::Null);
+                }
+                Some(input)
+            }
+            Self::Streaming { .. } | Self::Exhausted => None,
+        }
+    }
 }
 
 /// One resolved YIELD column: the producer's lookup key and the binding
@@ -102,7 +131,7 @@ pub(crate) struct ComposeSource<'a> {
     optional: bool,
     where_clause: Option<&'a Expr>,
     produce: Producer<'a>,
-    current: Option<OpenCompose>,
+    state: ComposeState,
 }
 
 /// The per-input-row producer the source drives: answered once per input
@@ -130,7 +159,7 @@ impl<'a> ComposeSource<'a> {
             optional,
             where_clause,
             produce: Box::new(produce),
-            current: None,
+            state: ComposeState::Exhausted,
         }
     }
 
@@ -138,8 +167,8 @@ impl<'a> ComposeSource<'a> {
     /// a consumer that cannot fold rows as they arrive — each input row's
     /// production is charged to the running total before its first row is
     /// built (ADR-0463).
-    pub(crate) fn compose_into(self, ctx: ExecCtx<'_>, rows: Vec<Row>) -> Result<Vec<Row>> {
-        held_rows(ctx, rows.into_iter().map(Ok), Box::new(self), None)
+    pub(crate) fn compose_into(mut self, ctx: ExecCtx<'_>, rows: Vec<Row>) -> Result<Vec<Row>> {
+        held_rows(ctx, rows.into_iter().map(Ok), &mut self, None)
     }
 
     /// The resolved yield tail's effective names — the composed rows' keys
@@ -171,86 +200,63 @@ impl<'a> ComposeSource<'a> {
 
 impl FeedSource for ComposeSource<'_> {
     fn open(&mut self, _ctx: ExecCtx<'_>, row: Row) -> Result<bool> {
-        // The open state is cleared first, so `current` holds a composition
-        // exactly when the last open succeeded: a row that contributes
-        // nothing leaves no stale composition behind, and the charge and
-        // pull reads below state the source's own fact, not a caller
-        // convention.
-        self.current = None;
+        self.abandon();
         let produced = (self.produce)(&row)?;
-        // An empty production contributes nothing — skipped, never billed —
-        // unless the call is OPTIONAL, which pads one null row once the
-        // source is spent.
         if produced.is_empty() && !self.optional {
             return Ok(false);
         }
-        self.current = Some(OpenCompose {
+        self.state = ComposeState::Streaming {
             input: row,
             produced,
             cursor: 0,
             passed_any: false,
-        });
+        };
         Ok(true)
     }
 
     fn charge_facts(&self) -> Result<(usize, usize)> {
-        // Read off the open composition alone — the materializing form's
-        // own fact: the streamed path never counts what it will not bill.
-        // The count bills the composed rows the walk will build; the WHERE
-        // gate can only remove a row, never add one, and re-running it per
-        // candidate here would build every row twice, so the materializing
-        // form bills the pre-gate count — an upper bound, never an
-        // undercount. The stored set behind `Shared` is the procedure's own
-        // closed output (ADR-0555's exemption); only the composed rows are
-        // charged. The OPTIONAL pad row (at most one per input row, only
-        // when nothing passed) is the one unbilled row.
-        let current = self
-            .current
-            .as_ref()
-            .expect("charge_facts is read on an open source");
+        let (input, produced, cursor) = self.state.open_streaming().ok_or_else(|| {
+            relate_core::Error::internal("charge_facts is read on an open source")
+        })?;
         Ok((
-            current.produced.remaining(current.cursor),
-            current.input.len().saturating_add(self.resolved.len()),
+            produced.remaining(cursor),
+            input.len().saturating_add(self.resolved.len()),
         ))
     }
 
     fn pull(&mut self, ctx: ExecCtx<'_>) -> Result<Option<Row>> {
-        let Some(current) = self.current.as_mut() else {
-            return Ok(None);
-        };
         loop {
-            // The cancel sample sits at the loop head — before the skip —
-            // so a long cross product stays cancellable.
-            ctx.graph.cancel_tick()?;
-            // The pad row is the composition of an empty produced map —
-            // every column absent, each cell the explicit Null — through
-            // the same insert path as every composed row, once: it counts
-            // as the one row that passed, so a further pull is exhaustion.
-            // The pad is not a WHERE candidate: it is the row the call
-            // guarantees when nothing matched, never a predicate's job to
-            // drop.
-            let (cells, pad) = match current.produced.next_map(&mut current.cursor) {
-                Some(map) => (Self::yielded_cells(&self.resolved, map), false),
-                None if !current.passed_any && self.optional => {
-                    current.passed_any = true;
-                    (vec![Value::Null; self.resolved.len()], true)
-                }
-                None => return Ok(None),
+            let ComposeState::Streaming {
+                input,
+                produced,
+                cursor,
+                passed_any,
+            } = &mut self.state
+            else {
+                return Ok(None);
             };
-            let mut row = current.input.clone();
-            for (column, cell) in self.resolved.iter().zip(cells) {
-                row.insert(column.key.clone(), cell);
-            }
-            if pad {
-                return Ok(Some(row));
-            }
-            // The one WHERE spelling: a non-boolean predicate is the typed
-            // rejection every other WHERE site raises, never a silent drop.
-            if where_clause_holds(ctx.graph, &row, self.where_clause, ctx.params)? {
-                current.passed_any = true;
-                return Ok(Some(row));
+            ctx.graph.cancel_tick()?;
+            match produced.next_map(cursor) {
+                Some(map) => {
+                    let cells = Self::yielded_cells(&self.resolved, map);
+                    let mut row = input.clone();
+                    for (column, cell) in self.resolved.iter().zip(cells) {
+                        row.insert(column.key.clone(), cell);
+                    }
+                    if where_clause_holds(ctx.graph, &row, self.where_clause, ctx.params)? {
+                        *passed_any = true;
+                        return Ok(Some(row));
+                    }
+                }
+                None => {
+                    return Ok(self.state.take_exhausted_pad(self.optional, &self.resolved));
+                }
             }
         }
+    }
+
+    fn abandon(&mut self) {
+        self.state = ComposeState::Exhausted;
     }
 }
 
@@ -427,5 +433,31 @@ mod tests {
         // one driving row (count 1).
         let matched = exec_cypher_on(&view, "CALL custom.pass(1) RETURN count(*) AS c");
         assert_eq!(matched.rows, vec![vec![Value::Int(1)]]);
+    }
+
+    #[test]
+    fn compose_state_transitions_to_exhausted_after_optional_pad() {
+        use super::{ComposeSource, ComposeState, Produced};
+        use crate::ctx::ExecCtx;
+        use crate::exec::feed::FeedSource;
+        use crate::row::Row;
+        use relate_ir::YieldItems;
+
+        let graph = Graph::default();
+        let view = ExecGraph::read(&graph);
+        let params = BTreeMap::new();
+        let ctx = ExecCtx::new(&view, &params);
+        let yields = YieldItems::Star;
+        let mut source = ComposeSource::new(&["out"], &yields, true, None, |_| {
+            Ok(Produced::Rows(Vec::new()))
+        });
+        assert!(matches!(source.state, ComposeState::Exhausted));
+        assert!(source.open(ctx, Row::new()).unwrap());
+        assert!(matches!(source.state, ComposeState::Streaming { .. }));
+
+        let padded = source.pull(ctx).unwrap().expect("optional pad row");
+        assert_eq!(padded.get("out"), Some(&Value::Null));
+        assert!(matches!(source.state, ComposeState::Exhausted));
+        assert!(source.pull(ctx).unwrap().is_none());
     }
 }

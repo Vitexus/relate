@@ -254,25 +254,101 @@ fn a_read_only_open_of_every_golden_store_leaves_its_bytes_identical() {
             }
             (Err(relate::Error::Storage(_)), false) => {}
             (opened, opens) => panic!(
-                "{set}/{subpath}: a read-only open {} serve the store, got {:?}",
+                "{set}/{subpath}: a read-only open {} serve the store, got {:?}{}",
                 if opens { "must" } else { "must not" },
-                opened.map(|_| ())
+                opened.map(|_| ()),
+                fix()
             ),
         }
         assert_eq!(
             store_file_bytes(&working),
             before,
-            "{set}/{subpath}: a read-only open changed the store"
+            "{set}/{subpath}: a read-only open changed the store{}",
+            fix()
         );
     }
+}
+
+/// A directory store whose `manifest.json` is gone while its snapshot parts
+/// remain is damaged, never empty: a writable open refuses it and deletes
+/// nothing, so the next open can still be repaired by restoring the manifest.
+/// The synthetic case lives with the snapshot loader; this applies the same
+/// input to every committed Parquet directory store
+/// (the JSON codec's directory is one `graph.json` that loads without one).
+#[cfg(feature = "parquet")]
+#[test]
+fn a_golden_directory_store_without_its_manifest_is_refused_and_kept() {
+    for store in golden_at("parquet") {
+        let fixture = store.fixture();
+        let (set, subpath) = (store.set, store.subpath);
+        assert!(
+            fixture.join("manifest.json").is_file(),
+            "{set}/{subpath}: a Parquet directory fixture carries its manifest"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let working = tmp.path().join(subpath);
+        copy_fixture(&fixture, &working);
+        std::fs::remove_file(working.join("manifest.json")).unwrap();
+        // Only the data files are compared: lock markers and the derived
+        // schema mirror are adopted or rewritten by any open (ADR-0738).
+        let data = |files: BTreeMap<String, Vec<u8>>| {
+            files
+                .into_iter()
+                .filter(|(path, _)| {
+                    path.starts_with("nodes/")
+                        || path.starts_with("relationships/")
+                        || (path.starts_with("wal/") && path.ends_with(".log"))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let before = data(store_file_bytes(&working));
+        assert!(
+            !before.is_empty(),
+            "{set}/{subpath}: no data files to compare"
+        );
+        let opened = Database::open_with(
+            working.to_str().unwrap(),
+            OpenOptions {
+                snapshot_codec: Some(store.codec),
+                ..OpenOptions::default()
+            },
+        );
+        assert!(
+            matches!(opened, Err(relate::Error::Storage(_))),
+            "{set}/{subpath}: a writable open of parts without a manifest must refuse, got {:?}",
+            opened.map(|_| ())
+        );
+        assert_eq!(
+            data(store_file_bytes(&working)),
+            before,
+            "{set}/{subpath}: the refused open changed the store{}",
+            fix()
+        );
+    }
+}
+
+/// What a red golden-store check tells whoever hit it (ADR-0974).
+fn fix() -> String {
+    relate_test_support::remediation::block(
+        "golden stores",
+        "ADR-0974: a store written by a released binary must still open and read as it did; the committed bytes are the promise, so the engine adapts to the store and never the reverse.",
+        "fix the reader or the open path so the committed store loads unchanged (a read-only or refused open must not touch a byte). Never edit, regenerate or delete a committed golden store, and never relax a byte or content assertion; a new format gets a new golden set from its release (testdata/stores/README.md).",
+        "the format change is intended: it needs an ADR and a human decision before any store changes; ask the human driver.",
+    )
+}
+
+#[test]
+fn a_red_golden_check_says_what_to_do() {
+    relate_test_support::remediation::assert_block(&fix());
 }
 
 fn run_golden(store: &GoldenStore) {
     let fixture = store.fixture();
     assert!(
         fixture.exists(),
-        "fixture {} is missing; see testdata/stores/README.md for its generating release",
-        fixture.display()
+        "fixture {} is missing; see testdata/stores/README.md for its generating release{}",
+        fixture.display(),
+        fix()
     );
     let tmp = tempfile::tempdir().unwrap();
     let working = tmp.path().join(store.subpath);

@@ -59,7 +59,7 @@ impl Connection {
         // three routes.
         let decision = catch_inline_panic(|| {
             if self.caller_stack_asserted {
-                self.decide_route_asserted(cypher, &params)
+                self.decide_route_asserted(cypher, &params, token)
             } else {
                 self.decide_route_probed(cypher, &params)
             }
@@ -133,12 +133,14 @@ impl Connection {
         &mut self,
         cypher: &str,
         params: &BTreeMap<String, Value>,
+        token: &CancelToken,
     ) -> Result<Route> {
-        let admission = self.admit_statement(
+        let admission = self.admit_running(
             cypher,
             params,
             super::cache::CacheUse::Query,
             web_time::Instant::now(),
+            token,
         )?;
         // The asserted thread carries the worker's own stack, so
         // REL8-1120's retry runs in place.
@@ -189,11 +191,15 @@ impl Connection {
         heartbeat: Option<Heartbeat<'_>>,
     ) -> Result<T> {
         let budget_override = relate_core::plan_sample_budget_override();
+        let memory_guard = relate_core::current_memory_guard();
         slot.and_then(|slot| {
             slot.run_with_heartbeat(
-                move || match budget_override {
-                    Some(budget) => relate_core::with_plan_sample_budget(budget, body),
-                    None => body(),
+                move || {
+                    let _guard = memory_guard.map(relate_core::MemoryGuardHandle::install);
+                    match budget_override {
+                        Some(budget) => relate_core::with_plan_sample_budget(budget, body),
+                        None => body(),
+                    }
                 },
                 heartbeat,
             )
@@ -268,7 +274,7 @@ impl Drop for Connection {
             // worker is idle here: a query holds `&mut self` until it returns.
             self.query_worker.take();
         }
-        if let Some(txn) = self.txn.take() {
+        if let Some(txn) = self.txn.take_open() {
             self.inner.graph.release_pin(txn.pin);
         }
     }

@@ -97,12 +97,12 @@ pub(crate) fn resolve_create_patterns(
 /// labels — leaves the element untouched: the constructor's one
 /// empty-list decline is this boundary's single "no requirement"
 /// answer for both.
-fn resolve_element_names(
+fn resolve_element_names<K>(
     graph: &ExecGraph<'_>,
     row: &Row,
     params: &BTreeMap<String, Value>,
     expr: Option<&LabelExpr>,
-) -> Result<Option<(Vec<NamedToken>, LabelExpr)>> {
+) -> Result<Option<(Vec<NamedToken<K>>, LabelExpr)>> {
     let names = resolve_creation_labels(graph, row, params, expr)?;
     // The resolved (String, interner-facing) label list enters the IR
     // pattern's name fields here, classified once — strings interned
@@ -113,7 +113,7 @@ fn resolve_element_names(
     let Some(rebuilt) = LabelExpr::conjunction_of(names.iter().cloned()) else {
         return Ok(None);
     };
-    let names = relate_names::unresolved_all(names);
+    let names: Vec<NamedToken<K>> = relate_names::unresolved_all(names);
     Ok(Some((names, rebuilt)))
 }
 
@@ -284,7 +284,11 @@ pub(crate) fn create_or_bind_node(
         let id = node.id;
         graph.add_labels(id, &labels);
         graph.merge_properties_node(id, &props);
-        row.insert(variable.to_string(), graph.node_value(id));
+        // Only re-attach the node into the row when this CREATE actually mutated it;
+        // bare reused endpoints stay stubs without materializing full properties.
+        if !labels.is_empty() || !props.is_empty() {
+            row.insert(variable.to_string(), graph.node_value(id));
+        }
         return Ok(id);
     }
     let id = graph.create_node(labels, props)?;
@@ -323,10 +327,9 @@ pub(crate) fn create_rel(
         Direction::Incoming => (end, start),
     };
     let types = resolve_creation_labels(graph, row, params, rp.type_expr.as_ref())?;
-    if types.len() != 1 {
+    let Ok([rel_type]) = <[_; 1]>::try_from(types) else {
         return Err(Error::syntax("CREATE relationship requires a type"));
-    }
-    let rel_type = types[0].clone();
+    };
     let props = pattern_props(
         graph,
         row,

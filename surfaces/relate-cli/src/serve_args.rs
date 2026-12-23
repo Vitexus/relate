@@ -220,7 +220,7 @@ pub(crate) struct ServeCmd {
     /// session's flag uses, so serve and the query session cannot drift
     /// on one store. Empty leaves the open's own union (the variable ∪
     /// the store's `relate.yaml`).
-    pub preview: relate::PreviewFeatures,
+    pub preview: relate::ParsedPreview,
     /// The store's open mode, resolved from the post-verb access slot
     /// through `parse_error::resolve_access` (`None` = the no-flag
     /// `OpenMode::Writable` default) — with the one `--load` implication
@@ -398,7 +398,7 @@ pub(crate) fn parse_serve_args(rest: &[String]) -> Result<ServeCmd, ParseError> 
     let mut expression_memory_limit = None;
     let mut durability_mode = None;
     let mut snapshot_format = None;
-    let mut preview = relate::PreviewFeatures::none();
+    let mut preview = crate::flags::PreviewFlag::default();
     // The access flag is a post-verb arm here, and the local `access`
     // slot parks through the shared helpers — `parse_access_sighting` and
     // `set_access_once` in parse_error.rs own the grammar and the
@@ -647,16 +647,12 @@ pub(crate) fn parse_serve_args(rest: &[String]) -> Result<ServeCmd, ParseError> 
                     parse_snapshot_format,
                 )?;
             }
-            // A set, additive like the other preview sources (ADR-0719):
-            // a repeat accumulates — the query flag agrees.
             "--preview" => {
-                accumulating_flag(
+                preview.push(flag_value(
                     &mut args,
                     "--preview",
                     crate::parse_error::PREVIEW_HINT,
-                    parse_preview,
-                    |named| preview = preview.union(named),
-                )?;
+                )?);
             }
             #[cfg(feature = "bolt")]
             "--bolt-identity" => {
@@ -679,8 +675,9 @@ pub(crate) fn parse_serve_args(rest: &[String]) -> Result<ServeCmd, ParseError> 
             }
         }
     }
-    let Some(database) = database else {
-        return Err("serve requires --database".into());
+    let database = match database {
+        None if load.is_none() => return Err("serve requires --database".into()),
+        database => crate::flags::resolve_db_target(database.as_deref()).to_string(),
     };
     // LABS-903 (ADR-0500): the `--load` static flag conflicts, refused at
     // parse time — the shared policy's one statement
@@ -737,7 +734,7 @@ pub(crate) fn parse_serve_args(rest: &[String]) -> Result<ServeCmd, ParseError> 
         expression_memory_limit,
         durability_mode,
         snapshot_format,
-        preview,
+        preview: preview.finish(),
         access,
         load,
     };
@@ -908,9 +905,9 @@ const ORIGIN_HINT: &str = "an origin URL or *";
 
 /// The accumulating flags' one parse-and-fold — the sibling of
 /// [`value_flag`] for a flag that may repeat by design (`--origin`,
-/// `--ws-allow-origin`, `--preview`): take the flag's value, parse it with
-/// the grammar the caller names, and hand it to `fold` — append to a list,
-/// or union into a set. There is no once-only check here.
+/// `--ws-allow-origin`): take the flag's value, parse it with
+/// the grammar the caller names, and hand it to `fold`.
+#[cfg(any(feature = "http", feature = "bolt"))]
 fn accumulating_flag<'a, T>(
     args: &mut impl Iterator<Item = &'a String>,
     flag: &str,

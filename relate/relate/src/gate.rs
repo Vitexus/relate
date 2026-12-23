@@ -8,18 +8,19 @@
 //! — all under one read guard, above the EXPLAIN early-return and the
 //! dispatch split, so no path can skip a gate.
 
+mod namespace;
+
 use std::collections::BTreeMap;
 
 use crate::connection::Connection;
 use crate::procedures::{call_is_write, plan_mutates_store, validate_calls};
 use crate::{Error, Result, Value};
 use relate_core::{ce_messages, ListedNamespace};
-use relate_executor::{is_ontology_store_op, is_ontology_write_procedure, CHECKPOINT_PROCEDURE};
+use relate_executor::{is_ontology_write_procedure, CHECKPOINT_PROCEDURE};
 use relate_ir::{Clause, Query};
 use relate_planner::{
-    admin_command_heads_statement, composed_show_current_user, composed_show_databases,
-    composed_system_offence, is_database_admin_command, is_write, plan_with_tokens, query_type,
-    unsupported_system_clause_names, LogicalPlan, QueryType, SystemComposition,
+    is_write, plan_with_tokens_and_safe_mode, query_type, query_type_under_guard, LogicalPlan,
+    QueryType,
 };
 
 /// A statement's transaction-mixing class (ADR-0667) — the one
@@ -31,7 +32,7 @@ use relate_planner::{
 /// construction: [`Connection::gates_classify_under_guard`] refuses a
 /// statement carrying both, so no stamp, history cell or gate arm ever
 /// re-spells the exclusivity as a negation guard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MixClass {
     /// Neither class: a read or a schema command — a statement that
     /// records nothing into an open transaction's history.
@@ -65,6 +66,7 @@ pub(crate) struct ResultStamp {
     /// admitted it as the whole statement, and dispatch runs the checkpoint
     /// before the executor answers the row.
     pub(crate) calls_checkpoint: bool,
+    pub(crate) terminates_transactions: bool,
     /// The statement's transaction-mixing class (ADR-0667) — exclusive
     /// by construction (see [`MixClass`]).
     pub(crate) mix_class: MixClass,
@@ -72,8 +74,10 @@ pub(crate) struct ResultStamp {
 
 /// Plan-intrinsic gate facts captured once when a cached plan passes
 /// `gates_classify_compiling_under_guard` (and refreshed on re-plan).
-/// Modeled as two variants so illegal combinations (a call-free plan without
-/// a static `QueryType`) are unrepresentable.
+/// The variant encodes which plan-wide walks a cache hit may skip. The
+/// query type is never stored: it depends on the statement's own literals
+/// (a constant-false predicate), so a hit stamps `Read` when the plan has
+/// no data write and derives it from the run's params otherwise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CachedGateFacts {
     /// Plan contains at least one `CALL` procedure: cache hits must run the
@@ -85,7 +89,6 @@ pub(crate) enum CachedGateFacts {
     CallFree {
         has_in_transactions: bool,
         statement_writes: bool,
-        qtype: QueryType,
     },
 }
 
@@ -95,7 +98,6 @@ impl CachedGateFacts {
         Self::CallFree {
             has_in_transactions: false,
             statement_writes: false,
-            qtype: QueryType::Read,
         }
     }
 }
@@ -172,22 +174,42 @@ impl Connection {
         &self,
         query: Query,
         params: &BTreeMap<String, Value>,
+        safe_mode: bool,
     ) -> Result<(crate::plan_coherence::AdmittedPlan, ResultStamp)> {
         let read = self.inner.read_guard()?;
         let stamps = crate::plan_coherence::PlanStamps::read_under_guard(&self.inner, &read);
-        let logical = self.plan_under_guard(query, params)?;
-        let stamp = self.gates_classify_under_guard(&logical, params)?;
+        let (logical, _, stamp, _) = self.plan_and_classify_under_guard(
+            query,
+            params,
+            crate::stats::ValuePricing::FromValues,
+            safe_mode,
+        )?;
         let has_absent_tokens = crate::plan_footprint::plan_has_absent_tokens(&logical);
-        Ok((
-            crate::plan_coherence::AdmittedPlan::new(
-                std::sync::Arc::new(logical),
-                crate::plan_coherence::PlanCoherence {
-                    stamps,
-                    has_absent_tokens,
-                },
-            ),
-            stamp,
-        ))
+        let coherence = crate::plan_coherence::PlanCoherence {
+            stamps,
+            has_absent_tokens,
+        };
+        let plan =
+            crate::plan_coherence::AdmittedPlan::new(std::sync::Arc::new(logical), coherence);
+        Ok((plan, stamp))
+    }
+
+    /// Plan and classify under one [`relate_core::AutoLiteralGuard`] so
+    /// `$__AUTO_*__` parameters are installed and cloned at most once across
+    /// both phases.
+    pub(crate) fn plan_and_classify_under_guard(
+        &self,
+        query: Query,
+        params: &BTreeMap<String, Value>,
+        pricing: crate::stats::ValuePricing,
+        safe_mode: bool,
+    ) -> Result<(LogicalPlan, Option<u64>, ResultStamp, CachedGateFacts)> {
+        let _auto = relate_core::AutoLiteralGuard::install(params);
+        let (logical, key_stats_epoch) =
+            self.plan_stamped_with_active_auto_literals(query, params, pricing, safe_mode)?;
+        let (stamp, facts) =
+            self.gates_classify_compiling_with_active_auto_literals(&logical, params)?;
+        Ok((logical, key_stats_epoch, stamp, facts))
     }
 
     /// The planning half of [`Self::plan_gate_classify`], under the
@@ -218,18 +240,29 @@ impl Connection {
         params: &BTreeMap<String, Value>,
         pricing: crate::stats::ValuePricing,
     ) -> Result<(LogicalPlan, Option<u64>)> {
-        let mut is_write_proc = |name: &str| call_is_write(&self.inner.graph, name);
-        let stats =
-            crate::stats::GraphPatternStats::new(&self.inner.graph, params).with_pricing(pricing);
         // Same bound-literal window the parameterized parse uses, so a
         // float slice bound fails here the way the original literal does.
         let _auto = relate_core::AutoLiteralGuard::install(params);
+        self.plan_stamped_with_active_auto_literals(query, params, pricing, false)
+    }
+
+    fn plan_stamped_with_active_auto_literals(
+        &self,
+        query: Query,
+        params: &BTreeMap<String, Value>,
+        pricing: crate::stats::ValuePricing,
+        safe_mode: bool,
+    ) -> Result<(LogicalPlan, Option<u64>)> {
+        let mut is_write_proc = |name: &str| call_is_write(&self.inner.graph, name);
+        let stats =
+            crate::stats::GraphPatternStats::new(&self.inner.graph, params).with_pricing(pricing);
         // Deref-coerced down to the store's `Graph`, the token resolver.
         let graph: &relate_executor::Graph = &self.inner.graph;
         let epoch = graph.key_stats_epoch();
         #[cfg(test)]
         self.consult_key_stats_for_test(&stats);
-        let plan = plan_with_tokens(query, &mut is_write_proc, &stats, graph)?;
+        let plan =
+            plan_with_tokens_and_safe_mode(query, &mut is_write_proc, &stats, graph, safe_mode)?;
         Ok((plan, stats.consulted_key_stats().then_some(epoch)))
     }
 
@@ -240,9 +273,11 @@ impl Connection {
         use relate_planner::PatternStats;
         let pair = self.inner.test_plan_consult.lock().unwrap().clone();
         if let Some((label, property)) = pair {
-            let named =
-                |name: &str| relate_names::unresolved(relate_names::SmallName::from_name(name));
-            let _ = stats.key_stats(&named(&label), &named(&property));
+            let nl = relate_names::unresolved::<relate_names::LabelId>(
+                relate_names::SmallName::from_name(&label),
+            );
+            let np = relate_names::unresolved(relate_names::SmallName::from_name(&property));
+            let _ = stats.key_stats(&nl, &np);
         }
     }
 
@@ -285,6 +320,15 @@ impl Connection {
         logical: &LogicalPlan,
         params: &BTreeMap<String, Value>,
     ) -> Result<(ResultStamp, CachedGateFacts)> {
+        let _auto = relate_core::AutoLiteralGuard::install(params);
+        self.gates_classify_compiling_with_active_auto_literals(logical, params)
+    }
+
+    fn gates_classify_compiling_with_active_auto_literals(
+        &self,
+        logical: &LogicalPlan,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<(ResultStamp, CachedGateFacts)> {
         // The one call-name collection every gate below reads: each derives
         // its view from it instead of re-walking the plan for `CALL`s.
         let call_names = plan_call_names(logical);
@@ -311,6 +355,7 @@ impl Connection {
             .iter()
             .any(|name| name == CHECKPOINT_PROCEDURE);
         passes(self.checkpoint_gate_error(logical, calls_checkpoint))?;
+        let terminates_transactions = relate_planner::plan_terminates_transactions(logical);
         // ADR-0116 §2/§4: admin-use and namespace gates run in one shared
         // order across both fresh compilation and call-free cache hits.
         self.run_namespace_gates(logical, namespace)?;
@@ -324,7 +369,7 @@ impl Connection {
         // procedure re-classifies a cached plan's statement on its next
         // run — the metadata is per statement, never cached.
         let mut is_write_proc = |name: &str| call_is_write(&self.inner.graph, name);
-        let qtype = query_type(logical, &mut is_write_proc);
+        let qtype = query_type_under_guard(logical, &mut is_write_proc);
         let ontology_schema_update = call_names
             .ontology
             .iter()
@@ -335,6 +380,7 @@ impl Connection {
             namespace,
             qtype,
             calls_checkpoint,
+            terminates_transactions,
             ontology_schema_update,
             statement_writes,
         )?;
@@ -344,7 +390,6 @@ impl Connection {
             CachedGateFacts::CallFree {
                 has_in_transactions: relate_planner::plan_contains_in_transactions(logical),
                 statement_writes,
-                qtype,
             }
         };
         Ok((stamp, facts))
@@ -368,7 +413,6 @@ impl Connection {
         let CachedGateFacts::CallFree {
             has_in_transactions,
             statement_writes,
-            qtype,
         } = facts
         else {
             return self.gates_classify_under_guard(logical, params);
@@ -378,11 +422,24 @@ impl Connection {
             return Err(ce_messages::call_in_transactions_implicit_only());
         }
         self.run_namespace_gates(logical, namespace)?;
+        // `cache_insert_eligible` admits only `qtype == Read && !write_route`,
+        // so every production hit has `!statement_writes` and stamps `Read`
+        // without walking the plan. The `statement_writes` arm covers direct
+        // callers and any future write caching: a literal-dependent dead
+        // write is typed from this run's params, never its template's.
+        let qtype = if statement_writes {
+            let mut is_write_proc = |name: &str| call_is_write(&self.inner.graph, name);
+            query_type(logical, params, &mut is_write_proc)
+        } else {
+            QueryType::Read
+        };
+        let terminates_transactions = relate_planner::plan_terminates_transactions(logical);
         self.finish_access_and_mixing_gates(
             logical,
             namespace,
             qtype,
             false,
+            terminates_transactions,
             false,
             statement_writes,
         )
@@ -403,16 +460,24 @@ impl Connection {
 
     /// The shared ADR-0742 access-mode and ADR-0667 transaction-mixing tail,
     /// producing the statement's [`ResultStamp`].
+    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::fn_params_excessive_bools, reason = "predates the lint")]
     fn finish_access_and_mixing_gates(
         &self,
         logical: &LogicalPlan,
         namespace: ListedNamespace,
         qtype: QueryType,
         calls_checkpoint: bool,
+        terminates_transactions: bool,
         ontology_schema_update: bool,
         statement_writes: bool,
     ) -> Result<ResultStamp> {
-        passes(self.access_mode_gate_error(logical, namespace, calls_checkpoint))?;
+        passes(self.access_mode_gate_error(
+            logical,
+            namespace,
+            calls_checkpoint,
+            terminates_transactions,
+        ))?;
         let mix_class = mixing_class(qtype, ontology_schema_update, statement_writes)?;
         passes(self.mixing_gate_error(mix_class))?;
         let write_route = statement_writes || ontology_schema_update;
@@ -421,6 +486,7 @@ impl Connection {
             qtype,
             write_route,
             calls_checkpoint,
+            terminates_transactions,
             mix_class,
         })
     }
@@ -452,10 +518,9 @@ impl Connection {
             None
         } else if !logical.is_standalone_call_shape() {
             Some(ce_messages::checkpoint_standalone_only())
-        } else if self.in_transaction() {
-            Some(ce_messages::checkpoint_in_transaction())
         } else {
-            None
+            self.in_transaction()
+                .then(ce_messages::checkpoint_in_transaction)
         }
     }
 
@@ -482,12 +547,11 @@ impl Connection {
         logical: &LogicalPlan,
         namespace: ListedNamespace,
         calls_checkpoint: bool,
+        terminates_transactions: bool,
     ) -> Option<Error> {
-        // `db.checkpoint` writes the store's files, not the graph
-        // (ADR-0839): it is no graph write attempt (`plan_mutates_store`),
-        // and the READ mode refuses it all the same.
+        // `db.checkpoint` (ADR-0839) and `TERMINATE TRANSACTIONS` write; READ refuses both.
         (self.effective_access_mode() == crate::AccessMode::Read
-            && (plan_mutates_store(logical) || calls_checkpoint))
+            && (plan_mutates_store(logical) || calls_checkpoint || terminates_transactions))
             .then(|| ce_messages::write_in_read_access_mode(namespace.namespace().as_str()))
     }
 
@@ -521,7 +585,7 @@ impl Connection {
         // `calls_checkpoint` is `false`: this is asked only of a statement
         // safe mode's shape rules refused, and no rule refuses
         // `CALL db.checkpoint()`.
-        self.access_mode_gate_error(&logical, namespace, false)
+        self.access_mode_gate_error(&logical, namespace, false, false)
             .or_else(|| crate::ensure_writable(&self.inner).err())
     }
 
@@ -535,7 +599,7 @@ impl Connection {
     /// classes never reaches here — the classification refuses it with
     /// the schema-after-data text before a class exists.
     fn mixing_gate_error(&self, class: MixClass) -> Option<Error> {
-        let txn = self.txn.as_ref()?;
+        let txn = self.txn.open()?;
         match (class, txn.mix_class_performed()) {
             (MixClass::OntologySchema, MixClass::Data) => {
                 Some(ce_messages::ontology_schema_after_data())
@@ -562,180 +626,6 @@ impl Connection {
             relate_executor::procedure_preview_feature(name)
                 .and_then(|feature| preview.require(feature).err())
         })
-    }
-
-    /// The ontology-procedure statement gates (ADR-0121 §3, ADR-0227 §1,
-    /// amended by ADR-0667), enforced at compile time — the layer that
-    /// sees the whole statement — under the same read guard as the other
-    /// gates. `calls` is [`plan_call_names`]'s one collection:
-    /// [`PlanCallNames::ontology`] is its ontology subset, in walk order,
-    /// and the other-write predicate below runs over
-    /// [`PlanCallNames::all`], so neither check re-walks the plan. The
-    /// transaction-mixing rule (set/drop/apply as schema updates) is NOT
-    /// here: it reads the statement's own classes and the open
-    /// transaction's history, so it lives at the classification tail —
-    /// the class derivation and [`Self::mixing_gate_error`] in
-    /// [`Self::gates_classify_under_guard`].
-    fn ontology_gate_error(
-        &self,
-        logical: &LogicalPlan,
-        namespace: ListedNamespace,
-        calls: &PlanCallNames,
-    ) -> Option<Error> {
-        if calls.ontology.is_empty() {
-            return None;
-        }
-        // ADR-0227 §1: each procedure acts on the session/USE-target
-        // database, which must be `neo4j`; this arm is what every
-        // procedure hits on `system` once the 42N17 standalone-call shape
-        // passes.
-        if namespace != ListedNamespace::Neo4j {
-            return Some(ce_messages::ontology_neo4j_only());
-        }
-        // The no-mixed-writes arm below applies to a statement calling a
-        // store op; a statement whose ontology call is only `apply` (or
-        // `get`) runs it only through the other-write predicate's own
-        // `apply` count.
-        if !calls
-            .ontology
-            .iter()
-            .any(|name| is_ontology_store_op(name.as_str()))
-        {
-            return None;
-        }
-        // ADR-0121 §3: a statement calling set/drop may not write anything
-        // else (the 42N03 text). "Anything else" is a data/schema write
-        // (`is_write`'s procedure predicate is write-blind, so the set/drop
-        // call itself is not counted) or another write procedure — the
-        // predicate below excludes the two ontology store ops themselves
-        // but counts the in-overlay `apply` (it writes `neo4j`). It runs
-        // per name over the collected list rather than a precomputed bool
-        // list: `call_is_write` reads the store's live procedure registry.
-        let other_write_procedure =
-            |name: &str| !is_ontology_store_op(name) && call_is_write(&self.inner.graph, name);
-        if is_write(logical)
-            || calls
-                .all
-                .iter()
-                .any(|name| other_write_procedure(name.as_str()))
-        {
-            return Some(ce_messages::cross_database_write());
-        }
-        None
-    }
-
-    /// ADR-0116 §2, amended 2026-11-04: the 42N79 auto-routing gate. A
-    /// `USE` clause targeting any non-system namespace on a statement
-    /// headed by a database-administration command (the §2 supported set,
-    /// [`relate_planner::admin_command_heads_statement`]) is rejected
-    /// with CE's `The `USE` clause is not required for administration
-    /// commands. …` (GQLSTATUS 42N79, `Neo.ClientError.Statement.
-    /// SyntaxError`). The complement is deliberate:
-    /// - `USE system` + administration command stays accepted — live CE
-    ///   rejects even that spelling for `ALTER DATABASE`, but Relate
-    ///   keeps the whole `USE system` + §2 surface runnable (the
-    ///   composable-SHOW contract the harness's `USE system SHOW DEFAULT
-    ///   DATABASE … SHOW DATABASES …` scenario pins; recorded in ADR-0116
-    ///   §2's Later references).
-    /// - Statements without a `USE` clause never hit this gate: their
-    ///   routing is the session's, so the off-system composed-form
-    ///   boundary (Neo4j's 51N28) belongs to `namespace_gate_error`
-    ///   below, which knows the namespace they resolved to (ADR-0590).
-    fn admin_use_gate_error(&self, logical: &LogicalPlan) -> Option<Error> {
-        let target = logical.use_target?;
-        if target == ListedNamespace::System || !admin_command_heads_statement(logical) {
-            return None;
-        }
-        Some(ce_messages::use_clause_with_administration_command())
-    }
-
-    /// ADR-0116 §3: a statement whose every `USE` is nested runs its own
-    /// clauses on the session namespace, so a nested target that differs
-    /// from it is a second graph in one query (42NA5, naming the nested
-    /// target). A `system` session's own clause whitelist judges the outer
-    /// statement first, as live does (`CALL` is not a system clause); a
-    /// `neo4j` session has no whitelist, and its composed-SHOW rule must
-    /// not read the nested statement's SHOW as the outer's.
-    fn nested_use_gate_error(&self, logical: &LogicalPlan) -> Option<Error> {
-        if !logical.use_is_nested_only() {
-            return None;
-        }
-        let nested = logical
-            .use_target
-            .filter(|target| *target != self.namespace)?;
-        if self.namespace == ListedNamespace::System {
-            if let Some(whitelist) = self.system_session_gate_error(logical) {
-                return Some(whitelist);
-            }
-        }
-        Some(ce_messages::multiple_graphs(nested.namespace().as_str()))
-    }
-
-    /// ADR-0116 §4, the `system` namespace's own verdict on a statement, in
-    /// order: a `WITH` composing a SHOW command is rejected first, with CE's
-    /// composability text (42NA9) — CE's front-end composability check
-    /// precedes its plan-level clause whitelist, and live CE reports the
-    /// combined `… WITH … MATCH …` shape with the composability text too;
-    /// then `SHOW CURRENT GRAPH TYPE` beside another command (its 42001
-    /// `NotAllowedOnSystemDatabase` composition); then a `CALL` beside a
-    /// schema catalog (42NA9 again). Only a part with none of these
-    /// offences falls through to the 42N17 whitelist. Database-administration
-    /// commands are exempt (ADR-0116 §2). The one spelling both
-    /// [`Self::namespace_gate_error`]'s `system` arm and the nested-`USE` gate
-    /// ([`Self::nested_use_gate_error`], a `system` session answers its
-    /// whitelist before a second graph) take.
-    fn system_session_gate_error(&self, logical: &LogicalPlan) -> Option<Error> {
-        if is_database_admin_command(logical) {
-            return None;
-        }
-        composed_system_offence(logical)
-            .map(|offence| match offence {
-                SystemComposition::ClausesNotAllowed(clause) => {
-                    ce_messages::clauses_not_allowed_on_system_database(clause)
-                }
-                SystemComposition::GraphTypeNotAlone => {
-                    ce_messages::graph_type_composed_on_system_database()
-                }
-                SystemComposition::SchemaCatalog => {
-                    ce_messages::schema_catalog_on_system_database()
-                }
-            })
-            .or_else(|| {
-                unsupported_system_clause_names(logical)
-                    .map(|clauses| ce_messages::unsupported_system_clauses(&clauses))
-            })
-    }
-
-    /// ADR-0116 §4 namespace gates: on a `system` session only SHOW
-    /// commands, supported administration commands and standalone procedure
-    /// calls run (42N17); and off `system` a composed administration
-    /// command is CE's 51N28 (ADR-0590). Both are
-    /// plan-based — CE raises them at semantic-check time — so
-    /// `plan_gate_classify` enforces this gate once, above the EXPLAIN
-    /// early-return and the dispatch split; database-administration
-    /// commands are exempt (ADR-0116 §2). The exemption is computed from
-    /// the plan (`is_database_admin_command(logical)`, a pure function of
-    /// the `LogicalPlan` the gate already takes), once per arm.
-    fn namespace_gate_error(
-        &self,
-        logical: &LogicalPlan,
-        namespace: ListedNamespace,
-    ) -> Option<Error> {
-        match namespace {
-            // ADR-0116 §4: the `system` namespace's own ordered verdict
-            // (it carries the §2 admin-command exemption itself).
-            ListedNamespace::System => self.system_session_gate_error(logical),
-            // ADR-0590: off `system`, a composed administration command is
-            // CE's 51N28 — the command belongs to the namespace this gate
-            // resolved as *not* that one, whether the routing came from a
-            // `USE` clause or from the session. (The explicit-`USE` spelling
-            // was already answered 42N79 by `admin_use_gate_error` above, and
-            // a `system` target is answered by §4's whitelist arm.)
-            ListedNamespace::Neo4j => composed_show_databases(logical)
-                .or_else(|| composed_show_current_user(logical))
-                .filter(|_| !is_database_admin_command(logical))
-                .map(ce_messages::administration_command_needs_system_database),
-        }
     }
 }
 
@@ -786,15 +676,41 @@ mod tests {
     fn compile_plan(
         conn: &Connection,
         cypher: &str,
+        params: &BTreeMap<String, Value>,
     ) -> (LogicalPlan, ResultStamp, CachedGateFacts) {
         let query = relate_front::parse_and_lower(cypher).unwrap();
-        let params = BTreeMap::new();
         let _read = conn.inner.read_guard().unwrap();
-        let plan = conn.plan_under_guard(query, &params).unwrap();
+        let plan = conn.plan_under_guard(query, params).unwrap();
         let (stamp, facts) = conn
-            .gates_classify_compiling_under_guard(&plan, &params)
+            .gates_classify_compiling_under_guard(&plan, params)
             .unwrap();
         (plan, stamp, facts)
+    }
+
+    /// The cached facts carry no query type: one compiled plan of a
+    /// template classifies by the literals each run supplies.
+    #[test]
+    fn a_cached_plan_types_each_run_by_its_own_literals() {
+        let (_db, conn) = test_conn();
+        let literals = |a: i64, b: i64| {
+            BTreeMap::from([
+                ("__AUTO_INT_0__".to_string(), Value::Int(a)),
+                ("__AUTO_INT_1__".to_string(), Value::Int(b)),
+            ])
+        };
+        let query = "MATCH (n) WHERE $__AUTO_INT_0__ = $__AUTO_INT_1__ CREATE (:Z)";
+        let (plan, stamp, facts) = compile_plan(&conn, query, &literals(1, 2));
+        assert_eq!(stamp.qtype, QueryType::Read);
+        for (a, b, want) in [
+            (2, 2, QueryType::Write),
+            (1, 2, QueryType::Read),
+            (3, 3, QueryType::Write),
+        ] {
+            let stamp = conn
+                .gates_classify_cached_under_guard(&plan, &literals(a, b), facts)
+                .unwrap();
+            assert_eq!(stamp.qtype, want, "{a} = {b}");
+        }
     }
 
     #[test]
@@ -803,13 +719,13 @@ mod tests {
         let params = BTreeMap::new();
 
         // 1. Read query
-        let (read_plan, read_stamp, read_facts) = compile_plan(&conn, "MATCH (n) RETURN n");
+        let (read_plan, read_stamp, read_facts) =
+            compile_plan(&conn, "MATCH (n) RETURN n", &BTreeMap::new());
         assert_eq!(
             read_facts,
             CachedGateFacts::CallFree {
                 has_in_transactions: false,
-                statement_writes: false,
-                qtype: QueryType::Read,
+                statement_writes: false
             }
         );
         let cached_read_stamp = conn
@@ -821,13 +737,13 @@ mod tests {
         assert_eq!(cached_read_stamp.mix_class, MixClass::None);
 
         // 2. Write query
-        let (write_plan, write_stamp, write_facts) = compile_plan(&conn, "CREATE (n:Test {x: 1})");
+        let (write_plan, write_stamp, write_facts) =
+            compile_plan(&conn, "CREATE (n:Test {x: 1})", &BTreeMap::new());
         assert_eq!(
             write_facts,
             CachedGateFacts::CallFree {
                 has_in_transactions: false,
-                statement_writes: true,
-                qtype: QueryType::Write,
+                statement_writes: true
             }
         );
         let cached_write_stamp = conn
@@ -839,7 +755,8 @@ mod tests {
         assert_eq!(cached_write_stamp.mix_class, MixClass::Data);
 
         // 3. USE namespace
-        let (use_plan, use_stamp, use_facts) = compile_plan(&conn, "USE system SHOW DATABASES");
+        let (use_plan, use_stamp, use_facts) =
+            compile_plan(&conn, "USE system SHOW DATABASES", &BTreeMap::new());
         assert!(matches!(use_facts, CachedGateFacts::CallFree { .. }));
         let cached_use_stamp = conn
             .gates_classify_cached_under_guard(&use_plan, &params, use_facts)
@@ -861,7 +778,7 @@ mod tests {
         // 5. Explicit transaction mixing refusal
         conn.begin().unwrap();
         conn.txn
-            .as_ref()
+            .open()
             .unwrap()
             .record_statement_class(MixClass::OntologySchema);
         let uncached_mix_err = conn
@@ -884,8 +801,8 @@ mod tests {
         let params = BTreeMap::new();
 
         // Compile a query calling built-in read-only procedure `db.labels`
-        let (plan, stamp1, facts) =
-            compile_plan(&conn, "CALL db.labels() YIELD label RETURN label");
+        let label_q = "CALL db.labels() YIELD label RETURN label";
+        let (plan, stamp1, facts) = compile_plan(&conn, label_q, &BTreeMap::new());
         assert_eq!(facts, CachedGateFacts::HasCalls);
         assert_eq!(stamp1.qtype, QueryType::Read);
 

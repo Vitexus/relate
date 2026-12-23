@@ -3,9 +3,9 @@
 //! source-scoped pull identity (ADR-0080).
 
 use std::ops::ControlFlow;
-use std::sync::Arc;
 
 use relate_core::{NodeId, RelId, Value};
+use relate_names::RelTypeId;
 
 use crate::redo::PullKind;
 
@@ -140,9 +140,9 @@ impl Graph {
         self.rels.has_overflow()
     }
 
-    /// Resolve an interned label id back to its shared string spelling.
-    pub(crate) fn label_name(&self, lid: u32) -> Arc<str> {
-        self.interner.get(lid)
+    /// Resolve an interned label id back to its string spelling.
+    pub(crate) fn label_name(&self, lid: relate_names::LabelId) -> &str {
+        self.interner.label_name(lid)
     }
 
     /// Collect visible overflow side-map node ids at `ts` in ascending (or
@@ -171,7 +171,7 @@ impl Graph {
         range: NodeScanRange,
         ts: u64,
         chunk_size: usize,
-        label_id: Option<u32>,
+        label_id: Option<relate_names::LabelId>,
         f: impl FnMut(&[NodeId]) -> ControlFlow<Result<(), E>>,
     ) -> Result<(), E> {
         self.for_each_node_chunk_in_range_ordered_at(range, ts, chunk_size, label_id, false, f)
@@ -186,10 +186,11 @@ impl Graph {
         range: NodeScanRange,
         ts: u64,
         chunk_size: usize,
-        label_id: Option<u32>,
+        label_id: Option<relate_names::LabelId>,
         descending: bool,
         f: impl FnMut(&[NodeId]) -> ControlFlow<Result<(), E>>,
     ) -> Result<ControlFlow<()>, E> {
+        let interner = &self.interner;
         for_each_id_vec_chunk(
             &self.nodes,
             range,
@@ -197,7 +198,7 @@ impl Graph {
             descending,
             |vers| {
                 visible_version(vers, ts)
-                    .is_some_and(|v| label_id.is_none_or(|lid| v.live.has_label(lid)))
+                    .is_some_and(|v| label_id.is_none_or(|lid| v.live.has_label(interner, lid)))
             },
             f,
         )
@@ -212,7 +213,7 @@ impl Graph {
         range: NodeScanRange,
         ts: u64,
         chunk_size: usize,
-        type_id: Option<u32>,
+        type_id: Option<RelTypeId>,
         descending: bool,
         f: impl FnMut(&[RelId]) -> ControlFlow<Result<(), E>>,
     ) -> Result<ControlFlow<()>, E> {
@@ -322,7 +323,7 @@ mod tests {
         g: &Graph,
         range: NodeScanRange,
         chunk_size: usize,
-        label_id: Option<u32>,
+        label_id: Option<relate_names::LabelId>,
     ) -> (Vec<NodeId>, usize) {
         let mut out = Vec::new();
         let mut chunks = 0;

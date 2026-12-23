@@ -8,11 +8,11 @@ use std::collections::{BTreeMap, HashSet};
 
 use relate_core::{NodeId, Result, Value};
 use relate_ir::BinaryOp;
+use relate_names::{LabelId, PropKeyId};
 
-use super::index_lookup::RecheckSpec;
 use super::index_postings::EqualityRoute;
 use super::order::{self, SpatialSeek, StringIndex, StringSeek};
-use super::{intersect_acc, point, text, DrainState};
+use super::{intersect_acc, point, text, CountedIndex, DrainState};
 use crate::graph::range_seek::cmp_holds;
 use crate::graph::*;
 use crate::tiered_set::{id_word, TieredWordSet, WordHash};
@@ -23,9 +23,9 @@ impl Graph {
     /// decline (the caller scans), as does a pair that vanished between
     /// `indexed_labels` and here — a concurrent `DROP INDEX` must not be
     /// reported as zero rows.
-    fn lookup_indexed<St: DrainState>(
+    fn lookup_indexed<St: DrainState + CountedIndex>(
         &self,
-        pairs: &CoreMap<(u32, u32), St>,
+        pairs: &CoreMap<(LabelId, PropKeyId), St>,
         labels: &[String],
         key: &str,
         ts: u64,
@@ -34,12 +34,18 @@ impl Graph {
     ) -> Option<Vec<NodeId>> {
         let (kid, lids) = self.indexed_labels(labels, key, pairs)?;
         let mut acc: Option<HashSet<NodeId>> = None;
-        for lid in lids {
+        for &lid in &lids {
             self.drain_pair(pairs, lid, kid);
             let st = pairs.get(&(lid, kid))?;
             let next = scan(&st)?;
             drop(st);
             intersect_acc(&mut acc, next);
+        }
+        // Counted once the seek was served, never when it declined to a scan.
+        for &lid in &lids {
+            if let Some(st) = pairs.get(&(lid, kid)) {
+                st.record_read();
+            }
         }
         Some(self.finish_ids(acc.into_iter().flatten(), labels, key, ts, pred))
     }
@@ -121,7 +127,11 @@ impl Graph {
         ts: u64,
     ) -> Option<Vec<NodeId>> {
         let slice = values.as_slice();
-        match self.values_equality_route(labels, key, slice) {
+        if labels.len() == 1 && slice.len() == 1 {
+            return self.serve_single_prop_equality(&labels[0], key, &slice[0], ts, None);
+        }
+        let route = self.values_equality_route(labels, key, slice);
+        match route {
             EqualityRoute::Declared => self.lookup_range_values(labels, key, values, ts),
             EqualityRoute::Postings => Some(self.postings_equality_serve(labels, key, values, ts)),
             EqualityRoute::Scan => self.prop_store_equality(labels, key, slice, ts, None),
@@ -200,12 +210,22 @@ impl Graph {
         }
     }
 
+    /// True when a declared RANGE index covers `(lid, kid)`.
+    pub(in crate::graph) fn range_serves_pair(&self, lid: LabelId, kid: PropKeyId) -> bool {
+        self.indexes.range_pairs.contains_key(&(lid, kid))
+    }
+
     /// True when a declared RANGE index covers `(labels, key)` — the
     /// single-key form of [`Self::range_serves_equality`]'s map form,
     /// the WHERE-form seek's half of the route decision.
     pub(crate) fn range_serves_key(&self, labels: &[String], key: &str) -> bool {
-        self.indexed_labels(labels, key, &self.indexes.range_pairs)
-            .is_some()
+        let Some(kid) = self.interner.key_id(key) else {
+            return false;
+        };
+        labels
+            .iter()
+            .filter_map(|l| self.interner.label_id(l))
+            .any(|lid| self.range_serves_pair(lid, kid))
     }
 
     fn range_values_cardinality(
@@ -244,58 +264,12 @@ impl Graph {
                 matched.extend(ids);
             }
         }
-        Some(self.finish_ids(matched, labels, key, ts, |v| values.matches(v)))
-    }
-
-    /// The capped form of the declared equality seek: the matches of
-    /// `labels` and `props` among the postings of the shortest-posting
-    /// `(label, property)` pair, stopping at `cap + 1` matches. No id set
-    /// is built and no posting is read past the stop; each posting read
-    /// is one node read, counted as examined. Every candidate is checked
-    /// against the snapshot at `ts` with [`Graph::node_matches`], the
-    /// predicate the unbounded seek's re-check applies. `None` when a pair
-    /// vanished (a concurrent `DROP INDEX`): the caller scans instead.
-    pub(in crate::graph) fn range_equality_upto(
-        &self,
-        labels: &[String],
-        props: &BTreeMap<String, Value>,
-        ts: u64,
-        cap: usize,
-    ) -> Option<Vec<NodeId>> {
-        let mut best: Option<(usize, u32, u32, &Value)> = None;
-        for (key, value) in props {
-            if GroupKey::for_property_index(value).is_none() {
-                return Some(Vec::new());
-            }
-            let Some(kid) = self.interner.get_id(key) else {
-                return Some(Vec::new());
-            };
-            for label in labels {
-                let Some(lid) = self.interner.get_id(label) else {
-                    continue;
-                };
-                if !self.indexes.range_pairs.contains_key(&(lid, kid)) {
-                    continue;
-                }
-                self.drain_pair(&self.indexes.range_pairs, lid, kid);
-                let st = self.indexes.range_pairs.get(&(lid, kid))?;
-                let count = order::equality_count(&st, value);
-                if best.is_none_or(|(least, ..)| count < least) {
-                    best = Some((count, lid, kid, value));
-                }
-            }
+        // An `IN` list is one seek of each label's index, however many values
+        // it probes (ADR-0957).
+        for lid in &lids {
+            self.record_range_read(*lid, kid);
         }
-        let (_, lid, kid, value) = best?;
-        let st = self.indexes.range_pairs.get(&(lid, kid))?;
-        let spec = RecheckSpec {
-            labels,
-            props,
-            ts,
-            cap: Some(cap),
-        };
-        let mut walk = self.recheck_walk(&spec);
-        order::equality_each(&st, value, |id| walk.visit(id));
-        Some(walk.finish())
+        Some(self.finish_ids(matched, labels, key, ts, |v| values.matches(v)))
     }
 
     /// The length of [`Self::range_equality_ids`]'s answer, read from the
@@ -304,8 +278,8 @@ impl Graph {
     /// estimate O(bucket) on every input row.
     pub(in crate::graph) fn range_equality_count(
         &self,
-        lid: u32,
-        kid: u32,
+        lid: LabelId,
+        kid: PropKeyId,
         value: &Value,
     ) -> Option<usize> {
         self.drain_pair(&self.indexes.range_pairs, lid, kid);
@@ -318,13 +292,27 @@ impl Graph {
     /// instead of reporting zero rows.
     pub(in crate::graph) fn range_equality_ids(
         &self,
-        lid: u32,
-        kid: u32,
+        lid: LabelId,
+        kid: PropKeyId,
         value: &Value,
     ) -> Option<HashSet<NodeId>> {
         self.drain_pair(&self.indexes.range_pairs, lid, kid);
         let st = self.indexes.range_pairs.get(&(lid, kid))?;
         Some(order::equality_ids(&st, value))
+    }
+
+    pub(in crate::graph) fn range_equality_each(
+        &self,
+        lid: LabelId,
+        kid: PropKeyId,
+        value: &Value,
+        visit: impl FnMut(NodeId) -> std::ops::ControlFlow<()>,
+    ) -> Option<()> {
+        self.drain_pair(&self.indexes.range_pairs, lid, kid);
+        let st = self.indexes.range_pairs.get(&(lid, kid))?;
+        st.record_read();
+        order::equality_each(&st, value, visit);
+        Some(())
     }
 
     pub(crate) fn lookup_spatial_seek(
@@ -356,8 +344,8 @@ impl Graph {
         property: &str,
         seek: &SpatialSeek,
     ) -> Option<u64> {
-        let lid = self.interner.get_id(label)?;
-        let kid = self.interner.get_id(property)?;
+        let lid = self.interner.label_id(label)?;
+        let kid = self.interner.key_id(property)?;
         if !self.drain_pair(&self.indexes.point_pairs, lid, kid) {
             return None;
         }
@@ -382,8 +370,8 @@ impl Graph {
         property: &str,
         seek: &StringSeek,
     ) -> Option<(StringIndex, u64)> {
-        let lid = self.interner.get_id(label)?;
-        let kid = self.interner.get_id(property)?;
+        let lid = self.interner.label_id(label)?;
+        let kid = self.interner.key_id(property)?;
         let text_rows = |needle: &str| {
             let grams = text::query_grams(needle)?;
             if !self.drain_pair(&self.indexes.gram_pairs, lid, kid) {
@@ -442,13 +430,13 @@ impl Graph {
         if arms.is_empty() {
             return None;
         }
-        let kid = self.interner.get_id(key)?;
+        let kid = self.interner.key_id(key)?;
         let mut resolved = Vec::with_capacity(arms.len());
         for labels in arms {
             let Some(all_lids) = self.intern_labels(labels) else {
                 continue;
             };
-            let mut best: Option<(usize, u32)> = None;
+            let mut best: Option<(usize, LabelId)> = None;
             for &lid in &all_lids {
                 if !self.indexes.range_pairs.contains_key(&(lid, kid)) {
                     continue;
@@ -513,6 +501,8 @@ impl Graph {
             let Some(st) = self.indexes.range_pairs.get(&(arm.best_lid, kid)) else {
                 return Ok(None);
             };
+            // The streaming count is one read of each arm's index (ADR-0957).
+            st.record_read();
             let Some(step) = cmp.each(&st, |id| {
                 *examined += 1;
                 on_tick()?;
@@ -583,11 +573,11 @@ impl<'a> ComparisonSeek<'a> {
 }
 
 struct RangeArms {
-    kid: u32,
+    kid: PropKeyId,
     arms: Vec<RangeArm>,
 }
 
 struct RangeArm {
-    best_lid: u32,
-    labels: Vec<u32>,
+    best_lid: LabelId,
+    labels: Vec<LabelId>,
 }

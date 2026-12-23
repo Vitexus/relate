@@ -56,11 +56,12 @@ pub(crate) fn statement_echo(cypher: &str, mode: PreambleMode) -> String {
     tokens.join(" ")
 }
 
-/// The two inputs the statement-scoped notification derivation reads —
-/// bundled so the result builders carry one argument for them.
+/// The inputs the statement-scoped notification derivation reads — bundled so
+/// the result builders carry one argument for them.
 pub(crate) struct NotificationInputs<'a> {
     pub view: &'a ExecGraph<'a>,
     pub params: &'a BTreeMap<String, relate_core::Value>,
+    pub pre_rewrite: &'a statement_notifications::PreRewriteNotices,
 }
 
 impl NotificationInputs<'_> {
@@ -68,7 +69,12 @@ impl NotificationInputs<'_> {
     /// before handing over a finished result (a failed catalog read must not
     /// discard rows the statement already produced); EXPLAIN propagates it.
     pub(crate) fn derive(&self, plan: &LogicalPlan) -> Result<Vec<Notification>> {
-        statement_notifications::statement_notifications(plan, self.view, self.params)
+        statement_notifications::statement_notifications(
+            plan,
+            self.pre_rewrite,
+            self.view,
+            self.params,
+        )
     }
 }
 
@@ -91,10 +97,12 @@ fn merged_notifications(
 /// render, this path's execute-equivalent stage. It is taken lazily, at
 /// the header construction below the render, so the render's cost is
 /// measured into that EXECUTE arm and the total.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn explain_result(
     plan: &LogicalPlan,
     namespace: Namespace,
     query_type: QueryType,
+    write_route: bool,
     timing: impl FnOnce() -> TimingStamp,
     stats: &crate::stats::GraphPatternStats,
     statement_echo: String,
@@ -119,6 +127,7 @@ pub(crate) fn explain_result(
         Vec::new(),
         &[],
         query_type,
+        write_route,
         namespace,
         timing,
     ))

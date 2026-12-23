@@ -25,6 +25,16 @@ fn implicit(items: &[Projection]) -> Result<()> {
     )
 }
 
+/// The one assertion for a projection the grouping walk must refuse as an
+/// ambiguous aggregation expression; the failure names the verdict it got.
+fn assert_ambiguous_aggregation(result: Result<()>) {
+    let err = result.expect_err("expected an AmbiguousAggregationExpression refusal");
+    assert!(
+        err.to_string().contains("AmbiguousAggregationExpression"),
+        "got: {err}"
+    );
+}
+
 /// [`implicit`]'s key-taking sibling: the same fixed imports and scope
 /// under an explicit key list.
 fn grouped_by(items: &[Projection], keys: &[Expr]) -> Result<()> {
@@ -63,9 +73,15 @@ fn var(name: &str) -> Expr {
 }
 
 fn prop(name: &str, key: &str) -> Expr {
+    prop_of(var(name), key)
+}
+
+/// A property read over an arbitrary base (`prop` over a variable, a chain
+/// `n.y.z` over another property): the one `Expr::Property` spelling.
+fn prop_of(base: Expr, key: &str) -> Expr {
     Expr::Property {
         key_id: Default::default(),
-        expr: Box::new(var(name)),
+        expr: Box::new(base),
         key: key.into(),
     }
 }
@@ -216,12 +232,23 @@ fn post_projection_leaves_follow_the_grouping_keys() {
     let comp = list_comp(key.clone(), None);
     check(&items, &comp, Some(std::slice::from_ref(&key))).unwrap();
     // Under implicit grouping the complex key is recognized as a
-    // sub-expression ([67]/[69]); with an explicit key list it is not.
+    // sub-expression ([67]/[69]); with an explicit key list, verbatim the
+    // complex key is accepted (`ORDER BY a.p + 0` under `GROUP BY a.p + 0`),
+    // while wrapping it (`(a.p + 0) + 1`) or reading its bare sub-leaf (`a.p`)
+    // stays rejected.
     let complex = plus(prop("a", "p"), Expr::Int(0));
     let order = plus(complex.clone(), Expr::Int(1));
     let implicit_items = vec![item(complex.clone()), item(collect(var("c")))];
     check(&implicit_items, &order, None).unwrap();
+    check(&items, &complex, Some(std::slice::from_ref(&complex))).unwrap();
     let err = check(&items, &order, Some(std::slice::from_ref(&complex))).unwrap_err();
+    assert!(err.to_string().contains("ORDER BY"), "got: {err}");
+    let err = check(
+        &items,
+        &prop("a", "x"),
+        Some(&[plus(prop("a", "x"), Expr::Int(1))]),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("ORDER BY"), "got: {err}");
 }
 
@@ -236,10 +263,12 @@ fn star_covers_variable_leaves() {
     implicit(&items).unwrap();
 }
 
-// `*` projects the variables, not their property expressions: the
-// unprojected property leaf `n.y` stays rejected (battery i03).
+// `*` carries the whole variable as the grouping key (ADR-0198 ruling 1),
+// so a single-hop property of it, read beside an aggregate, is the group's
+// own value (REL8-1939; live Neo4j agrees). A chained property is no simple
+// grouping leaf and stays rejected, star or not.
 #[test]
-fn star_does_not_cover_property_leaves() {
+fn star_covers_a_single_hop_property_leaf_but_not_a_chain() {
     let items = vec![
         item(Expr::Star),
         item(plus(
@@ -247,11 +276,16 @@ fn star_does_not_cover_property_leaves() {
             Expr::List(vec![prop("n", "y")]),
         )),
     ];
-    let err = implicit(&items).unwrap_err();
-    assert!(
-        err.to_string().contains("AmbiguousAggregationExpression"),
-        "got: {err}"
-    );
+    implicit(&items).unwrap();
+
+    let chained = vec![
+        item(Expr::Star),
+        item(plus(
+            collect(prop("n", "x")),
+            Expr::List(vec![prop_of(prop("n", "y"), "z")]),
+        )),
+    ];
+    assert_ambiguous_aggregation(implicit(&chained));
 }
 
 // The projected-item predicate is exact item-expression equality: a
@@ -273,11 +307,7 @@ fn unprojected_variable_leaf_stays_rejected() {
         collect(prop("n", "x")),
         Expr::List(vec![var("y")]),
     ))];
-    let err = implicit(&items).unwrap_err();
-    assert!(
-        err.to_string().contains("AmbiguousAggregationExpression"),
-        "got: {err}"
-    );
+    assert_ambiguous_aggregation(implicit(&items));
 }
 
 // A `*` projection under an explicit GROUP BY key list would silently
@@ -287,11 +317,7 @@ fn unprojected_variable_leaf_stays_rejected() {
 fn star_with_explicit_group_by_keys_rejected() {
     let items = vec![item(Expr::Star), item(Expr::CountStar)];
     let keys = vec![prop("n", "x")];
-    let err = grouped_by(&items, &keys).unwrap_err();
-    assert!(
-        err.to_string().contains("AmbiguousAggregationExpression"),
-        "got: {err}"
-    );
+    assert_ambiguous_aggregation(grouped_by(&items, &keys));
 }
 
 // An explicit key list naming exactly the variables `*` expands to is the
@@ -305,11 +331,7 @@ fn star_with_explicit_keys_covering_scope_allowed() {
     let keys = vec![var("a"), var("b")];
     grouped_in_scope(&items, &keys, &scope).unwrap();
     let keys = vec![var("a")];
-    let err = grouped_in_scope(&items, &keys, &scope).unwrap_err();
-    assert!(
-        err.to_string().contains("AmbiguousAggregationExpression"),
-        "got: {err}"
-    );
+    assert_ambiguous_aggregation(grouped_in_scope(&items, &keys, &scope));
 }
 
 // `GROUP BY ()` (the empty grouping set) rejects `*` for the same
@@ -317,11 +339,7 @@ fn star_with_explicit_keys_covering_scope_allowed() {
 #[test]
 fn star_with_empty_grouping_set_rejected() {
     let items = vec![item(Expr::Star), item(Expr::CountStar)];
-    let err = grouped_by(&items, &[]).unwrap_err();
-    assert!(
-        err.to_string().contains("AmbiguousAggregationExpression"),
-        "got: {err}"
-    );
+    assert_ambiguous_aggregation(grouped_by(&items, &[]));
 }
 
 // The zero-aggregate form takes the same executor path (an explicit
@@ -331,11 +349,7 @@ fn star_with_empty_grouping_set_rejected() {
 fn star_with_explicit_group_by_no_aggregate_rejected() {
     let items = vec![item(Expr::Star), item(var("n"))];
     let keys = vec![var("n")];
-    let err = grouped_by(&items, &keys).unwrap_err();
-    assert!(
-        err.to_string().contains("AmbiguousAggregationExpression"),
-        "got: {err}"
-    );
+    assert_ambiguous_aggregation(grouped_by(&items, &keys));
 }
 
 // `GROUP BY ALL` lowers the `*` item into the key list, where the
@@ -356,19 +370,54 @@ fn implicit_grouping_star_allowed() {
     implicit(&items).unwrap();
 }
 
-// The zero-aggregate form takes the DISTINCT path and stays rejected even
-// when the key list covers the scope (CollectListConcat s23
-// `MATCH (n:N) WITH *, n GROUP BY n`).
+// The zero-aggregate form mixing `*` with explicit items takes the DISTINCT
+// path and stays rejected even when the key list covers the scope
+// (CollectListConcat s23 `MATCH (n:N) WITH *, n GROUP BY n`).
 #[test]
 fn star_with_covering_keys_and_no_aggregate_rejected() {
     let items = vec![item(Expr::Star), item(var("n"))];
     let scope: crate::binding::Env = ["n"].into_iter().map(scope_binding).collect();
     let keys = vec![var("n")];
-    let err = grouped_in_scope(&items, &keys, &scope).unwrap_err();
-    assert!(
-        err.to_string().contains("AmbiguousAggregationExpression"),
-        "got: {err}"
-    );
+    assert_ambiguous_aggregation(grouped_in_scope(&items, &keys, &scope));
+}
+
+// Pure zero-aggregate `RETURN * GROUP BY a, b` is allowed when the explicit
+// key list covers every variable `*` expands to, and rejected when a carried
+// variable is missing from the key list.
+#[test]
+fn star_with_covering_keys_and_no_aggregate_allowed() {
+    let items = vec![item(Expr::Star)];
+    let scope: crate::binding::Env = ["a", "b"].into_iter().map(scope_binding).collect();
+    grouped_in_scope(&items, &[var("a"), var("b")], &scope).unwrap();
+    assert_ambiguous_aggregation(grouped_in_scope(&items, &[var("a")], &scope));
+}
+
+// `RETURN *, 10 AS x, count(*) AS cnt GROUP BY x, y` (lowered keys `[10, y]`):
+// `10 AS x` shadows incoming `x`, so `*` expands only to `y`, which is covered
+// by the bare-variable key `y`. An unshadowed variable `z` missing from `keys`
+// or a non-grouping shadowing item (`x + 1 AS x` under `GROUP BY y`) stays
+// rejected.
+#[test]
+fn star_with_shadowing_alias_and_explicit_keys() {
+    let aliased_x = item_as(Expr::Int(10), "x");
+    let cnt = item_as(Expr::CountStar, "cnt");
+    let items = vec![item(Expr::Star), aliased_x, cnt.clone()];
+    let scope: crate::binding::Env = ["x", "y"].into_iter().map(scope_binding).collect();
+    grouped_in_scope(&items, &[Expr::Int(10), var("y")], &scope).unwrap();
+
+    // Uncovered `z` in scope stays rejected.
+    let wider_scope: crate::binding::Env = ["x", "y", "z"].into_iter().map(scope_binding).collect();
+    assert_ambiguous_aggregation(grouped_in_scope(
+        &items,
+        &[Expr::Int(10), var("y")],
+        &wider_scope,
+    ));
+
+    // Shadowing item reading an ungrouped variable (`x + 1 AS x` under `GROUP BY y`)
+    // is still rejected by the item-grouping loop.
+    let bad_alias = item_as(plus(var("x"), Expr::Int(1)), "x");
+    let bad_items = vec![item(Expr::Star), bad_alias, cnt];
+    assert_ambiguous_aggregation(grouped_in_scope(&bad_items, &[var("y")], &scope));
 }
 
 #[test]

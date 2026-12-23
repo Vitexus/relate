@@ -65,7 +65,9 @@ use relate_planner::Bound;
 use crate::eval::{binary_pure, expr_vars};
 use crate::overlay::{ExecGraph, ScanNode};
 use crate::row::Row;
+use crate::store::ValueRef;
 
+use super::completion::Completion;
 use super::pattern_policies::node_occurrence_counts;
 
 #[cfg(test)]
@@ -107,7 +109,7 @@ enum InlinePred {
     /// precomputed constant.
     Prop {
         key: String,
-        kid: Option<u32>,
+        kid: Option<relate_names::PropKeyId>,
         op: BinaryOp,
         bound: Value,
     },
@@ -116,7 +118,7 @@ enum InlinePred {
     Temporal {
         ctor: String,
         key: String,
-        kid: Option<u32>,
+        kid: Option<relate_names::PropKeyId>,
         op: BinaryOp,
         bound: Value,
     },
@@ -150,21 +152,23 @@ impl InlinePred {
                 // fast path parses a `&str`, so the hot per-candidate read
                 // never clones the stored string. `Value::Null` is the
                 // absent property — the same value `prop` would clone.
-                let null = Value::Null;
-                let arg = node.prop_value(key, *kid).unwrap_or(&null);
+                let arg = node.prop_value(key, *kid);
                 // The general construction, the one shape every
                 // non-fast argument takes.
-                let construct = || temporal::construct_named(ctor, std::slice::from_ref(arg));
+                let construct = |arg: Option<&ValueRef<'_>>| {
+                    let arg = arg.map_or(Value::Null, |v| v.to_owned());
+                    temporal::construct_named(ctor, std::slice::from_ref(&arg))
+                };
                 // The stored padded-ISO form constructs through the
                 // fast value (`padded_iso_date_value` — the same value
                 // the general policy builds, pinned by its differential
                 // test); every other shape parses through the policy.
-                let left = match (arg, ctor.as_str()) {
-                    (Value::String(s), "date") => match temporal::padded_iso_date_value(s) {
+                let left = match (&arg, ctor.as_str()) {
+                    (Some(ValueRef::Str(s)), "date") => match temporal::padded_iso_date_value(s) {
                         Some(value) => value,
-                        None => construct()?,
+                        None => construct(arg.as_ref())?,
                     },
-                    _ => construct()?,
+                    _ => construct(arg.as_ref())?,
                 };
                 binary_pure(cancel, *op, left, bound.clone())?
             }
@@ -253,7 +257,7 @@ fn is_var(expr: &Expr, var: &SmallName) -> bool {
 /// One node variable's compiled scan material: the pattern's static
 /// labels interned once, and the conjuncts over exactly that variable.
 pub(crate) struct VarSpec {
-    labels: Vec<(String, Option<u32>)>,
+    labels: Vec<(String, Option<relate_names::LabelId>)>,
     preds: Vec<InlinePred>,
 }
 
@@ -584,17 +588,24 @@ impl WalkSpec {
 
 /// One candidate under hoisted gate material ([`WalkSpec::gate_spec`]):
 /// the single store read that settles it. `None` material settles every
-/// candidate — the generic path runs unchanged.
+/// candidate — the generic path runs unchanged. `completion` is where the
+/// gate runs in the walk ([`Completion`]): before the path's last node a
+/// raising predicate admits the candidate instead of raising — its label
+/// check already passed (labels run first) — and the clause's completion
+/// filter, which re-evaluates every conjunct the gate settled, raises it
+/// on each row that completes the pattern.
 pub(crate) fn candidate_ok(
     graph: &ExecGraph<'_>,
     gate: Option<&VarSpec>,
     id: NodeId,
+    completion: Completion,
 ) -> Result<bool> {
     match gate {
         Some(spec) => {
             #[cfg(test)]
             SPEC_GATES.with(|count| count.set(count.get() + 1));
-            graph.node_scan_check(id, |node| spec.ok(graph.cancel_token(), &node))
+            completion
+                .verdict(graph.node_scan_check(id, |node| spec.ok(graph.cancel_token(), &node)))
         }
         None => Ok(true),
     }

@@ -251,32 +251,26 @@ fn report_names_carry_the_workload_and_scale_factor() {
 /// lane's bound stated exactly once in the exhaustive match below.
 #[test]
 fn each_lanes_default_timeout_reads_its_own_facts() {
-    // Each lane's own facts: the two table-recorded lanes scale their
-    // bound off their graph (10 s at SF0.1), every other lane carries a
-    // flat bound — its const's doc holds the why (the fraud graphs are
-    // generator-sized; ukrailway's r02 is minutes-scale over the
-    // imported graph; agg-stress's slowest entry measures 15.3 s;
-    // equi-join's headline is product-dominated and machine-sensitive
-    // at 7.2 s).
-    for lane in every_lane(ScaleFactor::Sf0_1) {
-        let want = match lane.workload() {
-            Workload::Pathdb | Workload::SnbBi => Duration::from_secs(10),
-            Workload::FraudQpp => super::FRAUD_TIMEOUT,
-            Workload::Ukrailway => super::UKRAILWAY_TIMEOUT,
-            Workload::AggStress => super::AGG_STRESS_TIMEOUT,
-            Workload::EquiJoin => super::EQUI_JOIN_TIMEOUT,
-            Workload::NestedBodies => super::NESTED_BODIES_TIMEOUT,
-        };
-        assert_eq!(lane.default_timeout(), want, "{}", lane.workload());
-    }
-    // The scale factor really is read from the lane: the two
-    // table-recorded lanes at SF1 bound themselves at 20 s.
-    for lane in every_lane(ScaleFactor::Sf1) {
-        if matches!(lane.workload(), Workload::Pathdb | Workload::SnbBi) {
+    // The two table-recorded lanes scale their bound off their graph
+    // (10 s at SF0.1, 20 s at SF1); every other lane carries a flat bound
+    // whose why is on its `*_TIMEOUT` const, whatever the scale factor.
+    for (sf, scaled) in [
+        (ScaleFactor::Sf0_1, Duration::from_secs(10)),
+        (ScaleFactor::Sf1, Duration::from_secs(20)),
+    ] {
+        for lane in every_lane(sf) {
+            let want = match lane.workload() {
+                Workload::Pathdb | Workload::SnbBi => scaled,
+                Workload::FraudQpp => super::FRAUD_TIMEOUT,
+                Workload::Ukrailway => super::UKRAILWAY_TIMEOUT,
+                Workload::AggStress => super::AGG_STRESS_TIMEOUT,
+                Workload::EquiJoin => super::EQUI_JOIN_TIMEOUT,
+                Workload::NestedBodies => super::NESTED_BODIES_TIMEOUT,
+            };
             assert_eq!(
                 lane.default_timeout(),
-                Duration::from_secs(20),
-                "{} at SF1",
+                want,
+                "{} at {sf:?}",
                 lane.workload()
             );
         }

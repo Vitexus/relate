@@ -13,15 +13,15 @@ use crate::metrics::ParkedRecord;
 use crate::overlay::{ExecGraph, MaterializeCache};
 use crate::row::Row;
 
-use super::aggregate::{aggregate_ex, Aggregation};
+use super::aggregate::{aggregate_ex, Aggregation, EmptyKeylessAgg};
 use super::classification::{ProjectionClass, ProjectionFields, ProjectionShape};
-use super::feed::{RowStream, Settle};
 use super::order::{page, PageBounds};
 use super::pattern_policies::MatchFold;
 use super::post_merge::{adopt_rows, land_feed, Landed, LandedTail};
 use super::scope::{
     return_columns, star_keeps_binding, star_scope_names_seeded, visible_keys_excluding, Scope,
 };
+use super::stream::{RowStream, Settle};
 use super::{materialize_rows_strict, QueryResult, RowFeed};
 use crate::consumer::{BatchFlow, StreamSink};
 use crate::csv::carry_position_keys;
@@ -42,12 +42,14 @@ pub(crate) fn classed<'a>(
     graph: &ExecGraph<'_>,
     fields: &ProjectionFields<'a>,
     scope: Scope<'_>,
+    empty_keyless_agg: EmptyKeylessAgg,
 ) -> Result<ProjectionClass<'a>> {
     Ok(classed_with_shape(
         graph,
         fields,
         ProjectionShape::decide(fields)?,
         scope,
+        empty_keyless_agg,
     ))
 }
 
@@ -60,8 +62,15 @@ pub(crate) fn classed_with_shape<'a>(
     fields: &ProjectionFields<'a>,
     shape: ProjectionShape,
     scope: Scope<'_>,
+    empty_keyless_agg: EmptyKeylessAgg,
 ) -> ProjectionClass<'a> {
-    ProjectionClass::new(graph, fields, shape, scope.star_excluded())
+    ProjectionClass::new(
+        graph,
+        fields,
+        shape,
+        scope.star_excluded(),
+        empty_keyless_agg,
+    )
 }
 
 /// The statement's result columns for a `RETURN`/`WITH`: the shared
@@ -108,25 +117,6 @@ pub(crate) fn return_result(
     Ok(QueryResult::intermediate(columns, data, graph.stats()))
 }
 
-/// Whether a `WITH` runs as [`stream_with`]: it only maps rows
-/// ([`maps_each_row`]), its input is a produced stream (a held input is
-/// already in memory, and keeps its PROFILE probe), and the rows are plain
-/// bindings (no pre-projected sink input, no folded `MATCH` aggregation).
-/// A `WITH` under an importing scope or VALUE definitions no longer
-/// disqualifies — [`stream_with`] carries both per batch. The one
-/// predicate the dispatcher reads.
-pub(crate) fn streams_mapping_with(
-    rows_from: RowSource,
-    folded: bool,
-    stream: &RowStream<'_>,
-    fields: &ProjectionFields<'_>,
-    downstream_limit: bool,
-) -> bool {
-    let source_ok = matches!(rows_from, RowSource::Bindings)
-        || (downstream_limit && matches!(rows_from, RowSource::SinkProjected));
-    source_ok && !folded && (!stream.is_held() || downstream_limit) && maps_each_row(fields)
-}
-
 /// A row-mapping `WITH` over a produced stream, as a stream (ADR-0555,
 /// ADR-0660): the clause's items evaluate one bounded batch at a time as
 /// its consumer pulls, so a pass-through or constant-adding `WITH` after a
@@ -148,7 +138,7 @@ pub(crate) fn stream_with<'a>(
     rows_from: RowSource,
     adaptive: bool,
 ) -> Result<RowStream<'a>> {
-    let class = classed(ctx.graph, fields, scope)?;
+    let class = classed(ctx.graph, fields, scope, EmptyKeylessAgg::Identity)?;
     // The stream owns its scope: a mapped stream outlives the clause that
     // built it (its consumer may be clauses away), so a borrow would pin
     // the clause loop's working scope against the WITH-boundary advance.
@@ -337,13 +327,15 @@ pub(crate) fn open_match_fold<'a>(
     class_slot: &'a OnceCell<ProjectionClass<'a>>,
     params: &'a BTreeMap<String, Value>,
     scope: Scope<'_>,
+    empty_keyless_agg: EmptyKeylessAgg,
 ) -> Result<Option<MatchFold<'a>>> {
     let Some((fields, shape)) = folding_shape(next) else {
         return Ok(None);
     };
     // The shape `folding_shape` decided rides the class construction —
     // the one decision, never re-decided (and never re-failed) inside.
-    let class = class_slot.get_or_init(|| classed_with_shape(graph, &fields, shape, scope));
+    let class = class_slot
+        .get_or_init(|| classed_with_shape(graph, &fields, shape, scope, empty_keyless_agg));
     let import_scope = scope
         .import_row()
         .map(|row| std::borrow::Cow::Owned(row.clone()));
@@ -532,9 +524,10 @@ pub(crate) fn project_rows(
     fields: &ProjectionFields<'_>,
     inflate: bool,
     scope: Scope<'_>,
+    empty_keyless_agg: EmptyKeylessAgg,
 ) -> Result<Vec<Row>> {
     let ExecCtx { graph, .. } = ctx;
-    let class = classed(graph, fields, scope)?;
+    let class = classed(graph, fields, scope, empty_keyless_agg)?;
     project_classed(ctx, &class, input, inflate, scope.import_row())
 }
 

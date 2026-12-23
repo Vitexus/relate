@@ -13,7 +13,7 @@ relate -d ./store "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.name, b.name"
 
 The first command prints one JSON report (counts per label and type, the
 resolved schema, `rejected`, `elapsed_ms`, `peak_rss_bytes`) and exits 0; the
-store opens with a clean WAL and a range index on `Person(id)`. The second
+store opens with a clean WAL and a uniqueness constraint (and its range index) on `Person(id)`. The second
 returns `Ada` and `Bob`. Running the import again exits **5**, because the
 target exists.
 
@@ -84,6 +84,21 @@ relate -d ./docs "CREATE VECTOR INDEX doc_emb FOR (d:Doc) ON (d.emb) OPTIONS {in
 FLOAT16 (two bytes per coordinate, each coordinate rounded), while
 `coordinateType:float` or `double` keeps FLOAT32/FLOAT64 exactly. `dimensions`
 is always required.
+
+Points come in as `POINT` values: declare `point` in the header, with each cell a Cypher map
+(quote it, it holds commas). `point{crs:wgs-84}` is a default CRS for cells that name none; a
+cell's own `crs` wins. The point index is a separate statement:
+
+```bash
+cat > places.csv <<'CSV'
+id:ID(Place),name,"loc:point{crs:wgs-84}"
+1,Copenhagen,"{longitude: 12.57, latitude: 55.68}"
+2,Malmo,"{longitude: 13.00, latitude: 55.60}"
+CSV
+relate import -d ./places --nodes Place=places.csv
+relate -d ./places "CREATE POINT INDEX place_loc FOR (p:Place) ON (p.loc)"
+relate -d ./places "MATCH (p:Place) WHERE point.distance(p.loc, point({longitude: 12.5, latitude: 55.7})) < 10000 RETURN p.name"
+```
 
 A full graph from public Parquet, with the column mapping for every file, is in
 [the Stack Overflow example](stackoverflow.md).

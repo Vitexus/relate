@@ -322,7 +322,7 @@ mod tests {
     fn the_ontology_capability_row_lists_only_under_the_opt_in() {
         let mut enabled = Graph::default();
         enabled.configure_preview(relate_core::PreviewSources {
-            env: PreviewFeatures::parse("ontology").unwrap(),
+            env: PreviewFeatures::parse("ontology").features(),
             ..relate_core::PreviewSources::default()
         });
         let rows = rows(&enabled, "dbms.listCapabilities");
@@ -439,7 +439,9 @@ mod tests {
         let actual: std::collections::BTreeMap<&str, Vec<&str>> =
             crate::procedure_registry::BUILTIN_PROCEDURE_SIGNATURES
                 .iter()
-                .filter(|signature| signature.executable && signature.name.starts_with("dbms."))
+                .filter(|signature| {
+                    signature.is_executable() && signature.name.starts_with("dbms.")
+                })
                 .map(|signature| (signature.name, signature.return_columns().collect()))
                 .collect();
         assert_eq!(actual, expected);

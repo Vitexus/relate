@@ -11,7 +11,7 @@ use relate_core::{
 };
 use relate_ir::{Expr, QuantifierKind};
 
-use crate::exec::{eval_shortest, ShortestWant};
+use crate::exec::{eval_shortest, ShortestAsk};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
@@ -51,7 +51,7 @@ pub(super) fn length_form(
     match args {
         [Expr::ShortestPath {
             all: false, path, ..
-        }] => eval_shortest(graph, row, params, false, path, ShortestWant::Length),
+        }] => eval_shortest(graph, row, params, path, ShortestAsk::OneLength),
         _ => path_length(super::eval_args(graph, row, params, args)?),
     }
 }
@@ -111,6 +111,8 @@ pub(super) fn bi_size(_graph: &ExecGraph<'_>, n: &str, vals: Vec<Value>) -> Resu
         Value::List(xs) => Ok(Value::Int(xs.len() as i64)),
         Value::String(s) => Ok(Value::Int(s.chars().count() as i64)),
         Value::Vector { coords, .. } => Ok(Value::Int(coords.len() as i64)),
+        // A byte array is a list of integers to Neo4j (ADR-0915): its length.
+        Value::Bytes(b) => Ok(Value::Int(b.len() as i64)),
         Value::Path(_) => Err(Error::invalid_argument_value("size() on paths")),
         other => {
             // Same sentence as the 22N01 family, in size()'s legacy

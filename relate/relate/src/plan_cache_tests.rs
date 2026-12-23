@@ -153,7 +153,7 @@ fn template_lookup_hands_the_entry_handles() {
     assert_eq!(query.parts.len(), 1);
     let fresh = Arc::new(relate_planner::plan(query, &mut |_| false).unwrap());
     let footprint = Arc::new(PlanFootprint {
-        labels: vec![(relate_names::TokenId(1), Some(3))],
+        labels: vec![(relate_names::LabelId::from_raw(1), Some(3))],
         rel_types: Vec::new(),
         prop_keys: Vec::new(),
         seeks: Vec::new(),
@@ -233,12 +233,12 @@ fn mark_dirty_sets_the_flag_and_restamps() {
 /// path alike, which stays a lookup with no copy, no re-derivation.
 #[test]
 fn hits_hand_the_footprint_out_as_a_pointer_clone() {
-    use relate_names::TokenId;
+    use relate_names::PropKeyId;
 
     let footprint = Arc::new(PlanFootprint {
-        labels: vec![(TokenId(3), Some(12))],
-        rel_types: vec![(TokenId(4), Some(1))],
-        prop_keys: vec![TokenId(5)],
+        labels: vec![(relate_names::LabelId::from_raw(3), Some(12))],
+        rel_types: vec![(relate_names::RelTypeId::from_raw(4), Some(1))],
+        prop_keys: vec![PropKeyId::from_raw(5)],
         seeks: Vec::new(),
         buckets: Vec::new(),
         absent: false,
@@ -448,12 +448,28 @@ fn extracted_refuses_over_depth_list() {
 /// statement tree stays `Unresolved`; the plan carries the store's ids.
 #[test]
 fn statement_tree_holds_no_resolved_tokens() {
-    use relate_names::{Token, TokenId};
+    use relate_names::{PropKeyId, Token};
     struct Interned;
     impl relate_names::TokenResolver for Interned {
-        fn resolve(&self, name: &str) -> Token {
-            if name == "Person" || name == "KNOWS" || name == "age" {
-                Token::Id(TokenId(7))
+        fn resolve_key(&self, name: &str) -> Token<PropKeyId> {
+            if name == "age" {
+                Token::Id(PropKeyId::from_raw(7))
+            } else {
+                Token::Absent
+            }
+        }
+
+        fn resolve_label(&self, name: &str) -> Token<relate_names::LabelId> {
+            if name == "Person" {
+                Token::Id(relate_names::LabelId::from_raw(7))
+            } else {
+                Token::Absent
+            }
+        }
+
+        fn resolve_rel_type(&self, name: &str) -> Token<relate_names::RelTypeId> {
+            if name == "KNOWS" {
+                Token::Id(relate_names::RelTypeId::from_raw(7))
             } else {
                 Token::Absent
             }
@@ -485,8 +501,14 @@ fn statement_tree_holds_no_resolved_tokens() {
     let relate_ir::Clause::Match { patterns, .. } = &resolved.parts[0].clauses[0] else {
         panic!("expected MATCH first");
     };
-    assert_eq!(patterns[0].nodes[0].labels[0].1, Token::Id(TokenId(7)));
-    assert_eq!(patterns[0].rels[0].types[0].1, Token::Id(TokenId(7)));
+    assert_eq!(
+        patterns[0].nodes[0].labels[0].1,
+        Token::Id(relate_names::LabelId::from_raw(7))
+    );
+    assert_eq!(
+        patterns[0].rels[0].types[0].1,
+        Token::Id(relate_names::RelTypeId::from_raw(7))
+    );
 }
 
 #[test]

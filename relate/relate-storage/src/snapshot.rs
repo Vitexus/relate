@@ -482,6 +482,9 @@ pub(crate) fn sum_object_bytes(target: &StoreTarget, names: &[&str]) -> Result<u
 /// link is never followed into a larger tree), files only, and
 /// overflow-checked. A read failure propagates — a store's size is never
 /// fabricated.
+// The native-directory store-size accounting: the wasm32 build has no
+// host directory to measure.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn dir_bytes(root: &std::path::Path) -> Result<u64> {
     let mut total = 0u64;
     let mut pending = vec![root.to_path_buf()];
@@ -630,10 +633,16 @@ pub(crate) fn object_exists(target: &StoreTarget, name: &str) -> Result<bool> {
 /// family's existence vocabulary stays separate from the envelope and
 /// `graph.json` evidence beside it, like the VFS-level resolver's.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn has_parquet_store_files_at(path: &std::path::Path) -> bool {
-    Kind::ALL
-        .into_iter()
-        .any(|kind| path.join(kind.legacy_names()[0]).exists() || path.join(kind.dir()).is_dir())
+pub(crate) fn has_parquet_store_files_at(path: &std::path::Path) -> Result<bool> {
+    use crate::codec::stat_evidence;
+    for kind in Kind::ALL {
+        if stat_evidence(&path.join(kind.legacy_names()[0]))?.is_some()
+            || stat_evidence(&path.join(kind.dir()))?.is_some_and(|meta| meta.is_dir())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn has_parquet_store_files(target: &StoreTarget) -> Result<bool> {

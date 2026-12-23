@@ -166,11 +166,8 @@ impl Connection {
         // so the transaction stays in place for its owner.
         let txn = self
             .txn
-            .as_ref()
+            .ref_for_mode(mode)
             .ok_or_else(|| Error::semantic("no transaction"))?;
-        if !txn.mode.commits_as(mode) {
-            return Err(Error::semantic("no transaction"));
-        }
         txn.refuse_if_failed()?;
         // The statement deadline, armed once for the commit's own steps —
         // the re-check here and the gate ([`Self::admit_and_flush`]) — so a
@@ -191,7 +188,7 @@ impl Connection {
         // retryable, as the re-check's own reservation does. An inert gate
         // reads nothing and reserves nothing.
         let ledger = if self.inner.commit_gate.checks() {
-            self.inner.resolved.budget.reserve_floor().transpose()?
+            self.reserve_floor_ledger()?
         } else {
             None
         };
@@ -200,7 +197,7 @@ impl Connection {
             scratch,
             pin,
             ..
-        } = self.txn.take().expect("checked present above");
+        } = *self.txn.take_for_mode(mode).expect("checked present above");
         // The transaction's pin, released when the drained commit ends on
         // every path — the gate still reads its snapshot.
         let pin = shared.graph.reattach_pin(pin);
@@ -245,7 +242,7 @@ impl Connection {
         let redo = {
             let _installed = ledger.as_mut().map(LedgerGuard::install);
             self.rewriting_deadline(token, || {
-                let view = Self::statement_view(&self.inner.graph, Some(&scratch));
+                let view = self.statement_view(&self.inner.graph, Some(&scratch));
                 ticket.admit(&self.inner, &pin, &view, snapshot_ts, ops)
             })?
         };
@@ -275,13 +272,14 @@ impl Connection {
     /// [`Recheck`]'s: a cancellation or timeout is not a retryable
     /// refusal, so it ends the transaction.
     fn recheck_deferred_existence(&self, txn: &OpenTxn, token: &CancelToken) -> Recheck {
-        let graph =
-            Self::statement_view(&self.inner.graph, Some(&txn.scratch)).with_cancel(Some(token));
+        let graph = self
+            .statement_view(&self.inner.graph, Some(&txn.scratch))
+            .with_cancel(Some(token));
         if !relate_executor::deferred_existence_owed(&graph) {
             return Recheck::Ran(Ok(()));
         }
         let scanned = self.rewriting_deadline(token, || {
-            let mut ledger = self.inner.resolved.budget.reserve_floor().transpose()?;
+            let mut ledger = self.reserve_floor_ledger()?;
             let _installed = ledger.as_mut().map(LedgerGuard::install);
             relate_executor::validate_deferred_existence(&graph)
         });

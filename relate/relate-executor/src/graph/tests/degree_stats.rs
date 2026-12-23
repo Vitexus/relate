@@ -10,7 +10,11 @@ use crate::graph::two_hop_stats::{
 };
 use crate::GraphStats;
 
-fn named(name: &str) -> NamedToken {
+fn rt(id: u32) -> relate_names::RelTypeId {
+    relate_names::RelTypeId::from_raw(id)
+}
+
+fn named<K>(name: &str) -> NamedToken<K> {
     (SmallName::from(name), Token::Unresolved)
 }
 
@@ -31,8 +35,8 @@ fn in_degree_histogram_and_max_degree_track_inserts_labels_and_rebuild() {
         .unwrap();
     g.commit_write();
 
-    let dst_id = g.interner.get_id("Dst").unwrap();
-    let r_id = g.interner.get_id("R").unwrap();
+    let dst_id = g.interner.label_id("Dst").unwrap();
+    let r_id = g.interner.rel_type_id("R").unwrap();
 
     // Hub has in-degree 20 (bucket 4 => floor 16), spoke has in-degree 1 (bucket 0 => floor 1).
     assert_eq!(g.pattern_in_degree_tail("Dst", "R"), Some(16));
@@ -51,7 +55,7 @@ fn in_degree_histogram_and_max_degree_track_inserts_labels_and_rebuild() {
     g.begin_write().unwrap();
     g.add_labels(hub, &["Hot".into()]);
     g.commit_write();
-    let hot_id = g.interner.get_id("Hot").unwrap();
+    let hot_id = g.interner.label_id("Hot").unwrap();
     let hot_in = g.pattern_directional_degree_stats_by_id(hot_id, r_id, DegreeDir::In);
     assert_eq!(hot_in.edges, 20);
     assert_eq!(hot_in.label_rows, 1);
@@ -122,10 +126,10 @@ fn rate_includes_zero_degree_nodes_and_rate_unique_clamps_to_one() {
     }
     g.commit_write();
 
-    let person_id = g.interner.get_id("Person").unwrap();
-    let forum_id = g.interner.get_id("Forum").unwrap();
-    let mod_id = g.interner.get_id("MODERATES").unwrap();
-    let mem_id = g.interner.get_id("HAS_MEMBER").unwrap();
+    let person_id = g.interner.label_id("Person").unwrap();
+    let forum_id = g.interner.label_id("Forum").unwrap();
+    let mod_id = g.interner.rel_type_id("MODERATES").unwrap();
+    let mem_id = g.interner.rel_type_id("HAS_MEMBER").unwrap();
 
     // Zero-degree nodes MUST be in the denominator: 10 / 100 = 0.1.
     let mod_stats = g.pattern_directional_degree_stats_by_id(person_id, mod_id, DegreeDir::Out);
@@ -187,9 +191,9 @@ fn uncertainty_and_second_moments_distinguish_uniform_from_skewed_zipfian() {
     }
     g.commit_write();
 
-    let link_id = g.interner.get_id("LINK").unwrap();
-    let uniform_id = g.interner.get_id("Uniform").unwrap();
-    let skewed_id = g.interner.get_id("Skewed").unwrap();
+    let link_id = g.interner.rel_type_id("LINK").unwrap();
+    let uniform_id = g.interner.label_id("Uniform").unwrap();
+    let skewed_id = g.interner.label_id("Skewed").unwrap();
 
     let u_stats = g.pattern_directional_degree_stats_by_id(uniform_id, link_id, DegreeDir::Out);
     assert_eq!(u_stats.edges, 80);
@@ -275,12 +279,12 @@ fn two_hop_markov2_counts_exact_on_skewed_graph_across_seal_and_rebuild() {
     }
     g.commit_write();
 
-    let person_id = g.interner.get_id("Person").unwrap();
-    let post_id = g.interner.get_id("Post").unwrap();
-    let knows_id = g.interner.get_id("KNOWS").unwrap();
-    let likes_id = g.interner.get_id("LIKES").unwrap();
-    let reply_id = g.interner.get_id("REPLY_OF").unwrap();
-    let container_id = g.interner.get_id("CONTAINER_OF").unwrap();
+    let person_id = g.interner.label_id("Person").unwrap();
+    let post_id = g.interner.label_id("Post").unwrap();
+    let knows_id = g.interner.rel_type_id("KNOWS").unwrap();
+    let likes_id = g.interner.rel_type_id("LIKES").unwrap();
+    let reply_id = g.interner.rel_type_id("REPLY_OF").unwrap();
+    let container_id = g.interner.rel_type_id("CONTAINER_OF").unwrap();
 
     // Before seal or rebuild: two-hop table is unbuilt.
     assert!(!g.two_hop_stats_ready());
@@ -359,9 +363,10 @@ fn two_hop_table_respects_max_entries_cap_and_marks_truncated() {
     // pairs exceed MAX_TWO_HOP_ENTRIES (10 nodes × 30 types => 4650 > 4096).
     for group in 0..10u32 {
         let base = group * 30 + 1;
-        let out_degs: Vec<(u32, u64)> = (base..base + 30).map(|t| (t, 2)).collect();
-        table.record_node(&[], &[], &out_degs);
-        if table.is_truncated() {
+        let out_degs: Vec<(relate_names::RelTypeId, u64)> = (base..base + 30)
+            .map(|t| (relate_names::RelTypeId::from_raw(t), 2))
+            .collect();
+        if table.record_node(&[], &[], &out_degs).is_break() {
             break;
         }
     }
@@ -371,8 +376,11 @@ fn two_hop_table_respects_max_entries_cap_and_marks_truncated() {
     // an undercounted figure after short-circuiting.
     assert_eq!(table.len(), 0);
     assert!(table.len() <= MAX_TWO_HOP_ENTRIES);
-    assert_eq!(table.get(TwoHopShape::OutOut, None, 1, 1), None);
-    assert_eq!(table.get(TwoHopShape::OutOut, None, 999, 1000), None);
+    assert_eq!(table.get(TwoHopShape::OutOut, None, rt(1), rt(1)), None);
+    assert_eq!(
+        table.get(TwoHopShape::OutOut, None, rt(999), rt(1000)),
+        None
+    );
 }
 
 #[test]
@@ -380,22 +388,39 @@ fn two_hop_table_short_circuits_adversarial_node_caps() {
     // Adversarial node exceeding MAX_TWO_HOP_NODE_TYPES short-circuits before
     // any O(T^2) work.
     let mut wide_types = TwoHopTable::new_built();
-    let many_types: Vec<(u32, u64)> = (1..=(MAX_TWO_HOP_NODE_TYPES as u32 + 1))
-        .map(|t| (t, 1))
+    let many_types: Vec<(relate_names::RelTypeId, u64)> = (1..=(MAX_TWO_HOP_NODE_TYPES as u32 + 1))
+        .map(|t| (relate_names::RelTypeId::from_raw(t), 1))
         .collect();
-    wide_types.record_node(&[1], &[], &many_types);
+    assert!(wide_types
+        .record_node(&[relate_names::LabelId::from_raw(1)], &[], &many_types)
+        .is_break());
     assert!(wide_types.is_truncated());
     assert_eq!(wide_types.len(), 0);
-    assert_eq!(wide_types.get(TwoHopShape::OutOut, None, 1, 1), None);
+    assert_eq!(
+        wide_types.get(TwoHopShape::OutOut, None, rt(1), rt(1)),
+        None
+    );
 
     // Adversarial node exceeding MAX_TWO_HOP_NODE_LABELS short-circuits before
     // any O(L * T^2) work.
     let mut wide_labels = TwoHopTable::new_built();
-    let many_labels: Vec<u32> = (1..=(MAX_TWO_HOP_NODE_LABELS as u32 + 1)).collect();
-    wide_labels.record_node(&many_labels, &[(1, 2)], &[(2, 3)]);
+    let many_labels: Vec<relate_names::LabelId> = (1..=(MAX_TWO_HOP_NODE_LABELS as u32 + 1))
+        .map(relate_names::LabelId::from_raw)
+        .collect();
+    assert!(wide_labels
+        .record_node(&many_labels, &[(rt(1), 2)], &[(rt(2), 3)])
+        .is_break());
     assert!(wide_labels.is_truncated());
     assert_eq!(wide_labels.len(), 0);
-    assert_eq!(wide_labels.get(TwoHopShape::InOut, Some(1), 1, 2), None);
+    assert_eq!(
+        wide_labels.get(
+            TwoHopShape::InOut,
+            Some(relate_names::LabelId::from_raw(1)),
+            rt(1),
+            rt(2)
+        ),
+        None
+    );
 }
 
 #[test]
@@ -501,10 +526,10 @@ fn checkpoint_restore_reproduces_directional_stats_and_two_hop_counts() {
     }
     restored.finish_restore();
 
-    let person_id = restored.interner.get_id("Person").unwrap();
-    let post_id = restored.interner.get_id("Post").unwrap();
-    let knows_id = restored.interner.get_id("KNOWS").unwrap();
-    let likes_id = restored.interner.get_id("LIKES").unwrap();
+    let person_id = restored.interner.label_id("Person").unwrap();
+    let post_id = restored.interner.label_id("Post").unwrap();
+    let knows_id = restored.interner.rel_type_id("KNOWS").unwrap();
+    let likes_id = restored.interner.rel_type_id("LIKES").unwrap();
 
     let post_in = restored.pattern_directional_degree_stats_by_id(post_id, likes_id, DegreeDir::In);
     assert_eq!(post_in.edges, 1);

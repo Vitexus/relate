@@ -52,6 +52,10 @@ env:
   # the names listed under secrets in .sonic/ci.yml.
   GITHUB_TOKEN: ${{ github.token }}
 
+# Every job carries `timeout-minutes`: three times the largest duration seen
+# in recent successful runs on main and pull requests, rounded up to 5. A job
+# that reaches it HUNG; investigate the hang, do not raise the limit
+# (AGENTS.md: every long-running command runs in a timebox).
 jobs:
   # One gosonic binary for every Linux lane. Stages run on separate runners,
   # so this job builds the CLI once and the gosonic action downloads it.
@@ -59,6 +63,7 @@ jobs:
   sonic-init:
     name: Sonic init
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     # The job reads nothing from this repository: the gosonic checkout is
     # a pinned public third-party repo and the artifact upload rides the
     # runtime token, not GITHUB_TOKEN. No scopes.
@@ -78,17 +83,27 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           repository: triha74/gosonic
           ref: 36b8e47f575c2436515e3ba5f4819771131e83ff
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        # A hung download fails this step with its log, not the whole job
+        # cancelled with none (REL8-4169).
+        timeout-minutes: 10
         with:
           go-version-file: go.mod
 
@@ -108,6 +123,7 @@ jobs:
   changes:
     name: Detect changes
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     # The full-history checkout behind the diff is the only token use.
     permissions:
       contents: read
@@ -118,6 +134,10 @@ jobs:
       # build pin that governs it. Kept separate from `code` so the qemu lane
       # runs only when the kernel (or its build pin) can have changed.
       isa: ${{ steps.detect.outputs.isa }}
+      # The public-API gate's path filter (ADR-0960): the published crates
+      # all live under relate/, so a surfaces-only or docs-only change
+      # cannot move the Rust API. The gate's own scripts arm it too.
+      engine: ${{ steps.detect.outputs.engine }}
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'
@@ -133,7 +153,13 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
@@ -148,6 +174,7 @@ jobs:
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - id: detect
@@ -158,6 +185,7 @@ jobs:
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "isa=true" >> "$GITHUB_OUTPUT"
+            echo "engine=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
@@ -172,11 +200,19 @@ jobs:
             fi
           fi
 
-          files="$(git diff --name-only "$range" 2>/dev/null || true)"
+          # A pull request's diff must succeed: a failed diff read as "no
+          # files" would skip every code job and open the CI gate. A push
+          # keeps the tolerant read (a new branch has no base to diff).
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            files="$(git diff --name-only "$range")"
+          else
+            files="$(git diff --name-only "$range" 2>/dev/null || true)"
+          fi
           echo "changed files:"; echo "${files:-<none>}"
 
           code=false
           isa=false
+          engine=false
           while IFS= read -r f; do
             [[ -z "$f" ]] && continue
             # The x86-64 baseline execution gate's scope: the bit kernel that
@@ -194,6 +230,10 @@ jobs:
               scripts/check-linux-isa.sh) isa=true ;;
               .cargo/config.toml) isa=true ;;
               .github/workflows/ci.yml) isa=true ;;
+            esac
+            case "$f" in
+              relate/*|Cargo.toml) engine=true ;;
+              scripts/api_gate.py|scripts/check-api-stability.sh|scripts/check-semver-canary.sh|scripts/check-semver-stale-base.sh|scripts/install-cargo-semver-checks.sh|scripts/tests/fixtures/semver-canary/*) engine=true ;;
             esac
             case "$f" in
               # Documentation and planning trees do not affect the product.
@@ -228,6 +268,7 @@ jobs:
 
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "isa=$isa" >> "$GITHUB_OUTPUT"
+          echo "engine=$engine" >> "$GITHUB_OUTPUT"
       - name: Disk headroom (telemetry)
         if: always() && runner.os == 'Linux'
         run: scripts/report-disk.sh
@@ -243,6 +284,7 @@ jobs:
   changelog-placement:
     name: Changelog placement
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'changelog-repair')
     permissions:
       contents: read
@@ -261,13 +303,20 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Check CHANGELOG.md entry placement
@@ -325,6 +374,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     # Checkout plus the previous run's job list that
     # scripts/prev-failed-jobs.sh reads through the Actions API.
     permissions:
@@ -345,12 +395,20 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Previous run's failed checks
         id: prev
@@ -398,6 +456,62 @@ jobs:
     # draft-smoke runs fmt and light-crate clippy.
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # Checkout, the gosonic artifact download, and the Sonic stage's
+    # token-authenticated release downloads.
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      # Full history: `cargo xtask check-guards` runs `shape` (ADR-0958) and `lint-baseline` (ADR-0963), which compare the allowlist
+      # with its merge-base version, which needs origin/main and the
+      # commits between it and the PR head.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 20
+        with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
+          stage: lint
+          # Plain per-job key: lint stayed off the dev shared key because
+          # clippy's check profile is a different artifact set. mold and
+          # sccache stay off so the env hash matches that lane.
+          rust-cache: "true"
+          sccache: "false"
+          mold: "false"
+          cache-target: lint
+
+      # The lint policy's own seeded proof (ADR-0963): a todo!() and a stale
+      # #[expect] in a scratch crate under the root manifest's lint tables
+      # must read red, a clean control green. Needs clippy, so it runs here
+      # and not in the scripts lane; a missing clippy fails it.
+      - name: Seeded failures of the workspace lint policy
+        env:
+          RELATE_REQUIRE_TOOLS: "1"
+        run: |
+          rustup component add clippy
+          sh scripts/tests/test_workspace_lints_seeded.sh
+
+      - name: Disk headroom (telemetry)
+        if: always() && runner.os == 'Linux'
+        run: scripts/report-disk.sh
+
+  # Workspace clippy with every non-Vortex feature on (ADR-0963), parallel to
+  # `lint` so the extra run does not lengthen it: PR wall time is set by
+  # the test lanes, which this sits under. Own rust-cache key (the feature
+  # set builds different artifacts than lint's).
+  lint-features:
+    name: Lint (all features)
+    needs: [changes, sonic-init]
+    # Waits for ready-for-review like `lint`.
+    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -407,15 +521,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 10
         with:
-          stage: lint
-          # Plain per-job key: lint stayed off the dev shared key because
-          # clippy's check profile is a different artifact set. mold and
-          # sccache stay off so the env hash matches that lane.
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
+          stage: lint-features
+          # Plain per-job key, mold and sccache off, as for `lint`.
           rust-cache: "true"
           sccache: "false"
           mold: "false"
-          cache-target: lint
+          cache-target: lint-features
 
       - name: Disk headroom (telemetry)
         if: always() && runner.os == 'Linux'
@@ -429,6 +545,7 @@ jobs:
     needs: [changes, sonic-init]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 65
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -454,19 +571,52 @@ jobs:
           - name: engine
           - name: storage
           - name: light
+          # The relate examples (dev-profile build and run): its own shard
+          # so the ~3.5 minutes they took stay off the engine shard.
+          - name: examples
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 60
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: test
           matrix: shard=${{ matrix.shard.name }}
           rust-cache: "true"
           free-disk: "false"
-          cache-shared-key: dev-v2
+          # One key per shard (docs/testing/build-caches.md), saved only from
+          # main: the shard's own full-codegen test-profile dependency tree, not
+          # the `cargo check` output the shared `dev-v2` key held. Workspace
+          # crates rebuild on a fresh checkout whatever the target holds (ADR-0331),
+          # so caching them only bloats the entry.
+          cache-shared-key: test-${{ matrix.shard.name }}-v1
           cache-save-if-cold-only: "true"
-          cache-workspace-crates: "true"
+          cache-save-main-only: "true"
+          cache-workspace-crates: "false"
           cache-target: test-${{ matrix.shard.name }}
+
+      # The stage's per-phase record and nextest's JUnit file (.sonic/ci.yml,
+      # scripts/stage-timing.sh, scripts/nextest_timing_report.py): compile vs
+      # run, and which binaries and tests carry the run.
+      - name: Test stage timing
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard.name }}
+        run: |
+          echo "runner: $(nproc) cores, $(lscpu | sed -n 's/^Model name: *//p')"
+          if [ -f "target/test-timing-$SHARD.txt" ]; then
+            cat "target/test-timing-$SHARD.txt"
+          else
+            echo "no record: the stage stopped before its first phase finished"
+          fi
+          if [ -f "target/test-junit-$SHARD.xml" ]; then
+            python3 scripts/nextest_timing_report.py "target/test-junit-$SHARD.xml"
+          fi
 
       - name: Disk headroom (telemetry)
         if: always() && runner.os == 'Linux'
@@ -482,12 +632,15 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full_ci == 'false'
     runs-on: linux-4-core-x86
+    timeout-minutes: 20
     # Checkout plus the sccache and nextest release downloads through the
     # API with the job token.
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust-ci
         with:
@@ -564,6 +717,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install qemu-user and the aarch64 cross toolchain
         run: |
@@ -623,6 +778,7 @@ jobs:
     # A gate that inherits that filter would skip the very case it is for.
     if: github.event_name == 'pull_request' && needs.changes.outputs.full_ci == 'true'
     runs-on: linux-4-core-x86
+    timeout-minutes: 10
     # Checkout with full history plus the sccache release download; the
     # premerge fetch uses the checkout's own persisted credentials.
     permissions:
@@ -637,9 +793,12 @@ jobs:
       - uses: ./.github/actions/setup-rust-ci
         with:
           free-disk: "false"
-          cache-shared-key: dev-v2
+          # `check-v1`, the same check-mode key `main-compiles` saves from main;
+          # PRs restore and never save.
+          cache-shared-key: check-v1
           cache-save-if-cold-only: "true"
-          cache-workspace-crates: "true"
+          cache-save-main-only: "true"
+          cache-workspace-crates: "false"
 
       # Head and base arrive as explicit revs, not a PR number: no token
       # needed, and a stacked PR is checked against the branch it actually
@@ -647,10 +806,15 @@ jobs:
       - name: Compile the merged tree
         env:
           PREMERGE_TARGET_DIR: ${{ github.workspace }}/target
-        run: |
-          scripts/premerge-check.sh \
-            "${{ github.event.pull_request.head.sha }}" \
-            "${{ github.event.pull_request.base.ref }}"
+          # CI runs the whole test matrix on the PR; the merged-tree test
+          # round is the local check's (it needs cargo-nextest, which this
+          # lane does not install).
+          PREMERGE_TESTS: "0"
+          # Through the environment, never interpolated into the script: the
+          # base ref is a branch name, which is free text.
+          PREMERGE_HEAD: ${{ github.event.pull_request.head.sha }}
+          PREMERGE_BASE: ${{ github.event.pull_request.base.ref }}
+        run: scripts/premerge-check.sh "$PREMERGE_HEAD" "$PREMERGE_BASE"
 
   # The same bar on the commit that already landed. The lane above checks
   # before the merge; this one checks after it, so a merge that slipped
@@ -663,11 +827,51 @@ jobs:
     needs: [changes]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: linux-4-core-x86
+    timeout-minutes: 5
     # Checkout plus the sccache release download through the API.
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          free-disk: "false"
+          # Its own key family (docs/testing/build-caches.md): `cargo check`
+          # artifacts are metadata only, and under the shared `dev-v2` key this
+          # lane (the fastest member) won the cold-miss save, so every test lane
+          # restored an entry it could not use.
+          cache-shared-key: check-v1
+          cache-save-if-cold-only: "true"
+          cache-save-main-only: "true"
+          cache-workspace-crates: "false"
+
+      - name: Type-check main
+        run: cargo check --workspace --exclude relate-python
+
+  # The repository guards on the commit main now holds, whatever changed in
+  # it. Lint is path-filtered (`changes.code`): a docs-only push skips it and
+  # the gate reads green, so a main that went red on an earlier code push
+  # (a merge that landed before its head's CI ran, a cancelled run) stayed
+  # hidden until the next code push or pull request tripped over it. The
+  # guards are tree-only and take about a minute, so this lane runs on every
+  # push to main with no path filter, and the CI gate waits for it.
+  main-guards:
+    name: Main guards
+    needs: [changes]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: linux-4-core-x86
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # Full history: the ratchet guards compare with the push's parent.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
 
       - uses: ./.github/actions/setup-rust-ci
         with:
@@ -676,8 +880,16 @@ jobs:
           cache-save-if-cold-only: "true"
           cache-workspace-crates: "true"
 
-      - name: Type-check main
-        run: cargo check --workspace --exclude relate-python
+      - name: Repository guards (cargo xtask check-guards)
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # An all-zero `before` is a new branch push: compare with the parent.
+          if [[ "$BEFORE" =~ ^0+$ ]]; then
+            BEFORE="$(git rev-parse HEAD^)"
+          fi
+          cargo xtask check-guards --base "$BEFORE"
 
   # macOS and Windows skip the query-integration suite (planner, executor,
   # and `cargo test -p relate`). They run storage depth plus one
@@ -690,6 +902,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     # Checkout is the only token use — the language toolchains and the
     # client package registries are public downloads.
     permissions:
@@ -706,6 +919,7 @@ jobs:
       # so this job builds the branch.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
       # Shared preamble: toolchain + plain cache only (macOS — the mold and
@@ -724,12 +938,20 @@ jobs:
         with:
           node-version: "22"
 
+      # ~/.m2 keyed on the poms, so a warm lane asks Maven Central for almost
+      # nothing (the 429s above). Saved from the default branch only: an entry
+      # saved from a pull request is readable by that PR alone.
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "17"
+          cache: maven
+          cache-read-only: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        # A hung download fails this step with its log, not the whole job
+        # cancelled with none (REL8-4169).
+        timeout-minutes: 10
         with:
           go-version: "1.22"
 
@@ -792,7 +1014,26 @@ jobs:
           export RELATE_LIB
           # Java: bundle the debug native, then PackagedJarIT loads the built
           # jars in child JVMs with RELATE_LIB removed (ADR-0490).
-          mvn -q -f clients/java/pom.xml -Drelate.ffi.dir="$RELATE_LIB_DIR" '-Dtest=DatabaseTest#returnOne,Native*Test' verify
+          # Maven Central rate-limits a shared runner IP (HTTP 429 on the
+          # first artifact: "maven-enforcer-plugin:pom (absent): Could not
+          # transfer artifact"). Retry only a transfer failure, never a test
+          # failure, with a growing pause.
+          java_smoke() {
+            mvn -q -f clients/java/pom.xml -Drelate.ffi.dir="$RELATE_LIB_DIR" '-Dtest=DatabaseTest#returnOne,Native*Test' verify
+          }
+          mvn_log="$(mktemp)"
+          for attempt in 1 2 3 4; do
+            if java_smoke >"$mvn_log" 2>&1; then
+              cat "$mvn_log"
+              break
+            fi
+            cat "$mvn_log"
+            if [ "$attempt" = 4 ] || ! grep -q 'Could not transfer artifact' "$mvn_log"; then
+              exit 1
+            fi
+            echo "maven: artifact transfer failed (attempt $attempt of 4); retrying in $((attempt * 30)) s"
+            sleep $((attempt * 30))
+          done
           if [[ "${RUNNER_OS}" == "Windows" ]]; then
             # cgo links with mingw ld. The Rust cdylib import library is
             # MSVC COFF, so build a mingw import library from the DLL.
@@ -822,6 +1063,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: macos-5-core-arm64
+    timeout-minutes: 55
     # Checkout plus the sccache release download; the cache-service step
     # reads runner environment variables, not the API.
     permissions:
@@ -831,6 +1073,7 @@ jobs:
       # merge with main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
       # sccache's GitHub Actions backend needs the cache service address
@@ -866,6 +1109,9 @@ jobs:
           ACTIONS_RESULTS_URL: ${{ steps.cache-service.outputs.results-url }}
           ACTIONS_CACHE_SERVICE_V2: "on"
           SCCACHE_IDLE_TIMEOUT: "0"
+          # PRs read main's warm objects and write none ("PRs read, main
+          # writes", docs/testing/build-caches.md).
+          SCCACHE_GHA_RW_MODE: ${{ github.event_name == 'pull_request' && 'READ_ONLY' || 'READ_WRITE' }}
         with:
           sccache: "true"
           free-disk: "false"
@@ -930,6 +1176,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: windows-16-core
+    timeout-minutes: 25
     # Checkout is the only token use.
     permissions:
       contents: read
@@ -941,6 +1188,7 @@ jobs:
       # so this job builds the branch.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
       # ADR-0251 §2 Windows lanes: NTFS metadata I/O dominates the Windows
@@ -988,6 +1236,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: windows-16-core
+    timeout-minutes: 35
     # Checkout is the only token use.
     permissions:
       contents: read
@@ -999,6 +1248,7 @@ jobs:
       # so this job builds the branch.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
       # Same ImDisk ramdisk step as `os-filesystem`.
@@ -1015,6 +1265,9 @@ jobs:
           cache-shared-key: os-surface
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        # A hung download fails this step with its log, not the whole job
+        # cancelled with none (REL8-4169).
+        timeout-minutes: 10
         with:
           go-version: "1.22"
 
@@ -1116,6 +1369,7 @@ jobs:
     needs: [changes, sonic-init]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -1137,10 +1391,15 @@ jobs:
       # so this job builds the branch.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 40
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: feature-bundles
           matrix: suite=${{ matrix.suite }}
           rust-cache: "true"
@@ -1168,6 +1427,7 @@ jobs:
     # disk headroom, and the 150 GB-SSD group skips the free-disk clean via
     # the MIN_FREE_MB early-exit.
     runs-on: linux-4-core-x86
+    timeout-minutes: 35
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -1175,9 +1435,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 30
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: stack-release
           rust-cache: "true"
           cache-shared-key: release-v2
@@ -1200,6 +1466,7 @@ jobs:
     # The debug-info trim the `dev` shared-key (ADR-0251 §5) jobs must
     # agree on is workflow-level env now (top of file, ADR-0255).
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -1211,9 +1478,15 @@ jobs:
         os: [linux-4-core-x86]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 35
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: python
           rust-cache: "true"
           cache-shared-key: dev-v2
@@ -1229,6 +1502,7 @@ jobs:
     name: Link check (README + docs)
     needs: sonic-init
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -1236,9 +1510,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 5
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: link-check
 
       - name: Disk headroom (telemetry)
@@ -1249,10 +1529,232 @@ jobs:
   # counter branch, and this job catches conflicting docs/adr numbers added
   # without minting. Always runs on PRs (no `needs: changes`) because an
   # ADR-only change skips the code jobs but must still be checked.
+  # ADR-0960: the public-API stability gate. Two lanes, one escape hatch.
+  # `c-abi-diff` is Python over two text files, so it runs on every pull
+  # request (drafts included, docs-only included: a header edit is a code
+  # change by definition). `api-semver` compiles rustdoc JSON for the
+  # published crates at the base and at the head, so it waits for
+  # ready-for-review and for a change under relate/ (the `engine` output of
+  # `changes`; every published crate lives there). Both fail on a breaking diff
+  # unless a maintainer other than the author applied the
+  # `api-break-approved` label (until 2027-01-04 the author's own label
+  # counts, ADR-1017) (scripts/api_gate.py approval); after
+  # labelling, re-run the failed job. Budget: c-abi-diff under 1 minute,
+  # api-semver 20 minutes (measured locally: 823 s for 18 crates, ~45 s each).
+  # Why here and not in .sonic/ci.yml: the Sonic file holds the portable
+  # Linux lanes that run without a forge; this gate needs the PR's base ref
+  # and its label events, which only exist on GitHub.
+  c-abi-diff:
+    name: C ABI header diff
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+    permissions:
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The gate's decision code comes from the base, never the PR head: a
+      # PR that edits its own checker cannot pass itself. Until the base
+      # carries the gate (this PR's own bootstrap), the head copy is used, and
+      # only then: the base must resolve, be the default branch, and lack the
+      # gate. Anything else (an unfetched ref, a stale or release branch) is
+      # an error, never a silent downgrade to the head's own checker.
+      - name: Take the gate scripts from the base
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/gate"
+          if ! git rev-parse --verify --quiet "origin/$BASE_REF^{commit}" >/dev/null; then
+            echo "::error::base ref origin/$BASE_REF does not resolve; the gate will not run its own head copy"
+            exit 1
+          fi
+          if git cat-file -e "origin/$BASE_REF:scripts/api_gate.py" 2>/dev/null; then
+            git archive "origin/$BASE_REF" scripts | tar -x -C "$RUNNER_TEMP/gate"
+          elif [ "$BASE_REF" = "$DEFAULT_BRANCH" ]; then
+            echo "::warning::the default branch does not carry the gate yet (bootstrap): using this head's copy of the gate scripts"
+            cp -R scripts "$RUNNER_TEMP/gate/scripts"
+          else
+            echo "::error::base branch $BASE_REF does not carry the gate scripts; refusing to grade the PR with its own copy"
+            exit 1
+          fi
+
+      - name: Classify the header diff against the base
+        id: abi
+        # Exit 1 is a breaking diff (an approval can waive it); any other
+        # code is a tool or parse failure and fails the job below.
+        run: |
+          rc=0
+          python3 "$RUNNER_TEMP/gate/scripts/check_c_abi.py" --base "origin/$BASE_REF" || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+
+      - name: A breaking diff needs a maintainer's approval label
+        if: steps.abi.outputs.rc == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 "$RUNNER_TEMP/gate/scripts/api_gate.py" approval --repo "${{ github.repository }}" --pr "${{ github.event.pull_request.number }}"
+
+      - name: A tool failure is not waivable
+        if: steps.abi.outputs.rc != '0' && steps.abi.outputs.rc != '1'
+        env:
+          RC: ${{ steps.abi.outputs.rc }}
+        run: bash "$RUNNER_TEMP/gate/scripts/api-gate-tool-failure.sh" "C header diff"
+
+      # Last, and always: the PR's own tests run head code, so they cannot
+      # run before the decision above (they could not flip it, but they
+      # would share the job with it).
+      - name: Unit-test the gate scripts and their seeded breaks
+        if: always()
+        run: make test-api-gate-scripts
+
+  api-semver:
+    name: Public API semver (cargo-semver-checks)
+    needs: [changes]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.engine == 'true'
+    runs-on: linux-4-core-x86
+    timeout-minutes: 30
+    env:
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+    permissions:
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Its own cache: rustdoc builds share nothing with the test profile's
+      # entry, so `dev-v2` never held them. A main push that changes the
+      # lockfile warms this entry (the `warm` job below); a pull request
+      # restores it and compiles only the workspace crates it affects.
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          free-disk: "false"
+          sccache: "false"
+          cache-shared-key: semver-v1
+          cache-save-if-cold-only: "true"
+          cache-workspace-crates: "true"
+
+      # The gate's decision code comes from the base, never the PR head: a
+      # PR that edits its own checker cannot pass itself. Until the base
+      # carries the gate (this PR's own bootstrap), the head copy is used, and
+      # only then: the base must resolve, be the default branch, and lack the
+      # gate. Anything else (an unfetched ref, a stale or release branch) is
+      # an error, never a silent downgrade to the head's own checker.
+      - name: Take the gate scripts from the base
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/gate"
+          if ! git rev-parse --verify --quiet "origin/$BASE_REF^{commit}" >/dev/null; then
+            echo "::error::base ref origin/$BASE_REF does not resolve; the gate will not run its own head copy"
+            exit 1
+          fi
+          if git cat-file -e "origin/$BASE_REF:scripts/api_gate.py" 2>/dev/null; then
+            git archive "origin/$BASE_REF" scripts | tar -x -C "$RUNNER_TEMP/gate"
+          elif [ "$BASE_REF" = "$DEFAULT_BRANCH" ]; then
+            echo "::warning::the default branch does not carry the gate yet (bootstrap): using this head's copy of the gate scripts"
+            cp -R scripts "$RUNNER_TEMP/gate/scripts"
+          else
+            echo "::error::base branch $BASE_REF does not carry the gate scripts; refusing to grade the PR with its own copy"
+            exit 1
+          fi
+
+      - name: Install cargo-semver-checks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: "$RUNNER_TEMP/gate/scripts/install-cargo-semver-checks.sh"
+
+      # The canary runs first: a gate that cannot see a seeded removal is
+      # green for the wrong reason.
+      - name: Canary (a seeded removal must be caught)
+        run: sh "$RUNNER_TEMP/gate/scripts/check-semver-canary.sh"
+
+      # An out-of-date head with no API change of its own must pass: the
+      # baseline is the merge base, not the base branch's tip.
+      - name: Canary (a head behind its base must pass)
+        run: sh "$RUNNER_TEMP/gate/scripts/check-semver-stale-base.sh"
+
+      - name: Check the published crates against the merge base
+        id: semver
+        run: |
+          rc=0
+          bash "$RUNNER_TEMP/gate/scripts/check-api-stability.sh" "origin/$BASE_REF" || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+
+      - name: A breaking diff needs a maintainer's approval label
+        if: steps.semver.outputs.rc == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 "$RUNNER_TEMP/gate/scripts/api_gate.py" approval --repo "${{ github.repository }}" --pr "${{ github.event.pull_request.number }}"
+
+      - name: A tool failure is not waivable
+        if: steps.semver.outputs.rc != '0' && steps.semver.outputs.rc != '1'
+        env:
+          RC: ${{ steps.semver.outputs.rc }}
+        run: bash "$RUNNER_TEMP/gate/scripts/api-gate-tool-failure.sh" "Public Rust API (cargo-semver-checks)"
+
+  # Warms the `semver-v1` rust-cache entry that `api-semver` restores. Cache
+  # entries written on main are readable by every pull request; one written on
+  # a pull request is not. It builds only when the commit changes what the
+  # entry is keyed on (the lockfile, the toolchain, the tool pin) or on
+  # dispatch, so an ordinary main push costs a few seconds.
+  api-semver-warm:
+    name: Public API semver cache warm-up
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: linux-4-core-x86
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Does this commit change the cache key?
+        id: need
+        run: |
+          if [ "${{ github.event_name }}" = workflow_dispatch ] \
+            || git diff --name-only HEAD~1 HEAD | grep -qE '^(Cargo\.lock|rust-toolchain\.toml|scripts/install-cargo-semver-checks\.sh)$'; then
+            echo "warm=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "warm=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.need.outputs.warm == 'true'
+        uses: ./.github/actions/setup-rust-ci
+        with:
+          free-disk: "false"
+          sccache: "false"
+          cache-shared-key: semver-v1
+          cache-save-if-cold-only: "true"
+          cache-workspace-crates: "true"
+
+      - if: steps.need.outputs.warm == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/install-cargo-semver-checks.sh
+
+      # Both sides are this commit: the point is the compiled dependencies.
+      - if: steps.need.outputs.warm == 'true'
+        run: bash scripts/check-api-stability.sh HEAD --all
+
   adr-numbers:
     name: ADR number conflicts
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     # Scopes only this job's token (other jobs keep the default): the job
     # runs the PR's own copy of the checker, so the token gets read access
     # and nothing else, and checkout does not persist credentials.
@@ -1273,7 +1775,13 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
@@ -1316,6 +1824,7 @@ jobs:
     # LABS-310 runner pilot: release-profile lane on the 4-core group
     # (see stack-release).
     runs-on: linux-4-core-x86
+    timeout-minutes: 35
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -1323,9 +1832,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 30
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: doc-examples
           rust-cache: "true"
           cache-shared-key: release-v2
@@ -1344,6 +1859,7 @@ jobs:
     # LABS-310 runner pilot: release-profile lane on the 4-core group
     # (see stack-release).
     runs-on: linux-4-core-x86
+    timeout-minutes: 25
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -1351,9 +1867,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 20
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: notebook
           rust-cache: "true"
           cache-shared-key: release-v2
@@ -1375,6 +1897,7 @@ jobs:
     # corpus job is the one lane piloted on the 4-core runner; every other
     # free-tier lane is unchanged. Success bar is a 2x wall drop.
     runs-on: linux-4-core-x86
+    timeout-minutes: 20
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -1382,9 +1905,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 15
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: corpus
           rust-cache: "true"
           free-disk: "false"
@@ -1412,6 +1941,7 @@ jobs:
     # script's MIN_FREE_MB early-exit would only pay its ~1 min tree scan
     # to then skip.
     runs-on: ${{ matrix.leg == 'e2e' && 'linux-4-core-x86' || 'ubuntu-latest' }}
+    timeout-minutes: 35
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -1439,9 +1969,15 @@ jobs:
           - { leg: smoke }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 30
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: bolt
           matrix: leg=${{ matrix.leg }}${{ matrix.shard && format('-{0}', matrix.shard) || '' }}
           rust-cache: "true"
@@ -1463,6 +1999,7 @@ jobs:
     needs: [changes, sonic-init]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -1470,9 +2007,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 20
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: clients
           rust-cache: "true"
           cache-shared-key: dev-v2
@@ -1502,6 +2045,7 @@ jobs:
     # freeze read that one variable, so a class change is one variable
     # update plus one re-freeze, never a hand-pinned drift site.
     runs-on: ${{ vars.LOADTEST_RUNNER }}
+    timeout-minutes: 35
     # Reading the repo covers checkout; downloading the gosonic artifact
     # needs actions: read.
     permissions:
@@ -1514,6 +2058,8 @@ jobs:
       BASELINE_RUNNER: github-actions:${{ vars.LOADTEST_RUNNER }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # Same rate-limit relief as the loadtest-baselines gate (LABS-248).
       - name: Log in to Docker Hub
@@ -1526,7 +2072,11 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 30
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: query-latency
 
       - name: Upload query-latency report
@@ -1548,6 +2098,7 @@ jobs:
     needs: [changes, sonic-init]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -1555,9 +2106,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 10
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: wasm
           # Plain per-job key, same as before Sonic: wasm32, no mold, no sccache.
           rust-cache: "true"
@@ -1575,6 +2132,7 @@ jobs:
     needs: [changes, sonic-init]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -1582,9 +2140,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 30
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: npm-smoke
           rust-cache: "true"
           cache-shared-key: dev-v2
@@ -1604,6 +2168,7 @@ jobs:
     needs: [changes, sonic-init]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -1611,15 +2176,40 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # A restored target/ may carry an earlier run's record.
+      - name: Clear the stage timing record
+        run: rm -f target/smoke-timing.txt
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 20
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: loadtest-smoke
           rust-cache: "true"
-          cache-shared-key: dev-v2
+          # Its own key family (docs/testing/build-caches.md): this lane builds
+          # the test profile (opt-level 1) of the datasets tests, which no
+          # other `dev-v2` lane saves, so under the shared key those
+          # artifacts were never cached and recompiled every run.
+          cache-shared-key: smoke-v1
           cache-save-if-cold-only: "true"
           cache-workspace-crates: "true"
           cache-target: loadtest-smoke
+
+      # The stage's per-command record (.sonic/ci.yml, scripts/stage-timing.sh):
+      # each line is a label and the seconds that command took.
+      - name: Loadtest smoke stage timing
+        if: always()
+        run: |
+          if [ -f target/smoke-timing.txt ]; then
+            cat target/smoke-timing.txt
+          else
+            echo "no record: the stage stopped before its first command finished"
+          fi
 
       - name: Disk headroom (telemetry)
         if: always() && runner.os == 'Linux'
@@ -1642,6 +2232,7 @@ jobs:
     # hand-pinned `ubuntu-24.04` beside 4-core envelopes: every comparison
     # went INCOMPATIBLE, and every re-freeze flipped which suite matched).
     runs-on: ${{ vars.LOADTEST_RUNNER }}
+    timeout-minutes: 40
     # Reading the repo covers checkout. Downloading the gosonic artifact
     # needs actions: read. Posting the PR comparison comment needs
     # pull-requests: write.
@@ -1659,6 +2250,8 @@ jobs:
       LOADTEST_WARN_ON_DIFFERENT_CPU: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # Same rate-limit relief as the bolt image build (LABS-248).
       - name: Log in to Docker Hub
@@ -1671,7 +2264,11 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 35
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: loadtest-baselines
           # Plain per-job key. The pre-Sonic lane did not share dev-v2 and
           # did not use sccache or mold.
@@ -1724,6 +2321,7 @@ jobs:
     needs: [changes, sonic-init]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ${{ vars.LOADTEST_RUNNER }}
+    timeout-minutes: 50
     permissions:
       actions: read
       contents: read
@@ -1733,6 +2331,8 @@ jobs:
       CI_COMPARE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Log in to Docker Hub
         if: env.DOCKERHUB_USERNAME != ''
@@ -1744,7 +2344,11 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 45
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: memory-controls
           rust-cache: "true"
           sccache: "false"
@@ -1792,6 +2396,7 @@ jobs:
     needs: [changes, sonic-init]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ${{ vars.LOADTEST_RUNNER }}
+    timeout-minutes: 40
     permissions:
       actions: read
       contents: read
@@ -1801,6 +2406,8 @@ jobs:
       CI_COMPARE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Log in to Docker Hub
         if: env.DOCKERHUB_USERNAME != ''
@@ -1812,7 +2419,11 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 35
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: memory-shape
           rust-cache: "true"
           sccache: "false"
@@ -1863,6 +2474,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full_ci == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     # The checkout that `docker compose config` validates is the only
     # token use.
     permissions:
@@ -1882,12 +2494,20 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Validate the harness topology
         working-directory: testing/jepsen
@@ -1905,6 +2525,7 @@ jobs:
     needs: [changes, sonic-init]
     if: github.event_name == 'workflow_dispatch' && needs.changes.outputs.code == 'true'
     runs-on: linux-8-core-x86
+    timeout-minutes: 65
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -1916,9 +2537,15 @@ jobs:
         shard: *test_shards
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 60
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: test
           matrix: shard=${{ matrix.shard.name }}
           rust-cache: "true"
@@ -1937,6 +2564,7 @@ jobs:
     needs: [changes, sonic-init]
     if: github.event_name == 'workflow_dispatch' && needs.changes.outputs.code == 'true'
     runs-on: linux-8-core-x86
+    timeout-minutes: 40
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
     permissions:
@@ -1944,9 +2572,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/gosonic
+        # Ends before the job's own limit, so a hang fails this step with its log.
+        timeout-minutes: 35
         with:
+          dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
           stage: python
           rust-cache: "true"
           cache-shared-key: dev-v2
@@ -1958,3 +2592,43 @@ jobs:
         if: always() && runner.os == 'Linux'
         run: scripts/report-disk.sh
 
+  # ADR-0976: the one aggregate check context. It waits for every other job
+  # of this workflow and reports even when one failed, so a ruleset can
+  # require this single name instead of the matrix-expanded job names
+  # (which a skipped matrix never reports). A skipped job (doc-only change,
+  # draft, push-only lane) passes; a failed or cancelled one closes the
+  # gate. scripts/tests/test_ci_gate.py pins the list below to the jobs
+  # above, so a new job cannot be added without being gated or exempted.
+  ci-gate:
+    # A draft's run (fast gate only, heavy jobs skipped) reports under its
+    # own name, so its green verdict can never satisfy the required `CI gate`
+    # context once the PR is ready: the ready run reports the real name.
+    name: ${{ github.event.pull_request.draft && 'CI gate (draft)' || 'CI gate' }}
+    needs: [sonic-init, changes, changelog-placement, failfast, lint, lint-features, test, draft-smoke, isa-baseline, merge-compiles, main-compiles, main-guards, os-smoke, swift, os-filesystem, os-surface, feature-bundles, stack-release, python, link-check, adr-numbers, doc-examples, notebook, corpus, relate-bolt, relate-clients, query-latency, wasm, npm-smoke, loadtest-smoke, loadtest-baselines, memory-controls, memory-shape, jepsen-harness-sanity, c-abi-diff, api-semver]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      # The verdict is computed by the workflow's own expressions, with no
+      # checkout: a pull request cannot change it without editing this
+      # file, which is the one a ruleset protects (ADR-0976).
+      - name: A needed job failed or was cancelled
+        id: verdict
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "::error::a job this gate needs failed or was cancelled"
+          echo "$NEEDS"
+          {
+            echo "Which jobs: every entry above whose result is failure or cancelled."
+            echo "A job that exceeded its timeout-minutes reports cancelled: open its log, and if it says it"
+            echo "exceeded the maximum execution time the job HUNG. A timeout is a hang to investigate"
+            echo "(the step it stopped in is the lead), never a reason to raise the limit."
+            echo "Save evidence now: GitHub often keeps no log for a job it cancelled at its limit (REL8-4169), so note the step the job was in (gh run view --json jobs) and the run id in the ticket; the setup and stage steps carry their own shorter timeout so a hang fails with a log."
+          } >&2
+          exit 1
+      - name: Every needed job succeeded or was skipped
+        run: echo "CI gate open"

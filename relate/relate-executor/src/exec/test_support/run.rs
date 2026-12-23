@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::thread::LocalKey;
 
 use relate_core::tokens::{workspace_meter, LedgerGuard, TokenLedger};
-use relate_core::{Result, Value};
+use relate_core::{CapacityKind, Error, Result, Value};
 use relate_front::parse_and_lower;
 use relate_ir::Query;
 use relate_planner::{plan, plan_with_tokens, LogicalPlan, NoPatternStats};
@@ -189,6 +189,15 @@ pub(crate) fn batches_ledger(batches: u64, slots: usize) -> TokenLedger {
     )
 }
 
+/// Two rows past one batch bound: a write suite's driving length, so the
+/// first batch ends before the rows its tail depends on — the one
+/// declaration every batch-split pin reads.
+pub(crate) const PAST_BATCH_ROWS: usize = crate::consumer::BATCH_ROWS + 2;
+
+/// Sixteen batches: a streamed pin's driving length, so a drain holds
+/// more than the pin's pool where the stream holds one batch.
+pub(crate) const STREAMED_ROWS: usize = 16 * crate::consumer::BATCH_ROWS;
+
 /// Run `f` with the thread-local disable-flag `flag` forced on, restoring
 /// it on the way out — including on unwind, so a panicking assertion
 /// inside the closure cannot leave the path disabled for every later test
@@ -342,8 +351,11 @@ pub(crate) fn sort_rows(rows: &mut [Vec<Value>]) {
 /// shortcut's answer is compared against. Asserts the rewrite applied
 /// and the shortcut declines the oracle.
 pub(crate) fn with_n_stage(cypher: &str) -> String {
-    let scan = cypher.replacen(") RETURN", ") WITH n RETURN", 1);
-    assert_ne!(scan, cypher, "the oracle rewrite must apply: {cypher}");
+    let pos = cypher
+        .rfind(" RETURN ")
+        .unwrap_or_else(|| panic!("the oracle rewrite must apply: {cypher}"));
+    let mut scan = cypher.to_string();
+    scan.insert_str(pos, " WITH n");
     scan
 }
 
@@ -367,6 +379,22 @@ pub(crate) fn same_rows(a: &QueryResult, b: &QueryResult) -> bool {
 /// caller needing one statement alone read.
 pub(crate) fn written(matched: &str, rest: &str) -> String {
     format!("{matched} {rest}")
+}
+
+/// A clause a `match_chain` never covers (a `SKIP` breaker takes the held
+/// vector): one row in, the same row out.
+pub(crate) const HELD: &str = "WITH *, 0 AS held SKIP 0";
+
+/// Whether `result` is an expression-memory capacity refusal — the
+/// predicate the cap-refusal tests share.
+pub(crate) fn refusal<T>(result: Result<T>) -> bool {
+    matches!(
+        result,
+        Err(Error::Capacity {
+            kind: CapacityKind::Expression,
+            ..
+        })
+    )
 }
 
 /// The statement differential's pair: the statement as written (matched

@@ -1,7 +1,6 @@
 use super::expr::*;
 use super::*;
 use relate_model::Spanned;
-use relate_names::SmallName;
 
 pub(super) fn lower_paths(paths: &[Spanned<cl::PatternPath>]) -> Result<Vec<mdb::PathPattern>> {
     paths.iter().map(|p| lower_path(p)).collect()
@@ -76,7 +75,7 @@ pub(super) fn lower_path(p: &cl::PatternPath) -> Result<mdb::PathPattern> {
             cl::PathMode::Acyclic => mdb::PathMode::Acyclic,
             cl::PathMode::Simple => mdb::PathMode::Simple,
         }),
-        selector: p.selector.as_ref().map(lower_path_selector),
+        selector: p.selector.clone(),
         is_shortest_path_function: p.is_shortest_path_function,
     })
 }
@@ -123,25 +122,10 @@ fn quantify_var_length(elements: Vec<mdb::PatternElement>) -> Vec<mdb::PatternEl
     elements
         .into_iter()
         .map(|element| match element {
-            mdb::PatternElement::Relationship(rel) if rel.var_length => {
-                let min = rel.min_hops;
-                let max = rel.max_hops;
-                let mut inner = rel;
-                inner.var_length = false;
-                inner.min_hops = 1;
-                inner.max_hops = Some(1);
-                mdb::PatternElement::Quantified(mdb::QuantifiedPathPattern {
-                    subpath_variable: None,
-                    elements: vec![
-                        mdb::PatternElement::Node(mdb::NodePattern::anonymous()),
-                        mdb::PatternElement::Relationship(inner),
-                        mdb::PatternElement::Node(mdb::NodePattern::anonymous()),
-                    ],
-                    where_clause: None,
-                    min,
-                    max,
-                })
-            }
+            mdb::PatternElement::Relationship(rel) => match rel.to_quantified_group() {
+                Some(qpp) => mdb::PatternElement::Quantified(qpp),
+                None => mdb::PatternElement::Relationship(rel),
+            },
             other => other,
         })
         .collect()
@@ -172,13 +156,6 @@ pub(super) fn lower_pattern_elements(
         .collect()
 }
 
-pub(super) fn lower_path_count(count: &cl::PathCount) -> mdb::PathCount {
-    match count {
-        cl::PathCount::Literal(value) => mdb::PathCount::Literal(*value),
-        cl::PathCount::Parameter(name) => mdb::PathCount::Parameter(name.clone()),
-    }
-}
-
 /// The expression form `shortestPath(...)` / `allShortestPaths(...)` as the
 /// pattern plus selector the `MATCH` clause lowers to (ADR-0568): the
 /// expression's pattern carries the `ANY SHORTEST` / `ALL SHORTEST` selector,
@@ -196,47 +173,20 @@ pub(super) fn lower_shortest_expr_path(s: &cl::ShortestPathExpr) -> Result<mdb::
     Ok(path)
 }
 
-pub(super) fn lower_path_selector(selector: &cl::PathSelector) -> mdb::PathSelector {
-    match selector {
-        cl::PathSelector::All => mdb::PathSelector::All,
-        cl::PathSelector::Any(count) => {
-            mdb::PathSelector::Any(count.as_ref().map(lower_path_count))
-        }
-        cl::PathSelector::AnyShortest => mdb::PathSelector::AnyShortest,
-        cl::PathSelector::AllShortest => mdb::PathSelector::AllShortest,
-        cl::PathSelector::Shortest { count, group } => mdb::PathSelector::Shortest {
-            count: count.as_ref().map(lower_path_count),
-            group: *group,
-        },
-    }
-}
-
 /// The written-property fact of a node or relationship element, lowered one
 /// way for both: a `$param` is the whole map, a written `{...}` (even an
 /// empty `{}`) is a map, and nothing written is `None` (unconstrained).
-fn lower_element_properties(
-    parameter: Option<&cl::Expr>,
-    has_properties: bool,
-    properties: &[(SmallName, cl::Expr)],
-) -> Result<Option<mdb::Expr>> {
-    if let Some(parameter) = parameter {
-        return Ok(Some(lower_expr(parameter)?));
+fn lower_element_properties(properties: &cl::PatternProperties) -> Result<Option<mdb::Expr>> {
+    match properties {
+        cl::PatternProperties::None => Ok(None),
+        cl::PatternProperties::Param(parameter) => Ok(Some(lower_expr(parameter)?)),
+        cl::PatternProperties::Map(entries) => Ok(Some(lower_map_entries(
+            entries.iter().map(|(k, v)| (k, v)),
+        )?)),
     }
-    if !has_properties {
-        return Ok(None);
-    }
-    let pairs = properties
-        .iter()
-        .map(|(k, v)| {
-            // Map-bridge feed: IR map keys are value-domain keys
-            // (runtime `Value::Map`), rendered once here.
-            Ok((k.to_string(), lower_expr(v)?))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Some(mdb::Expr::Map(pairs)))
 }
 
-pub(super) fn lower_node(n: &cl::NodePattern) -> Result<mdb::NodePattern> {
+pub(crate) fn lower_node(n: &cl::NodePattern) -> Result<mdb::NodePattern> {
     let label_expr = n
         .label_expr
         .as_ref()
@@ -254,8 +204,7 @@ pub(super) fn lower_node(n: &cl::NodePattern) -> Result<mdb::NodePattern> {
         .as_ref()
         .map(|expr| relate_names::unresolved_all(expr.positive_base_labels()))
         .unwrap_or_default();
-    let properties =
-        lower_element_properties(n.properties_param.as_ref(), n.has_properties, &n.properties)?;
+    let properties = lower_element_properties(&n.properties)?;
     Ok(mdb::NodePattern {
         variable: n.variable.clone(),
         labels,
@@ -274,10 +223,14 @@ pub(super) fn lower_rel(r: &cl::RelPattern) -> Result<mdb::RelPattern> {
             .and_then(|e| e.as_ddl_list())
             .unwrap_or_default(),
     );
-    let properties =
-        lower_element_properties(r.properties_param.as_ref(), r.has_properties, &r.properties)?;
-    let var_length = r.is_variable_length();
-    let max_hops = if var_length { r.max_hops } else { Some(1) };
+    let properties = lower_element_properties(&r.properties)?;
+    let quantification = match r.length {
+        cl::RelLength::Single => mdb::RelQuantification::SingleFixed,
+        cl::RelLength::Quantified { min, max } => {
+            mdb::RelQuantification::PostfixVarLength { min, max }
+        }
+        cl::RelLength::VarLen { min, max, .. } => mdb::RelQuantification::VarLength { min, max },
+    };
     Ok(mdb::RelPattern {
         variable: r.variable.clone(),
         types,
@@ -293,11 +246,8 @@ pub(super) fn lower_rel(r: &cl::RelPattern) -> Result<mdb::RelPattern> {
         },
         properties,
         prop_keys: Vec::new(),
-        var_length,
-        min_hops: r.min_hops.unwrap_or(1),
-        max_hops,
+        quantification,
         where_clause: r.where_expr.as_ref().map(lower_expr).transpose()?,
-        quantified: r.quantified,
         legacy_type_separator: r.legacy_type_separator,
     })
 }
@@ -314,9 +264,9 @@ mod element_property_tests {
 
     #[test]
     fn written_empty_map_lowers_the_same_for_nodes_and_relationships() {
-        let node = lower_element_properties(None, true, &[]).unwrap();
+        let node = lower_element_properties(&cl::PatternProperties::Map(Vec::new())).unwrap();
         assert!(matches!(&node, Some(mdb::Expr::Map(m)) if m.is_empty()));
-        assert!(lower_element_properties(None, false, &[])
+        assert!(lower_element_properties(&cl::PatternProperties::None)
             .unwrap()
             .is_none());
     }

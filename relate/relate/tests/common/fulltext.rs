@@ -6,7 +6,8 @@
 //! entry-point wrappers over them, the entry-point agreement helper, the
 //! ranked-hit extractors, and the shared query-syntax rejection checks.
 
-use super::rows::{assert_syntax_error, run};
+use super::rows::{assert_syntax_error, run, run_with_params};
+use super::values::{params, string};
 
 /// Every result row as a `(String, f64)` score pair — the ranked-hit
 /// shape the fulltext test crates assert on (name plus score, best
@@ -61,10 +62,55 @@ impl AnalyzerOverride<'_> {
     }
 }
 
-/// The SEARCH-clause statement prefix for one fulltext query — the one
-/// spelling of the clause the family issues; the caller appends its own
+/// How a SEARCH clause spells its query operand: a quoted literal, or the
+/// `$q` parameter the caller binds. A spelling variant is a variant, not a
+/// second statement template.
+#[derive(Clone, Copy)]
+pub enum QuerySource<'a> {
+    /// `'<query>'` inline in the statement.
+    Literal(&'a str),
+    /// `$q`; the caller binds the parameter.
+    Param,
+}
+
+impl QuerySource<'_> {
+    fn operand(self) -> String {
+        match self {
+            Self::Literal(query) => format!("'{query}'"),
+            Self::Param => "$q".to_string(),
+        }
+    }
+
+    /// The parameter map this spelling needs for `query`: `$q` bound for
+    /// `Param`, nothing for an inline literal.
+    fn bindings(self, query: &str) -> std::collections::BTreeMap<String, relate::Value> {
+        match self {
+            Self::Literal(_) => Default::default(),
+            Self::Param => params(&[("q", string(query))]),
+        }
+    }
+}
+
+/// The SEARCH-clause statement prefix for one fulltext query operand — the
+/// one spelling of the clause the family issues; the caller appends its own
 /// projection. `analyzer` is the `WITH ANALYZER` slot; `Absent` omits the
 /// clause, so the query follows the index's own analyzer (ADR-0636).
+pub fn search_statement_from(
+    label: &str,
+    index: &str,
+    source: QuerySource<'_>,
+    analyzer: AnalyzerOverride<'_>,
+    limit: u32,
+) -> String {
+    let analyzer = analyzer.clause();
+    let operand = source.operand();
+    format!(
+        "MATCH (n:{label}) \
+         SEARCH n IN (FULLTEXT INDEX {index} FOR {operand}{analyzer} LIMIT {limit})"
+    )
+}
+
+/// [`search_statement_from`] with the query spelled inline.
 pub fn search_statement(
     label: &str,
     index: &str,
@@ -72,11 +118,83 @@ pub fn search_statement(
     analyzer: AnalyzerOverride<'_>,
     limit: u32,
 ) -> String {
-    let analyzer = analyzer.clause();
+    search_statement_from(label, index, QuerySource::Literal(query), analyzer, limit)
+}
+
+/// `(id, score bits)` rows in answer order for bit-identical differential checks.
+pub fn answer(
+    c: &mut relate::Connection,
+    statement: &str,
+    p: &std::collections::BTreeMap<String, relate::Value>,
+) -> Vec<(i64, u64)> {
+    super::rows::answer_bits(c, statement, p)
+}
+
+/// Uncommitted-overlay oracle: an unrelated uncommitted write inside a rolled-back
+/// transaction forces `has_no_pending_writes() == false`, declining the graph
+/// cache and building a fresh corpus through the per-statement `CorpusMemo`.
+pub fn oracle(
+    c: &mut relate::Connection,
+    statement: &str,
+    p: &std::collections::BTreeMap<String, relate::Value>,
+) -> Vec<(i64, u64)> {
+    super::rows::declined_answer_bits(c, statement, p, "FtOracleScratch")
+}
+
+/// For every statement and term, the cached-path answer equals the
+/// fresh-corpus [`oracle`], bit for bit; `step` names the write step a
+/// failure came from.
+pub fn assert_agrees(
+    c: &mut relate::Connection,
+    statements: &[String],
+    terms: &[&str],
+    step: &str,
+) {
+    for term in terms {
+        let p = params(&[("q", string(term))]);
+        for statement in statements {
+            assert_eq!(
+                answer(c, statement, &p),
+                oracle(c, statement, &p),
+                "{step}: {term:?} via {statement}"
+            );
+        }
+    }
+}
+
+/// The differential suites' `SEARCH` entry point over `(n:label)`: `$q` as
+/// the query, `LIMIT 10`, projecting `(n.id, score)` for [`answer`].
+pub fn search_answer(index: &str, label: &str) -> String {
+    let clause = search_statement_from(
+        label,
+        index,
+        QuerySource::Param,
+        AnalyzerOverride::Absent,
+        10,
+    );
+    format!("{clause} SCORE AS score RETURN n.id, score")
+}
+
+/// The unbounded `queryNodes` entry point with `$q`, projecting `(node.id,
+/// score)` for [`answer`].
+pub fn procedure_answer(index: &str) -> String {
     format!(
-        "MATCH (n:{label}) \
-         SEARCH n IN (FULLTEXT INDEX {index} FOR '{query}'{analyzer} LIMIT {limit})"
+        "CALL db.index.fulltext.queryNodes('{index}', $q) \
+         YIELD node, score RETURN node.id, score"
     )
+}
+
+/// The three entry-point statements a differential check covers: `SEARCH`, the
+/// bounded `queryNodes` form and the unbounded one.
+pub fn entry_statements(index: &str, label: &str) -> [String; 3] {
+    [
+        search_answer(index, label),
+        format!(
+            "CALL db.index.fulltext.queryNodes('{index}', $q, {{limit: 10}}) \
+             YIELD node, score RETURN node.id, score"
+        ),
+        procedure_answer(index),
+    ]
 }
 
 /// The `db.index.fulltext.queryNodes` statement prefix — the one spelling
@@ -166,6 +284,24 @@ pub fn fulltext_agree(
     clause
 }
 
+/// Assert each `(query, expected)` pair returns the same sorted `property`
+/// names through both the SEARCH clause and `queryNodes` on `(label, index)`.
+pub fn assert_agree_on_both_paths(
+    c: &mut relate::Connection,
+    (label, index): (&str, &str),
+    property: &str,
+    limit: u32,
+    cases: &[(&str, &[&str])],
+) {
+    for &(query, expected) in cases {
+        assert_eq!(
+            sorted_names(&fulltext_agree(c, label, index, property, limit, query)),
+            expected,
+            "{query}"
+        );
+    }
+}
+
 /// Run one rejected query through both the SEARCH clause and `queryNodes`,
 /// asserting both fail with a typed syntax error, and return their errors.
 fn syntax_errors_on_both_paths(
@@ -222,4 +358,22 @@ pub fn assert_syntax_error_naming_char_on_both_paths(
             "{query} via queryNodes missing {needle}: {proc_err}"
         );
     }
+}
+
+/// One PROFILEd SEARCH over `label`'s fulltext `index` (`LIMIT 10`): the
+/// scan's work facts and the `(n.id, score)` answer rows. A `Param` source
+/// binds `query` as `$q`; a `Literal` source spells its own text inline.
+pub fn profile_search(
+    c: &mut relate::Connection,
+    label: &str,
+    index: &str,
+    query: &str,
+    source: QuerySource<'_>,
+) -> (relate::FulltextScanCounters, Vec<Vec<relate::Value>>) {
+    let text = format!(
+        "PROFILE {} SCORE AS s RETURN n.id AS id, s",
+        search_statement_from(label, index, source, AnalyzerOverride::Absent, 10)
+    );
+    let result = run_with_params(c, &text, source.bindings(query));
+    (super::plan::fulltext_scan(&result), result.rows)
 }

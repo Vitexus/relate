@@ -9,9 +9,28 @@ npm install @relate/relate
 
 The native library normally arrives via the platform optional-dependency
 for the current os/arch (`@relate/<platform>-<arch>`,
-ADR-0278) — no install scripts. In a repo checkout, or on a platform
-without a published package, it is found via `RELATE_LIB` or the repo
-`target/{debug,release}` directories (the dev fallback).
+ADR-0278); the client's own packages carry no install scripts. In a repo
+checkout, or on a platform without a published package, it is found via
+`RELATE_LIB` or the repo `target/{debug,release}` directories (the dev
+fallback).
+
+**A blocked install script is cosmetic.** The one dependency that has an
+install script is koffi (`install`: a cnoke source build), and it is a
+fallback for platforms without a prebuilt koffi binary: koffi ships
+prebuilt `@koromix/koffi-<platform>-<arch>` optional dependencies and
+loads the matching one at `require` time, script or no script — every
+platform `@relate/relate` publishes for has a prebuilt. bun ("Blocked 1
+postinstall"), pnpm 10+ ("Ignored build scripts: koffi") and deno
+("Ignored build scripts for packages") block dependency lifecycle
+scripts by default and print exactly that warning; `npm
+--ignore-scripts` skips it silently; Yarn Berry builds it by default.
+None of it reaches the client: install, `require` and query behave
+identically. Running the script anyway only matters when koffi must be
+built from source — a platform without a prebuilt, which for this
+client also has no `@relate/<platform>-<arch>` package (the `RELATE_LIB`
+case above). The spellings: `bun pm trust koffi`, `pnpm
+approve-builds` (or `pnpm.onlyBuiltDependencies: ["koffi"]`), `deno
+approve-scripts`, `npm rebuild koffi`.
 
 The Linux platform packages (`@relate/relate-linux-x64`,
 `@relate/relate-linux-arm64`) ship a glibc build that honors the CLI
@@ -202,7 +221,7 @@ relationship's `startId` / `endId` are `id(startNode(r))` /
 `id(endNode(r))` — all under the `Int64` policy. Prefer `elementId`
 (new code, stable identity); the numeric ids exist for driver providers
 that decide entity equality by `id()`. Byte
-arrays cross as a LIST of integers 0–255. A UUID crosses as kind `UUID`
+arrays cross as a `Uint8Array` (ADR-0915); a `Uint8Array` or `Buffer` parameter binds one. A UUID crosses as kind `UUID`
 (ADR-0747) whose value is the canonical hyphenated text — JavaScript has no
 stdlib UUID type, so the text is the value and the kind discriminates it
 from a STRING.
@@ -332,6 +351,17 @@ a statement (`Neo.TransientError.Transaction.Outdated`,
 
 See [`examples/typed_values.js`](examples/typed_values.js).
 
+## Query input limits (ADR-0257)
+
+Every statement passed to `query`, `queryAsync`, `classify` and `classifyAsync` is subject to two hard input limits, enforced in the engine's parser before planning or execution:
+
+- **Query text size: 4 MiB (4 194 304 bytes).** The cap counts the UTF-8 bytes of one statement's text and is checked before lexing: a text of exactly 4 194 304 bytes is accepted, 4 194 305 bytes is refused.
+- **Nesting depth: 500.** Parser nesting (parenthesized expressions, list and map literals, `NOT` and unary-minus chains, function arguments, `CASE`, subqueries and similar) is capped at 500 levels; the front-end lowering boundary enforces the same cap again. The enclosing clause occupies levels of the 500, so the deepest nesting that is accepted depends on the construct and on the clauses around it (between 497 and 501 of the construct itself, for example 499 nested parentheses in `RETURN`), and one level more is refused.
+
+A refused statement throws a `RelateError` (the same shape as any statement failure) with `code` `Neo.ClientError.Statement.SyntaxError`, `gqlStatus` `42N06`, `stage` `"compile"`, `kind` `"SyntaxError"`, `retryable` `false` and a `message` that names the exceeded limit. The process never aborts and the connection stays usable.
+
+The client enforces no size or depth cap of its own: the statement text goes to the C ABI unchanged and the engine's limits are the only ones.
+
 ## Lifecycle (close — the ABI's ownership rules)
 
 The ABI hands both handles to the caller; `close()` releases them.
@@ -440,7 +470,7 @@ not found: <name>`.
   `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration` and the
   message `query timed out after <N>s|<N>ms`; the connection stays usable.
   `0` clears the bound (the default: none); a negative or non-integer value
-  throws a client-side `RelateError`. Wraps `relate_conn_set_statement_timeout`.
+  throws a client-side `RelateError`. Wraps `relate_conn_set_statement_timeout`. The budget covers parsing and planning as well as execution (ADR-0979).
 
   ```js
   conn.setStatementTimeout(200);
@@ -504,6 +534,11 @@ them during marshalling):
   returned columns) or `"s"` (schema), the split per ADR-0332; any other value
   is an `ABI contract violated: query type ...` error. EXPLAIN
   and PROFILE report the wrapped statement's type without executing it.
+- `result.writeRouted` / `result.consume().writeRouted` (`boolean`) —
+  conservative write-routing flag (ADR-0937): `true` whenever the statement
+  routes through the write engine, including constant-false dead writes and
+  read-only `LOAD CSV` statements whose `queryType` is `"r"`. Check alongside
+  `queryType` when enforcing read-only gates.
 - `result.consume().elapsedMs` (`number`) — the engine-reported statement
   elapsed in wall-clock milliseconds (ADR-0221): parse, plan and run,
   measured once in the engine, excluding client-side marshalling.

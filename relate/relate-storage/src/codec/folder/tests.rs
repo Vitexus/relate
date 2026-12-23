@@ -17,10 +17,15 @@ use fixtures::*;
 
 mod check;
 mod fixtures;
+mod incremental;
 mod journal;
 mod patch;
 mod select;
 
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
 fn roundtrip(vfs: Arc<dyn Vfs>) {
     seed(&*vfs);
     let tap = Tap::new(vfs);
@@ -151,7 +156,9 @@ fn a_codec_error_aborts_the_checkpoint_with_the_folder_untouched() {
     crate::checkpoint(&target, &graph, None).unwrap();
     let sidecar = read_to_vec(&*vfs, ".relate/manifest.json").unwrap();
     graph.begin_write().unwrap();
-    graph.set_property_node(id_of(&graph, "Ada"), "age", Value::Int(36));
+    graph
+        .set_property_node(id_of(&graph, "Ada"), "age", Value::Int(36))
+        .unwrap();
     graph.commit_write();
     let err = crate::checkpoint(&target, &graph, None).unwrap_err();
     assert!(matches!(err, Error::CodecRefused { .. }), "{err:?}");
@@ -277,6 +284,10 @@ fn the_store_files_are_guarded_but_never_codec_data_or_patch_paths() {
 }
 
 #[test]
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
 fn the_ontology_locator_names_its_file_under_the_path_fold() {
     let vfs: Arc<dyn Vfs> = CaseInsensitive::new(Arc::new(MemoryVfs::new()));
     seed(&*vfs);
@@ -378,6 +389,10 @@ fn created_nodes_take_the_codec_key_and_keep_their_ids() {
 }
 
 #[test]
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
 fn journal_recovery_rolls_back_a_crashed_folder_checkpoint() {
     let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
     seed(&*vfs);
@@ -421,6 +436,10 @@ fn journal_recovery_rolls_back_a_crashed_folder_checkpoint() {
 /// never over the record: a crashed checkpoint that touched it rolls
 /// back to its old bytes, and so does a touched hidden file.
 #[test]
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
 fn root_files_named_like_journal_records_roll_back() {
     let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
     let old = [
@@ -531,6 +550,10 @@ fn a_load_into_a_fork_leaves_the_store_state_until_adopted() {
 /// sidecar holds no id under the host's — never on a store whose sidecar
 /// the host wrote.
 #[test]
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
 fn a_legacy_identity_is_asked_for_only_on_a_miss() {
     let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
     seed(&*vfs);
@@ -589,4 +612,102 @@ fn a_follower_prunes_its_pending_writes_past_the_published_checkpoint() {
     assert_eq!(pending(), 5, "an unmoved checkpoint changes nothing");
     published(9, 20);
     assert_eq!(pending(), 0);
+}
+
+#[test]
+fn refresh_folder_refreshes_cached_ontology_when_adopting_another_writers_manifest() {
+    use relate_core::tokens::WorkspaceCharge;
+    use relate_core::CancelToken;
+
+    let ontology_doc = |id: &str| {
+        format!(
+            "schema: https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json\nid: {id}\nversion: \"1\"\nnodes:\n  person:\n    label: Person\n    properties:\n      name: {{ type: STRING, key: true }}\n"
+        )
+    };
+
+    let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
+    seed(&*vfs);
+    atomic_write(&*vfs, "ontology.yaml", ontology_doc("ont-v1").as_bytes()).unwrap();
+
+    let writer_seen = Arc::new(Mutex::new(Vec::new()));
+    let writer = on_vfs(
+        Arc::clone(&vfs),
+        Arc::new(LineCodec::new().seeing(Arc::clone(&writer_seen))),
+    );
+    let written = open(&writer);
+    crate::checkpoint_at(&writer, &written, 1, 10, None, &[]).unwrap();
+
+    let follower_seen = Arc::new(Mutex::new(Vec::new()));
+    let follower = on_vfs(
+        Arc::clone(&vfs),
+        Arc::new(LineCodec::new().seeing(Arc::clone(&follower_seen))),
+    );
+    open(&follower);
+    follower_seen.lock().unwrap().clear();
+
+    atomic_write(&*vfs, "ontology.yaml", ontology_doc("ont-v2").as_bytes()).unwrap();
+    let writer2 = on_vfs(
+        Arc::clone(&vfs),
+        Arc::new(LineCodec::new().seeing(Arc::clone(&writer_seen))),
+    );
+    let written2 = open(&writer2);
+    crate::checkpoint_at(&writer2, &written2, 2, 20, None, &[]).unwrap();
+
+    follower
+        .follow_checkpoint(crate::published_checkpoint_lsn(&follower).unwrap())
+        .unwrap();
+    crate::check_folder_commit(
+        &follower,
+        &crate::PendingWrites {
+            nodes: &[],
+            rels: &[],
+            deleted: &[],
+        },
+        &CancelToken::new(),
+        &mut WorkspaceCharge::empty(),
+    )
+    .unwrap();
+    let seen = std::mem::take(&mut *follower_seen.lock().unwrap());
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0]["id"], "ont-v2");
+
+    vfs.remove_file("ontology.yaml").unwrap();
+    let writer3 = on_vfs(
+        Arc::clone(&vfs),
+        Arc::new(LineCodec::new().seeing(Arc::clone(&writer_seen))),
+    );
+    let written3 = open(&writer3);
+    crate::checkpoint_at(&writer3, &written3, 3, 30, None, &[]).unwrap();
+
+    follower.refresh_folder().unwrap();
+    crate::check_folder_commit(
+        &follower,
+        &crate::PendingWrites {
+            nodes: &[],
+            rels: &[],
+            deleted: &[],
+        },
+        &CancelToken::new(),
+        &mut WorkspaceCharge::empty(),
+    )
+    .unwrap();
+    assert!(follower_seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn rel_identity_roundtrips_and_rejects_legacy_shape() {
+    use super::identity::RelIdentity;
+
+    let encoded = RelIdentity::encode("Person/Ada \"1\"", "KNOWS,WELL", "Person/[Grace]", 3);
+    let parsed = RelIdentity::parse(&encoded).unwrap();
+    assert_eq!(
+        parsed,
+        RelIdentity {
+            start: "Person/Ada \"1\"".to_string(),
+            rel_type: "KNOWS,WELL".to_string(),
+            end: "Person/[Grace]".to_string(),
+            ordinal: 3,
+        }
+    );
+    assert_eq!(RelIdentity::parse("legacy\u{1}KNOWS\u{1}end\u{1}{}"), None);
 }

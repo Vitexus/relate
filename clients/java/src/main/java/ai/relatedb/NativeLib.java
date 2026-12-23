@@ -81,6 +81,7 @@ final class NativeLib {
         long relate_row_count(Pointer result);
         String relate_column_name(Pointer result, long col);
         String relate_result_query_type(Pointer result);
+        byte relate_result_is_write_routed(Pointer result);
         String relate_result_namespace(Pointer result);
         String relate_result_notifications(Pointer result);
         String relate_result_plan_json(Pointer result);
@@ -92,6 +93,7 @@ final class NativeLib {
         int relate_value_int(Pointer v, LongByReference out);
         int relate_value_float(Pointer v, DoubleByReference out);
         Pointer relate_value_string(Pointer v, LongByReference len);
+        int relate_value_bytes(Pointer v, PointerByReference data, LongByReference len);
         String relate_value_element_id(Pointer v);
         String relate_value_start_element_id(Pointer v);
         String relate_value_end_element_id(Pointer v);
@@ -128,6 +130,7 @@ final class NativeLib {
         int relate_params_put_int(Pointer p, String name, long v, PointerByReference errorJson);
         int relate_params_put_float(Pointer p, String name, double v, PointerByReference errorJson);
         int relate_params_put_string(Pointer p, String name, byte[] v, long len, PointerByReference errorJson);
+        int relate_params_put_bytes(Pointer p, String name, byte[] v, long len, PointerByReference errorJson);
         int relate_params_put_date(Pointer p, String name, long year, long month, long day,
                 PointerByReference errorJson);
         int relate_params_put_time(Pointer p, String name, long hour, long minute, long second,

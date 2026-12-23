@@ -10,6 +10,8 @@ use common::rows::{column_ints, run, run_with_params};
 use common::values::{int, params};
 
 const N: u64 = 400;
+/// Distinct keys of `k`: `(i * 7) % KEYS` over the fixture's rows.
+const KEYS: u64 = 50;
 
 /// `Ranked` carries a range index on `k`; `Plain` holds the same nodes with
 /// none (the differential oracle). Values repeat (eight nodes per key, so
@@ -23,7 +25,7 @@ fn seeded() -> relate::Connection {
     for label in ["Ranked", "Plain"] {
         run(
             &mut c,
-            &format!("UNWIND range(1, {N}) AS i CREATE (:{label} {{k: (i * 7) % 50, j: i}})"),
+            &format!("UNWIND range(1, {N}) AS i CREATE (:{label} {{k: (i * 7) % {KEYS}, j: i}})"),
         );
         run(
             &mut c,
@@ -42,7 +44,15 @@ fn pair(template: &str) -> (String, String) {
 }
 
 fn reads(c: &mut relate::Connection, query: &str) -> u64 {
-    let result = c.query(&format!("PROFILE {query}")).unwrap();
+    reads_with_params(c, query, params(&[]))
+}
+
+fn reads_with_params(
+    c: &mut relate::Connection,
+    query: &str,
+    args: std::collections::BTreeMap<String, relate::Value>,
+) -> u64 {
+    let result = run_with_params(c, &format!("PROFILE {query}"), args);
     tree_metric(plan(&result), |m| m.reads.node_reads)
 }
 
@@ -57,19 +67,34 @@ enum Reads {
     Any,
 }
 
-/// The indexed answer equals the unindexed oracle's, and the indexed run's
-/// node reads are what `reads_wanted` says.
+/// The indexed answer equals the unindexed oracle's — every column, in
+/// order — and the indexed run's node reads are what `reads_wanted` says.
 fn check(c: &mut relate::Connection, template: &str, reads_wanted: Reads) {
     let (ranked, plain) = pair(template);
-    let fast = column_ints(c, &ranked);
-    let oracle = column_ints(c, &plain);
-    assert_eq!(fast, oracle, "{template}");
-    let read = reads(c, &ranked);
+    check_pair(c, (&ranked, &plain), reads_wanted);
+}
+
+/// [`check`] over an explicit indexed/unindexed statement pair.
+fn check_pair(c: &mut relate::Connection, statements: (&str, &str), reads_wanted: Reads) {
+    check_pair_with(c, statements, params(&[]), reads_wanted);
+}
+
+/// [`check_pair`] with parameters bound.
+fn check_pair_with(
+    c: &mut relate::Connection,
+    (ranked, plain): (&str, &str),
+    args: std::collections::BTreeMap<String, relate::Value>,
+    reads_wanted: Reads,
+) {
+    let fast = run_with_params(c, ranked, args.clone()).rows;
+    let oracle = run_with_params(c, plain, args.clone()).rows;
+    assert_eq!(fast, oracle, "{ranked}");
+    let read = reads_with_params(c, ranked, args);
     match reads_wanted {
         Reads::AtMost(max) => {
-            assert!(read <= max, "{template}: {read} node reads, wanted ≤ {max}")
+            assert!(read <= max, "{ranked}: {read} node reads, wanted ≤ {max}")
         }
-        Reads::Scan => assert!(read >= N, "{template}: {read} node reads, wanted a scan"),
+        Reads::Scan => assert!(read >= N, "{ranked}: {read} node reads, wanted a scan"),
         Reads::Any => {}
     }
 }
@@ -308,5 +333,461 @@ fn syntactic_perturbations_serve_the_same_arm() {
         let result = run_with_params(&mut c, &format!("PROFILE {ranked}"), args.clone());
         let read = tree_metric(plan(&result), |m| m.reads.node_reads);
         assert!(read <= 40, "{template}: {read} node reads");
+    }
+}
+
+/// Direct property aliases in `ORDER BY` keep the ordered range-index walk
+/// (GitHub #1968), while computed aliases or unindexed aliased properties still
+/// decline cleanly to a scan.
+#[test]
+fn direct_property_alias_keeps_the_ordered_page() {
+    let mut c = seeded();
+    for (template, want) in [
+        (
+            "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN n.k AS val ORDER BY val LIMIT 5",
+            SMALL,
+        ),
+        (
+            "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN n.k AS val ORDER BY val DESC LIMIT 5",
+            SMALL,
+        ),
+        (
+            "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN n.k AS val ORDER BY val SKIP 3 LIMIT 5",
+            SMALL,
+        ),
+        (
+            "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN n.k AS val ORDER BY val DESC SKIP 3 LIMIT 5",
+            SMALL,
+        ),
+        (
+            "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN n.j, n.k AS val ORDER BY val LIMIT 5",
+            SMALL,
+        ),
+        (
+            "MATCH (n:LABEL) WHERE n.k IS NOT NULL WITH n.k AS val, n.j AS j ORDER BY val LIMIT 5 RETURN j",
+            SMALL,
+        ),
+        (
+            "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN -n.k AS val ORDER BY val LIMIT 5",
+            Reads::Scan,
+        ),
+        (
+            "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN n.k AS val ORDER BY val + 1 LIMIT 5",
+            Reads::Scan,
+        ),
+        (
+            "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN n.j AS k ORDER BY k LIMIT 5",
+            Reads::Scan,
+        ),
+    ] {
+        check(&mut c, template, want);
+    }
+}
+
+/// Secondary tie-breaker keys with aliases, shadowed node-variable aliases, and
+/// `id(n)` aliases all resolve cleanly to their underlying order basis.
+#[test]
+fn aliased_secondary_keys_and_id_alias_keep_ordered_page() {
+    let mut c = seeded();
+    for (template, want) in [
+        (
+            "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN n.k AS val, n.j AS j ORDER BY val, j DESC SKIP 3 LIMIT 5",
+            SMALL,
+        ),
+        (
+            "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN n.k AS val, n.j ORDER BY val DESC, n.j ASC LIMIT 5",
+            SMALL,
+        ),
+        (
+            "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN n.j AS n, n.k AS val ORDER BY val, n LIMIT 5",
+            SMALL,
+        ),
+        (
+            "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN n.j AS n, n.k AS val ORDER BY val, n + 1 LIMIT 5",
+            Reads::Scan,
+        ),
+    ] {
+        check(&mut c, template, want);
+    }
+    // `id(n) AS nid` resolves to `OrderBasis::Id` and uses the chunked id walk.
+    for (aliased, direct) in [
+        (
+            "MATCH (n:Ranked) RETURN id(n) AS nid ORDER BY nid LIMIT 5",
+            "MATCH (n:Ranked) RETURN id(n) ORDER BY id(n) LIMIT 5",
+        ),
+        (
+            "MATCH (n:Ranked) RETURN id(n) AS nid ORDER BY nid DESC LIMIT 5",
+            "MATCH (n:Ranked) RETURN id(n) ORDER BY id(n) DESC LIMIT 5",
+        ),
+    ] {
+        assert_eq!(
+            column_ints(&mut c, aliased),
+            column_ints(&mut c, direct),
+            "{aliased}"
+        );
+        let read = reads(&mut c, aliased);
+        assert!(read <= 64, "{aliased}: {read} node reads, wanted ≤ 64");
+    }
+}
+
+/// Strict deep-page cursor bounds (`>`, `<`, mirrored, `$param`) start the
+/// ordered walk at the cursor instead of scanning from the index's far end
+/// (GitHub #1976); a fractional bound on an integer index still answers
+/// identically to the unindexed oracle.
+#[test]
+fn an_ordered_page_starts_after_the_strict_property_bound() {
+    let mut c = seeded();
+    for template in [
+        "MATCH (n:LABEL) WHERE n.k > 45 RETURN n.j ORDER BY n.k LIMIT 5",
+        "MATCH (n:LABEL) WHERE 45 < n.k RETURN n.j ORDER BY n.k LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k < 4 RETURN n.j ORDER BY n.k DESC LIMIT 5",
+        "MATCH (n:LABEL) WHERE 4 > n.k RETURN n.j ORDER BY n.k DESC LIMIT 5",
+    ] {
+        check(&mut c, template, SMALL);
+    }
+    for (template, cursor) in [
+        (
+            "MATCH (n:LABEL) WHERE n.k > $cursor RETURN n.j ORDER BY n.k LIMIT 5",
+            45,
+        ),
+        (
+            "MATCH (n:LABEL) WHERE n.k < $cursor RETURN n.j ORDER BY n.k DESC LIMIT 5",
+            4,
+        ),
+    ] {
+        let (ranked, plain) = pair(template);
+        let args = params(&[("cursor", int(cursor))]);
+        let fast = run_with_params(&mut c, &ranked, args.clone());
+        let oracle = run_with_params(&mut c, &plain, args.clone());
+        assert_eq!(fast.rows, oracle.rows, "{template}");
+        let profiled = run_with_params(&mut c, &format!("PROFILE {ranked}"), args);
+        let read = tree_metric(plan(&profiled), |m| m.reads.node_reads);
+        assert!(read <= 40, "{template}: {read} node reads");
+    }
+    // Fractional bound against an integer index must not skip key 46.
+    check(
+        &mut c,
+        "MATCH (n:LABEL) WHERE n.k > 45.5 RETURN n.j ORDER BY n.k LIMIT 5",
+        Reads::Any,
+    );
+}
+
+/// Inclusive (`>=`, `<=`), mirrored inclusive, and equality (`=`) bounds also
+/// seed the ordered walk directly at the boundary bucket without dropping exact
+/// boundary matches.
+#[test]
+fn an_ordered_page_starts_at_inclusive_and_equality_bounds() {
+    let mut c = seeded();
+    for template in [
+        "MATCH (n:LABEL) WHERE n.k >= 45 RETURN n.j ORDER BY n.k LIMIT 5",
+        "MATCH (n:LABEL) WHERE 45 <= n.k RETURN n.j ORDER BY n.k LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k <= 4 RETURN n.j ORDER BY n.k DESC LIMIT 5",
+        "MATCH (n:LABEL) WHERE 4 >= n.k RETURN n.j ORDER BY n.k DESC LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k = 45 RETURN n.j ORDER BY n.k LIMIT 5",
+        "MATCH (n:LABEL) WHERE 45 = n.k RETURN n.j ORDER BY n.k DESC LIMIT 5",
+    ] {
+        check(&mut c, template, SMALL);
+    }
+    for (template, cursor) in [
+        (
+            "MATCH (n:LABEL) WHERE n.k >= $cursor RETURN n.j ORDER BY n.k LIMIT 5",
+            45,
+        ),
+        (
+            "MATCH (n:LABEL) WHERE n.k <= $cursor RETURN n.j ORDER BY n.k DESC LIMIT 5",
+            4,
+        ),
+    ] {
+        let (ranked, plain) = pair(template);
+        let args = params(&[("cursor", int(cursor))]);
+        let fast = run_with_params(&mut c, &ranked, args.clone());
+        let oracle = run_with_params(&mut c, &plain, args.clone());
+        assert_eq!(fast.rows, oracle.rows, "{template}");
+        let profiled = run_with_params(&mut c, &format!("PROFILE {ranked}"), args);
+        let read = tree_metric(plan(&profiled), |m| m.reads.node_reads);
+        assert!(read <= 40, "{template}: {read} node reads");
+    }
+}
+
+/// Compound `WHERE` clauses pick the tightest starting bound (`Exclusive` beats
+/// `Inclusive` on equal keys), compose with aliased `ORDER BY`, and decline
+/// cursor seeding whenever another conjunct could raise on a skipped row.
+#[test]
+fn compound_where_picks_tightest_cursor_and_preserves_errors() {
+    let mut c = seeded();
+    for template in [
+        "MATCH (n:LABEL) WHERE n.k > 45 AND n.j > 0 RETURN n.j ORDER BY n.k LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k >= 10 AND n.k > 45 RETURN n.j ORDER BY n.k LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k >= 45 AND n.k > 45 RETURN n.j ORDER BY n.k LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k <= 40 AND n.k < 4 RETURN n.j ORDER BY n.k DESC LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k <= 4 AND n.k < 4 RETURN n.j ORDER BY n.k DESC LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k >= 45 AND n.k <= 48 RETURN n.j ORDER BY n.k LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k >= 1 AND n.k <= 4 RETURN n.j ORDER BY n.k DESC LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k > 45 RETURN n.k AS val, n.j AS j ORDER BY val, j LIMIT 5",
+    ] {
+        check(&mut c, template, SMALL);
+    }
+
+    // A fallible sibling conjunct still raises when evaluated on matching rows.
+    run(&mut c, "CREATE (:Ranked {k: 46, j: 0})");
+    let err =
+        c.query("MATCH (n:Ranked) WHERE 1 / n.j > 0 AND n.k > 45 RETURN n.j ORDER BY n.k LIMIT 5");
+    assert!(
+        err.is_err(),
+        "fallible sibling conjunct must still raise on matching rows"
+    );
+}
+
+/// String range indexes also support deep-page cursor seeding (strict,
+/// inclusive, mirrored, parameterized, compound `WHERE`, and aliased `ORDER BY`)
+/// and safely decline cross-variant bounds.
+#[test]
+fn string_range_index_supports_deep_cursor_pages() {
+    let mut c = common::fixtures::connection();
+    run(
+        &mut c,
+        "CREATE RANGE INDEX str_ranked_s FOR (n:StrRanked) ON (n.s)",
+    );
+    for label in ["StrRanked", "StrPlain"] {
+        run(
+            &mut c,
+            &format!(
+                "UNWIND range(1, {N}) AS i \
+                 WITH i, (i * 7) % 50 AS b \
+                 CREATE (:{label} {{s: CASE WHEN b < 10 THEN 'k0' + toString(b) ELSE 'k' + toString(b) END, j: i}})"
+            ),
+        );
+        run(
+            &mut c,
+            &format!("UNWIND range(1, 5) AS i CREATE (:{label} {{j: -i}})"),
+        );
+    }
+    let check_str = |c: &mut relate::Connection, template: &str, max_reads: Option<u64>| {
+        let ranked = template.replace("LABEL", "StrRanked");
+        let plain = template.replace("LABEL", "StrPlain");
+        let fast = column_ints(c, &ranked);
+        let oracle = column_ints(c, &plain);
+        assert_eq!(fast, oracle, "{template}");
+        if let Some(max) = max_reads {
+            let read = reads(c, &ranked);
+            assert!(read <= max, "{template}: {read} node reads, wanted ≤ {max}");
+        }
+    };
+    for template in [
+        "MATCH (n:LABEL) WHERE n.s > 'k45' RETURN n.j ORDER BY n.s LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.s >= 'k45' RETURN n.j ORDER BY n.s LIMIT 5",
+        "MATCH (n:LABEL) WHERE 'k45' < n.s RETURN n.j ORDER BY n.s LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.s < 'k04' RETURN n.j ORDER BY n.s DESC LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.s <= 'k04' RETURN n.j ORDER BY n.s DESC LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.s > 'k45' AND n.j > 0 RETURN n.j, n.s AS tag ORDER BY tag LIMIT 5",
+    ] {
+        check_str(&mut c, template, Some(40));
+    }
+    // Cross-variant bound (Int bound on String index) must still match the oracle.
+    check_str(
+        &mut c,
+        "MATCH (n:LABEL) WHERE n.s > 45 RETURN n.j ORDER BY n.s LIMIT 5",
+        None,
+    );
+}
+
+/// One live representative per key: a facet page of `s + k` keys reads
+/// `s + k` nodes, not the eight members of each key nor the label (ADR-0956).
+const FACET: Reads = Reads::AtMost(12);
+
+/// A stale first posting rechecks that key's other members (eight per key
+/// here), so a page across a few superseded keys reads a few buckets, still
+/// far short of the label.
+const STALE_FACET: Reads = Reads::AtMost(60);
+
+#[test]
+fn a_distinct_facet_page_reads_one_node_per_key() {
+    let mut c = seeded();
+    for template in [
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY v LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY v DESC LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY v DESC SKIP 2 LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k ORDER BY n.k LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k ORDER BY n.k SKIP 3 LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL AND n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY v LIMIT 5",
+        "MATCH (n:LABEL WHERE n.k IS NOT NULL) RETURN DISTINCT n.k AS v ORDER BY v LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY v LIMIT 1",
+    ] {
+        check(&mut c, template, FACET);
+    }
+    let (ranked, plain) = pair(
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY v SKIP $s LIMIT $n",
+    );
+    let args = params(&[("s", int(2)), ("n", int(5))]);
+    check_pair_with(&mut c, (&ranked, &plain), args, FACET);
+}
+
+/// A page that outruns the keys answers every key and reads one node per key.
+#[test]
+fn a_facet_page_past_the_keys_reads_each_key_once() {
+    let mut c = seeded();
+    for page in ["LIMIT 1000", "SKIP 45 LIMIT 100", "SKIP 100 LIMIT 5"] {
+        check(
+            &mut c,
+            &format!(
+                "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY v {page}"
+            ),
+            Reads::AtMost(KEYS),
+        );
+    }
+    check(
+        &mut c,
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY v LIMIT 0",
+        Reads::Any,
+    );
+}
+
+/// Superseded postings never make a key appear: a key whose every member
+/// moved or died is skipped, a key whose first posting died is answered by a
+/// surviving member, and a moved value shows under its new key only.
+#[test]
+fn a_stale_posting_never_surfaces_a_key() {
+    let mut c = seeded();
+    // Key 4 keeps only its highest-id member, so its first posting is dead.
+    let survivor = (1..=N).filter(|i| (i * 7) % KEYS == 4).max().unwrap();
+    for label in ["Ranked", "Plain"] {
+        run(&mut c, &format!("MATCH (n:{label}) WHERE n.k = 1 DELETE n"));
+        run(
+            &mut c,
+            &format!("MATCH (n:{label}) WHERE n.k = 2 SET n.k = 53"),
+        );
+        run(
+            &mut c,
+            &format!("MATCH (n:{label}) WHERE n.k = 4 AND n.j <> {survivor} DELETE n"),
+        );
+        run(
+            &mut c,
+            &format!("MATCH (n:{label}) WHERE n.k = 6 REMOVE n.k"),
+        );
+    }
+    for order in ["v", "v DESC"] {
+        check(
+            &mut c,
+            &format!(
+                "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY {order} LIMIT 6"
+            ),
+            STALE_FACET,
+        );
+        check(
+            &mut c,
+            &format!(
+                "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY {order} SKIP 2 LIMIT 3"
+            ),
+            STALE_FACET,
+        );
+    }
+}
+
+/// An integral `Float` shares its `Int` key: the key's representative is the
+/// lowest-id member, as the id-ordered scan meets it, so the value shown
+/// (`77.0` or `7`) is the scan's.
+#[test]
+fn an_integral_float_under_an_int_key_shows_the_scans_value() {
+    let mut c = seeded();
+    for label in ["Ranked", "Plain"] {
+        run(&mut c, &format!("CREATE (:{label} {{k: 77.0, j: 1001}})"));
+        run(&mut c, &format!("CREATE (:{label} {{k: 77, j: 1002}})"));
+        run(&mut c, &format!("CREATE (:{label} {{k: 7.0, j: 1003}})"));
+    }
+    for order in ["v", "v DESC"] {
+        check(
+            &mut c,
+            &format!(
+                "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY {order} LIMIT 9"
+            ),
+            Reads::AtMost(12),
+        );
+    }
+}
+
+/// Every shape the facet read does not prove keeps the scan, and answers as
+/// the unindexed plan does.
+#[test]
+fn shapes_the_facet_read_does_not_prove_keep_the_scan() {
+    let mut c = seeded();
+    for template in [
+        // A residual predicate could reject a key's representative only.
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL AND n.j > 390 RETURN DISTINCT n.k AS v ORDER BY v LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k > 10 RETURN DISTINCT n.k AS v ORDER BY v LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL AND n.j <> 3 RETURN DISTINCT n.k AS v ORDER BY v DESC LIMIT 5",
+        // Another item, another key, a `WITH`, or no page.
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v, n.j AS j ORDER BY v, j LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY v, v DESC LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL WITH DISTINCT n.k AS v ORDER BY v LIMIT 5 RETURN v",
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY v",
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k + 0 AS v ORDER BY v LIMIT 5",
+        // Nulls are keys of an unguarded DISTINCT: the index posts none.
+        "MATCH (n:LABEL) RETURN DISTINCT n.k AS v ORDER BY v LIMIT 51",
+    ] {
+        check(&mut c, template, Reads::Scan);
+    }
+    // The same shape without DISTINCT repeats each key.
+    check(
+        &mut c,
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN n.k AS v ORDER BY v LIMIT 10",
+        SMALL,
+    );
+}
+
+/// A column that mixes key families is not an index the facet read may walk.
+#[test]
+fn a_mixed_column_scans() {
+    let mut c = seeded();
+    for label in ["Ranked", "Plain"] {
+        run(&mut c, &format!("CREATE (:{label} {{k: 2.5, j: 1000}})"));
+    }
+    check(
+        &mut c,
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY v LIMIT 5",
+        Reads::Scan,
+    );
+}
+
+/// A view holding its own writes is not the committed base: it scans, and
+/// reads them.
+#[test]
+fn a_transaction_reads_its_own_writes_under_a_facet_page() {
+    let mut c = seeded();
+    c.begin().unwrap();
+    run(&mut c, "CREATE (:Ranked {k: -1, j: 9999})");
+    let rows = run(
+        &mut c,
+        "MATCH (n:Ranked) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY v LIMIT 2",
+    );
+    assert_eq!(common::rows::first_column_ints(&rows), vec![-1, 0]);
+    c.rollback().unwrap();
+}
+
+/// String keys serve the facet read the same way.
+#[test]
+fn a_string_facet_page_reads_one_node_per_key() {
+    let mut c = common::fixtures::connection();
+    run(
+        &mut c,
+        "CREATE RANGE INDEX tag_ranked FOR (n:TagRanked) ON (n.s)",
+    );
+    for label in ["TagRanked", "TagPlain"] {
+        run(
+            &mut c,
+            &format!("UNWIND range(1, {N}) AS i CREATE (:{label} {{s: 'k' + toString(i % 40)}})"),
+        );
+    }
+    for order in ["v", "v DESC"] {
+        let template = format!(
+            "MATCH (n:LABEL) WHERE n.s IS NOT NULL RETURN DISTINCT n.s AS v ORDER BY {order} SKIP 1 LIMIT 4"
+        );
+        check_pair(
+            &mut c,
+            (
+                &template.replace("LABEL", "TagRanked"),
+                &template.replace("LABEL", "TagPlain"),
+            ),
+            FACET,
+        );
     }
 }

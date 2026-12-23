@@ -312,20 +312,23 @@ try {
     # writes it, this installer refuses to overwrite that binary, and the
     # refusal body is the CLI's own sentence. One fixture per case through
     # the harness factory, so no case inherits another's marker mutation.
-    $pm = New-PackageManagedInstall (Join-Path $Sandbox 'pm-scoop') `
-        '{"manager": "scoop", "upgrade": "scoop update relate"}'
+    # The sentences and the declaring marker's fields come from the one
+    # fixture the CLI's own test and install.sh's test read too.
+    $refusals = Read-RefusalFixture $Root
+    $pm = New-PackageManagedInstall (Join-Path $Sandbox 'pm-declared') `
+        (@{ manager = $refusals.manager; upgrade = $refusals.upgrade } | ConvertTo-Json -Compress)
     $run = Invoke-InstallCase (Get-DefaultRelease) @{ LOCALAPPDATA = $pm.Root }
     Test-Check 'package-managed: the installer refuses' ($null -ne $run.Error)
     Test-Check 'package-managed: the refusal names the package command' `
-        ($null -ne $run.Error -and $run.Error.Contains('relate was installed by scoop; upgrade it with: scoop update relate'))
+        ($null -ne $run.Error -and $run.Error.Contains($refusals.declared))
     Test-Check 'package-managed: refused before any request' ($run.Calls.Count -eq 0)
     Test-Check 'package-managed: the package binary is untouched' `
         ((Get-FileHash -LiteralPath $pm.Exe).Hash -eq $pm.Hash)
 
-    $pmBad = New-PackageManagedInstall (Join-Path $Sandbox 'pm-malformed') '{"manager": "scoop"}'
+    $pmBad = New-PackageManagedInstall (Join-Path $Sandbox 'pm-malformed') (@{ manager = $refusals.manager } | ConvertTo-Json -Compress)
     $run = Invoke-InstallCase (Get-DefaultRelease) @{ LOCALAPPDATA = $pmBad.Root }
     Test-Check 'package-managed: a malformed marker still refuses' `
-        ($null -ne $run.Error -and $run.Error.Contains('is package-managed; marker'))
+        ($null -ne $run.Error -and $run.Error.Contains($refusals.malformed_prefix))
 
     $pmFree = New-PackageManagedInstall (Join-Path $Sandbox 'pm-unmanaged')
     $run = Invoke-InstallCase (Get-DefaultRelease) @{ LOCALAPPDATA = $pmFree.Root }
@@ -336,6 +339,61 @@ try {
     $probe = $null
     try { $probe = & $realHostArch } catch { $probe = $_.Exception.Message }
     Test-Check "platform probe: this Windows host maps to a release architecture (got: $probe)" ($probe -ceq 'amd64')
+
+    # --- 13. The module path a PowerShell 7 terminal passes down ---------------
+
+    # Windows PowerShell 5.1 started from a pwsh terminal inherits pwsh's
+    # PSModulePath and then cannot find Get-FileHash. The installer's checksum
+    # helper must not need it. The child is a real powershell.exe run with the
+    # PSModulePath a real pwsh reports, never one this test makes up; the first
+    # check proves the child reproduces the failure, so the second one bites.
+    $pwshExe = Get-Command pwsh -ErrorAction SilentlyContinue
+    $winPsExe = Get-Command powershell.exe -ErrorAction SilentlyContinue
+    if ($pwshExe -and $winPsExe) {
+        # A fresh pwsh builds its own PSModulePath; started from this host's
+        # environment it would inherit whatever this shell carries (under
+        # Windows PowerShell 5.1 or pwsh 7 alike), so start it from a clean one.
+        $hostModulePath = $env:PSModulePath
+        try {
+            Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+            $inheritedModulePath = (& $pwshExe.Source -NoProfile -Command '[Console]::Out.Write($env:PSModulePath)')
+        } finally {
+            $env:PSModulePath = $hostModulePath
+        }
+        $defsPath = Join-Path $Sandbox 'install-definitions.ps1'
+        [IO.File]::WriteAllText($defsPath, ($installerLines[0..($entry - 1)] -join "`n"))
+        $probeFile = Join-Path $Sandbox 'sha-probe.bin'
+        [IO.File]::WriteAllBytes($probeFile, [byte[]](1, 2, 3, 4))
+        $childPath = Join-Path $Sandbox 'child-sha.ps1'
+        [IO.File]::WriteAllText($childPath, @'
+param($Defs, $File)
+. $Defs
+'HASFILEHASH=' + [bool](Get-Command Get-FileHash -ErrorAction SilentlyContinue)
+'SHA=' + (Get-RelateFileSha256 -Path $File)
+'@)
+        $savedModulePath = $env:PSModulePath
+        try {
+            $env:PSModulePath = $inheritedModulePath
+            $childOut = @(& $winPsExe.Source -NoProfile -ExecutionPolicy Bypass -File $childPath $defsPath $probeFile)
+        } finally {
+            $env:PSModulePath = $savedModulePath
+        }
+        $childLines = @($childOut | ForEach-Object { "$_" })
+        # Whether the child lacks Get-FileHash depends on the host shell: pwsh
+        # 7's own default path already carries the Windows PowerShell module
+        # directory, so a 5.1 child started from a pwsh 7 host can still find
+        # it. Assert the reproduction where it holds (the 5.1 host step) and
+        # say so where it does not; the helper check below runs everywhere.
+        if ($childLines -contains 'HASFILEHASH=False') {
+            Test-Check 'inherited pwsh module path: Windows PowerShell 5.1 started with it has no Get-FileHash (the failure is reproduced)' $true
+        } elseif ($PSVersionTable.PSVersion.Major -ge 6) {
+            Write-Output '# inherited pwsh module path: not reproduced from a pwsh 7 host (its default path carries the Windows PowerShell modules); the helper check below still runs'
+        } else {
+            Test-Check 'inherited pwsh module path: Windows PowerShell 5.1 started with it has no Get-FileHash (the failure is reproduced)' $false
+        }
+        Test-Check 'inherited pwsh module path: the installer computes the same SHA-256 without Get-FileHash' `
+            ($childLines -contains ('SHA=' + (Get-RelateFileSha256 -Path $probeFile)))
+    }
 } finally {
     Remove-Item -LiteralPath $Sandbox -Recurse -Force -ErrorAction SilentlyContinue
 }

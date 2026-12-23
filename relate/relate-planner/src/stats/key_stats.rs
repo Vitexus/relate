@@ -207,12 +207,12 @@ mod tests {
     use std::sync::Arc;
 
     use relate_ir::Expr;
-    use relate_names::{NamedToken, SmallName, Token};
+    use relate_names::{NamedToken, PropKeyId, SmallName, Token};
 
     use crate::stats::memo::StatsMemo;
     use crate::stats::{ContainsCount, NoPatternStats, PatternStats};
 
-    fn named(name: &str) -> NamedToken {
+    fn named<K>(name: &str) -> NamedToken<K> {
         (SmallName::from_name(name), Token::Unresolved)
     }
 
@@ -225,26 +225,40 @@ mod tests {
     }
 
     impl PatternStats for Fake {
-        fn label_rows(&self, _: &NamedToken) -> Option<u64> {
+        fn label_rows(&self, _: &NamedToken<relate_names::LabelId>) -> Option<u64> {
             None
         }
-        fn equality_rows(&self, _: &NamedToken, _: &NamedToken, _: &Expr) -> Option<u64> {
+        fn equality_rows(
+            &self,
+            _: &NamedToken<relate_names::LabelId>,
+            _: &NamedToken<PropKeyId>,
+            _: &Expr,
+        ) -> Option<u64> {
             None
         }
-        fn contains_rows(&self, _: &NamedToken, _: &NamedToken, _: &Expr) -> Option<ContainsCount> {
+        fn contains_rows(
+            &self,
+            _: &NamedToken<relate_names::LabelId>,
+            _: &NamedToken<PropKeyId>,
+            _: &Expr,
+        ) -> Option<ContainsCount> {
             None
         }
-        fn rel_type_rows(&self, _: &NamedToken) -> Option<u64> {
+        fn rel_type_rows(&self, _: &NamedToken<relate_names::RelTypeId>) -> Option<u64> {
             None
         }
-        fn key_stats(&self, _: &NamedToken, _: &NamedToken) -> Option<Arc<KeyStats>> {
+        fn key_stats(
+            &self,
+            _: &NamedToken<relate_names::LabelId>,
+            _: &NamedToken<PropKeyId>,
+        ) -> Option<Arc<KeyStats>> {
             self.key_calls.set(self.key_calls.get() + 1);
             self.built.then(|| Arc::new(stats(10, 5, Vec::new())))
         }
         fn equality_estimate(
             &self,
-            _: &NamedToken,
-            _: &NamedToken,
+            _: &NamedToken<relate_names::LabelId>,
+            _: &NamedToken<PropKeyId>,
             _: &Expr,
         ) -> Option<RowEstimate> {
             self.estimate_calls.set(self.estimate_calls.get() + 1);

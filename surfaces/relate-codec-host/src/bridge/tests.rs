@@ -1,44 +1,11 @@
 use std::time::Instant;
 
 use super::*;
-use crate::testkit::{codec_child_as, codec_manifest, codec_with_script, install_package, load};
-use relate::folder_codec::{CodecGraph, CodecSettings, EncodeGraph, FolderPatch, RefusalPoint};
-
-/// One decode call through the bridge, its graph.
-fn decode(
-    bridge: &CodecBridge,
-    files: &[FolderFile],
-    ontology: Option<&CodecOntology>,
-) -> Result<CodecGraph, FolderCodecError> {
-    bridge
-        .decode(DecodeInput {
-            files,
-            ontology,
-            state: &CodecState::default(),
-            value_encoding: 0,
-        })
-        .map(|decoded| decoded.graph)
-}
-
-/// One encode call through the bridge, its patch.
-fn encode(
-    bridge: &CodecBridge,
-    files: &[FolderFile],
-    graph: &EncodeGraph,
-    ontology: Option<&CodecOntology>,
-) -> Result<FolderPatch, FolderCodecError> {
-    bridge
-        .encode(EncodeInput {
-            files,
-            graph,
-            ontology,
-            state: &CodecState::default(),
-            vector_properties: &Default::default(),
-        })
-        .map(|encoded| encoded.patch)
-}
-
-const FAST: Duration = Duration::from_secs(10);
+use crate::testkit::{
+    codec_child_as, codec_manifest, codec_with_script, decode, encode, install_package, load,
+    names_codec_info, stub_child, FAST,
+};
+use relate::folder_codec::{CodecError, CodecSettings, EncodeGraph, FolderPatch, RefusalPoint};
 
 /// [`codec_child_as`] answering the manifest's own version.
 fn codec_child(name: &str, body: &str) -> String {
@@ -175,26 +142,20 @@ fn a_transport_failure_is_not_a_codec_refusal() {
     );
 }
 
-/// A codec child serving calls until its input closes: `initialize`
-/// once, then every `decode` answered with a node keyed by the call's
-/// ordinal in this process and whether the request carried an ontology.
 fn serving_child(wants_ontology: bool) -> String {
-    let wants = if wants_ontology {
-        r#","wantsOntology":true"#
-    } else {
-        ""
+    let info = CodecInfo {
+        wants_ontology,
+        ..names_codec_info()
     };
-    format!(
-        r#"read -r line
-echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocol":"relate-codec/1","codec":{{"name":"names-codec","version":"0.3.0","fileExtensions":["names"]{wants}}}}}}}'
-n=0
+    stub_child(
+        &info,
+        r#"n=0
 while read -r line; do
   n=$((n + 1))
   id=$((n + 1))
   case "$line" in *'"ontology"'*) o=yes ;; *) o=no ;; esac
-  printf '{{"jsonrpc":"2.0","id":%s,"result":{{"nodes":[{{"key":"%s-%s","labels":[],"props":{{}}}}],"rels":[]}}}}\n' "$id" "$n" "$o"
-done
-"#
+  printf '{"jsonrpc":"2.0","id":%s,"result":{"nodes":[{"key":"%s-%s","labels":[],"props":{}}],"rels":[]}}\n' "$id" "$n" "$o"
+done"#,
     )
 }
 
@@ -230,11 +191,10 @@ fn an_opted_in_codec_receives_the_ontology_on_the_wire() {
 
 /// Wait for the store's session child to exit after its one call.
 fn wait_until_child_exits(bridge: &CodecBridge) {
-    let started = Instant::now();
-    while bridge.session_usable() {
-        assert!(started.elapsed() < FAST, "the child exits after one call");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    crate::testkit::wait_until(
+        || !bridge.session_usable(),
+        "the child exits after one call",
+    );
 }
 
 #[test]
@@ -298,7 +258,7 @@ echo '{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"two people share
         FolderCodecError::Codec(refusal) => {
             assert_eq!(refusal, CodecError::unsupported("two people share a key"))
         }
-        other => panic!("a typed refusal, got {other}"),
+        other @ FolderCodecError::Transport(_) => panic!("a typed refusal, got {other}"),
     }
 
     let (_tmp, entry) = codec_with_script(
@@ -347,20 +307,16 @@ fn a_child_that_dies_mid_call_keeps_its_stderr_out_of_the_error() {
 
 #[test]
 fn a_silent_child_fails_at_the_deadline_and_is_reaped() {
+    // The one deadline bounds the child's `initialize` answer as well as the
+    // silent call under test, so it must outlast a loaded host's process
+    // start (a 500 ms one let `connect` itself time out under load) while the
+    // silence it asserts still ends the call well before the child's sleep.
+    const DEADLINE: Duration = Duration::from_secs(3);
     let (_tmp, entry) = installed_codec("sleep 30");
-    let bridge = CodecBridge::connect(
-        &entry,
-        None,
-        CodecSettings::default(),
-        Duration::from_millis(500),
-    )
-    .unwrap();
+    let bridge = CodecBridge::connect(&entry, None, CodecSettings::default(), DEADLINE).unwrap();
     let started = Instant::now();
     let err = decode(&bridge, &files(), None).unwrap_err().to_string();
-    assert!(
-        err.contains("did not answer 'decode' within 500ms"),
-        "{err}"
-    );
+    assert!(err.contains("did not answer 'decode' within 3s"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 
@@ -547,14 +503,8 @@ fn a_respawn_of_a_changed_executable_is_refused_by_its_pin() {
     assert!(err.contains("not the pinned"), "{err}");
 }
 
-/// A codec answering `initialize` with `codec` members beyond its identity.
-fn declaring(members: &str) -> String {
-    format!(
-        r#"read -r line
-echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocol":"relate-codec/1","codec":{{"name":"names-codec","version":"0.3.0","fileExtensions":["names"],{members}}}}}}}'
-read -r line || exit 0
-"#
-    )
+fn declaring(info: &CodecInfo) -> String {
+    stub_child(info, "read -r line || exit 0")
 }
 
 #[test]
@@ -566,8 +516,10 @@ fn a_view_file_name_the_store_could_lose_a_file_to_refuses_the_handshake() {
         ("RELATE.yaml", "it names a store-reserved file"),
         ("ontology.json", "it names a store-reserved file"),
     ] {
-        let (_tmp, entry) =
-            codec_with_script(&declaring(&format!(r#""viewFileNames":["{name}"]"#)));
+        let (_tmp, entry) = codec_with_script(&declaring(&CodecInfo {
+            view_file_names: vec![name.into()],
+            ..names_codec_info()
+        }));
         let err = CodecBridge::connect(&entry, None, CodecSettings::default(), FAST).unwrap_err();
         assert!(
             matches!(&err, ConnectError::Failed(message)
@@ -575,7 +527,10 @@ fn a_view_file_name_the_store_could_lose_a_file_to_refuses_the_handshake() {
             "{name:?}: {err:?}"
         );
     }
-    let (_tmp, entry) = codec_with_script(&declaring(r#""viewFileNames":["index.names"]"#));
+    let (_tmp, entry) = codec_with_script(&declaring(&CodecInfo {
+        view_file_names: vec!["index.names".into()],
+        ..names_codec_info()
+    }));
     let bridge = CodecBridge::connect(&entry, None, CodecSettings::default(), FAST).unwrap();
     assert_eq!(bridge.info().view_file_names, ["index.names"]);
 }
@@ -585,7 +540,10 @@ fn hidden_files_are_walked_only_when_the_codec_opts_in() {
     let (_tmp, entry) = installed_codec("exit 0");
     let bridge = CodecBridge::connect(&entry, None, CodecSettings::default(), FAST).unwrap();
     assert!(!bridge.info().walks_hidden_files);
-    let (_tmp, entry) = codec_with_script(&declaring(r#""walksHiddenFiles":true"#));
+    let (_tmp, entry) = codec_with_script(&declaring(&CodecInfo {
+        walks_hidden_files: true,
+        ..names_codec_info()
+    }));
     let bridge = CodecBridge::connect(&entry, None, CodecSettings::default(), FAST).unwrap();
     assert!(bridge.info().walks_hidden_files);
 }

@@ -92,7 +92,7 @@ in the MCP parameter path.
 
 **Row count (ADR-0880).** `read_cypher` and `write_cypher` return at most the server's cap: 100 rows or 64 KiB of rendered row JSON, whichever binds first (at least one row is always kept). A cut result carries `"truncated": true` and `"rowCap": {"kept": N, "total": M}` in the envelope — `"by": "bytes"` is added when the byte budget cut it — so a capped result never reads as complete. A result within the cap carries neither key. The cap bounds the returned rows only: aggregates and ordering are computed over every row, a write's effect applies in full (only its `RETURN` rows are cut), and a plan is never cut. Set the server's bounds with `relate serve --mcp … --max-rows N --max-output-bytes N` (env `RELATE_MAX_ROWS`, `RELATE_MAX_OUTPUT_BYTES`; `0` lifts a bound; embedders set `McpServerConfig::result_cap`). Both cypher tools take an optional `max_rows` argument (a positive integer) that can only lower the row bound for that call — never raise it. Page past a cap with `SKIP`/`LIMIT`, and use `timeout_seconds` to bound run time.
 
-**Byte arrays (ADR-0327).** The engine's statement-scoped byte array enters only through Bolt or a Rust `Value::Bytes` parameter, never through this surface's own parameters. A result value holding one renders as a list of integers 0–255 (the `value_to_cypher` crossing) and its column stamps `BINARY`; byte arrays cannot be stored as properties.
+**Byte arrays (ADR-0915).** The engine's byte array enters only through Bolt or a Rust `Value::Bytes` parameter, never through this surface's own parameters. A result value holding one renders as its standard padded base64 string and its column stamps `BINARY`; a byte array can be stored as a property, a list holding one cannot.
 
 **UUIDs (ADR-0747).** A UUID — a `uuid()` result or a stored UUID property — renders in this surface's wire JSON as its canonical lowercase hyphenated string; `get_schema`'s sampled property type reports the kind's own type name (`UUID`), the one rule the other kinds above it follow — the sample's vocabulary is typed, the tool result's JSON form is the ADR-0223 wire encoding (which carries the kind again through `columnTypes`).
 
@@ -132,6 +132,15 @@ result metadata (column types, engine-reported elapsed and its ADR-0491
 phase split) as every other surface. The reference's row objects and
 counter vocabulary are unchanged inside the envelope.
 
+### Query input limits (ADR-0257)
+
+The `statement` argument of `read_cypher`, `write_cypher` and `update_schema` is subject to two hard input limits, enforced in the engine's parser before planning or execution:
+
+- **Query text size: 4 MiB (4 194 304 bytes).** The cap counts the UTF-8 bytes of one statement's text and is checked before lexing: a text of exactly 4 194 304 bytes is accepted, 4 194 305 bytes is refused.
+- **Nesting depth: 500.** Parser nesting (parenthesized expressions, list and map literals, `NOT` and unary-minus chains, function arguments, `CASE`, subqueries and similar) is capped at 500 levels; the front-end lowering boundary enforces the same cap again. The enclosing clause occupies levels of the 500, so the deepest nesting that is accepted depends on the construct and on the clauses around it (between 497 and 501 of the construct itself, for example 499 nested parentheses in `RETURN`), and one level more is refused.
+
+A refused statement is an `isError: true` tool result (not a JSON-RPC protocol error) whose text is `Error: syntax error: …` and names the exceeded limit. The MCP tools apply their own, larger pre-engine cap first: a `statement` over 8 MiB (8 388 608 bytes) is refused with `the statement exceeds the 8388608-byte statement cap` before it reaches the engine, so a statement between 4 MiB and 8 MiB reaches the parser and fails with the syntax error above.
+
 ### Tool-name mapping
 
 Relate names its tools after itself rather than Neo4j; every other
@@ -161,6 +170,8 @@ Ontology exposure is controlled by two independent preview opt-ins (`RELATE_PREV
 Every ontology tool invocation validates arguments via `OntologyToolCatalog`, enforces `Connection::classify` (`Gate::Read` for `CANONICAL_READ_QUERY`, `Gate::Write` for `CANONICAL_WRITE_QUERY`), honors `statement_timeout` and `result_cap`, hides/refuses write tools under `--read-only`, and returns the canonical MCP wire envelope. When `ontology-tools` preview is off, ontology tool exposure defaults to `off` and explicit `--tools list|search` fails closed at startup.
 
 ### Statement timeout (ADR-0692)
+
+The budget bounds the whole statement, planning included: a statement still being parsed, bound or planned when the deadline passes (or a host cancel arrives) is stopped the same way and returns the same error, not only one that is executing (ADR-0979).
 
 `read_cypher` and `write_cypher` run each statement under a time budget: the
 call's `timeout_seconds` (a non-negative number; `0` asks for no bound),

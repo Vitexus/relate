@@ -16,6 +16,45 @@ fn row(c: &mut relate::Connection, query: &str) -> Vec<String> {
     result.rows[0].iter().map(ToString::to_string).collect()
 }
 
+/// The three spellings of one function `f(x)` with the given body: braced,
+/// `=`, and behind a `WITH` clause (which keeps the subquery rewrite).
+struct Spellings {
+    braced: String,
+    expression: String,
+    subquery: String,
+}
+
+fn spellings(body: &str) -> Spellings {
+    Spellings {
+        braced: format!("DEFINE FUNCTION f(x) {{ RETURN {body} AS v LIMIT 1 }}"),
+        expression: format!("DEFINE FUNCTION f(x) = {body}"),
+        subquery: format!("DEFINE FUNCTION f(x) {{ WITH x AS x RETURN {body} AS v LIMIT 1 }}"),
+    }
+}
+
+/// What each spelling of one body answers over `args` (a list literal): the
+/// one rendered row each.
+struct Answers {
+    braced: Vec<String>,
+    expression: Vec<String>,
+    subquery: Vec<String>,
+}
+
+fn answers(c: &mut relate::Connection, body: &str, args: &str) -> Answers {
+    let spelled = spellings(body);
+    let mut ask = |define: &str| {
+        row(
+            c,
+            &format!("{define} UNWIND {args} AS a RETURN collect(f(a)) AS r"),
+        )
+    };
+    Answers {
+        braced: ask(&spelled.braced),
+        expression: ask(&spelled.expression),
+        subquery: ask(&spelled.subquery),
+    }
+}
+
 #[test]
 fn a_bound_argument_does_not_capture_the_callers_variables() {
     // The caller's own `x` is the parameter's name: the non-trivial
@@ -202,40 +241,135 @@ fn an_inlined_call_spends_no_nested_evaluation_budget() {
     // The subquery rewrite spent two passes per call, so 500 001 calls
     // crossed the 1 000 000-pass budget. The expansion runs no nested
     // pass: 600 000 trivial-argument calls and 600 000 bound-argument
-    // calls both stay inside it.
+    // calls both stay inside it, for the expression spelling and for the
+    // braced `{ RETURN <expr> LIMIT 1 }` spelling that is the same
+    // function (ADR-0924).
     let mut c = gated_connection();
-    assert_eq!(
-        row(
-            &mut c,
-            "DEFINE FUNCTION f(x) = x * 2 + 1 \
-             UNWIND range(1, 600000) AS i RETURN sum(f(i)) AS s",
-        ),
-        ["360001200000"]
-    );
-    assert_eq!(
-        row(
-            &mut c,
-            "DEFINE FUNCTION f(x) = x * 2 + 1 \
-             UNWIND range(1, 600000) AS i RETURN sum(f(i + 1)) AS s",
-        ),
-        ["360002400000"]
-    );
+    let spelled = spellings("x * 2 + 1");
+    for define in [&spelled.expression, &spelled.braced] {
+        for (call, expected) in [("f(i)", "360001200000"), ("f(i + 1)", "360002400000")] {
+            assert_eq!(
+                row(
+                    &mut c,
+                    &format!("{define} UNWIND range(1, 600000) AS i RETURN sum({call}) AS s"),
+                ),
+                [expected],
+                "{define} {call}"
+            );
+        }
+    }
 }
 
 #[test]
 fn a_query_body_function_still_spends_the_budget() {
-    // The subquery shape is unchanged for query bodies: 500 001 calls at
-    // two passes each cross the budget (the pin the expansion must not
-    // loosen for the shapes it leaves alone).
+    // A body with a clause besides its `RETURN` keeps the subquery shape:
+    // 500 001 calls at two passes each cross the budget (the pin the
+    // expansion must not loosen for the shapes it leaves alone).
     let mut c = gated_connection();
     let error = c
         .query(
-            "DEFINE FUNCTION f(x) { RETURN x * 2 + 1 AS v LIMIT 1 } \
+            "DEFINE FUNCTION f(x) { WITH x AS y RETURN y * 2 + 1 AS v LIMIT 1 } \
              UNWIND range(1, 500001) AS i RETURN sum(f(i)) AS s",
         )
         .unwrap_err()
         .to_string();
     assert!(error.contains("NestedEvaluationBudgetExceeded"), "{error}");
+}
+
+#[test]
+fn braced_expression_and_subquery_forms_agree_on_every_value() {
+    // The differential pin: one answer per argument across the three
+    // spellings, nulls, branches, strings and maps included.
+    let mut c = gated_connection();
+    for (body, args, expected) in [
+        (
+            "CASE WHEN x IS NULL THEN -1 WHEN x % 2 = 0 THEN x / 2 ELSE x * 3 + 1 END",
+            "[1, 2, null, 7, 10]",
+            "[4, 1, -1, 22, 5]",
+        ),
+        ("toUpper(x) + '!'", "['ab', '']", "['AB!', '!']"),
+        ("size(x) + coalesce(null, 1)", "['ab', 'xyz']", "[3, 4]"),
+        // `collect` skips the null the second map yields.
+        ("x.k + 1", "[{k: 2}, {k: null}]", "[3]"),
+    ] {
+        let answered = answers(&mut c, body, args);
+        assert_eq!(answered.braced, [expected], "{body}");
+        assert_eq!(answered.braced, answered.expression, "{body}");
+        assert_eq!(answered.braced, answered.subquery, "{body}");
+    }
+}
+
+#[test]
+fn a_braced_body_fails_exactly_as_the_subquery_form_does() {
+    let mut c = gated_connection();
+    let braced = c
+        .query("DEFINE FUNCTION f(x) { RETURN 1 / x AS v LIMIT 1 } RETURN f(0) AS r")
+        .unwrap_err()
+        .to_string();
+    let subquery = c
+        .query("DEFINE FUNCTION f(x) { WITH x AS x RETURN 1 / x AS v LIMIT 1 } RETURN f(0) AS r")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(braced, subquery);
+}
+
+#[test]
+fn a_braced_body_alias_is_not_visible_to_the_caller() {
+    // The alias is dropped: it neither captures nor shadows the caller's
+    // own `v`.
+    let mut c = gated_connection();
+    assert_eq!(
+        row(
+            &mut c,
+            "DEFINE FUNCTION f(x) { RETURN x + 1 AS v LIMIT 1 } UNWIND [10] AS v RETURN f(1) AS r, v",
+        ),
+        ["2", "10"]
+    );
+}
+
+#[test]
+fn a_braced_body_variable_that_is_no_parameter_is_still_undefined() {
+    let mut c = gated_connection();
+    let error = c
+        .query(
+            "DEFINE FUNCTION h(x) { RETURN x + y AS v LIMIT 1 } UNWIND [1] AS y RETURN h(1) AS r",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("UndefinedVariable"), "{error}");
+}
+
+#[test]
+fn a_braced_body_with_a_typed_parameter_keeps_the_subquery_and_its_type_check() {
+    // A declared type needs the typed import of the subquery rewrite
+    // (ADR-0917), so the call stays a nested pass: it spends the budget
+    // and still refuses a mistyped argument.
+    let mut c = gated_connection();
+    let error = c
+        .query(
+            "DEFINE FUNCTION f(x :: INTEGER) { RETURN x * 2 AS v LIMIT 1 } \
+             UNWIND range(1, 500001) AS i RETURN sum(f(i)) AS s",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("NestedEvaluationBudgetExceeded"), "{error}");
+    let error = c
+        .query(
+            "DEFINE FUNCTION f(x :: INTEGER) { RETURN x * 2 AS v LIMIT 1 } \
+             UNWIND ['a'] AS s RETURN f(s) AS r",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("InvalidArgumentType"), "{error}");
+}
+
+#[test]
+fn a_braced_aggregate_body_stays_a_per_call_aggregate() {
+    let mut c = gated_connection();
+    let result = c
+        .query("DEFINE FUNCTION m(x) { RETURN max(x) AS v } UNWIND [1, 5, 3] AS i RETURN m(i) AS r")
+        .unwrap();
+    assert_eq!(ints(&result), [1, 5, 3]);
 }
 
 #[test]
@@ -462,4 +596,121 @@ fn a_call_in_a_predicate_plans_like_the_written_expression() {
         ))
         .unwrap();
     assert_eq!(ints(&result), [5, 9]);
+}
+
+/// A helper whose body is not inlinable (`reduce` binds), so a function that
+/// calls it has a subquery in its resolved body.
+const TRIANGLE: &str = "DEFINE FUNCTION tri(n) = reduce(a = 0, i IN range(1, n) | a + i)";
+
+#[test]
+fn a_function_that_calls_a_non_inlinable_helper_still_inlines() {
+    // ADR-0925: the helper is a subquery, but only the call that reaches it
+    // pays for one. The branch below is never taken, so 1 100 000 calls
+    // spend no nested-evaluation budget (a body resolved at definition kept
+    // the subquery and the whole function stayed at two ticks per call).
+    let mut c = gated_connection();
+    assert_eq!(
+        row(
+            &mut c,
+            &format!(
+                "{TRIANGLE} \
+                 DEFINE FUNCTION f(x) = CASE WHEN x < 0 THEN tri(x) ELSE x + 1 END \
+                 UNWIND range(1, 1100000) AS i RETURN sum(f(i)) AS s"
+            ),
+        ),
+        ["605001650000"]
+    );
+}
+
+#[test]
+fn a_function_over_a_non_inlinable_helper_agrees_with_the_subquery_form() {
+    // The differential pin: the written body expanded at the call site,
+    // and the same body behind a `WITH` clause (which keeps the subquery
+    // rewrite), answer every argument alike, the helper's branch, nulls and
+    // a computed argument included.
+    let mut c = gated_connection();
+    let body = "CASE WHEN x IS NULL THEN -1 WHEN x > 5 THEN tri(x) + tri(x - 5) ELSE x END";
+    let spelled = spellings(body);
+    let (expression, subquery) = (spelled.expression, spelled.subquery);
+    for call in ["f(a)", "f(a + 1)", "f(coalesce(a, 0) * 2)"] {
+        let run = |c: &mut relate::Connection, define: &str| {
+            row(
+                c,
+                &format!(
+                    "{TRIANGLE} {define} UNWIND [1, null, 5, 6, 40] AS a RETURN collect({call}) AS r"
+                ),
+            )
+        };
+        let inlined = run(&mut c, &expression);
+        assert_eq!(inlined, run(&mut c, &subquery), "{call}");
+    }
+    assert_eq!(
+        row(
+            &mut c,
+            &format!(
+                "{TRIANGLE} {expression} UNWIND [1, null, 5, 6, 40] AS a RETURN collect(f(a)) AS r"
+            ),
+        ),
+        ["[1, -1, 5, 22, 1450]"]
+    );
+}
+
+#[test]
+fn a_body_resolves_against_the_definitions_visible_where_it_was_written() {
+    // `f` calls the built-in `size`; a local `size` defined after `f` does
+    // not change what `f` means, whether or not `f` takes the call-site
+    // expansion.
+    let mut c = gated_connection();
+    assert_eq!(
+        row(
+            &mut c,
+            &format!(
+                "{TRIANGLE} \
+                 DEFINE FUNCTION f(l) = CASE WHEN size(l) > 100 THEN tri(size(l)) ELSE size(l) END \
+                 DEFINE FUNCTION size(x) {{ WITH x AS y RETURN 7 LIMIT 1 }} \
+                 RETURN f([1, 2, 3]) AS r"
+            ),
+        ),
+        ["3"]
+    );
+}
+
+#[test]
+fn a_call_site_variable_is_not_captured_by_an_expanded_helper_call() {
+    // The helper call inside the expanded body reads only the fresh names
+    // the arguments are bound to, never the caller's own `n` or `i`.
+    let mut c = gated_connection();
+    assert_eq!(
+        row(
+            &mut c,
+            &format!(
+                "{TRIANGLE} DEFINE FUNCTION f(n) = CASE WHEN n > 3 THEN tri(n) ELSE n END \
+                 UNWIND [4] AS i WITH i, i AS n RETURN f(n + 1) AS r, f(n) AS s, n, i"
+            ),
+        ),
+        ["15", "10", "4", "4"]
+    );
+}
+
+#[test]
+fn a_chained_bomb_over_a_non_inlinable_helper_hits_the_expansion_budget() {
+    // Each level calls the one below twice, so a chain over a helper that
+    // is not inlinable compounds exponentially in the clones its call
+    // sites make, whichever expansion a level takes. The per-unit budget
+    // answers with the authored error, not a hang or an OOM.
+    let mut definitions = String::from(TRIANGLE);
+    definitions.push_str(" DEFINE FUNCTION f0(x) = tri(x)");
+    for level in 1..30 {
+        definitions.push_str(&format!(
+            " DEFINE FUNCTION f{level}(x) = f{}(x) + f{}(x)",
+            level - 1,
+            level - 1
+        ));
+    }
+    let mut c = gated_connection();
+    let error = c
+        .query(&format!("{definitions} RETURN f29(1) AS r"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("expansion exceeds"), "{error}");
 }

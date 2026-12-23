@@ -2,10 +2,11 @@
 //! (`rate()`, `rate_unique()`, `size_biased_degree()`, `uncertainty()`) and
 //! Markov-2 `two_hop_count()` wiring in `order/mod.rs`.
 
+use relate_names::RelTypeId;
 use std::collections::HashMap;
 
 use relate_ir::{Clause, Expr, NodePattern, PathPattern, RelPattern};
-use relate_names::NamedToken;
+use relate_names::{NamedToken, PropKeyId};
 
 use crate::stats::{ContainsCount, DegreeDir, DirectionalDegreeStats, PatternStats, TwoHopShape};
 
@@ -83,26 +84,36 @@ impl DirectionalStubStats {
 }
 
 impl PatternStats for DirectionalStubStats {
-    fn label_rows(&self, (name, _): &NamedToken) -> Option<u64> {
+    fn label_rows(&self, (name, _): &NamedToken<relate_names::LabelId>) -> Option<u64> {
         name.with_str(|s| self.labels.get(s).copied())
     }
 
-    fn equality_rows(&self, _: &NamedToken, _: &NamedToken, _: &Expr) -> Option<u64> {
+    fn equality_rows(
+        &self,
+        _: &NamedToken<relate_names::LabelId>,
+        _: &NamedToken<PropKeyId>,
+        _: &Expr,
+    ) -> Option<u64> {
         None
     }
 
-    fn contains_rows(&self, _: &NamedToken, _: &NamedToken, _: &Expr) -> Option<ContainsCount> {
+    fn contains_rows(
+        &self,
+        _: &NamedToken<relate_names::LabelId>,
+        _: &NamedToken<PropKeyId>,
+        _: &Expr,
+    ) -> Option<ContainsCount> {
         None
     }
 
-    fn rel_type_rows(&self, (name, _): &NamedToken) -> Option<u64> {
+    fn rel_type_rows(&self, (name, _): &NamedToken<RelTypeId>) -> Option<u64> {
         name.with_str(|s| self.rels.get(s).copied())
     }
 
     fn directional_degree_stats(
         &self,
-        (label, _): &NamedToken,
-        (rel, _): &NamedToken,
+        (label, _): &NamedToken<relate_names::LabelId>,
+        (rel, _): &NamedToken<RelTypeId>,
         dir: DegreeDir,
     ) -> Option<DirectionalDegreeStats> {
         self.dir_stats
@@ -113,9 +124,9 @@ impl PatternStats for DirectionalStubStats {
     fn two_hop_count(
         &self,
         shape: TwoHopShape,
-        mid_label: Option<&NamedToken>,
-        (t1, _): &NamedToken,
-        (t2, _): &NamedToken,
+        mid_label: Option<&NamedToken<relate_names::LabelId>>,
+        (t1, _): &NamedToken<RelTypeId>,
+        (t2, _): &NamedToken<RelTypeId>,
     ) -> Option<u128> {
         let mid = mid_label.map(|(n, _)| n.to_string());
         let (a, b) = match shape {

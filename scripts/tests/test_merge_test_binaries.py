@@ -16,6 +16,7 @@ import unittest
 
 from script_loader import ROOT, load
 
+remediation = load("remediation", ROOT / "scripts" / "remediation.py")
 merge = load("merge_test_binaries", ROOT / "scripts" / "merge-test-binaries.py")
 
 BINARY = merge.DEFAULT_BINARY
@@ -25,6 +26,23 @@ BINARY = merge.DEFAULT_BINARY
 # The glob is fixed-depth (`<group>/<crate>/tests/<binary>/main.rs` — every
 # workspace member sits at `<group>/<crate>/`), so a build tree cannot match
 # it: its paths are deeper and differently shaped.
+
+
+def separate_message(path: str, found) -> str:
+    """The failure text for a merged file the scan would keep separate: the
+    rule that matched, the first matching line, the fix, the escalation."""
+    if found is None:
+        return ""
+    return (
+        f"{path} would be kept separate: {found.reason}\n"
+        f"  first match, line {found.line_number}: {found.line}"
+        + remediation.block(
+            "test-binary layout",
+            "docs/testing/test-binaries.md (one shared binary per crate)",
+            found.rule.fix,
+            "the file must own the crate root and its own binary is not acceptable: ask the human driver",
+        )
+    )
 
 
 def crates() -> list[str]:
@@ -81,10 +99,38 @@ class LayoutTests(unittest.TestCase):
             plan = layout(crate)
             for stem in plan.existing:
                 with self.subTest(crate=crate, file=stem):
-                    self.assertIsNone(
-                        merge.isolation_reason((plan.target / f"{stem}.rs").read_text()),
-                        f"{crate}/tests/{BINARY}/{stem}.rs would be kept separate",
-                    )
+                    path = f"{crate}/tests/{BINARY}/{stem}.rs"
+                    found = merge.isolation((plan.target / f"{stem}.rs").read_text())
+                    self.assertIsNone(found, separate_message(path, found))
+
+
+class SeparateMessageTests(unittest.TestCase):
+    """The layout failure names the rule, the line and the fix, so a red run
+    is diagnosed from its text (a `use crate::support::{x}` once read as
+    nothing but 'would be kept separate')."""
+
+    def test_a_braced_crate_import_names_the_rule_the_line_and_the_fix(self):
+        text = "use crate::support::{open_db, Fixture};\n\n#[test]\nfn t() {}\n"
+        found = merge.isolation(text)
+        message = separate_message("relate/tests/integration/x.rs", found)
+        self.assertIn("it owns the test crate root", message)
+        self.assertIn("line 1: use crate::support::{open_db, Fixture};", message)
+        self.assertIn("import the helper module bare (`use crate::support;`)", message)
+        self.assertIn("refer to `support::item`", message)
+        self.assertIn("docs/testing/test-binaries.md", message)
+        self.assertIn("Escalate when:", message)
+
+    def test_the_reported_line_is_code_never_a_comment(self):
+        text = "// uses set_var in prose\nfn t() { std::env::set_var(\"A\", \"1\"); }\n"
+        found = merge.isolation(text)
+        self.assertEqual(found.line_number, 2)
+
+    def test_the_bare_form_is_not_kept_separate(self):
+        self.assertIsNone(merge.isolation("use crate::support;\n\nfn t() {}\n"))
+
+    def test_every_rule_has_a_fix(self):
+        for reason, rule in merge.ISOLATION_PATTERNS.items():
+            self.assertTrue(rule.fix, reason)
 
 
 class ReferenceRewriteTests(unittest.TestCase):
@@ -151,18 +197,45 @@ class ScanRuleTests(unittest.TestCase):
     def test_a_trailing_comment_is_ignored(self) -> None:
         self.assertIsNone(merge.isolation_reason("fn f() {} // current_exe()\n"))
 
-    def test_the_closed_gate_keeps_a_file(self) -> None:
-        self.assertIsNotNone(merge.isolation_reason("fn f() { assert_preview_unset(); }\n"))
+    def test_a_closed_gate_shares_the_binary(self) -> None:
+        # Setters stay out, so the shared binary never carries the opt-in
+        # and a closed-gate fixture holds there.
+        self.assertIsNone(merge.isolation_reason("fn f() { assert_preview_unset(); }\n"))
+        self.assertIsNone(
+            merge.isolation_reason("fn f() { assert_preview_closed(F, \"RETURN 1\"); }\n")
+        )
 
-    def test_the_preview_rule_reads_comments(self) -> None:
-        # The knob is process-global and authors declare dependence in
-        # prose; a comment mention must keep the file, unlike the other
-        # rules (a doc comment naming `current_exe()` does not).
-        self.assertIsNotNone(
+    def test_a_mention_of_the_variable_does_not_keep_a_file(self) -> None:
+        # Prose, an expected error text, or a child-process env pair sets
+        # nothing in this process.
+        self.assertIsNone(
             merge.isolation_reason("//! `RELATE_PREVIEW` is process-global.\nfn f() {}\n")
         )
-        self.assertIsNotNone(
-            merge.isolation_reason("fn f() { show_variants_connection(); }\n")
+        self.assertIsNone(
+            merge.isolation_reason(
+                'fn f() { run(Opts::new(&[]).with_envs(&[("RELATE_PREVIEW", "x")])); }\n'
+            )
+        )
+
+    def test_a_preview_setter_keeps_a_file(self) -> None:
+        for body in (
+            "fn f() { preview_ontology(); }\n",
+            'fn f() { set_preview_once("ontology"); }\n',
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(
+                    merge.isolation_reason(body),
+                    "it sets the process-wide preview opt-in",
+                )
+
+    def test_an_env_seam_window_keeps_a_file(self) -> None:
+        # The window pins environment variables, so it is the environment
+        # rule that answers, not the preview-setter rule.
+        self.assertEqual(
+            merge.isolation_reason(
+                'fn f() { let _w = EnvSeamWindow::pin(&[("RELATE_PREVIEW", "x")]); }\n'
+            ),
+            "it mutates the process environment",
         )
 
 

@@ -5,6 +5,15 @@ use super::super::tree::tests::return_expr_of;
 use super::*;
 use crate::agg::contains_aggregation;
 
+fn dynamic_key_property(key: Expr) -> Expr {
+    Expr::unspanned(ExprKind::Property(Box::new(
+        relate_parser::PropertyAccess {
+            expr: Expr::unspanned(ExprKind::Variable(SmallName::from_name("n"))),
+            key: relate_parser::PropertyKey::Dynamic(key),
+        },
+    )))
+}
+
 #[test]
 fn collect_expr_variables_matches_historical_reach() {
     // The walker-based collector must visit exactly the node set the
@@ -36,15 +45,9 @@ fn collect_expr_variables_matches_historical_reach() {
     // A dynamic property KEY (`n[<expr>]`) is not descended into; the
     // value side is. (Only SET/REMOVE targets parse key_expr, so build
     // the node directly.)
-    let e = Expr::unspanned(ExprKind::Property(Box::new(
-        relate_parser::PropertyAccess {
-            expr: Expr::unspanned(ExprKind::Variable(SmallName::from_name("n"))),
-            property: SmallName::from_name(""),
-            key_expr: Some(Expr::unspanned(ExprKind::Variable(SmallName::from_name(
-                "k",
-            )))),
-        },
-    )));
+    let e = dynamic_key_property(Expr::unspanned(ExprKind::Variable(SmallName::from_name(
+        "k",
+    ))));
     let mut vars = IdentHashSet::default();
     collect_expr_variables(&e, &mut vars);
     assert!(vars.contains(&SmallName::from("n")));
@@ -101,13 +104,7 @@ fn contains_aggregation_matches_historical_reach() {
         "RETURN collect(x)[0]"
     )));
     // Nor one hiding in a dynamic property key.
-    let e = Expr::unspanned(ExprKind::Property(Box::new(
-        relate_parser::PropertyAccess {
-            expr: Expr::unspanned(ExprKind::Variable(SmallName::from_name("n"))),
-            property: SmallName::from_name(""),
-            key_expr: Some(Expr::unspanned(ExprKind::CountStar)),
-        },
-    )));
+    let e = dynamic_key_property(Expr::unspanned(ExprKind::CountStar));
     assert!(!contains_aggregation(&e));
 }
 
@@ -171,6 +168,32 @@ fn expr_mentions_variable_sees_reads_through_bodies() {
         "score"
     ));
     assert!(mentions("RETURN [x IN n.list | x + score]", "score"));
+    // The source and initializer are evaluated outside the binder's
+    // scope: they still read the outer name.
+    assert!(mentions("RETURN any(s IN [s] WHERE s > 0)", "s"));
+    assert!(mentions("RETURN reduce(s = s, x IN [1] | s + x)", "s"));
+    assert!(mentions("RETURN [s IN s | 1]", "s"));
+    // A body where a binder of the same name is local reads the binder,
+    // for every construct that binds.
+    assert!(!mentions("RETURN any(s IN [1] WHERE s > 0)", "s"));
+    assert!(!mentions("RETURN [s IN [1] | s]", "s"));
+    assert!(!mentions("RETURN [s IN [1] WHERE s > 0 | 1]", "s"));
+    assert!(!mentions("RETURN reduce(s = 0, x IN [1] | s + x)", "s"));
+    assert!(!mentions("RETURN reduce(a = 0, s IN [1] | a + s)", "s"));
+    assert!(!mentions("RETURN {k: [s IN [1] | s]}", "s"));
+    // A binder of another name shadows nothing.
+    assert!(mentions("RETURN any(x IN [1] WHERE x > s)", "s"));
+    // A bare map selector reads the name (`n{s}` is `n{s: s}`); a property
+    // selector, `.*`, and an explicit entry's key do not — only the
+    // entry's value expression does — and a local binder hides the bare
+    // selector too.
+    assert!(mentions("RETURN n{s}", "s"));
+    assert!(mentions("RETURN n{s}.s", "s"));
+    assert!(mentions("RETURN n{s: s}", "s"));
+    assert!(!mentions("RETURN n{s: 1}", "s"));
+    assert!(!mentions("RETURN n{.s}", "s"));
+    assert!(!mentions("RETURN n{.*}", "s"));
+    assert!(!mentions("RETURN [s IN [1] | n{s}]", "s"));
     // A plain scope read is a mention (unchanged from the scope reach).
     assert!(mentions("RETURN a.prop + score", "score"));
     // No mention: a body that never reads the name.

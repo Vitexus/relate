@@ -100,22 +100,18 @@ pub(super) fn gate(preview: PreviewFeatures, feature: PreviewFeature) -> Result<
 /// half (an `ADD` whose identifying label a stored node element type
 /// already implies).
 ///
-/// `canonicalizer_input` marks CIP-180's `AS` spelling, whose own corpus
-/// pins the canonical *rendering* rather than a valid declaration. It
-/// exempts exactly two of the body's checks, each because a CIP-180
-/// scenario exercises the
-/// renderer with a body a declaration would reject: the ineffectual
-/// single-label edge type (`{ ()-[:REL =>]->() }`) and the
-/// one-index-backing-per-subject clash that the scenario creates on purpose
-/// (`REQUIRE p.a IS UNIQUE` beside `REQUIRE p.a IS KEY`, to pin the type
-/// rank). Every other body rule still applies to both spellings.
+/// `scope` names the corpus contract the body is validated against; which
+/// rules a scope exempts is decided once, on [`GraphTypeScope`] (the
+/// canonicalizer-input scope exempts two body rules, the alteration scope the
+/// constraint-alias collision), and every other body rule applies to every
+/// scope.
 pub fn validate_graph_type_body(
     body: &GraphTypeBody,
     preview: PreviewFeatures,
     scope: GraphTypeScope,
-    canonicalizer_input: bool,
 ) -> Result<(), EngineError> {
     // Rule groups run in the order their errors take precedence.
+    check_token_names(body)?;
     let tables = ElementTables::of(body);
     check_identifying_labels(body, &tables)?;
     check_alias_namespace(body, scope)?;
@@ -123,13 +119,26 @@ pub fn validate_graph_type_body(
     check_property_rules(body, preview, &inheritance)?;
     check_entity_qualifiers(body)?;
     check_edge_endpoints(body, &tables)?;
-    if !canonicalizer_input {
-        check_ineffectual_edge_types(body)?;
-    }
+    check_ineffectual_edge_types(body, scope)?;
     check_constraint_targets(body, &tables)?;
     check_constraint_arity_and_names(body)?;
-    check_constraint_keys(body, &tables, canonicalizer_input)?;
+    check_constraint_keys(body, &tables, scope)?;
     check_independent_property_types(body)
+}
+
+/// The one token-name rule of a graph-type body: a label, relationship
+/// type or property key is never empty or null-byte-bearing (Neo4j's
+/// wording), refused here before any rule group resolves the name.
+pub(super) fn check_token_name(name: &SmallName) -> Result<(), EngineError> {
+    name.with_str(|n| {
+        if relate_core::is_valid_token_name(n) {
+            return Ok(());
+        }
+        Err(syn(format!(
+            "{} is not a valid token name. Token names cannot be empty or contain any null-bytes.",
+            relate_core::quote_message(n)
+        )))
+    })
 }
 
 /// Whether any element type's properties carry a `DEFAULT ON COMMIT`

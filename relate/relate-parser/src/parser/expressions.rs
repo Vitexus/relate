@@ -79,8 +79,17 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
+    /// Whether `NOT` in expression position names a variable rather than
+    /// prefix unary negation (ADR-1005). When the token immediately following
+    /// `NOT` is structural punctuation, `*`, an infix-only operator, or ends
+    /// the clause (`group_by_ends_clause`), `NOT` is an ordinary variable
+    /// reference rather than an operator.
+    fn not_is_variable(&self) -> bool {
+        self.group_by_ends_clause(1) || self.peek_at(1).ty.is_structural_non_operand()
+    }
+
     pub(super) fn parse_not(&mut self) -> ParseResult<Expr> {
-        if self.peek_type() == TokenType::NOT {
+        if self.peek_type() == TokenType::NOT && !self.not_is_variable() {
             let start = self.start_offset();
             self.next_token();
             // ADR-0257: `NOT` chains recurse here directly, bypassing
@@ -332,8 +341,15 @@ impl<'a> Parser<'a> {
             }
             TokenType::InterpString => {
                 self.next_token();
-                let parts = parse_interp_body(&tok.literal, self.options)
-                    .map_err(|e| self.error_at_token(&tok, e).with_detail("UnexpectedSyntax"))?;
+                let parts = parse_interp_body(&tok.literal, self.embed_options()).map_err(|e| {
+                    let at_token = self.error_at_token(&tok, e.message.clone());
+                    // A limit keeps its marker, not a grammar detail.
+                    if e.is_limit() {
+                        at_token.with_limit_of(&e)
+                    } else {
+                        at_token.with_detail("UnexpectedSyntax")
+                    }
+                })?;
                 Ok(self.node(ExprKind::StringInterp(parts), start))
             }
             TokenType::TRUE => {
@@ -363,7 +379,7 @@ impl<'a> Parser<'a> {
             TokenType::LeftBracket => self.parse_list_literal(),
             TokenType::LeftBrace => self.parse_brace_primary(),
             TokenType::LeftParen => {
-                if self.node_pattern_precedes_relationship() {
+                if self.node_pattern_precedes_relationship()? {
                     return self.parse_pattern_predicate();
                 }
                 self.next_token();
@@ -465,7 +481,7 @@ impl<'a> Parser<'a> {
             }
             TokenType::ALL => {
                 self.next_token();
-                self.parse_quantifier_or_function(&tok)
+                self.parse_quantifier_or_function(&tok, QuantifierKind::All)
             }
             TokenType::Identifier => self.parse_identifier_primary(),
             TokenType::VECTOR => {
@@ -580,7 +596,9 @@ impl<'a> Parser<'a> {
         if self.peek_type() == TokenType::LeftParen {
             return match name_lower.as_str() {
                 // Quantifiers
-                "any" | "none" | "single" => self.parse_quantifier_or_function(&tok),
+                "any" => self.parse_quantifier_or_function(&tok, QuantifierKind::Any),
+                "none" => self.parse_quantifier_or_function(&tok, QuantifierKind::None),
+                "single" => self.parse_quantifier_or_function(&tok, QuantifierKind::Single),
                 // allReduce(acc = init, x IN list | expr, predicate)
                 "allreduce" => self.parse_allreduce_expr(start),
                 // shortestPath / allShortestPaths
@@ -675,9 +693,11 @@ impl<'a> Parser<'a> {
     /// and the identifier spellings: entered with the callee name
     /// consumed — `(` current for the quantifier and call shapes, and no
     /// paren for the bare-variable fallback (`RETURN all`).
-    pub(super) fn parse_quantifier_or_function(&mut self, tok: &Token<'a>) -> ParseResult<Expr> {
-        let name_lower = tok.literal.to_ascii_lowercase();
-
+    pub(super) fn parse_quantifier_or_function(
+        &mut self,
+        tok: &Token<'a>,
+        kind: QuantifierKind,
+    ) -> ParseResult<Expr> {
         if self.peek_type() == TokenType::LeftParen {
             self.next_token(); // consume (
             let var_tok = self.peek().clone();
@@ -696,7 +716,8 @@ impl<'a> Parser<'a> {
                     if self.peek_type() == TokenType::Pipe {
                         return Err(self.error(format!(
                             "a list predicate introduces its predicate with WHERE, not '|': \
-                             write {name_lower}(x IN list WHERE predicate)"
+                             write {}(x IN list WHERE predicate)",
+                            kind.as_str()
                         )));
                     }
                     let predicate = if self.peek_type() == TokenType::WHERE {
@@ -708,7 +729,7 @@ impl<'a> Parser<'a> {
                     self.expect(TokenType::RightParen)?;
                     return Ok(self.node(
                         ExprKind::Quantifier(Box::new(QuantifierExpr {
-                            quantifier: name_lower,
+                            quantifier: kind,
                             variable: SmallName::from_name(&var_tok.literal),
                             list: list_expr,
                             predicate,
@@ -733,7 +754,7 @@ impl<'a> Parser<'a> {
             // validator already reports `pattern predicates are only valid
             // in WHERE`, so this lookahead must not hijack it.
             if self.peek_type() == TokenType::LeftParen
-                && self.node_pattern_precedes_relationship()
+                && self.node_pattern_precedes_relationship()?
                 && self.pipe_before_closing_paren()
             {
                 return Err(self.error(
@@ -805,6 +826,6 @@ impl<'a> Parser<'a> {
 }
 
 mod collections;
-mod postfix;
+pub(super) mod postfix;
 mod special_calls;
 mod subquery;

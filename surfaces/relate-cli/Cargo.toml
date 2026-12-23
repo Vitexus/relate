@@ -5,6 +5,9 @@ edition = "2021"
 publish = false
 license.workspace = true
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "relate"
 path = "src/main.rs"
@@ -187,6 +190,7 @@ libc = { workspace = true }
 base64 = { workspace = true }
 # The remote LOAD CSV e2e serves a gzip body that expands past the byte cap.
 flate2 = { workspace = true }
+kla = { workspace = true }
 relate-test-support = { workspace = true, features = ["durability", "loopback"] }
 tempfile = { workspace = true }
 # The first-party importer children (ADR-0431 §11), as dev dependencies so

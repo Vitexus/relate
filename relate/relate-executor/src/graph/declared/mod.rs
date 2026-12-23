@@ -11,9 +11,12 @@ use relate_core::{NodeId, Value};
 use crate::redo::{IndexDetailSpec, IndexKindSpec};
 
 use super::index_postings::PairVersion;
+use super::index_reads::{carry_reads, pair_stats, restore_reads, CountedIndex, IndexReadStats};
 use super::*;
+use relate_names::PropKeyId;
 
 mod aggregate;
+mod joint;
 mod order;
 mod ordered_walk;
 mod point;
@@ -24,15 +27,26 @@ pub(super) use order::RangeIndex;
 pub use order::StringIndex;
 pub(in crate::graph) use order::{order_key, OrderKey};
 pub(crate) use order::{Extremum, SpatialSeek, StringSeek};
-pub(crate) use ordered_walk::{OrderedPostedWalk, WalkStep};
+#[cfg(test)]
+pub(crate) use ordered_walk::WalkOutcome;
+pub(crate) use ordered_walk::{OrderedPostedWalk, OrderedWalkStart};
 pub(crate) use point::spatial_holds;
 pub(super) use point::PointIndex;
+pub(crate) use point::NEAREST_MAX_K;
 /// Profile-only: the bench harness drives the point backend directly
 /// (the R-tree vs. grid comparison of record lives there).
 #[cfg(test)]
 pub(super) use point::{point_insert, spatial_ids};
 pub(crate) use text::trigram_count;
 pub(super) use text::GramIndex;
+
+/// The read counters of every declared index, by kind, held across a rebuild
+/// ([`Graph::carry_declared_reads`]).
+pub(super) struct CarriedReads {
+    gram: Vec<((LabelId, PropKeyId), IndexReadStats)>,
+    range: Vec<((LabelId, PropKeyId), IndexReadStats)>,
+    point: Vec<((LabelId, PropKeyId), IndexReadStats)>,
+}
 
 /// The executor-side store one covered pair's index kind keeps: the one
 /// mapping from a kind to what its create materializes and its drop retires,
@@ -60,6 +74,22 @@ impl PairBacking {
         }
     }
 
+    /// The read counter of the index this kind keeps over `pair` (ADR-0957);
+    /// `None` for a vector index, whose cache answers by scan and has no
+    /// per-lookup read, and for a pair not built.
+    fn read_stats(
+        self,
+        graph: &Graph,
+        pair: &(relate_names::LabelId, relate_names::PropKeyId),
+    ) -> Option<IndexReadStats> {
+        match self {
+            PairBacking::Gram => pair_stats(&graph.indexes.gram_pairs, pair),
+            PairBacking::Range => pair_stats(&graph.indexes.range_pairs, pair),
+            PairBacking::Point => pair_stats(&graph.indexes.point_pairs, pair),
+            PairBacking::Vector => None,
+        }
+    }
+
     /// Build the pair's store now (a `CREATE` or a reopen rebuild). The
     /// vector caches build lazily on the first SEARCH over the pair, so
     /// their create has nothing to post.
@@ -76,7 +106,7 @@ impl PairBacking {
     /// is keyed on the pair directly, not on the catalog: leaving it would
     /// keep dirty-marking a pair no index reads and hand a re-created index
     /// a slot of the old dimension, which the serve gate declines forever.
-    fn retire(self, graph: &Graph, pair: (u32, u32)) {
+    fn retire(self, graph: &Graph, pair: (LabelId, PropKeyId)) {
         match self {
             PairBacking::Gram => {
                 graph.indexes.gram_pairs.remove(&pair);
@@ -117,13 +147,48 @@ pub(super) trait DrainState: Default {
 }
 
 impl Graph {
-    pub(super) fn declared_dirty(&self, lid: u32, kid: u32, id: NodeId) {
+    /// The read counter of the declared index over one node `(label,
+    /// property)` pair, by kind (ADR-0957), or of the fulltext index `name`
+    /// (a fulltext index may cover several labels or types, so it is keyed
+    /// by name and the other arguments do not apply). `None` when no such
+    /// counter is published (a lookup or vector index, a relationship or
+    /// composite index, or a pair not built yet): the caller renders the
+    /// index as never read.
+    pub(crate) fn index_read_stats(
+        &self,
+        name: &str,
+        kind: IndexKindSpec,
+        relationship: bool,
+        labels: &[String],
+        properties: &[String],
+    ) -> Option<IndexReadStats> {
+        if kind == IndexKindSpec::Fulltext {
+            return self.fulltext_read_stats(name);
+        }
+        // The pair maps are node pairs: a relationship index has no counter
+        // here, and must never read a same-named node index's.
+        let ([label], [property], false) = (labels, properties, relationship) else {
+            return None;
+        };
+        let pair = (
+            self.interner.label_id(label)?,
+            self.interner.key_id(property)?,
+        );
+        PairBacking::of(kind)?.read_stats(self, &pair)
+    }
+
+    pub(super) fn declared_dirty(&self, lid: LabelId, kid: PropKeyId, id: NodeId) {
         Self::mark_dirty(&self.indexes.gram_pairs, lid, kid, id);
         Self::mark_dirty(&self.indexes.range_pairs, lid, kid, id);
         Self::mark_dirty(&self.indexes.point_pairs, lid, kid, id);
     }
 
-    fn mark_dirty<St: DrainState>(pairs: &CoreMap<(u32, u32), St>, lid: u32, kid: u32, id: NodeId) {
+    fn mark_dirty<St: DrainState, K: Eq + std::hash::Hash + Copy>(
+        pairs: &CoreMap<(K, PropKeyId), St>,
+        lid: K,
+        kid: PropKeyId,
+        id: NodeId,
+    ) {
         if let Some(mut st) = pairs.get_mut(&(lid, kid)) {
             st.dirty_mut().insert(id);
         }
@@ -136,7 +201,7 @@ impl Graph {
         self.indexes
             .gram_pairs
             .get(&pk)
-            .map(|st| (st.grams.len(), st.dirty.len()))
+            .map(|st| (st.gram_count(), st.dirty_len()))
     }
 
     pub(super) fn materialize_detail(&self, detail: &IndexDetailSpec) {
@@ -175,42 +240,67 @@ impl Graph {
         }
     }
 
+    /// Every declared index's counter, taken before a whole-graph index
+    /// rebuild clears the pair maps (ADR-0957): the postings are rebuilt, the
+    /// history of reads is not, so an aborted write does not zero what an
+    /// index has served.
+    pub(super) fn carry_declared_reads(&self) -> CarriedReads {
+        CarriedReads {
+            gram: carry_reads(&self.indexes.gram_pairs),
+            range: carry_reads(&self.indexes.range_pairs),
+            point: carry_reads(&self.indexes.point_pairs),
+        }
+    }
+
+    /// Put [`Self::carry_declared_reads`]'s counters back on the rebuilt
+    /// pairs; an index the rebuild no longer holds is not restored.
+    pub(super) fn restore_declared_reads(&self, carried: CarriedReads) {
+        restore_reads(&self.indexes.gram_pairs, carried.gram);
+        restore_reads(&self.indexes.range_pairs, carried.range);
+        restore_reads(&self.indexes.point_pairs, carried.point);
+    }
+
     pub(super) fn rebuild_declared_indexes(&self) {
         self.indexes.gram_pairs.clear();
         self.indexes.range_pairs.clear();
         self.indexes.point_pairs.clear();
-        let details: Vec<IndexDetailSpec> = self
+        // One read of the catalog: the postings materialize from it and the
+        // fulltext counters reconcile against it.
+        let catalog: Vec<(String, IndexDetailSpec)> = self
             .theater
             .lock()
             .unwrap()
             .index_details
-            .values()
-            .cloned()
+            .iter()
+            .map(|(name, detail)| (name.clone(), detail.clone()))
             .collect();
-        for detail in details {
-            self.materialize_detail(&detail);
+        for (_, detail) in &catalog {
+            self.materialize_detail(detail);
         }
+        self.reconcile_fulltext_reads(&catalog);
     }
 
-    /// The node `(label, property)` pairs the store's RANGE indexes serve an
-    /// equality seek on, read from the typed catalog details
-    /// ([`IndexDetailSpec::range_seek_pairs`]) rather than re-parsed from the
-    /// rendered `:Label(property)` text: every component of a composite range
-    /// index is covered, a relationship index contributes no node pair, and a
-    /// comma-bearing property name stays one name.
-    pub fn range_indexed_node_properties(&self) -> Vec<(String, String)> {
+    /// Every node RANGE index as `(label, ordered properties)`, read through
+    /// the typed catalog details ([`IndexDetailSpec::range_seek_group`]) and
+    /// never a re-parse of the rendered `:Label(property)` text: the fact the
+    /// plan's `MissingIndex` notification and its seek line test against. A
+    /// composite index is one entry; a relationship index has none.
+    pub fn range_indexed_node_groups(&self) -> Vec<RangeIndexGroup> {
         self.theater
             .lock()
             .unwrap()
             .index_details
             .values()
-            .flat_map(IndexDetailSpec::range_seek_pairs)
-            .map(|(label, property)| (label.to_string(), property.to_string()))
+            .filter_map(IndexDetailSpec::range_seek_group)
+            .map(|(label, props)| RangeIndexGroup::new(label, props))
             .collect()
     }
 
-    fn intern_pair(&self, label: &str, key: &str) -> (u32, u32) {
-        (self.interner.intern(label), self.interner.intern(key))
+    fn intern_pair(&self, label: &str, key: &str) -> (LabelId, PropKeyId) {
+        (
+            self.interner.intern_label(label),
+            self.interner.intern_key(key),
+        )
     }
 
     /// `key`'s interned id and the labels among `labels` whose pair for it
@@ -221,15 +311,15 @@ impl Graph {
         &self,
         labels: &[String],
         key: &str,
-        pairs: &CoreMap<(u32, u32), St>,
-    ) -> Option<(u32, Vec<u32>)> {
+        pairs: &CoreMap<(LabelId, PropKeyId), St>,
+    ) -> Option<(PropKeyId, Vec<LabelId>)> {
         if labels.is_empty() {
             return None;
         }
-        let kid = self.interner.get_id(key)?;
-        let ids: Vec<u32> = labels
+        let kid = self.interner.key_id(key)?;
+        let ids: Vec<LabelId> = labels
             .iter()
-            .filter_map(|l| self.interner.get_id(l))
+            .filter_map(|l| self.interner.label_id(l))
             .filter(|lid| pairs.contains_key(&(*lid, kid)))
             .collect();
         (!ids.is_empty()).then_some((kid, ids))
@@ -247,8 +337,8 @@ impl Graph {
         &self,
         st: &mut St,
         id: NodeId,
-        lid: u32,
-        kid: u32,
+        lid: LabelId,
+        kid: PropKeyId,
     ) {
         st.remove_node(id);
         // The reconcile runs inside the walk (the value reference cannot
@@ -274,7 +364,7 @@ impl Graph {
     /// (a superset; the seek re-checks the snapshot, ADR-0018).
     fn materialize_pair<St: DrainState>(
         &self,
-        pairs: &CoreMap<(u32, u32), St>,
+        pairs: &CoreMap<(LabelId, PropKeyId), St>,
         label: &str,
         property: &str,
     ) {
@@ -309,9 +399,9 @@ impl Graph {
     /// pair declared, and current?" never restates the guard beside it.
     fn drain_pair<St: DrainState>(
         &self,
-        pairs: &CoreMap<(u32, u32), St>,
-        lid: u32,
-        kid: u32,
+        pairs: &CoreMap<(LabelId, PropKeyId), St>,
+        lid: LabelId,
+        kid: PropKeyId,
     ) -> bool {
         let Some(mut st) = pairs.get_mut(&(lid, kid)) else {
             return false;
@@ -362,7 +452,7 @@ impl Graph {
     pub(super) fn declared_index_census(&self) -> DeclaredCensus {
         use std::mem::size_of;
 
-        use crate::memory::{hashset_i64_bytes, vec_heap, OVERHEAD_MAP_ENTRY};
+        use crate::memory::{hashset_i64_bytes, vec_heap, OVERHEAD_MAP_ENTRY, OVERHEAD_POSTING};
 
         let mut c = DeclaredCensus::default();
         for pair in self.indexes.range_pairs.iter() {
@@ -396,9 +486,9 @@ impl Graph {
         }
         for pair in self.indexes.gram_pairs.iter() {
             c.text_pairs += 1;
-            let grams = pair.value().grams.len() as u64;
+            let grams = pair.value().gram_count() as u64;
             c.text_grams += grams;
-            c.text_bytes += grams * 8;
+            c.text_bytes += grams * OVERHEAD_POSTING;
         }
         for pair in self.indexes.point_pairs.iter() {
             c.point_pairs += 1;
@@ -452,8 +542,8 @@ mod tests {
         text::gram_insert(&mut st, &Arc::from("abc"), 10);
         text::gram_insert(&mut st, &Arc::from("zzz"), 11);
         text::gram_remove_node(&mut st, 10);
-        assert!(st.grams.values().all(|ids| !ids.holds(10)));
-        assert!(st.grams.values().any(|ids| ids.holds(11)));
+        assert!(!st.any_gram_holds(10));
+        assert!(st.any_gram_holds(11));
     }
 
     /// `finish_ids` re-checks posted candidates on the raw version (LABS-853):
@@ -478,10 +568,11 @@ mod tests {
         let failing = node(&["N", "M"], 8);
         g.commit_write();
         g.materialize_range_index("N", "x");
+        let _pin = g.pin_now().unwrap();
         let before = g.commit_ts();
         g.begin_write().unwrap();
         g.delete_node(dead, true).unwrap();
-        g.set_property_node(failing, "x", Value::Int(0));
+        g.set_property_node(failing, "x", Value::Int(0)).unwrap();
         g.commit_write();
         let after = g.commit_ts();
 
@@ -513,5 +604,28 @@ mod tests {
         // A pattern label the interner never saw is carried by no node.
         let ghost = vec!["N".to_string(), "Ghost".to_string()];
         assert_eq!(g.lookup_range_seek(&ghost, "x", &seek, after), Some(vec![]));
+    }
+}
+
+/// One node RANGE index: its label and ordered properties. A composite index
+/// is one group of several properties, not several single-property indexes —
+/// the store-catalog fact the plan's seek line and `MissingIndex`
+/// notification read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeIndexGroup {
+    pub label: String,
+    pub properties: Vec<String>,
+}
+
+impl RangeIndexGroup {
+    /// The one construction: `label` and `properties` in index order.
+    pub fn new<S: AsRef<str>>(label: &str, properties: impl IntoIterator<Item = S>) -> Self {
+        Self {
+            label: label.to_string(),
+            properties: properties
+                .into_iter()
+                .map(|p| p.as_ref().to_string())
+                .collect(),
+        }
     }
 }

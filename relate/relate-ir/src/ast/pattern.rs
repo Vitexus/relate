@@ -10,15 +10,16 @@
 //! path is unchanged (`ast::call` and `ast::expr` set the same
 //! precedent).
 
-use relate_names::{NamedToken, SmallName};
+use relate_names::{LabelId, NamedToken, PropKeyId, RelTypeId, SmallName};
 
 use super::label_expr::{DisjunctionArms, LabelExpr};
-use super::{Clause, Expr};
+use super::quantification::RelQuantification;
+use super::Expr;
 
 /// The entry of `name` in a [`NamedToken`] list (a pattern's labels, types
 /// or `prop_keys`); a name the list does not spell reads by name
 /// (`Token::Unresolved`).
-pub fn named_token(list: &[NamedToken], name: &str) -> NamedToken {
+pub fn named_token<K: Clone>(list: &[NamedToken<K>], name: &str) -> NamedToken<K> {
     list.iter()
         .find(|(known, _)| *known == name)
         .cloned()
@@ -27,7 +28,7 @@ pub fn named_token(list: &[NamedToken], name: &str) -> NamedToken {
 
 /// The token of the pattern-map key `name` from a pattern's `prop_keys`
 /// ([`named_token`] over that list).
-pub fn pattern_prop_key(keys: &[NamedToken], name: &str) -> NamedToken {
+pub fn pattern_prop_key(keys: &[NamedToken<PropKeyId>], name: &str) -> NamedToken<PropKeyId> {
     named_token(keys, name)
 }
 
@@ -71,6 +72,28 @@ pub enum PatternElement {
     Node(NodePattern),
     Relationship(RelPattern),
     Quantified(QuantifiedPathPattern),
+}
+
+impl PatternElement {
+    /// Whether this element expands into multiple hops (a variable-length
+    /// relationship or a quantified group).
+    pub fn unrolls(&self) -> bool {
+        match self {
+            Self::Relationship(rel) => rel.quantification.is_var_length(),
+            Self::Quantified(_) => true,
+            Self::Node(_) => false,
+        }
+    }
+
+    /// The element's inline `WHERE` predicate (`Node` or `Relationship`), or
+    /// `None` for a quantified group (whose predicate is group-level).
+    pub fn inline_where(&self) -> Option<&Expr> {
+        match self {
+            Self::Node(node) => node.where_clause.as_ref(),
+            Self::Relationship(rel) => rel.where_clause.as_ref(),
+            Self::Quantified(_) => None,
+        }
+    }
 }
 
 impl PathPattern {
@@ -165,7 +188,9 @@ impl PathPattern {
                     .enumerate()
                     .all(|(i, element)| match element {
                         PatternElement::Node(_) => i % 2 == 0,
-                        PatternElement::Relationship(rel) => i % 2 == 1 && !rel.quantified,
+                        PatternElement::Relationship(rel) => {
+                            i % 2 == 1 && !rel.quantification.is_postfix()
+                        }
                         PatternElement::Quantified(_) => false,
                     }))
     }
@@ -202,12 +227,34 @@ impl PathPattern {
         self.mode.is_some() || self.selector.is_some() || self.where_clause.is_some()
     }
 
+    /// Whether this path carries a selective selector (`ANY`, `ANY SHORTEST`,
+    /// `ALL SHORTEST`, `SHORTEST <n>`) that chooses across candidate paths.
+    /// An absent selector and `ALL` both emit every candidate.
+    pub fn has_selective_selector(&self) -> bool {
+        self.selector
+            .as_ref()
+            .is_some_and(PathSelector::is_selective)
+    }
+
+    /// Whether every relationship in the compact `rels` view is a plain single
+    /// fixed hop (neither variable-length nor postfix-quantified).
+    pub fn all_rels_plain_single(&self) -> bool {
+        self.rels
+            .iter()
+            .all(|rel| rel.quantification.is_plain_single())
+    }
+
+    /// Whether any relationship in the compact `rels` view is variable-length
+    /// and binds a variable name.
+    pub fn has_named_var_length_rel(&self) -> bool {
+        self.rels.iter().any(RelPattern::names_var_length)
+    }
+
     fn has_inline_element_where(&self) -> bool {
-        self.elements.iter().any(|element| match element {
-            PatternElement::Node(node) => node.where_clause.is_some(),
-            PatternElement::Relationship(rel) => rel.where_clause.is_some(),
-            PatternElement::Quantified(_) => false,
-        }) || self.nodes.iter().any(|n| n.where_clause.is_some())
+        self.elements
+            .iter()
+            .any(|element| element.inline_where().is_some())
+            || self.nodes.iter().any(|n| n.where_clause.is_some())
             || self.rels.iter().any(|r| r.where_clause.is_some())
     }
 }
@@ -242,39 +289,6 @@ impl PathPattern {
             variable: node.variable.as_ref()?,
             path_variable: self.variable.as_ref(),
             force_scan: node.force_scan,
-        })
-    }
-}
-
-/// A plain `MATCH` clause ([`Clause::plain_match`]): its patterns, and
-/// whether it carries `USING INDEX` / `USING JOIN` hints (a facet: the
-/// executor's recognizers ignore hints, the scan-order rewrite refuses them).
-#[derive(Debug, Clone, Copy)]
-pub struct PlainMatch<'a> {
-    pub patterns: &'a [PathPattern],
-    pub hinted: bool,
-}
-
-impl Clause {
-    /// The clause-level plain-`MATCH` gate: a non-optional `MATCH` in the
-    /// default relationship mode, no `WHERE`, no `SEARCH`. The pattern-level
-    /// gates stay with each caller.
-    pub fn plain_match(&self) -> Option<PlainMatch<'_>> {
-        let Clause::Match {
-            optional: false,
-            match_mode: MatchMode::DifferentRelationships,
-            patterns,
-            where_clause: None,
-            search: None,
-            using_index,
-            using_join,
-        } = self
-        else {
-            return None;
-        };
-        Some(PlainMatch {
-            patterns,
-            hinted: !using_index.is_empty() || !using_join.is_empty(),
         })
     }
 }
@@ -327,17 +341,15 @@ impl QuantifiedPathPattern {
         else {
             return None;
         };
-        let implicit = |node: &NodePattern| {
-            node.variable.is_none()
-                && node.labels.is_empty()
-                && node.label_expr.is_none()
-                && node.properties.is_none()
-                && node.where_clause.is_none()
-        };
-        if !implicit(head) || !implicit(tail) || rel.var_length {
+        if !head.is_anonymous() || !tail.is_anonymous() || rel.quantification.is_var_length() {
             return None;
         }
         Some(rel)
+    }
+
+    /// Whether the group has an open upper repetition bound (`max == None`).
+    pub fn is_unbounded(&self) -> bool {
+        self.max.is_none()
     }
 
     /// The group's boundary node patterns: its first and last elements,
@@ -402,23 +414,10 @@ pub enum PathMode {
     Simple,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum PathCount {
-    Literal(u32),
-    Parameter(String),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PathSelector {
-    All,
-    Any(Option<PathCount>),
-    AnyShortest,
-    AllShortest,
-    Shortest {
-        count: Option<PathCount>,
-        group: bool,
-    },
-}
+/// CIP-73 path selector count and prefix — re-exported from [`relate_parser`]
+/// so the parser, lowering, and executor share one enum and one
+/// [`PathSelector::is_selective`] implementation.
+pub use relate_parser::{PathCount, PathSelector};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodePattern {
@@ -446,14 +445,14 @@ pub struct NodePattern {
     /// no requirement at all, or an expression whose spine carries no
     /// plain leaf (a bare negation, disjunction, wildcard or dynamic)
     /// — such a shape keeps its requirement only in `label_expr`.
-    pub labels: Vec<NamedToken>,
+    pub labels: Vec<NamedToken<LabelId>>,
     /// Complete CIP-14/CIP-156 label expression.
     pub label_expr: Option<LabelExpr>,
     pub properties: Option<Expr>,
     /// The literal keys of `properties`, each beside its token
     /// (`Unresolved` until planning resolves them, ADR-0541). A key the
     /// map does not spell literally has no entry here and reads by name.
-    pub prop_keys: Vec<NamedToken>,
+    pub prop_keys: Vec<NamedToken<PropKeyId>>,
     pub where_clause: Option<Expr>,
     /// `USING SCAN <var>:<Label>`: candidate selection must take the
     /// label scan, never an index seek. Unlike the other hints this is not
@@ -637,6 +636,23 @@ impl NodePattern {
         }
     }
 
+    /// Whether this node pattern constrains exactly one label and one property
+    /// entry in a literal map (`(:L {k: expr})`), returning the label name,
+    /// property key name, and property value expression.
+    pub fn single_label_single_prop(&self) -> Option<(&SmallName, &str, &Expr)> {
+        if self.labels.len() != 1 {
+            return None;
+        }
+        let Some(Expr::Map(entries)) = self.properties.as_ref() else {
+            return None;
+        };
+        if entries.len() != 1 {
+            return None;
+        }
+        let (k, expr) = &entries[0];
+        Some((&self.labels[0].0, k.as_str(), expr))
+    }
+
     /// The implicit anonymous boundary node of a synthesized quantified
     /// group — anonymous and unconstrained, exactly what `(()-[r:T]-()){m,n}`
     /// lowers for its `()`. The one spelling of the shape, at the type's
@@ -652,6 +668,16 @@ impl NodePattern {
             where_clause: None,
             force_scan: false,
         }
+    }
+
+    /// Whether this node pattern binds no variable and carries no label,
+    /// property, or inline `WHERE` constraints.
+    pub fn is_anonymous(&self) -> bool {
+        self.variable.is_none()
+            && self.labels.is_empty()
+            && self.label_expr.is_none()
+            && self.properties.is_none()
+            && self.where_clause.is_none()
     }
 
     /// The label names, without their tokens.
@@ -674,21 +700,19 @@ impl NodePattern {
 pub struct RelPattern {
     pub variable: Option<SmallName>,
     /// Static disjunction, retained for typed-CSR candidate selection, each
-    /// name beside its token (`Unresolved` until planning resolves the
-    /// pattern against a store, ADR-0541).
-    pub types: Vec<NamedToken>,
+    /// name beside its token in the relationship-type dictionary
+    /// (`Unresolved` until planning resolves the pattern against a store,
+    /// ADR-0541, ADR-0900).
+    pub types: Vec<NamedToken<RelTypeId>>,
     /// Complete CIP-14/CIP-156 relationship type expression.
     pub type_expr: Option<LabelExpr>,
     pub direction: Direction,
     pub properties: Option<Expr>,
     /// The literal keys of `properties`, each beside its token — see
     /// [`NodePattern::prop_keys`].
-    pub prop_keys: Vec<NamedToken>,
-    pub var_length: bool,
-    pub min_hops: u32,
-    pub max_hops: Option<u32>,
+    pub prop_keys: Vec<NamedToken<PropKeyId>>,
+    pub quantification: RelQuantification,
     pub where_clause: Option<Expr>,
-    pub quantified: bool,
     /// The type list was written with the deprecated `|:` separator
     /// (`[:R|:T]`): the one fact the deprecation notification reads.
     pub legacy_type_separator: bool,
@@ -707,11 +731,8 @@ impl RelPattern {
             direction: Direction::Outgoing,
             properties: None,
             prop_keys: Vec::new(),
-            var_length: false,
-            min_hops: 1,
-            max_hops: Some(1),
+            quantification: RelQuantification::SingleFixed,
             where_clause: None,
-            quantified: false,
             legacy_type_separator: false,
         }
     }
@@ -743,13 +764,58 @@ impl RelPattern {
         }
     }
 
-    /// Whether this hop is exactly one fixed traversal: not
-    /// variable-length, `min_hops == 1`, `max_hops` the same `Some(1)`
-    /// — the quantifier invariant every plain-hop gate encodes, stated
-    /// once at the type's home (the chain kernels' rel gate and the
-    /// NFA's `plain_rel` read it).
+    /// Whether this hop is a variable-length relationship that names a variable.
+    pub fn names_var_length(&self) -> bool {
+        self.quantification.is_var_length() && self.variable.is_some()
+    }
+
+    /// Whether this hop carries neither an inline property map nor an inline `WHERE`.
+    pub fn has_no_inline_predicates(&self) -> bool {
+        self.properties.is_none() && self.where_clause.is_none()
+    }
+
+    /// Whether this hop is exactly one fixed traversal (`SingleFixed` or
+    /// lifted `PostfixQuantified`, never variable-length) — the quantifier
+    /// invariant every plain-hop gate encodes, stated once at the type's home
+    /// (the chain kernels' rel gate and the NFA's `plain_rel` read it).
     pub fn is_single_fixed_hop(&self) -> bool {
-        !self.var_length && self.min_hops == 1 && self.max_hops == Some(1)
+        !self.quantification.is_var_length()
+    }
+
+    /// Whether this hop is a single fixed traversal with no inline properties,
+    /// no inline `WHERE`, and a complete static `types` filter (includes lifted
+    /// `PostfixQuantified` inner rels whose predicates are absent).
+    pub fn is_unpredicated_single_hop(&self) -> bool {
+        self.is_single_fixed_hop()
+            && self.has_no_inline_predicates()
+            && self.types_are_complete_filter()
+    }
+
+    /// Whether this hop is a plain unquantified single hop (`SingleFixed`) with
+    /// no inline properties, no inline `WHERE`, and a complete static `types`
+    /// filter.
+    pub fn is_plain_one_hop(&self) -> bool {
+        self.quantification.is_plain_single() && self.is_unpredicated_single_hop()
+    }
+
+    /// Lift a variable-length relationship into a [`QuantifiedPathPattern`]
+    /// between two anonymous boundary nodes, returning `None` if already
+    /// single-hop.
+    pub fn to_quantified_group(&self) -> Option<QuantifiedPathPattern> {
+        let (min, max, inner) = self.quantification.lift_to_group()?;
+        let mut rel = self.clone();
+        rel.quantification = inner;
+        Some(QuantifiedPathPattern {
+            subpath_variable: None,
+            elements: vec![
+                PatternElement::Node(NodePattern::anonymous()),
+                PatternElement::Relationship(rel),
+                PatternElement::Node(NodePattern::anonymous()),
+            ],
+            where_clause: None,
+            min,
+            max,
+        })
     }
 
     /// Whether the retained `types` list alone can admit this

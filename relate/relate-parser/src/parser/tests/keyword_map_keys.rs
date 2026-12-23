@@ -130,11 +130,13 @@ fn pattern_property_map_keys_accept_keyword_and_quoted_string_spellings() {
         let m = match_clause(&stmt);
         let properties = match &m.pattern[0].elements[element] {
             PatternElement::Node(n) => {
-                assert!(n.has_properties, "{query}");
-                &n.properties
+                assert!(n.properties.is_present(), "{query}");
+                n.properties.map_entries()
             }
-            PatternElement::Relationship(rel) => &rel.properties,
-            other => panic!("{query}: expected a node or relationship pattern, got {other:?}"),
+            PatternElement::Relationship(rel) => rel.properties.map_entries(),
+            other @ PatternElement::Quantified(_) => {
+                panic!("{query}: expected a node or relationship pattern, got {other:?}")
+            }
         };
         assert_eq!(properties.len(), 1, "{query}");
         assert_eq!(properties[0].0, expected_key, "{query}");

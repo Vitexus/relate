@@ -16,7 +16,8 @@ use crate::group_key::{row_key, GroupKey};
 use crate::overlay::{ExecGraph, RetainedTotal};
 use crate::row::Row;
 
-use super::classification::ProjectionFields;
+use super::aggregate::EmptyKeylessAgg;
+use super::classification::{ProjectionFields, ProjectionKind};
 use super::order::park_order_keys;
 use super::pattern_policies::node_occurrence_counts;
 use super::project::{classed, project_classed, return_result, ProjectionInput};
@@ -54,11 +55,22 @@ pub(super) fn node_has_no_inline_predicates(np: &relate_ir::NodePattern) -> bool
     np.properties.is_none() && np.where_clause.is_none()
 }
 
+/// The single plain label of a property-free node (ignoring any inline `WHERE`,
+/// which callers gate separately).
+fn single_plain_label(np: &relate_ir::NodePattern) -> Option<&SmallName> {
+    (np.labels.len() == 1
+        && np.properties.is_none()
+        && super::label_expr_ok(&np.label_expr, &np.labels))
+    .then(|| &np.labels[0].0)
+}
+
 pub(super) fn node_population(np: &relate_ir::NodePattern) -> Pop<'_> {
-    let plain = node_has_no_inline_predicates(np);
-    if np.labels.len() == 1 && plain && super::label_expr_ok(&np.label_expr, &np.labels) {
-        Pop::Label(&np.labels[0].0)
-    } else if np.is_unconstrained() {
+    if np.where_clause.is_none() {
+        if let Some(label) = single_plain_label(np) {
+            return Pop::Label(label);
+        }
+    }
+    if np.is_unconstrained() {
         Pop::Any
     } else {
         Pop::No
@@ -93,6 +105,24 @@ pub(super) fn plain_match_pattern(clause: &Clause) -> Option<&PathPattern> {
     Some(pattern)
 }
 
+/// The `MATCH` half of a `[Match, Return]` statement, admitting an optional
+/// clause `WHERE` — every short-circuit recognizer starts here, so the
+/// two-clause shape and the single-pattern gate are spelled once; each caller
+/// applies its own pattern-level predicate (`needs_gpm` vs
+/// `has_compact_alternating_elements`).
+pub(super) fn match_return_pattern_with_where(
+    clauses: &[Clause],
+) -> Option<(&PathPattern, Option<&Expr>)> {
+    if clauses.len() != 2 {
+        return None;
+    }
+    let plain = clauses[0].plain_match_with_where()?;
+    let [pattern] = plain.patterns else {
+        return None;
+    };
+    Some((pattern, plain.where_clause))
+}
+
 /// The `MATCH` half of a plain `[Match, Return]` statement — every
 /// short-circuit recognizer starts here, so the two-clause shape and the
 /// pattern gate are spelled once: exactly two clauses, the first a plain
@@ -106,14 +136,31 @@ pub(super) fn match_return_pattern(clauses: &[Clause]) -> Option<&PathPattern> {
     plain_match_pattern(&clauses[0])
 }
 
-/// The bound variable and [`Pop`] of a one-node, relationship-free
-/// pattern — the one destructuring both population filters below share.
-/// `None` for an anonymous node and every multi-node or relationship shape.
-fn single_node_population(pattern: &PathPattern) -> Option<(&SmallName, Pop<'_>)> {
-    let ([node], true) = (&pattern.nodes[..], pattern.rels.is_empty()) else {
-        return None;
-    };
-    Some((node.variable.as_ref()?, node_population(node)))
+/// The one plain-`MATCH` pattern of a body that either omits `RETURN` or
+/// concludes in a row-preserving, infallible `RETURN` (no `DISTINCT`,
+/// `GROUP BY`, `ORDER BY`, `SKIP`, or `LIMIT`, and every item a bare
+/// variable or `*`). Shares the `MATCH` half with [`match_return_pattern`]
+/// via [`plain_match_pattern`].
+pub(super) fn match_row_preserving_return_pattern(clauses: &[Clause]) -> Option<&PathPattern> {
+    match clauses {
+        [match_clause] => plain_match_pattern(match_clause),
+        [match_clause, Clause::Return {
+            distinct: false,
+            group_by: None,
+            items,
+            order,
+            skip: None,
+            limit: None,
+            ..
+        }] if order.is_empty()
+            && items
+                .iter()
+                .all(|item| matches!(item.expr, Expr::Variable(_) | Expr::Star)) =>
+        {
+            plain_match_pattern(match_clause)
+        }
+        _ => None,
+    }
 }
 
 /// The variable of a one-node, relationship-free pattern whose node is
@@ -123,14 +170,20 @@ pub(super) fn whole_population_node_var(pattern: &PathPattern) -> Option<&SmallN
     Some(pattern.whole_population_node()?.variable)
 }
 
-/// The variable and label of a one-node, relationship-free pattern whose
-/// node is exactly one plain label ([`Pop::Label`]: no property, no inline
-/// WHERE). `None` for an anonymous node and every other shape.
-pub(super) fn single_label_node(pattern: &PathPattern) -> Option<(&SmallName, &SmallName)> {
-    match single_node_population(pattern)? {
-        (var, Pop::Label(label)) => Some((var, label)),
-        (_, Pop::Any | Pop::No) => None,
+/// The variable, label, and optional inline `WHERE` of a one-node,
+/// relationship-free compact pattern whose node has exactly one plain label
+/// and no inline properties. `None` for an anonymous node and every other shape.
+pub(super) fn single_label_node_with_where(
+    pattern: &PathPattern,
+) -> Option<(&SmallName, &SmallName, Option<&Expr>)> {
+    if !pattern.has_compact_alternating_elements() {
+        return None;
     }
+    let ([node], true) = (&pattern.nodes[..], pattern.rels.is_empty()) else {
+        return None;
+    };
+    let label = single_plain_label(node)?;
+    Some((node.variable.as_ref()?, label, node.where_clause.as_ref()))
 }
 
 /// The one count-expression grammar's three states, named (ADR-0217: the
@@ -229,6 +282,7 @@ pub(super) fn finish_grouped_rows(
     // them back by, so the two cannot drift apart as two derived plans
     // could.
     let fields = ProjectionFields {
+        kind: ProjectionKind::Return,
         items: &identity,
         distinct: false,
         group_by: None,
@@ -237,7 +291,7 @@ pub(super) fn finish_grouped_rows(
         limit: page.limit,
         where_clause: None,
     };
-    let class = classed(ctx.graph, &fields, scope)?;
+    let class = classed(ctx.graph, &fields, scope, EmptyKeylessAgg::Identity)?;
     for row in &mut grouped {
         park_order_keys(&class.order_keys, row, |expr, scope| {
             crate::eval::eval(ctx.graph, scope, expr, ctx.params)

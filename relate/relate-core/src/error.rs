@@ -25,6 +25,8 @@ pub use detail::{
 mod faults;
 pub use faults::{ArgumentFault, TruncationCondition};
 
+mod located;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -306,108 +308,19 @@ pub enum Error {
 }
 
 impl Error {
-    /// Attaches `span` to this error (ADR-0800). An already-located error
-    /// keeps its original, innermost span: the first position raised wins.
-    ///
-    /// ```
-    /// use relate_core::Error;
-    /// use relate_model::Span;
-    ///
-    /// let e = Error::semantic("bad").at(Span::new(7, 8));
-    /// assert_eq!(e.to_string(), Error::semantic("bad").to_string());
-    /// assert_eq!(e.span(), Some(Span::new(7, 8)));
-    /// assert_eq!(e.unlocated(), &Error::semantic("bad"));
-    /// ```
-    pub fn at(self, span: relate_model::Span) -> Self {
-        match self {
-            located @ Error::Located { .. } => located,
-            error => Error::Located {
-                error: Box::new(error),
-                span,
-                position: None,
-            },
-        }
-    }
-
-    /// Attaches `span` to this error when present, leaving it unlocated on
-    /// `None` (ADR-0800).
-    ///
-    /// ```
-    /// use relate_core::Error;
-    /// use relate_model::Span;
-    ///
-    /// let span = Span::new(7, 8);
-    /// assert_eq!(Error::semantic("bad").at_option(Some(span)).span(), Some(span));
-    /// assert_eq!(Error::semantic("bad").at_option(None).span(), None);
-    /// ```
-    pub fn at_option(self, span: Option<relate_model::Span>) -> Self {
-        match span {
-            Some(span) => self.at(span),
-            None => self,
-        }
-    }
-
-    /// The span this error was raised at, if any: the innermost one, the
-    /// same level [`Error::unlocated`] stops at, so the two accessors always
-    /// describe the same error. [`Error::at`] never nests, so a built
-    /// `Located` holds one span.
-    pub fn span(&self) -> Option<relate_model::Span> {
-        match self {
-            // `at` never nests, so this is the innermost span.
-            Error::Located { span, .. } => Some(*span),
-            _ => None,
-        }
-    }
-
-    /// This error without its span: the inner error of a [`Error::Located`],
-    /// else the error itself. Classification reads this.
-    pub fn unlocated(&self) -> &Error {
-        match self {
-            Error::Located { error, .. } => error.unlocated(),
-            other => other,
-        }
-    }
-
-    /// The resolved position of a located error (ADR-0824), once
-    /// [`Error::resolve_position`] has run and the span fit the statement.
-    pub fn position(&self) -> Option<&relate_model::Position> {
-        match self {
-            Error::Located { position, .. } => position.as_ref(),
-            _ => None,
-        }
-    }
-
-    /// Fills the position of a located error from the `statement` it was
-    /// raised in (ADR-0824). Idempotent; a no-op on an unlocated error; leaves
-    /// `None` when the span does not fit the text, never a fabricated
-    /// position.
-    ///
-    /// ```
-    /// use relate_core::{Error, Span};
-    ///
-    /// let e = Error::semantic("bad").at(Span::new(7, 8)).resolve_position("RETURN 1");
-    /// let p = e.position().unwrap();
-    /// assert_eq!((p.line, p.column, p.offset), (1, 8, 7));
-    /// ```
-    pub fn resolve_position(self, statement: &str) -> Self {
-        match self {
-            Error::Located {
-                error,
-                span,
-                position: None,
-            } => Error::Located {
-                position: span.position(statement),
-                error,
-                span,
-            },
-            other => other,
-        }
-    }
-
     /// `ResourceLimit::name` for the concurrent logical-workspace admission
     /// control. `limit` is the pool capacity in logical bytes.
     pub const CONCURRENT_LOGICAL_WORKSPACE_LIMIT: &'static str =
         "concurrent-logical-workspace-limit";
+
+    /// `ResourceLimit::name` for the WebAssembly 32-bit linear-memory ceiling
+    /// backstop (ADR-0975). `limit` is the linear-memory ceiling in bytes.
+    pub const WASM_LINEAR_MEMORY_LIMIT: &'static str = "wasm-linear-memory-limit";
+
+    /// `ResourceLimit::name` for the WebAssembly 32-bit unconfigured default
+    /// live-allocation delta backstop (ADR-0975). `limit` is the default delta
+    /// ceiling in bytes (512 MiB).
+    pub const WASM_DEFAULT_MEMORY_LIMIT: &'static str = "wasm-default-memory-limit";
 
     /// `ResourceLimit::name` for a writer mid-`demote` (ADR-0440): new
     /// writes are refused while commits already past admission finish and

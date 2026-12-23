@@ -7,10 +7,13 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
 mod mock_mixpanel;
+mod poll;
 mod telemetry;
 
 #[allow(unused_imports)] // Each test binary uses a subset of the mock harness.
 pub use mock_mixpanel::{FollowupRun, MockMixpanel, DELIVERY_WAIT, QUIET_GRACE};
+#[allow(unused_imports)] // Each test binary uses a subset of the support helpers.
+pub use poll::poll_until;
 #[allow(unused_imports)] // Each test binary uses a subset of the fixtures.
 pub use telemetry::{
     pending_telemetry_contents_in, pending_telemetry_files_in, seed_spool, spool_files_in,
@@ -419,6 +422,17 @@ impl<'a> CliRunOptions<'a> {
 #[allow(dead_code)]
 pub fn run_cli(options: CliRunOptions<'_>) -> (ExitStatus, String, String) {
     run_command(cli_command(), options)
+}
+
+/// Run `script` on stdin as `relate query --jsonl` plus `extra` args and
+/// return (exit code, stdout, stderr): the one script-on-stdin runner for the
+/// suites that drive a whole shell session.
+#[allow(dead_code)] // Only the shell-command suites use it.
+pub fn run_script(script: &str, extra: &[&str]) -> (Option<i32>, String, String) {
+    let mut args = vec!["query", "--jsonl"];
+    args.extend_from_slice(extra);
+    let (status, stdout, stderr) = run_cli(CliRunOptions::new(&args).with_stdin(script.as_bytes()));
+    (status.code(), stdout, stderr)
 }
 
 /// [`run_cli`] against an explicit binary path, with the same scrub, env

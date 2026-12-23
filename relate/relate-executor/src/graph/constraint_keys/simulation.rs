@@ -13,12 +13,13 @@ use std::str::FromStr;
 
 use relate_core::{NodeId, PropertyMap, RelId, Result, Value};
 use relate_model::{Constraint, ConstraintType};
+use relate_names::PropKeyId;
 
 use super::{spec_from_model, ConstraintKeyScope, KeySpec, KeyTuple, SpecSide};
 use crate::graph::{live_version, EntityId, Graph};
 use crate::graph_type::GraphTypeSpec;
 use crate::redo::RedoOp;
-use crate::store::{CompactProps, Interner, RelPayload};
+use crate::store::{CompactProps, Interner};
 
 /// The tuple-changing payload of one redo op, borrowed from it. The slot
 /// simulation reads these typed fields instead of re-destructuring
@@ -301,7 +302,7 @@ impl KeySpec {
                 props
             }
         };
-        Self::tuple_of(self.property_ids.iter().map(|&kid| props.get(kid)))
+        Self::tuple_of(self.property_ids.iter().map(|&kid| props.view().get(kid)))
     }
 }
 
@@ -313,11 +314,11 @@ impl KeySpec {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum KeyView {
     Node {
-        labels: Vec<u32>,
+        labels: Vec<relate_names::LabelId>,
         props: CompactProps,
     },
     Rel {
-        type_id: u32,
+        type_id: relate_names::RelTypeId,
         props: CompactProps,
     },
 }
@@ -325,14 +326,14 @@ pub(super) enum KeyView {
 /// Project the constrained subset of a property map: one lookup per
 /// constrained key id, in the caller's value shape (the committed compact
 /// map directly, or a named map through the interner).
-fn project<'v>(
-    keys: &HashSet<u32>,
-    mut lookup: impl FnMut(u32) -> Option<&'v Value>,
+fn project(
+    keys: &HashSet<PropKeyId>,
+    mut lookup: impl FnMut(PropKeyId) -> Option<Value>,
 ) -> CompactProps {
     let mut out = CompactProps::default();
     for &kid in keys {
         if let Some(value) = lookup(kid) {
-            out.set(kid, value.clone());
+            out.set(kid, value);
         }
     }
     out
@@ -348,14 +349,16 @@ impl ConstraintKeyScope {
                 let live = live_version(&vers)?;
                 let labels = live
                     .live
-                    .labels
+                    .label_ids(&graph.interner)
                     .iter()
                     .copied()
                     .filter(|label| self.node_labels.contains(label))
                     .collect();
                 Some(KeyView::Node {
                     labels,
-                    props: project(&self.node_keys, |kid| live.live.props.get(kid)),
+                    props: project(&self.node_keys, |kid| {
+                        live.live.props.view().get(kid).map(|v| v.to_owned())
+                    }),
                 })
             }
             EntityId::Rel(id) => {
@@ -363,23 +366,10 @@ impl ConstraintKeyScope {
                 let live = live_version(&vers)?;
                 Some(KeyView::Rel {
                     type_id: live.live.type_id,
-                    props: self.rel_props(&graph.interner, &live.live.payload),
+                    props: project(&self.rel_keys, |kid| live.live.props.view().get_owned(kid)),
                 })
             }
         }
-    }
-
-    /// The constrained subset of a relationship payload — the relationship
-    /// twin of [`project`] over the payload's own walk (the triple form
-    /// resolves its fixed keys there).
-    fn rel_props(&self, interner: &Interner, payload: &RelPayload) -> CompactProps {
-        let mut out = CompactProps::default();
-        payload.for_each_key_value(interner, |kid, value| {
-            if self.rel_keys.contains(&kid) {
-                out.set(kid, value.clone());
-            }
-        });
-        out
     }
 
     /// The interned ids of `labels` this scope constrains — the one
@@ -391,10 +381,10 @@ impl ConstraintKeyScope {
         &'a self,
         interner: &'a Interner,
         labels: &'a [String],
-    ) -> impl Iterator<Item = u32> + 'a {
+    ) -> impl Iterator<Item = relate_names::LabelId> + 'a {
         labels
             .iter()
-            .filter_map(move |label| interner.get_id(label))
+            .filter_map(move |label| interner.label_id(label))
             .filter(move |id| self.node_labels.contains(id))
     }
 
@@ -410,7 +400,9 @@ impl ConstraintKeyScope {
         properties: &PropertyMap,
     ) -> KeyView {
         let labels = self.in_scope_label_ids(interner, labels).collect();
-        let props = project(&self.node_keys, |kid| properties.get(&interner.get(kid)));
+        let props = project(&self.node_keys, |kid| {
+            properties.get(interner.key_name(kid)).cloned()
+        });
         KeyView::Node { labels, props }
     }
 
@@ -425,8 +417,10 @@ impl ConstraintKeyScope {
         rel_type: &str,
         properties: &PropertyMap,
     ) -> Option<KeyView> {
-        let type_id = interner.get_id(rel_type)?;
-        let props = project(&self.rel_keys, |kid| properties.get(&interner.get(kid)));
+        let type_id = interner.rel_type_id(rel_type)?;
+        let props = project(&self.rel_keys, |kid| {
+            properties.get(interner.key_name(kid)).cloned()
+        });
         Some(KeyView::Rel { type_id, props })
     }
 }
@@ -511,9 +505,9 @@ impl<'g> SlotSimulation<'g> {
         &mut self,
         entity: EntityId,
         key: &str,
-        edit: impl FnOnce(&mut CompactProps, u32),
+        edit: impl FnOnce(&mut CompactProps, PropKeyId),
     ) {
-        let Some(kid) = self.graph.interner.get_id(key) else {
+        let Some(kid) = self.graph.interner.key_id(key) else {
             return;
         };
         let in_scope = match entity {
@@ -577,7 +571,7 @@ impl<'g> SlotSimulation<'g> {
             }
             TupleOp::AddLabels { id, labels } => {
                 let entity = EntityId::Node(id);
-                let added: Vec<u32> = self
+                let added: Vec<relate_names::LabelId> = self
                     .scope
                     .in_scope_label_ids(&self.graph.interner, labels)
                     .collect();
@@ -594,7 +588,7 @@ impl<'g> SlotSimulation<'g> {
             }
             TupleOp::RemoveLabels { id, labels } => {
                 let entity = EntityId::Node(id);
-                let lost: HashSet<u32> = self
+                let lost: HashSet<relate_names::LabelId> = self
                     .scope
                     .in_scope_label_ids(&self.graph.interner, labels)
                     .collect();

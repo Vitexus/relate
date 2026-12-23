@@ -10,10 +10,15 @@
 use std::sync::Arc;
 
 use relate_ir::{BinaryOp, Expr};
-use relate_names::{NamedToken, SmallName};
+use relate_names::{LabelId, NamedToken, PropKeyId, RelTypeId};
 
+mod groups;
 mod key_stats;
 
+pub use groups::{
+    distinct_after_filter, group_count, projection_rows, ProjectionEstimate, ProjectionInputs,
+    VarLabelScope,
+};
 pub use key_stats::{HeavyValue, KeyStats, Provenance, RowEstimate};
 
 /// Provenance of a plan-time `CONTAINS` candidate count (LABS-643): the
@@ -234,14 +239,18 @@ pub enum TwoHopShape {
 /// falls back to the name only for an unresolved token.
 pub trait PatternStats {
     /// Nodes carrying `label`.
-    fn label_rows(&self, label: &NamedToken) -> Option<u64>;
+    fn label_rows(&self, label: &NamedToken<LabelId>) -> Option<u64>;
 
     /// Hits of an equality seek on a RANGE index for `(label, property)`.
     /// `value` is the raw predicate expression. Implementors resolve
     /// literals and parameters with [`Expr::seek_value`] and return `None`
     /// for anything else. `None` also means no RANGE index, not zero hits.
-    fn equality_rows(&self, label: &NamedToken, property: &NamedToken, value: &Expr)
-        -> Option<u64>;
+    fn equality_rows(
+        &self,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
+        value: &Expr,
+    ) -> Option<u64>;
 
     /// Hits of a comparison predicate (`<`, `<=`, `>`, `>=`) on a RANGE
     /// index for `(label, property)` — the range window (ADR-0486). The
@@ -255,8 +264,8 @@ pub trait PatternStats {
     /// hits.
     fn range_rows(
         &self,
-        label: &NamedToken,
-        property: &NamedToken,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
         op: BinaryOp,
         bound: &Expr,
     ) -> Option<u64> {
@@ -274,20 +283,24 @@ pub trait PatternStats {
     /// unmeasurable (a non-string needle), not zero candidates.
     fn contains_rows(
         &self,
-        label: &NamedToken,
-        property: &NamedToken,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
         needle: &Expr,
     ) -> Option<ContainsCount>;
 
     /// Relationships of `rel_type`.
-    fn rel_type_rows(&self, rel_type: &NamedToken) -> Option<u64>;
+    fn rel_type_rows(&self, rel_type: &NamedToken<RelTypeId>) -> Option<u64>;
 
     /// The value statistics of `property` over `label`'s nodes (the
     /// per-key statistics ADR): count, distinct, minimum, maximum, sum and
     /// the heavy values, with their [`Provenance`]. `None` means
     /// unmeasured: the label's statistics are not built yet, the key was
     /// declined or evicted, or the pair is unresolved — never zero rows.
-    fn key_stats(&self, _label: &NamedToken, _property: &NamedToken) -> Option<Arc<KeyStats>> {
+    fn key_stats(
+        &self,
+        _label: &NamedToken<LabelId>,
+        _property: &NamedToken<PropKeyId>,
+    ) -> Option<Arc<KeyStats>> {
         None
     }
 
@@ -300,8 +313,8 @@ pub trait PatternStats {
     /// prices an unindexed key too; `None` means unmeasured.
     fn equality_estimate(
         &self,
-        _label: &NamedToken,
-        _property: &NamedToken,
+        _label: &NamedToken<LabelId>,
+        _property: &NamedToken<PropKeyId>,
         _value: &Expr,
     ) -> Option<RowEstimate> {
         None
@@ -324,7 +337,11 @@ pub trait PatternStats {
     /// outgoing hop's fanout rides the tail when the histogram has one,
     /// the mean otherwise — the plan-choice consequence of the flip is
     /// the measured part of that change.
-    fn degree_tail(&self, label: &NamedToken, rel_type: &NamedToken) -> Option<u64> {
+    fn degree_tail(
+        &self,
+        label: &NamedToken<LabelId>,
+        rel_type: &NamedToken<RelTypeId>,
+    ) -> Option<u64> {
         let _ = (label, rel_type);
         None
     }
@@ -337,7 +354,7 @@ pub trait PatternStats {
     /// [`PatternStats::degree_tail`] has no `(label, type)` pair to name.
     /// Nodes carrying no label sit in no histogram and are not covered.
     /// `None` when the stats keep no histogram.
-    fn any_degree_tail(&self, rel_type: Option<&SmallName>) -> Option<u64> {
+    fn any_degree_tail(&self, rel_type: Option<&NamedToken<RelTypeId>>) -> Option<u64> {
         let _ = rel_type;
         None
     }
@@ -350,8 +367,8 @@ pub trait PatternStats {
     /// keep no histogram.
     fn degree_moments(
         &self,
-        labels: &[NamedToken],
-        rel_types: &[NamedToken],
+        labels: &[NamedToken<LabelId>],
+        rel_types: &[NamedToken<RelTypeId>],
     ) -> Option<DegreeMoments> {
         let _ = (labels, rel_types);
         None
@@ -364,7 +381,11 @@ pub trait PatternStats {
     /// [`PatternStats::degree_moments`]' `sum`, which an undirected or
     /// incoming first hop needs: a label whose rels all point at it has
     /// no out-degree. `None` when the stats keep no pair counts.
-    fn in_degree_sum(&self, labels: &[NamedToken], rel_types: &[NamedToken]) -> Option<u128> {
+    fn in_degree_sum(
+        &self,
+        labels: &[NamedToken<LabelId>],
+        rel_types: &[NamedToken<RelTypeId>],
+    ) -> Option<u128> {
         let _ = (labels, rel_types);
         None
     }
@@ -375,8 +396,8 @@ pub trait PatternStats {
     /// source does not maintain directional degree histograms.
     fn directional_degree_stats(
         &self,
-        label: &NamedToken,
-        rel_type: &NamedToken,
+        label: &NamedToken<LabelId>,
+        rel_type: &NamedToken<RelTypeId>,
         dir: DegreeDir,
     ) -> Option<DirectionalDegreeStats> {
         let _ = (label, rel_type, dir);
@@ -387,7 +408,11 @@ pub trait PatternStats {
     /// `(label, rel_type)` — the incoming twin of
     /// [`PatternStats::degree_tail`]. `None` when no in-degree histogram
     /// entry exists.
-    fn in_degree_tail(&self, label: &NamedToken, rel_type: &NamedToken) -> Option<u64> {
+    fn in_degree_tail(
+        &self,
+        label: &NamedToken<LabelId>,
+        rel_type: &NamedToken<RelTypeId>,
+    ) -> Option<u64> {
         let _ = (label, rel_type);
         None
     }
@@ -401,9 +426,9 @@ pub trait PatternStats {
     fn two_hop_count(
         &self,
         shape: TwoHopShape,
-        mid_label: Option<&NamedToken>,
-        first_type: &NamedToken,
-        second_type: &NamedToken,
+        mid_label: Option<&NamedToken<LabelId>>,
+        first_type: &NamedToken<RelTypeId>,
+        second_type: &NamedToken<RelTypeId>,
     ) -> Option<u128> {
         let _ = (shape, mid_label, first_type, second_type);
         None
@@ -430,14 +455,14 @@ pub trait PatternStats {
 pub struct NoPatternStats;
 
 impl PatternStats for NoPatternStats {
-    fn label_rows(&self, _label: &NamedToken) -> Option<u64> {
+    fn label_rows(&self, _label: &NamedToken<LabelId>) -> Option<u64> {
         None
     }
 
     fn equality_rows(
         &self,
-        _label: &NamedToken,
-        _property: &NamedToken,
+        _label: &NamedToken<LabelId>,
+        _property: &NamedToken<PropKeyId>,
         _value: &Expr,
     ) -> Option<u64> {
         None
@@ -445,14 +470,14 @@ impl PatternStats for NoPatternStats {
 
     fn contains_rows(
         &self,
-        _label: &NamedToken,
-        _property: &NamedToken,
+        _label: &NamedToken<LabelId>,
+        _property: &NamedToken<PropKeyId>,
         _needle: &Expr,
     ) -> Option<ContainsCount> {
         None
     }
 
-    fn rel_type_rows(&self, _rel_type: &NamedToken) -> Option<u64> {
+    fn rel_type_rows(&self, _rel_type: &NamedToken<RelTypeId>) -> Option<u64> {
         None
     }
 }

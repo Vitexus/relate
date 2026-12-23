@@ -4,8 +4,9 @@
 //! ([`MemoLive`] for the memo budget, with the one table-ceiling rule,
 //! [`memo_table_ceiling`]), and the [`ExecGraph`] charge/limit seam.
 
+use relate_core::atomic64::AtomicU64;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use relate_core::{Error, Result, Value};
@@ -207,6 +208,25 @@ impl<'a> ExecGraph<'a> {
             if bytes > limit {
                 return Err(Error::capacity_expression(bytes, limit));
             }
+        }
+        Ok(())
+    }
+
+    /// Grow `vec` to hold at least `added` more items using amortized doubling,
+    /// checking the grown exact capacity against the expression allocation cap
+    /// (ADR-0463) before reserving. `per_elem_bytes` may include paired
+    /// per-entry auxiliary state (such as a heap slot beside each iterator).
+    pub(crate) fn reserve_expression_vec<T>(
+        &self,
+        vec: &mut Vec<T>,
+        added: usize,
+        per_elem_bytes: u64,
+    ) -> Result<()> {
+        let needed = vec.len().saturating_add(added);
+        if needed > vec.capacity() {
+            let grown = needed.max(vec.capacity().saturating_mul(2).max(4));
+            self.check_expression_allocation(crate::memory::vec_heap_exact(grown, per_elem_bytes))?;
+            vec.reserve_exact(grown - vec.len());
         }
         Ok(())
     }

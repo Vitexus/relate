@@ -10,7 +10,10 @@ mod connection;
 mod engines;
 mod execute_options;
 mod explain;
+mod export;
 mod follow;
+#[cfg(test)]
+mod fsm_model_tests;
 mod gate;
 mod notifications;
 mod ontology;
@@ -39,6 +42,7 @@ pub mod test_opts;
 mod tests;
 mod token_budget;
 mod token_changes;
+pub(crate) mod tx_registry;
 mod typed_value;
 
 use std::path::PathBuf;
@@ -75,16 +79,17 @@ pub use relate_storage::{
 pub mod folder_codec;
 
 pub use binding::{
-    binding_error_metadata, classify_wire, execute_wire, params_from_json, params_from_map,
-    params_from_map_with, params_from_value, plain_param_value, plan_wire_json,
+    binding_error_metadata, classify_wire, execute_wire, execute_wire_text, params_from_json,
+    params_from_map, params_from_map_with, params_from_value, plain_param_value, plan_wire_json,
     query_result_row_to_cypher, query_result_to_cypher_rows, query_result_to_wire,
-    query_stats_to_wire, run_script_wire, timing_stamp_ms, INTERNAL_ERROR_KIND,
+    query_result_to_wire_text, query_result_wire_rows, query_stats_to_wire, run_script_wire,
+    run_script_wire_text, timing_stamp_ms, INTERNAL_ERROR_KIND,
 };
 pub use clone::CloneOptions;
 pub use connection::{
     AccessMode, CancelHandle, Connection, Executed, ExecutionFailure, StreamEvent,
 };
-pub use execute_options::execute_wire_with_options;
+pub use execute_options::{execute_wire_with_options, execute_wire_with_options_text};
 pub use open_mode::{CreateMode, FollowGapPolicy, OpenMode};
 pub use relate_core::deadline::{
     Limit as StatementLimit, TimeoutPolicy, DEFAULT_STATEMENT_TIMEOUT_SECS,
@@ -123,8 +128,10 @@ pub use relate_core::{
     MAX_TRAVERSAL_DEPTH_CEILING,
 };
 pub use relate_core::{ExecutionReceipt, TokenEstimate, TokenOutcome};
+pub use relate_core::{
+    ParsedPreview, PreviewFeature, PreviewFeatures, PreviewSource, PreviewWarning,
+};
 pub use relate_core::{Position, Span};
-pub use relate_core::{PreviewFeature, PreviewFeatures};
 /// The engine's one error classification (ADR-0502 §2): the Neo4j status
 /// code, the GQLSTATUS, the compile/runtime/internal stage (ADR-0319) and
 /// the drivers' transient test for a query-engine [`Error`] — the single
@@ -235,6 +242,7 @@ pub use relate_executor::EXPRESSION_BUDGET_BYTES;
 // single-sourced denominator, never re-spelled by a consumer).
 #[doc(hidden)]
 pub use relate_executor::REARRIVAL_WORK_BUDGET;
+pub use relate_model::bytes_to_base64;
 pub use relate_model::mcp_tools::{
     is_reserved_product_mcp_tool_name, RESERVED_PRODUCT_MCP_TOOL_NAMES,
 };
@@ -292,6 +300,14 @@ impl Drop for Database {
 pub(crate) struct ThreadStop {
     pub(crate) stop: Mutex<bool>,
     pub(crate) cv: Condvar,
+}
+
+impl ThreadStop {
+    /// Whether the worker has been told to stop; a poisoned flag counts as
+    /// stopped, as the worker loop treats it.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.lock().map_or(true, |stopped| *stopped)
+    }
 }
 
 /// Park until `interval` elapses or `ctl` is signaled, then run `tick`.
@@ -486,15 +502,15 @@ pub struct OpenOptions {
     /// the opt-in on any other build fails the open closed naming the
     /// feature, never silently ignored.
     pub vortex_store: bool,
-    /// The typed preview-feature opt-in (ADR-0719): an already-resolved
-    /// set — each surface parses its own spelling once, at its own
-    /// boundary, with [`PreviewFeatures::parse_named`] (the CLI's
-    /// `--preview`, the wasm and Python parameters), so a bad name
-    /// refuses where it was written. Unioned at open with the
-    /// `RELATE_PREVIEW` variable and the store-committed `relate.yaml`
-    /// `preview:` list — additive only, never a removal. The embedder's
-    /// choice, and the only source a wasm host has. The default,
-    /// [`PreviewFeatures::none`], opts into nothing.
+    /// The typed preview-feature opt-in (ADR-0719, ADR-0931): an already-resolved
+    /// set — each surface parses its own spelling once, at its own boundary,
+    /// with [`PreviewFeatures::parse_named`] (returning [`ParsedPreview`], where
+    /// unrecognized names warn naming the source and known features and are
+    /// ignored while valid names still take effect). Unioned at open with
+    /// `RELATE_PREVIEW` and the store-committed `relate.yaml` `preview:` list —
+    /// additive only, never a removal. The embedder's choice, and the only
+    /// source a wasm host has. The default, [`PreviewFeatures::none`], opts
+    /// into nothing.
     pub preview: PreviewFeatures,
     /// Snapshot codec for an empty URI (ADR-0050). `None` uses
     /// `RELATE_SNAPSHOT_FORMAT` or the build's default,
@@ -775,7 +791,7 @@ impl Database {
     /// always is. A `Follow` or `Writable` open is, after [`Self::demote`],
     /// until [`Self::promote`] takes the writer lease again (ADR-0440).
     pub fn is_read_only(&self) -> bool {
-        !self.inner.writable.load(Ordering::Acquire)
+        self.inner.write_role.is_read_only()
     }
 
     /// Whether this handle was opened [`OpenMode::Follow`] (ADR-0440).
@@ -813,7 +829,12 @@ impl Database {
     /// assert!(db.preview_features().enabled(PreviewFeature::Ontology));
     /// ```
     pub fn preview_features(&self) -> PreviewFeatures {
-        self.inner.system.preview()
+        self.inner.resolved.preview.features()
+    }
+
+    /// Warnings recorded for unrecognized preview feature names from `RELATE_PREVIEW` and `relate.yaml` (ADR-0931).
+    pub fn preview_warnings(&self) -> &[PreviewWarning] {
+        self.inner.resolved.preview.warnings()
     }
 
     /// Whether a [`FollowGapPolicy::Yield`] follower has hit a gap or a torn

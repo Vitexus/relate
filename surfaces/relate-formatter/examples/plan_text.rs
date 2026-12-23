@@ -7,7 +7,9 @@
 //!
 //! Run with `cargo run -p relate-formatter --example plan_text`.
 
-use relate_formatter::{plan_text_of, Formatter, Mode, PlanPresentation, StatementMeta};
+#![forbid(unsafe_code)]
+
+use relate_formatter::{plan_text_of, Formatter, Mode, StatementKind, StatementMeta};
 
 fn main() -> relate::Result<()> {
     let db = relate::Database::open(":memory:")?;
@@ -51,7 +53,7 @@ fn main() -> relate::Result<()> {
     // The one-call composition (ADR-0359): the owned presentation converts
     // the typed tree's forms and stamps its EXPLAIN/PROFILE class once —
     // a surface never hand-assembles the bundle's fields.
-    let presentation = PlanPresentation::of(&result)?.expect("EXPLAIN stamps the plan");
+    let kind = StatementKind::of(&result)?;
     let formatter = Formatter::new(Mode::Table);
     let mut data = Vec::new();
     let mut diagnostics = Vec::new();
@@ -61,8 +63,14 @@ fn main() -> relate::Result<()> {
         &result.header.columns,
         &[],
         StatementMeta {
-            plan: Some(&presentation),
-            ..Default::default()
+            column_types: &result.header.column_types,
+            kind,
+            timings: None,
+            outcome: relate_formatter::StatementOutcome {
+                query_type: result.header.query_type,
+                stats: result.stats.clone(),
+                effect: result.effect,
+            },
         },
     )?;
     let rendered = String::from_utf8(diagnostics).expect("the formatter writes UTF-8");

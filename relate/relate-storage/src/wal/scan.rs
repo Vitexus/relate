@@ -4,9 +4,9 @@ use std::io::SeekFrom;
 use relate_core::{Error, Result};
 use relate_engine_api::RedoOp;
 
-use crate::vfs::{atomic_write_stream, virt_join, Vfs, VfsFile, VfsOpen};
+use crate::vfs::{atomic_write_stream, virt_join, virt_parent, Vfs, VfsFile, VfsOpen};
 
-use super::{FileWal, SegmentMagic, WalCursor, WalRecord, MAGIC};
+use super::{ClosedSegment, SegmentHigh, SegmentMagic, WalCursor, WalRecord, MAGIC};
 
 /// The id of a brand-new WAL's first segment — the one name for the fact
 /// `write_empty_segment` writes, `Wal::open`'s no-segment branch pushes,
@@ -48,6 +48,7 @@ pub(super) fn write_magic(vfs: &dyn Vfs, path: &str, magic: &[u8; 8], sync: bool
     // short or empty header.
     if sync {
         file.sync_all()?;
+        vfs.sync_dir(virt_parent(path).unwrap_or(""))?;
     }
     Ok(())
 }
@@ -64,16 +65,21 @@ pub(super) fn write_magic(vfs: &dyn Vfs, path: &str, magic: &[u8; 8], sync: bool
 /// not go through it.
 pub(super) fn write_empty_segment(vfs: &dyn Vfs, prefix: &str) -> Result<String> {
     vfs.create_dir_all(prefix)?;
+    if !prefix.is_empty() {
+        vfs.sync_dir(virt_parent(prefix).unwrap_or(""))?;
+    }
     let path = segment_path(prefix, FIRST_SEGMENT_ID);
     write_magic(vfs, &path, MAGIC, true)?;
+    vfs.sync_dir(prefix)?;
     Ok(path)
 }
 
 /// The one classification of a highest segment shorter than the magic,
 /// shared by writable repair, the read-only skip and the live follower:
 /// `true` when the segment's entire contents are empty or a proper prefix
-/// of the magic — a torn rotate, which cannot include even a frame header —
-/// and `false` for any other short header, which is corruption everywhere.
+/// of the magic — a torn creation or rotation, which cannot include even a
+/// frame header — and `false` for any other short header, which is corruption
+/// everywhere.
 /// Complete headers are `false` too: the normal scanner owns them.
 pub(super) fn is_torn_short_magic(vfs: &dyn Vfs, path: &str) -> Result<bool> {
     if vfs.metadata(path)?.len >= MAGIC.len() as u64 {
@@ -84,11 +90,11 @@ pub(super) fn is_torn_short_magic(vfs: &dyn Vfs, path: &str) -> Result<bool> {
 }
 
 /// Called only on the highest segment after every predecessor scanned cleanly.
-/// A torn rotate — the segment created but stopped before its header was
-/// written, or holding a proper magic prefix — is completed to a whole magic
-/// through an atomic replacement. Mismatching and complete headers are left
-/// to the normal scanner, which handles complete headers and all frame
-/// corruption.
+/// A torn creation or rotation — the segment created but stopped before its
+/// header was written, or holding a proper magic prefix — is completed to a
+/// whole magic through an atomic replacement. Mismatching and complete headers
+/// are left to the normal scanner, which handles complete headers and all
+/// frame corruption.
 pub(super) fn repair_short_new_magic(vfs: &dyn Vfs, path: &str) -> Result<()> {
     // ADR-0120 §4: a repaired short header always becomes `MDBWAL03` — the
     // segment holds no frames, so no ontology op can ever be appended to it.
@@ -110,6 +116,7 @@ pub(super) fn open_append(vfs: &dyn Vfs, path: &str) -> Result<Box<dyn VfsFile>>
 /// caller never re-derives it: a file shorter than the scanned prefix (a
 /// truncation between the scan and the trim) is a typed error, not a wrapped
 /// subtraction.
+#[expect(clippy::large_stack_arrays, reason = "fixed buffer by design")]
 pub(super) fn replace_torn_tail(vfs: &dyn Vfs, path: &str, end: u64) -> Result<u64> {
     atomic_write_stream(vfs, path, |destination| {
         // Scoped inside the producer: the source closes before the helper's
@@ -133,6 +140,31 @@ pub(super) fn replace_torn_tail(vfs: &dyn Vfs, path: &str, end: u64) -> Result<u
     })
 }
 
+/// Whether every byte from the file's current position to `file_len` is
+/// zero — the all-zeros shape of an unsynced length extension (a
+/// filesystem that extends a file before its data lands). Read in
+/// bounded chunks on the heap (the call is the rare length-0 path, and
+/// the stack-buffer waiver the sibling trim carries stays unexpanded);
+/// called only on the length-0 path of `scan_seg`.
+fn tail_is_zero(f: &mut dyn VfsFile, file_len: u64) -> Result<bool> {
+    let pos = f.stream_position()?;
+    let mut left = file_len.checked_sub(pos).ok_or_else(|| {
+        Error::storage(format!(
+            "WAL tail scan of {file_len} bytes at position {pos}: position is past the file length"
+        ))
+    })?;
+    let mut buf = vec![0u8; 64 * 1024];
+    while left > 0 {
+        let size = left.min(buf.len() as u64) as usize;
+        f.read_exact(&mut buf[..size])?;
+        if buf[..size].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        left -= size as u64;
+    }
+    Ok(true)
+}
+
 pub(super) fn replay_dir(vfs: &dyn Vfs, prefix: &str, from_lsn: u64) -> Result<Vec<WalRecord>> {
     let mut out = Vec::new();
     scan_dir(vfs, prefix, from_lsn, &mut |rec| {
@@ -151,9 +183,15 @@ pub(super) fn scan_dir(
     let ids = list_segment_ids(vfs, prefix)?;
     let mut last_ts = 0;
     for id in &ids {
+        let path = segment_path(prefix, *id);
+        // A frameless segment (a torn relaxed rotation shorter than the
+        // magic) holds no frame; skipping it loses nothing.
+        if is_torn_short_magic(vfs, &path)? {
+            continue;
+        }
         scan_seg(
             vfs,
-            &segment_path(prefix, *id),
+            &path,
             0,
             ScanWindow {
                 from_lsn,
@@ -170,72 +208,76 @@ pub(super) fn scan_dir(
     Ok(())
 }
 
-pub(super) fn records_after_file(
-    f: &mut FileWal,
+pub(super) struct SegmentInventory<'a> {
+    pub(super) vfs: &'a dyn Vfs,
+    pub(super) prefix: &'a str,
+    pub(super) active_seg_id: Option<u32>,
+    pub(super) closed: &'a [ClosedSegment],
+    pub(super) page_hint: &'a mut Option<WalCursor>,
+}
+
+pub(super) fn records_after_inventory(
+    f: SegmentInventory<'_>,
     from_lsn: u64,
     limit: usize,
 ) -> Result<Vec<WalRecord>> {
     let hint = f.page_hint.filter(|h| h.lsn == from_lsn);
 
     let mut segs = Vec::new();
-    for (id, max_lsn, _) in &f.closed {
+    for seg in f.closed {
+        let Some(high) = &seg.high else {
+            continue;
+        };
         if let Some(h) = hint {
-            if *id < h.seg_id {
+            if seg.seg_id < h.seg_id {
                 continue;
             }
-        } else if *max_lsn <= from_lsn {
+        } else if high.max_lsn <= from_lsn {
             continue;
         }
-        segs.push(*id);
+        segs.push(seg.seg_id);
     }
-    if hint.map(|h| f.seg_id >= h.seg_id).unwrap_or(true) && !segs.contains(&f.seg_id) {
-        segs.push(f.seg_id);
+    if let Some(active_id) = f.active_seg_id {
+        if hint.map(|h| active_id >= h.seg_id).unwrap_or(true) {
+            segs.push(active_id);
+        }
     }
     segs.sort_unstable();
     segs.dedup();
 
     let mut out = Vec::new();
     let mut last_hint = None;
-    // Segments skipped by the cursor were checked on open; their final timestamp
-    // still bounds the first record in a later segment.
     let mut last_ts = segs
         .first()
         .and_then(|first| {
             f.closed
                 .iter()
                 .rev()
-                .find(|(id, _, _)| id < first)
-                .map(|(_, _, ts)| *ts)
+                .filter(|seg| seg.seg_id < *first)
+                .find_map(|seg| seg.high)
         })
-        .unwrap_or(0);
+        .map_or(0, |h| h.commit_ts);
     for seg in segs {
         if out.len() >= limit {
             break;
         }
-        let path = segment_path(&f.prefix, seg);
+        let path = segment_path(f.prefix, seg);
         let remaining = limit - out.len();
-        // Only an offset past the physical file end is a stale hint. Never
-        // retry an actual read/seek failure as if it were a stale offset.
         let start = match hint.filter(|h| h.seg_id == seg) {
             Some(h) => {
                 let len = f.vfs.metadata(&path)?.len;
                 if h.offset <= len {
-                    // Resume this segment at the hinted offset; its commit
-                    // timestamp still bounds the first record read.
                     last_ts = h.commit_ts;
                     h.offset
                 } else {
-                    // Past the file end: the hint is stale. Drop it and
-                    // rescan this segment from the start.
-                    f.page_hint = None;
+                    *f.page_hint = None;
                     0
                 }
             }
-            // No hint for this segment: scan from the start.
             None => 0,
         };
         let (recs, end) = read_seg_limited(
-            &*f.vfs,
+            f.vfs,
             &path,
             start,
             ScanWindow {
@@ -245,7 +287,7 @@ pub(super) fn records_after_file(
             },
             SegSource {
                 id: seg,
-                active: seg == f.seg_id,
+                active: Some(seg) == f.active_seg_id,
             },
         )?;
         if let Some(h) = end {
@@ -254,7 +296,7 @@ pub(super) fn records_after_file(
         out.extend(recs);
     }
     if let Some(h) = last_hint {
-        f.page_hint = Some(h);
+        *f.page_hint = Some(h);
     }
     Ok(out)
 }
@@ -393,7 +435,18 @@ pub(super) fn scan_seg(
         // the store. An absurd length is caught by the file-length check
         // below as an incomplete payload (a torn tail), so only the
         // structurally invalid zero length is refused here.
+        //
+        // A run of zero bytes from a frame boundary to EOF is an unsynced
+        // length extension (a filesystem that extends a file before its data
+        // lands), never a written frame. It is tolerated as a torn tail on
+        // any segment (ADR-1011) — a relaxed rotation can leave it on a
+        // just-closed segment, like the incomplete-frame case. A nonzero byte
+        // anywhere in the run is corruption and keeps the hard error.
         if len == 0 {
+            if hdr == [0u8; 8] && tail_is_zero(&mut *f, file_len)? {
+                tail_at = Some(frame_start);
+                break;
+            }
             return Err(Error::storage(format!(
                 "invalid WAL payload length 0 in {path}"
             )));
@@ -456,166 +509,36 @@ pub(super) fn scan_seg(
     })
 }
 
-/// The verdict of a read-only follower's segment walk: the records it may
-/// replay in order and the cursor the next poll resumes from, the resting
-/// position when nothing was deliverable, or the gap verdict that asks the
-/// caller to reload from the snapshot.
-pub(super) enum FollowOutcome {
-    /// Consecutive records after the follower's position; `next` is only a
-    /// proposal: the caller commits it through `commit_follow_cursor` once
-    /// the records are applied.
-    Records {
-        records: Vec<WalRecord>,
-        next: WalCursor,
-    },
-    /// Nothing to deliver. `next` is the follower's resting position — the
-    /// cursor the walk started from when that cursor was live, the active
-    /// segment's end otherwise (never under the magic) — for the handle to
-    /// store through its one cursor-store path.
-    Idle { next: WalCursor },
-    /// A segment the cursor still needs is gone, or the active segment
-    /// shrank under it: the caller reloads from the snapshot.
-    Gap,
+/// How a scan treats what it finds. A writable recovery repairs a torn new
+/// magic and records tolerated tails for the later trim; a read-only follow
+/// skips a torn highest segment as frameless and never trims.
+#[derive(Clone, Copy)]
+pub(super) enum ScanMode {
+    Writable,
+    ReadOnly,
 }
 
-/// The read-only follower's segment walk, in the module that owns every
-/// other segment policy (the header's "shared by writable recovery and
-/// read-only follow"). The walk owns every verdict about the cursor's
-/// position: a gone segment, a shrunk one and a hole in the LSNs are `Gap`
-/// here, and an empty segment inventory is `Gap` unless the cursor rests at
-/// the checkpoint, where it is an empty log and idle (ADR-0884) — never
-/// preconditions on the caller.
-/// The cursor is the follower's whole position — the walk seeds its
-/// expectations from it. Three steps: the shrink verdict, the segment walk,
-/// the idle anchor.
-pub(super) fn follow_walk(
-    vfs: &dyn Vfs,
-    prefix: &str,
-    ids: &[u32],
-    cursor: WalCursor,
-    checkpoint_lsn: u64,
-) -> Result<FollowOutcome> {
-    let (Some(&first_id), Some(&active_id)) = (ids.first(), ids.last()) else {
-        // An empty inventory is an empty log (idle) only for a follower
-        // resting exactly at the checkpoint (ADR-0884); anywhere else the
-        // segments it needed are gone.
-        return Ok(if cursor.lsn == checkpoint_lsn {
-            FollowOutcome::Idle { next: cursor }
-        } else {
-            FollowOutcome::Gap
-        });
-    };
-    let cursor_live = ids.contains(&cursor.seg_id);
-    if cursor_live && follow_cursor_shrank(vfs, prefix, active_id, cursor)? {
-        return Ok(FollowOutcome::Gap);
-    }
-    let start_seg = if cursor_live { cursor.seg_id } else { first_id };
-    walk_follow_segments(vfs, prefix, ids, start_seg, active_id, cursor, cursor_live)
-}
-
-/// The shrink verdict for a live cursor: the segment is shorter than the
-/// offset the cursor holds in it.
-fn follow_cursor_shrank(
-    vfs: &dyn Vfs,
-    prefix: &str,
-    active_id: u32,
-    cursor: WalCursor,
-) -> Result<bool> {
-    let len = vfs.metadata(&segment_path(prefix, cursor.seg_id))?.len;
-    // A highest segment shorter than its magic is a rotate in progress or
-    // one that crashed. The read-only open skipped it with a cursor at
-    // `MAGIC.len()`; that is not a shrink.
-    let short_active = cursor.seg_id == active_id && len < MAGIC.len() as u64;
-    Ok(len < cursor.offset && !(short_active && cursor.offset == MAGIC.len() as u64))
-}
-
-/// Read every segment from `start_seg` on, applying the consecutive-LSN rule
-/// that turns a hole into a `Gap` and the torn-header tolerance shared with
-/// the read-only open; the verdict is the walk's [`FollowOutcome`], with an
-/// idle poll resting at [`idle_anchor`].
-fn walk_follow_segments(
-    vfs: &dyn Vfs,
-    prefix: &str,
-    ids: &[u32],
-    start_seg: u32,
-    active_id: u32,
-    cursor: WalCursor,
-    cursor_live: bool,
-) -> Result<FollowOutcome> {
-    let mut caught: Option<(Vec<WalRecord>, WalCursor)> = None;
-    let mut last_ts = cursor.commit_ts;
-    let mut expect = cursor.lsn.saturating_add(1);
-    for seg in ids.iter().copied().filter(|id| *id >= start_seg) {
-        let path = segment_path(prefix, seg);
-        let active = active_id == seg;
-        // Mirror the read-only open: a highest segment whose whole
-        // contents are a torn magic prefix has no frames — the writer
-        // completes it, the follower reads it on a later poll. Any other
-        // short header is corruption and fails the scan below.
-        if active && is_torn_short_magic(vfs, &path)? {
-            continue;
-        }
-        // A segment equal to the cursor's is by construction one of `ids`,
-        // so this arm implies the cursor was live and its offset stands.
-        let start = if seg == cursor.seg_id {
-            cursor.offset
-        } else {
-            0
-        };
-        let (recs, end) = read_seg_limited(
-            vfs,
-            &path,
-            start,
-            ScanWindow {
-                from_lsn: cursor.lsn,
-                limit: usize::MAX,
-                last_ts: &mut last_ts,
-            },
-            SegSource { id: seg, active },
-        )?;
-        for rec in &recs {
-            if rec.lsn != expect {
-                return Ok(FollowOutcome::Gap);
-            }
-            expect = expect.saturating_add(1);
-        }
-        if let Some(hint) = end {
-            let (records, next) = caught.get_or_insert_with(|| (Vec::new(), hint));
-            records.extend(recs);
-            *next = hint;
+impl ScanMode {
+    /// Whether this scan records a segment's tolerated tail for the later
+    /// trim: the one policy the fold and the scan's report both read.
+    fn records_trims(self) -> bool {
+        match self {
+            Self::Writable => true,
+            Self::ReadOnly => false,
         }
     }
-    match caught {
-        Some((records, next)) => Ok(FollowOutcome::Records { records, next }),
-        None => Ok(FollowOutcome::Idle {
-            next: idle_anchor(vfs, prefix, active_id, cursor, cursor_live)?,
-        }),
-    }
 }
 
-/// The resting position of an idle poll: the walk's own cursor when it was
-/// live, else the active segment's end (never under the magic).
-fn idle_anchor(
-    vfs: &dyn Vfs,
-    prefix: &str,
-    active_id: u32,
-    cursor: WalCursor,
-    cursor_live: bool,
-) -> Result<WalCursor> {
-    if cursor_live {
-        return Ok(cursor);
-    }
-    let len = vfs.metadata(&segment_path(prefix, active_id))?.len;
-    Ok(WalCursor {
-        lsn: cursor.lsn,
-        seg_id: active_id,
-        offset: len.max(MAGIC.len() as u64),
-        commit_ts: cursor.commit_ts,
-    })
+/// One closed segment's policy-free scan row: its id and the high-water
+/// mark it delivered, if any. The WAL stamps the durability standing when it
+/// adopts the inventory.
+pub(super) struct ScannedSegment {
+    pub(super) seg_id: u32,
+    pub(super) high: Option<SegmentHigh>,
 }
 
 pub(super) struct SegmentScan {
-    pub(super) closed: Vec<(u32, u64, u64)>,
+    pub(super) closed: Vec<ScannedSegment>,
     pub(super) lsn: u64,
     pub(super) last_commit_ts: u64,
     /// Where the active segment's appended bytes resume: its tolerated tail
@@ -642,14 +565,16 @@ pub(super) struct SegmentScan {
 /// through the scan window's `last_ts` out-param.
 struct Recovery {
     checkpoint_lsn: u64,
+    mode: ScanMode,
     cursor: Option<WalCursor>,
     trims: Vec<(String, u64)>,
 }
 
 impl Recovery {
-    fn new(checkpoint_lsn: u64) -> Self {
+    fn new(checkpoint_lsn: u64, mode: ScanMode) -> Self {
         Self {
             checkpoint_lsn,
+            mode,
             cursor: None,
             trims: Vec::new(),
         }
@@ -663,15 +588,18 @@ impl Recovery {
     }
 
     /// Absorb one scanned segment: adopt its read cursor and, on writable
-    /// recovery only, record a tolerated tail for the later trim.
-    fn absorb(&mut self, scan: &SegScan, path: &str, writable: bool) {
+    /// recovery only, record a tolerated tail for the later trim. Reports
+    /// whether a tail was recorded, so the caller never re-derives it.
+    fn absorb(&mut self, scan: &SegScan, path: &str) -> bool {
         if let Some(hint) = scan.hint {
             self.cursor = Some(hint);
         }
-        if writable {
-            if let Some(at) = scan.tail_at {
+        match scan.tail_at {
+            Some(at) if self.mode.records_trims() => {
                 self.trims.push((path.to_string(), at));
+                true
             }
+            _ => false,
         }
     }
 }
@@ -684,29 +612,25 @@ pub(super) fn scan_segments(
     prefix: &str,
     ids: &[u32],
     checkpoint_lsn: u64,
-    writable: bool,
+    mode: ScanMode,
 ) -> Result<SegmentScan> {
     let (&current_id, closed_ids) = ids
         .split_last()
         .ok_or_else(|| Error::storage("WAL segment list is empty"))?;
     let mut last_commit_ts = 0u64;
-    let mut recovery = Recovery::new(checkpoint_lsn);
-    let closed = scan_closed_segments(
-        vfs,
-        prefix,
-        closed_ids,
-        writable,
-        &mut recovery,
-        &mut last_commit_ts,
-    )?;
+    let mut recovery = Recovery::new(checkpoint_lsn, mode);
+    let closed = scan_closed_segments(vfs, prefix, closed_ids, &mut recovery, &mut last_commit_ts)?;
     let path = segment_path(prefix, current_id);
+    // The one short-header interpretability rule lives on scan_active_segment.
+    let short_header_interpretable =
+        !closed_ids.is_empty() || current_id == FIRST_SEGMENT_ID || checkpoint_lsn > 0;
     let mut current_commits = 0u64;
     let scan = scan_active_segment(
         vfs,
         &path,
         current_id,
-        !closed_ids.is_empty(),
-        writable,
+        short_header_interpretable,
+        mode,
         &mut last_commit_ts,
         |rec| {
             if rec.lsn > checkpoint_lsn {
@@ -714,7 +638,7 @@ pub(super) fn scan_segments(
             }
         },
     )?;
-    recovery.absorb(&scan, &path, writable);
+    let trimmed_active = recovery.absorb(&scan, &path);
     // A frameless segment's physical length is where the active segment
     // resumes — exactly as a fully scanned segment resumes at its tolerated
     // tail, if any, or its physical end.
@@ -730,67 +654,85 @@ pub(super) fn scan_segments(
         current_commits,
         cursor: recovery.cursor,
         trims: recovery.trims,
-        trimmed_active: writable && scan.tail_at.is_some(),
+        trimmed_active,
         current_magic: scan.magic,
     })
 }
 
-/// Closed segments scan identically in both modes: no short-header
-/// handling, no commit counting, no active-tail bookkeeping. Each yields its
-/// inventory row (id, max LSN, max commit timestamp).
+/// Closed segments scan identically in both modes: no commit counting, no
+/// active-tail bookkeeping. A closed segment shorter than the magic — empty
+/// or a proper magic prefix — is a torn relaxed rotation: it can hold no
+/// frame, so its inventory row is frameless (`high: None`) and it is never
+/// scanned; any other short content stays `scan_seg`'s hard error. Each
+/// scanned segment yields its inventory row (id, high-water mark when it
+/// delivered frames).
 fn scan_closed_segments(
     vfs: &dyn Vfs,
     prefix: &str,
     closed_ids: &[u32],
-    writable: bool,
     recovery: &mut Recovery,
     last_commit_ts: &mut u64,
-) -> Result<Vec<(u32, u64, u64)>> {
+) -> Result<Vec<ScannedSegment>> {
     let mut closed = Vec::with_capacity(closed_ids.len());
     for &id in closed_ids {
         let path = segment_path(prefix, id);
-        let scan = scan_seg(
-            vfs,
-            &path,
-            0,
-            ScanWindow {
-                from_lsn: 0,
-                limit: usize::MAX,
-                last_ts: last_commit_ts,
-            },
-            SegSource { id, active: false },
-            |_| Ok(()),
-        )?;
-        recovery.absorb(&scan, &path, writable);
-        let (max_lsn, max_ts) = scan.hint.map_or((0, 0), |hint| (hint.lsn, hint.commit_ts));
-        closed.push((id, max_lsn, max_ts));
+        let high = if is_torn_short_magic(vfs, &path)? {
+            None
+        } else {
+            let scan = scan_seg(
+                vfs,
+                &path,
+                0,
+                ScanWindow {
+                    from_lsn: 0,
+                    limit: usize::MAX,
+                    last_ts: last_commit_ts,
+                },
+                SegSource { id, active: false },
+                |_| Ok(()),
+            )?;
+            recovery.absorb(&scan, &path);
+            scan.hint.map(|hint| SegmentHigh {
+                max_lsn: hint.lsn,
+                commit_ts: hint.commit_ts,
+            })
+        };
+        closed.push(ScannedSegment { seg_id: id, high });
     }
     Ok(closed)
 }
 
-/// The active segment owns every mode-dependent distinction: writable
-/// recovery repairs a torn new magic (only with a verified predecessor);
-/// read-only follow skips a torn highest segment on a multi-segment WAL as
-/// frameless, while any other short header — and a *sole* segment shorter
-/// than the magic, torn or not, without a predecessor to prove the rotate —
-/// falls through to `scan_seg`'s truncated-magic error. `on_record` sees
-/// every delivered record.
+/// The active segment owns every mode-dependent distinction: a highest
+/// segment shorter than the magic, empty or a proper magic prefix, holds no
+/// frame and is interpretable as a torn creation or rotation artifact only
+/// when a clean predecessor proves a torn rotate, it is the first segment (a
+/// torn store creation), or a published checkpoint covers the missing
+/// predecessors (recycled or entry-lost after publication). Writable recovery
+/// repairs an interpretable one and read-only follow skips it as frameless.
+/// Otherwise a sole short non-first segment without a checkpoint is refused:
+/// without a manifest it means directory damage outside the crash model, and
+/// opening as a fresh store would present an empty store where data may have
+/// existed. Any non-prefix short content falls through to `scan_seg`'s
+/// truncated-magic hard error. `on_record` sees every delivered record.
 fn scan_active_segment(
     vfs: &dyn Vfs,
     path: &str,
     id: u32,
-    predecessor_verified: bool,
-    writable: bool,
+    short_header_interpretable: bool,
+    mode: ScanMode,
     last_commit_ts: &mut u64,
     mut on_record: impl FnMut(&WalRecord),
 ) -> Result<SegScan> {
-    // A short highest header is interpretable only with a verified
-    // predecessor — the one load-bearing precondition both modes share.
-    if !writable && predecessor_verified && is_torn_short_magic(vfs, path)? {
-        return Ok(SegScan::frameless());
-    }
-    if writable && predecessor_verified {
-        repair_short_new_magic(vfs, path)?;
+    if is_torn_short_magic(vfs, path)? {
+        if !short_header_interpretable {
+            return Err(Error::storage(format!(
+                "sole WAL segment {path} is shorter than its magic and no checkpoint covers the missing segments"
+            )));
+        }
+        match mode {
+            ScanMode::ReadOnly => return Ok(SegScan::frameless()),
+            ScanMode::Writable => repair_short_new_magic(vfs, path)?,
+        }
     }
     scan_seg(
         vfs,

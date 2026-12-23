@@ -55,6 +55,8 @@
 //! assert!(server.handle_message(note).is_none());
 //! ```
 
+#![forbid(unsafe_code)]
+
 #[cfg(test)]
 macro_rules! args {
     ($($json:tt)*) => {
@@ -64,6 +66,8 @@ macro_rules! args {
     };
 }
 
+#[cfg(test)]
+mod cap_boundary_tests;
 mod errors;
 mod exposure;
 mod http;

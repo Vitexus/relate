@@ -19,6 +19,7 @@ use std::sync::{
     Arc,
 };
 
+#[expect(clippy::struct_excessive_bools, reason = "predates the lint")]
 pub(super) struct InjectVfs {
     pub(super) inner: Arc<dyn Vfs>,
     /// The canonical read-logging wrapper `inner` is: composing it is what
@@ -65,6 +66,10 @@ impl InjectVfs {
 /// `store` behind an [`InjectVfs`] with the faults `configure` sets;
 /// returns the wrapped store and the wrapper, whose counters the caller
 /// reads.
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
 pub(super) fn inject_vfs(
     store: &StoreTarget,
     configure: impl FnOnce(&mut InjectVfs),
@@ -277,8 +282,12 @@ pub(super) use crate::tests::commit_two_nodes;
 
 pub(super) fn modify_two_nodes(graph: &Graph, wal: &mut Wal) {
     graph.begin_write().unwrap();
-    graph.set_property_node(0, "x", relate_core::Value::Int(7));
-    graph.set_property_node(300_000, "x", relate_core::Value::Int(8));
+    graph
+        .set_property_node(0, "x", relate_core::Value::Int(7))
+        .unwrap();
+    graph
+        .set_property_node(300_000, "x", relate_core::Value::Int(8))
+        .unwrap();
     commit_open_write(graph, wal);
 }
 
@@ -323,7 +332,9 @@ pub(super) fn stage_dirty(graph: &Graph, round: i64, pick: impl Fn(i64) -> bool)
     let ids = graph.all_node_ids();
     graph.begin_write().unwrap();
     for id in ids.into_iter().filter(|id| pick(*id)) {
-        graph.set_property_node(id, "round", Value::Int(round));
+        graph
+            .set_property_node(id, "round", Value::Int(round))
+            .unwrap();
     }
 }
 
